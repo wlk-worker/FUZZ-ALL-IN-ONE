@@ -36,6 +36,6 @@ pub mod lcov;
 pub mod llvmcov;
 
 pub use analyzer::CoverageEngine;
-pub use gaps::compute_gaps;
+pub use gaps::{compute_gaps, MAX_REACHABLE_NEIGHBOURS};
 pub use lcov::parse_lcov;
 pub use llvmcov::parse_llvm_cov_json;

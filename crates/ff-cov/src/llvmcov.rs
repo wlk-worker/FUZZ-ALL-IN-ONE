@@ -1,6 +1,6 @@
 //! llvm-cov `export -format=text` 的 JSON 解析。
 //!
-//! 目标结构（llvm 官方导出格式）：
+//! 目标结构（llvm 官方导出格式，llvm-cov 23.x）：
 //!
 //! ```json
 //! {
@@ -8,14 +8,25 @@
 //!     "files": [{ "filename": "/src/lib.rs" }],
 //!     "functions": [{
 //!       "name": "demo::foo",
+//!       "filenames": ["/src/lib.rs"],
 //!       "regions": [[起始行, 起始列, 结束行, 结束列, 命中次数, 文件下标, ...]]
 //!     }]
 //!   }]
 //! }
 //! ```
 //!
-//! 命中次数取该函数**所有 region 的 count 之和**；文件取首个有效 region 的
-//! `文件下标` 指向的 `files[].filename`；行号取首个 region 的起始行。
+//! 命中次数取该函数**所有 region 的 count 之和**；行号取首个 region 的起始行。
+//!
+//! 文件归属（**易错点**）：`regions[i][5]` 是文件下标，但它索引的是**该函数
+//! 自带的 `filenames` 数组**，而不是顶层 `data[].files`。两者是不同的下标空间：
+//! 顶层 `files` 是整份二进制的全局文件表（包含所有依赖 crate），把 region 下标
+//! 直接套到顶层 `files` 上会把目标 crate 的函数错归到依赖 crate。因此优先级是：
+//!
+//! 1. `func["filenames"][region[5]]`；
+//! 2. 函数没有 `filenames`（缺失或空数组）时，回退到
+//!    `data[].files[region[5]].filename`；
+//! 3. 两边都拿不到时才回退到 `files[0]`。
+//!
 //! 老版本导出没有 `regions` 时，回退到函数级 `count` 字段。
 //!
 //! 文本为空视为"没有数据"，返回空快照；非空但不是合法 JSON / 缺少 `data`
@@ -65,6 +76,13 @@ pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageSnapshot, FuzzForgeErro
                 continue;
             }
 
+            // 关键：region[5] 索引进的是函数自己的 filenames，不是顶层 files。
+            let function_files: Vec<&str> = func
+                .get("filenames")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+
             let regions: &[Value] = func
                 .get("regions")
                 .and_then(Value::as_array)
@@ -87,8 +105,8 @@ pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageSnapshot, FuzzForgeErro
                 }
                 if file.is_none() {
                     if let Some(index) = cells.get(5).and_then(index_value) {
-                        if let Some(name) = files.get(index) {
-                            file = Some(PathBuf::from(*name));
+                        if let Some(path) = resolve_file(index, &function_files, &files) {
+                            file = Some(path);
                         }
                     }
                 }
@@ -122,6 +140,23 @@ pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageSnapshot, FuzzForgeErro
         functions,
         taken_at: None,
     })
+}
+
+/// 把 region 的文件下标解析成路径。
+///
+/// **优先**查函数自带的 `filenames`——llvm-cov 23.x 里 `region[5]` 的索引空间
+/// 就是它；只有函数没有 `filenames`（缺失或空数组）时才回退到顶层
+/// `data[].files`，避免两个下标空间混用导致的文件归属错配。
+fn resolve_file(index: usize, function_files: &[&str], entry_files: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = function_files.get(index) {
+        return Some(PathBuf::from(*path));
+    }
+    if function_files.is_empty() {
+        if let Some(path) = entry_files.get(index) {
+            return Some(PathBuf::from(*path));
+        }
+    }
+    None
 }
 
 /// 把 JSON 整数（或整数值的浮点）读成 `u64`；其它类型一律当成 0。
@@ -187,6 +222,69 @@ mod tests {
         assert_eq!(gamma.file, PathBuf::from("/src/util.rs"));
         assert_eq!(gamma.line, 5);
         assert_eq!(gamma.hits, 7);
+    }
+
+    /// 回归 fixture：顶层 `files[0]` 是依赖 crate，函数自己的 `filenames[0]`
+    /// 才是目标 crate。旧的"region[5] 直接索引顶层 files"实现会错归文件。
+    #[test]
+    fn attributes_function_via_own_filenames_not_global_files() {
+        let text = r#"{
+          "data": [{
+            "files": [
+              { "filename": "/home/wlk/.cargo/registry/other/src/error.rs" }
+            ],
+            "functions": [{
+              "name": "smallvec::error::foo",
+              "filenames": ["/home/wlk/targets/smallvec/src/error.rs"],
+              "regions": [[252, 13, 252, 113, 9, 0, 0, 0]]
+            }]
+          }]
+        }"#;
+        let snap = parse_llvm_cov_json(text).expect("应解析成功");
+        let function = find(&snap, "smallvec::error::foo");
+
+        assert_eq!(
+            function.file,
+            PathBuf::from("/home/wlk/targets/smallvec/src/error.rs"),
+            "必须用函数自己的 filenames，不能落到顶层 files[0]"
+        );
+        assert_ne!(
+            function.file,
+            PathBuf::from("/home/wlk/.cargo/registry/other/src/error.rs")
+        );
+        assert_eq!(function.line, 252);
+        assert_eq!(function.hits, 9);
+    }
+
+    #[test]
+    fn resolves_function_filenames_by_region_index() {
+        let text = r#"{
+          "data": [{
+            "files": [
+              { "filename": "/global/zero.rs" },
+              { "filename": "/global/one.rs" }
+            ],
+            "functions": [{
+              "name": "f",
+              "filenames": ["/target/zero.rs", "/target/one.rs"],
+              "regions": [[7, 1, 8, 2, 1, 1, 0, 0]]
+            }]
+          }]
+        }"#;
+        let snap = parse_llvm_cov_json(text).expect("应解析成功");
+        assert_eq!(find(&snap, "f").file, PathBuf::from("/target/one.rs"));
+    }
+
+    #[test]
+    fn empty_function_filenames_falls_back_to_global_files() {
+        let text = r#"{
+          "data": [{
+            "files": [{ "filename": "/global/lib.rs" }],
+            "functions": [{ "name": "f", "filenames": [], "regions": [[3, 1, 4, 2, 2, 0]] }]
+          }]
+        }"#;
+        let snap = parse_llvm_cov_json(text).expect("应解析成功");
+        assert_eq!(find(&snap, "f").file, PathBuf::from("/global/lib.rs"));
     }
 
     #[test]
