@@ -326,7 +326,7 @@ fn validate(spec: &HarnessSpec) -> Result<(), FuzzForgeError> {
 }
 
 /// oracle 的稳定名字（ff-core 未提供 as_str）。
-fn oracle_name(oracle: OracleKind) -> &'static str {
+pub(crate) fn oracle_name(oracle: OracleKind) -> &'static str {
     match oracle {
         OracleKind::None => "None",
         OracleKind::RoundTrip => "RoundTrip",

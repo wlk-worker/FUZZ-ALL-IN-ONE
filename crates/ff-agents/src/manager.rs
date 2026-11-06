@@ -17,14 +17,17 @@
 
 use crate::dispatch::{self, Action, WorkspaceState};
 use crate::render::FORBID_ATTR;
+use crate::report::{
+    self, CoverageTotals, DuplicationNote, ReportData, ReproEntry, ReproGroup, TargetReport,
+};
 use async_trait::async_trait;
 use ff_core::layout;
 use ff_core::{
-    BuildContext, CommandSpec, CoverageAnalyzer, CoverageContext, CoverageRaw, CrashArtifact,
-    CrateId, FuzzExecutor, FuzzForgeError, FuzzRunContext, FuzzRunReport, FuzzStats,
-    HarnessContext, HarnessFlavor, HarnessGenerator, HarnessProposal, InstanceContext, InstanceId,
-    LanguageAdapter, ProcessOutcome, RawKind, ReconRequest, RoundId, RunConfig, Signals, Stage,
-    TargetId,
+    BuildContext, CommandSpec, CoverageAnalyzer, CoverageContext, CoverageRaw, CoverageSnapshot,
+    CrashArtifact, CrateId, FuzzExecutor, FuzzForgeError, FuzzRunContext, FuzzRunReport, FuzzStats,
+    Gap, HarnessContext, HarnessFlavor, HarnessGenerator, HarnessProposal, InstanceContext,
+    InstanceId, LanguageAdapter, OracleKind, ProcessOutcome, RawKind, ReconRequest, RoundId,
+    RunConfig, Signals, Stage, TargetId,
 };
 use std::path::{Path, PathBuf};
 
@@ -268,13 +271,33 @@ impl RunSummary {
 #[derive(Debug, Default)]
 struct WorkingSet {
     signals: Option<Signals>,
-    gaps: Vec<ff_core::Gap>,
+    gaps: Vec<Gap>,
     targets: Vec<TargetId>,
+    /// 每个 target 的 harness 元数据（flavor / oracle / 编译状态）。
+    harness_meta: Vec<HarnessMeta>,
     pending_build: Vec<TargetId>,
     runnable: Vec<TargetId>,
     fuzzed: Vec<TargetId>,
     analyzed: Vec<TargetId>,
+    /// 待归因的 crash。
     crashes: Vec<CrashArtifact>,
+    /// 本轮 crash（Triage 会清空待归因列表，但报告仍需要）。
+    round_crashes: Vec<CrashArtifact>,
+    /// 本轮每个 target 的 fuzz 报告（报告取每 target 最后一次）。
+    fuzz_reports: Vec<FuzzRunReport>,
+    /// 本轮覆盖率快照（多 target 累加）。
+    snapshots: Vec<CoverageSnapshot>,
+    /// 本轮所有缺口（报告展示 Top 10）。
+    gaps_found: Vec<Gap>,
+}
+
+/// harness 级元数据：报告里 per-target 段落的来源。
+#[derive(Debug, Clone)]
+struct HarnessMeta {
+    target: TargetId,
+    flavor: HarnessFlavor,
+    oracles: Vec<OracleKind>,
+    compiled: bool,
 }
 
 /// 驱动一次 run：真实循环 + 真实轮次推进 + 真实错误传播。
@@ -297,7 +320,8 @@ pub async fn drive(
     let mut summary = RunSummary::default();
 
     for index in 0..config.rounds {
-        let round = RoundId(index.saturating_add(1));
+        // resume 时从 start_round 继续，避免撞上已提交轮次。
+        let round = RoundId(config.start_round.0.saturating_add(index));
         let mut steps = 0u32;
 
         loop {
@@ -339,7 +363,7 @@ pub async fn drive(
                     stage_triage(&deps, round, &mut state, &mut set).await?;
                 }
                 Action::Report => {
-                    stage_report(&deps, round, &mut state, &mut summary).await?;
+                    stage_report(&deps, config, round, &mut state, &mut set, &mut summary).await?;
                 }
                 Action::Done => {
                     return Err(FuzzForgeError::state("Done 不应进入阶段执行"));
@@ -440,6 +464,12 @@ async fn stage_harness(
         }
         set.targets.push(proposal.target.clone());
         set.pending_build.push(proposal.target.clone());
+        set.harness_meta.push(HarnessMeta {
+            target: proposal.target.clone(),
+            flavor: proposal.flavor,
+            oracles: proposal.oracles.clone(),
+            compiled: false,
+        });
         deps.sink
             .harness_ready(round, &proposal.target, &source)
             .await?;
@@ -494,6 +524,13 @@ async fn stage_build(
     }
 
     set.pending_build.remove(0);
+    if let Some(meta) = set
+        .harness_meta
+        .iter_mut()
+        .find(|meta| meta.target == target)
+    {
+        meta.compiled = true;
+    }
     if !set.runnable.contains(&target) {
         set.runnable.push(target);
     }
@@ -549,7 +586,9 @@ async fn stage_fuzz(
     summary.total_execs = summary.total_execs.saturating_add(report.total_execs);
     summary.crashes = summary.crashes.saturating_add(report.crashes.len());
     set.crashes.extend(report.crashes.iter().cloned());
+    set.round_crashes.extend(report.crashes.iter().cloned());
     set.fuzzed.push(target);
+    set.fuzz_reports.push(report);
     state.crashes = set.crashes.len();
     state.unrun_fuzzers = unrun_count(set);
     // 新跑出的覆盖数据必须被 Coverage 阶段消费，否则判定表会直接跳到 Report。
@@ -609,6 +648,8 @@ async fn stage_coverage(
     let gaps = deps.coverage.gaps(&snapshot, config.max_targets);
 
     set.analyzed.push(target);
+    set.snapshots.push(snapshot);
+    set.gaps_found.extend(gaps.iter().cloned());
     summary.gaps = gaps.len();
     state.unanalyzed_coverage = unanalyzed_count(set);
     state.gaps = gaps.len();
@@ -634,17 +675,147 @@ async fn stage_triage(
     Ok(())
 }
 
-/// Report：生成摘要并交给 sink 落盘。
+/// Report：把本轮的结构化状态渲染成人可读 markdown，交给 sink 落盘。
+///
+/// 注意：概览里的轮次用当前 `round`，而不是 `summary.rounds_completed` ——
+/// 后者在本函数返回后才自增（历史 bug：报告里会写成 `rounds=0`）。
 async fn stage_report(
     deps: &Deps<'_>,
+    config: &RunConfig,
     round: RoundId,
     state: &mut WorkspaceState,
+    set: &mut WorkingSet,
     summary: &mut RunSummary,
 ) -> Result<(), FuzzForgeError> {
-    let text = summary.render();
-    deps.sink.report_written(round, &text).await?;
+    let data = build_report_data(deps, config, round, set, summary);
+    let markdown = report::render(&data);
+    deps.sink.report_written(round, &markdown).await?;
     state.report_written = true;
     Ok(())
+}
+
+/// 组装 report 渲染所需的全部结构化数据（不读盘、不 panic）。
+fn build_report_data(
+    deps: &Deps<'_>,
+    config: &RunConfig,
+    round: RoundId,
+    set: &WorkingSet,
+    summary: &RunSummary,
+) -> ReportData {
+    let mut targets = Vec::with_capacity(set.harness_meta.len());
+    for meta in &set.harness_meta {
+        let execs = set
+            .fuzz_reports
+            .iter()
+            .rev()
+            .find(|report| report.target == meta.target)
+            .map(|report| report.total_execs);
+        targets.push(TargetReport {
+            target: meta.target.clone(),
+            flavor: meta.flavor,
+            oracles: meta.oracles.clone(),
+            compiled: meta.compiled,
+            execs,
+        });
+    }
+
+    let coverage = set
+        .snapshots
+        .iter()
+        .fold(CoverageTotals::default(), |mut totals, snapshot| {
+            totals.functions_hit = totals.functions_hit.saturating_add(snapshot.functions_hit);
+            totals.functions_total = totals
+                .functions_total
+                .saturating_add(snapshot.functions_total);
+            totals
+        });
+
+    let duplication = set
+        .fuzz_reports
+        .iter()
+        .map(|report| (report.target.clone(), report.duplication()))
+        .max_by(|left, right| left.1.total_cmp(&right.1))
+        .map(|(target, ratio)| DuplicationNote { target, ratio });
+
+    let round_dir = config
+        .workdir
+        .join("crates")
+        .join(&config.crate_name)
+        .join(round.dir_name());
+    let mut reproduction = vec![ReproGroup {
+        title: "轮次目录".to_string(),
+        entries: vec![ReproEntry {
+            label: "round 目录".to_string(),
+            exists: round_dir.exists(),
+            path: round_dir,
+        }],
+    }];
+
+    for meta in &set.harness_meta {
+        let fuzz_dir = layout::fuzzer_dir(&config.workdir, meta.target.as_str());
+        let harness_path = config
+            .workdir
+            .join(layout::HARNESSES)
+            .join(format!("{}.rs", meta.target));
+        let corpus = fuzz_dir.join("corpus");
+        let profdata = fuzz_dir.join("coverage.profdata");
+        let coverage_context = CoverageContext {
+            workspace: config.workspace.clone(),
+            fuzz_dir: fuzz_dir.clone(),
+            target: meta.target.clone(),
+            binary: fuzz_dir.join("fuzz_target"),
+            profdata: profdata.clone(),
+        };
+        let raw = deps.adapter.coverage_raw_path(&coverage_context);
+        let crash_dir = config
+            .workdir
+            .join(layout::CRASHES)
+            .join(meta.target.as_str());
+        let entries = vec![
+            ReproEntry {
+                label: "harness 源码".to_string(),
+                exists: harness_path.exists(),
+                path: harness_path,
+            },
+            ReproEntry {
+                label: "corpus".to_string(),
+                exists: corpus.exists(),
+                path: corpus,
+            },
+            ReproEntry {
+                label: "profdata".to_string(),
+                exists: profdata.exists(),
+                path: profdata,
+            },
+            ReproEntry {
+                label: "cov.json".to_string(),
+                exists: raw.exists(),
+                path: raw,
+            },
+            ReproEntry {
+                label: "crash 产物".to_string(),
+                exists: crash_dir.exists(),
+                path: crash_dir,
+            },
+        ];
+        reproduction.push(ReproGroup {
+            title: format!("target `{}`", meta.target),
+            entries,
+        });
+    }
+
+    ReportData {
+        crate_name: config.crate_name.clone(),
+        round,
+        targets,
+        candidates: summary.candidates,
+        total_execs: summary.total_execs,
+        crashes: set.round_crashes.clone(),
+        coverage,
+        gaps: set.gaps_found.clone(),
+        reproduction,
+        duplication,
+    }
 }
 
 /// 轮次推进：保留 signals/harness，重置本轮的一次性进度。
@@ -659,6 +830,10 @@ fn advance_round(state: &mut WorkspaceState, set: &mut WorkingSet) {
     set.analyzed.clear();
     set.crashes.clear();
     set.gaps.clear();
+    set.round_crashes.clear();
+    set.fuzz_reports.clear();
+    set.snapshots.clear();
+    set.gaps_found.clear();
 }
 
 /// 本轮尚未跑过的 target 数。
@@ -817,16 +992,23 @@ mod tests {
         finished: AtomicUsize,
         rounds: AtomicUsize,
         reports: AtomicUsize,
+        report_texts: std::sync::Mutex<Vec<String>>,
+        first_started_round: std::sync::Mutex<Option<RoundId>>,
     }
 
     #[async_trait]
     impl ProgressSink for FakeSink {
         async fn stage_started(
             &self,
-            _round: RoundId,
+            round: RoundId,
             _stage: Stage,
         ) -> Result<(), FuzzForgeError> {
             self.started.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut first) = self.first_started_round.lock() {
+                if first.is_none() {
+                    *first = Some(round);
+                }
+            }
             Ok(())
         }
         async fn stage_finished(
@@ -858,9 +1040,12 @@ mod tests {
         async fn report_written(
             &self,
             _round: RoundId,
-            _summary: &str,
+            summary: &str,
         ) -> Result<(), FuzzForgeError> {
             self.reports.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut texts) = self.report_texts.lock() {
+                texts.push(summary.to_string());
+            }
             Ok(())
         }
     }
@@ -884,6 +1069,7 @@ mod tests {
             workspace: dir.to_path_buf(),
             workdir: dir.to_path_buf(),
             rounds,
+            start_round: RoundId::first(),
             fuzz_duration_secs: 1,
             instances_per_target: 1,
             max_targets: 3,
@@ -922,6 +1108,52 @@ mod tests {
         };
         let result = drive(WorkspaceState::blank(), deps, &config).await;
         (result, executor, harness, sink)
+    }
+
+    #[tokio::test]
+    async fn report_markdown_is_structured_and_uses_current_round() -> Result<(), String> {
+        let dir = temp_dir("report-md")?;
+        let (result, _executor, _harness, sink) = drive_with(&dir, 1, false).await;
+        let _summary = result.map_err(|error| error.to_string())?;
+
+        let texts = match sink.report_texts.lock() {
+            Ok(texts) => texts.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        assert_eq!(texts.len(), 1, "每轮应只写一份 report");
+        let markdown = texts
+            .first()
+            .ok_or_else(|| "sink 没有收到 report".to_string())?;
+
+        for heading in [
+            "## 概览",
+            "## Targets",
+            "## 覆盖率",
+            "## Top gaps",
+            "## Crash",
+            "## 复现",
+            "## 实例配额建议",
+        ] {
+            assert!(
+                markdown.contains(heading),
+                "缺少小节 {heading}，report=\n{markdown}"
+            );
+        }
+        // 回归 rounds=0：概览必须用当前轮次 0001。
+        assert!(
+            markdown.contains("| 轮次 | 0001 |"),
+            "report=\n{markdown}"
+        );
+        assert!(
+            markdown.contains("本轮未发现崩溃"),
+            "report=\n{markdown}"
+        );
+        // 复现路径来自 canonical 布局。
+        assert!(markdown.contains("harness 源码"), "report=\n{markdown}");
+        assert!(markdown.contains("fuzzers"), "report=\n{markdown}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1005,6 +1237,55 @@ mod tests {
         assert!(!second_round.contains(&Action::Recon));
         assert!(!second_round.contains(&Action::Harness));
         assert!(second_round.contains(&Action::Fuzz));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_round_controls_first_round_and_report() -> Result<(), String> {
+        let dir = temp_dir("start-round")?;
+        let raw = dir.join("raw.json");
+        let _ = std::fs::write(&raw, "{}");
+        let adapter = FakeAdapter { raw };
+        let harness = FakeHarness {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        };
+        let coverage = FakeCoverage;
+        let executor = FakeExecutor::default();
+        let sink = FakeSink::default();
+        let mut config = test_config(&dir, 1);
+        config.start_round = RoundId(3);
+        let deps = Deps {
+            adapter: &adapter,
+            harnesses: &harness,
+            coverage: &coverage,
+            executor: &executor,
+            sink: &sink,
+        };
+        let summary = drive(WorkspaceState::blank(), deps, &config)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(summary.rounds_completed, 1);
+
+        let first = match sink.first_started_round.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        assert_eq!(first, Some(RoundId(3)), "drive 必须从 start_round 开始");
+
+        let texts = match sink.report_texts.lock() {
+            Ok(texts) => texts.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let markdown = texts
+            .first()
+            .ok_or_else(|| "sink 没有收到 report".to_string())?;
+        assert!(
+            markdown.contains("round 0003"),
+            "报告轮次应为 0003，实际:\n{markdown}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
