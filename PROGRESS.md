@@ -27,6 +27,16 @@
 | B3 | `ff-cov` + `ff-llm` |
 | B4 | `ff-agents` + `ff-cli` + harness render |
 
+
+## 提交铁律（Lead 强制）
+
+1. **建造者不许直接 `git commit`**。只允许 `scripts/request-commit <crate> "<msg>"`，
+   它只做 `git add` + 生成 `.review/<crate>.diff`，状态写 `PENDING`。
+2. **Lead 审计**：读 diff、跑 `cargo test -p <crate>`、检查写作用域与风格。
+3. 审计通过后 Lead 执行 `scripts/approve-commit <crate>` → `scripts/commit-crate <crate> "<msg>"`。
+   `commit-crate` 会拒绝任何没有 `APPROVED` 标记的提交。
+4. 已知局限：钩子可被 `--no-verify` 绕过，所以纪律 + 事后 `git log --stat` 复核仍必要。
+
 ## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。

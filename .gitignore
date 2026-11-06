@@ -28,3 +28,4 @@ coverage/
 *.swp
 *~
 .DS_Store
+.review/

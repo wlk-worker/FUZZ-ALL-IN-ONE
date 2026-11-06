@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
-# 在共享 working tree 下安全提交：flock 串行 + pathspec 限定，绝不 add -A。
-# 用法: scripts/commit-crate ff-store "feat(ff-store): add atomic commit"
+# 仅 Lead 使用：必须先在 .review 里有 APPROVED 标记。
+# 用法: scripts/commit-crate <crate-path> "<message>"
 set -euo pipefail
 crate="${1:?usage: commit-crate <crate-path> <message>}"
 msg="${2:?missing message}"
 cd "$(git rev-parse --show-toplevel)"
-case "$crate" in
-  -*|/*|*..*) echo "REJECT: bad path: $crate" >&2; exit 2 ;;
-esac
+case "$crate" in -*|/*|*..*) echo "REJECT: bad path: $crate" >&2; exit 2 ;; esac
 [ -e "$crate" ] || { echo "REJECT: no such path: $crate" >&2; exit 2; }
+
+status="$(head -n1 ".review/$crate.status" 2>/dev/null || true)"
+case "$status" in
+  APPROVED*) : ;;
+  *) echo "REJECT: $crate has no lead approval (status: ${status:-none})" >&2
+     echo "hint: builders must use scripts/request-commit, lead must audit then approve-commit" >&2
+     exit 4 ;;
+esac
+
 flock .git/commit.lock bash -c '
   set -e
   git add -- "$1"
   git commit -m "$2" -- "$1"
 ' _ "$crate" "$msg"
+
+printf 'COMMITTED %s\n' "$(date -Is)" > ".review/$crate.status"
+echo "committed: $crate"

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# 仅 Lead 使用：审计通过后放行。
+# 用法: scripts/approve-commit <crate-path>
+set -euo pipefail
+crate="${1:?usage: approve-commit <crate-path>}"
+cd "$(git rev-parse --show-toplevel)"
+[ -f ".review/$crate.status" ] || { echo "REJECT: no pending request for $crate" >&2; exit 2; }
+[ -s ".review/$crate.diff" ] || { echo "REJECT: empty diff for $crate" >&2; exit 3; }
+printf 'APPROVED %s by lead\n' "$(date -Is)" > ".review/$crate.status"
+echo "approved: $crate"
