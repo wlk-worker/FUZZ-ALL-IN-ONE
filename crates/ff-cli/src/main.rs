@@ -20,10 +20,14 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod adapter;
+mod generator;
+mod sink;
+
 use clap::{Args, Parser, Subcommand};
 use ff_core::{
-    layout, FuzzForgeError, Limits, LlmConfig, RoundState, RunConfig, RunManifest, Stage,
-    StageStatus,
+    layout, CrateId, FuzzForgeError, Limits, LlmConfig, RoundState, RunConfig, RunManifest,
+    Stage, StageStatus,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -140,7 +144,42 @@ async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
         workdir = %config.workdir.display(),
         "starting run"
     );
-    ff_agents::entry::run(config).await.map(|_| ())
+    let crate_id = CrateId::new(config.crate_name.clone());
+    let store = ff_store::RunStore::open(&config.workdir);
+    store.create()?;
+    let manifest = RunManifest {
+        schema_version: ff_store::SCHEMA_VERSION,
+        crate_id: crate_id.clone(),
+        rounds_planned: config.rounds,
+        started_at: ff_store::now_rfc3339(),
+        fuzz_duration_secs: config.fuzz_duration_secs,
+        instances_per_target: config.instances_per_target,
+        contract_version: ff_core::CONTRACT_VERSION,
+    };
+    store.write_manifest(&manifest)?;
+
+    let adapter = adapter::RustAdapter::new(&config.workspace);
+    let generator = generator::FileHarnessGenerator::new(&config.workspace);
+    let coverage = ff_cov::CoverageEngine::new();
+    let executor =
+        ff_exec::ProcessExecutor::new(std::sync::Arc::new(adapter::RustAdapter::new(&config.workspace)));
+    let sink = sink::StoreSink::new(store, crate_id);
+
+    let deps = ff_agents::manager::Deps {
+        adapter: &adapter,
+        harnesses: &generator,
+        coverage: &coverage,
+        executor: &executor,
+        sink: &sink,
+    };
+    let summary = ff_agents::manager::drive(
+        ff_agents::dispatch::WorkspaceState::blank(),
+        deps,
+        &config,
+    )
+    .await?;
+    println!("{}", summary.render());
+    Ok(())
 }
 
 /// manifest 的展示视图（canonical 解析失败时用字段兜底）。

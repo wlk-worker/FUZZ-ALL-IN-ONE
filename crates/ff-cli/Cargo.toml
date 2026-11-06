@@ -9,6 +9,10 @@ license.workspace = true
 [dependencies]
 ff-core.workspace = true
 ff-agents.workspace = true
+async-trait.workspace = true
+ff-cov.workspace = true
+ff-exec.workspace = true
+ff-store.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
