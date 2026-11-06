@@ -1,0 +1,19 @@
+[package]
+name = "ff-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ff-core.workspace = true
+ff-store.workspace = true
+ff-exec.workspace = true
+ff-cov.workspace = true
+ff-llm.workspace = true
+ff-agents.workspace = true
+clap.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true

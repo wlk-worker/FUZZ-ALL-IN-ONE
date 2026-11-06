@@ -1,0 +1,29 @@
+//! ff-core — 领域类型、契约与状态机。
+//!
+//! 铁律：本 crate 零 I/O、不依赖 tokio。
+//! 所有跨 crate 的接口都定义在 `traits` 模块里，**只有 Lead 能改**。
+
+pub mod config;
+pub mod coverage;
+pub mod error;
+pub mod exec;
+pub mod harness;
+pub mod ids;
+pub mod outcome;
+pub mod signals;
+pub mod state;
+pub mod traits;
+
+pub use config::*;
+pub use coverage::*;
+pub use error::*;
+pub use exec::*;
+pub use harness::*;
+pub use ids::*;
+pub use outcome::*;
+pub use signals::*;
+pub use state::*;
+pub use traits::*;
+
+/// 契约版本。任何字段/方法签名变更都必须递增。
+pub const CONTRACT_VERSION: u32 = 1;

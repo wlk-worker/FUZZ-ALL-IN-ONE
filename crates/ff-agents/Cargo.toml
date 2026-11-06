@@ -1,0 +1,19 @@
+[package]
+name = "ff-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ff-core.workspace = true
+ff-store.workspace = true
+ff-exec.workspace = true
+ff-cov.workspace = true
+ff-llm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+chrono.workspace = true
