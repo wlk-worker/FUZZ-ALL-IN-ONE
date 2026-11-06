@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn parses_libfuzzer_stats() {
         let log = "stat::number_of_executed_units: 12345\nstat::average_exec_per_sec: 678\nstat::peak_rss_mb: 42\nstat::new_units_added: 7\n";
-        let stats = RustAdapter::new().parse_stats(log).expect("should parse");
+        let stats = RustAdapter::new(".").parse_stats(log).expect("should parse");
         assert_eq!(stats.execs, 12345);
         assert_eq!(stats.exec_per_sec, 678);
         assert_eq!(stats.peak_rss_kb, 42 * 1024);
@@ -295,6 +295,6 @@ mod tests {
 
     #[test]
     fn missing_stats_returns_none() {
-        assert!(RustAdapter::new().parse_stats("noise only").is_none());
+        assert!(RustAdapter::new(".").parse_stats("noise only").is_none());
     }
 }

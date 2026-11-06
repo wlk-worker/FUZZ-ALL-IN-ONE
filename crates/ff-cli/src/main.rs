@@ -36,6 +36,9 @@ use tracing_subscriber::EnvFilter;
 /// run 目录下按 crate 分组子目录的目录名（ff-store canonical 布局）。
 const CRATES_DIR: &str = "crates";
 
+/// run 目录里记录目标 crate 路径的指针文件（供 `ff resume` 使用）。
+const WORKSPACE_POINTER: &str = "workspace.txt";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ff",
@@ -94,7 +97,7 @@ async fn main() -> ExitCode {
         Command::Run(args) => run_command(args).await,
         Command::Resume(args) => {
             tracing::info!(workdir = %args.workdir.display(), "resume");
-            ff_agents::entry::resume(&args.workdir).await.map(|_| ())
+            resume_command(args).await
         }
         Command::Status(args) => {
             println!("{}", collect_status(&args.workdir).render());
@@ -121,10 +124,11 @@ fn init_tracing() {
         .try_init();
 }
 
-/// `ff run`：把 CLI 参数折成 [`RunConfig`]，校验后交给编排入口。
+/// `ff run`：折配置 → 写 manifest 与 workspace 指针 → 交给 `execute`。
 async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
     let workspace = std::env::current_dir().map_err(|error| FuzzForgeError::io(".", error))?;
     let config = RunConfig {
+        start_round: ff_core::RoundId::first(),
         crate_name: args.crate_name,
         workspace,
         workdir: args.workdir,
@@ -136,20 +140,13 @@ async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
         llm: LlmConfig::default(),
     };
     config.validate()?;
-    tracing::info!(
-        crate_name = %config.crate_name,
-        rounds = config.rounds,
-        fuzz_secs = config.fuzz_duration_secs,
-        instances = config.instances_per_target,
-        workdir = %config.workdir.display(),
-        "starting run"
-    );
+
     let crate_id = CrateId::new(config.crate_name.clone());
     let store = ff_store::RunStore::open(&config.workdir);
     store.create()?;
     let manifest = RunManifest {
         schema_version: ff_store::SCHEMA_VERSION,
-        crate_id: crate_id.clone(),
+        crate_id,
         rounds_planned: config.rounds,
         started_at: ff_store::now_rfc3339(),
         fuzz_duration_secs: config.fuzz_duration_secs,
@@ -157,6 +154,75 @@ async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
         contract_version: ff_core::CONTRACT_VERSION,
     };
     store.write_manifest(&manifest)?;
+    // manifest 里没有 workspace 字段（契约冻结），单独存一个指针文件供 resume 用。
+    std::fs::write(
+        config.workdir.join(WORKSPACE_POINTER),
+        config.workspace.to_string_lossy().as_bytes(),
+    )
+    .map_err(|error| FuzzForgeError::io(config.workdir.join(WORKSPACE_POINTER), error))?;
+
+    execute(config).await
+}
+
+/// `ff resume`：丢弃未提交轮次，从下一个未提交轮继续。
+async fn resume_command(args: WorkdirArgs) -> Result<(), FuzzForgeError> {
+    let store = ff_store::RunStore::open(&args.workdir);
+    let manifest = store.read_manifest()?;
+
+    let pointer = args.workdir.join(WORKSPACE_POINTER);
+    let workspace = std::fs::read_to_string(&pointer)
+        .map_err(|error| FuzzForgeError::io(&pointer, error))?
+        .trim()
+        .to_string();
+    if workspace.is_empty() {
+        return Err(FuzzForgeError::state(format!(
+            "{} 为空，无法确定目标 crate 路径",
+            pointer.display()
+        )));
+    }
+
+    // 断电残留：没有 COMMIT 的轮次整目录删除，next_round 会补最小的洞。
+    let report = store.resume(&manifest.crate_id)?;
+    for round in &report.discarded {
+        tracing::warn!(%round, "丢弃未提交的轮次目录");
+    }
+    let next = report.next_round.0;
+    let completed = next.saturating_sub(1);
+    let remaining = manifest.rounds_planned.saturating_sub(completed);
+    if remaining == 0 {
+        println!(
+            "already complete: {}/{} rounds committed, nothing to resume",
+            completed, manifest.rounds_planned
+        );
+        return Ok(());
+    }
+
+    tracing::info!(
+        next_round = next,
+        remaining,
+        discarded = report.discarded.len(),
+        "resuming"
+    );
+    let config = RunConfig {
+        start_round: ff_core::RoundId(next),
+        crate_name: manifest.crate_id.0.clone(),
+        workspace: PathBuf::from(workspace),
+        workdir: args.workdir,
+        rounds: remaining,
+        fuzz_duration_secs: manifest.fuzz_duration_secs,
+        instances_per_target: manifest.instances_per_target,
+        max_targets: 5,
+        limits: Limits::default(),
+        llm: LlmConfig::default(),
+    };
+    config.validate()?;
+    execute(config).await
+}
+
+/// 编排本体：装配全部依赖，交给 `ff_agents::manager::drive`。
+async fn execute(config: RunConfig) -> Result<(), FuzzForgeError> {
+    let crate_id = CrateId::new(config.crate_name.clone());
+    let store = ff_store::RunStore::open(&config.workdir);
 
     let adapter = adapter::RustAdapter::new(&config.workspace);
     let generator = generator::FileHarnessGenerator::new(&config.workspace);
