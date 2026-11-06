@@ -23,6 +23,7 @@
 mod adapter;
 mod generator;
 mod sink;
+mod variant;
 
 use clap::{Args, Parser, Subcommand};
 use ff_core::{

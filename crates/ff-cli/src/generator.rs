@@ -130,9 +130,24 @@ impl HarnessGenerator for ProfileHarnessGenerator {
             }
             let text =
                 std::fs::read_to_string(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
-            let profile: TargetProfile = serde_json::from_str(&text)
+            let base: TargetProfile = serde_json::from_str(&text)
                 .map_err(|e| FuzzForgeError::Serde(format!("profile.json: {e}")))?;
-            profile.validate().map_err(FuzzForgeError::config)?;
+            base.validate().map_err(FuzzForgeError::config)?;
+
+            // M2：第 2 轮起扩出变体画像——从源码里找该类型其它可 fuzz 的实例方法。
+            // 注意：manager 在轮次结束时清空 gaps，所以这里用轮次而不是 gaps 作为触发条件。
+            let mut profile = base.clone();
+            if ctx.round.0 > 1 {
+                let (type_name, element) = crate::variant::split_type_path(&base.type_path);
+                let existing: Vec<String> =
+                    base.ops.iter().map(|op| op.method.clone()).collect();
+                let extra =
+                    crate::variant::discover_methods(&workspace, &type_name, &element, &existing, 3);
+                if let Some(variant) = crate::variant::build_variant(&base, extra) {
+                    variant.validate().map_err(FuzzForgeError::config)?;
+                    profile = variant;
+                }
+            }
 
             let target = TargetId::new(format!("auto_{}", profile.target_suffix()));
             if existing.contains(&target) {
