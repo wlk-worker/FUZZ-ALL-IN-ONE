@@ -5,38 +5,26 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态（2026-11-06 22:15）
+## 当前状态（2026-11-06 22:20）
 
-- [x] 8 个 crate + 冻结契约（`CONTRACT_VERSION = 1`，`RunConfig.start_round` 已加）
-- [x] **116 个测试全绿**，严格 clippy 零错误
-- [x] 端到端闭环（smallvec）
-- [x] **`ff resume` 真实可用**（断电模拟已验证）
-- [x] **结构化 report.md**（7 个小节）
-- [x] **覆盖率只统计目标 crate + 符号 demangle**：41/254 = 16.1%
-- [ ] ff-cov 的文件归属 bug（region 索引 vs 函数自带 filenames）—— 已派给 b3
-- [ ] M1 入口选择（rustdoc JSON + syn）
-- [ ] M1 harness 自动生成（现在读 `fuzz/fuzz_targets/*.rs`）
+- [x] 8 个 crate，**120 个测试全绿**，严格 clippy 零错误
+- [x] 端到端闭环 + `ff resume` + 结构化 report.md
+- [x] 覆盖率只统计目标 crate、符号 demangle、gap 文件行归属正确
+- [ ] **M1**：入口选择（rustdoc JSON + syn）与 harness 自动生成
 
-## resume 验证（2026-11-06 22:06）
+## 当前 gap 样例（真实可用）
 
 ```
-A. ff run --rounds 1        → round-0001 有 COMMIT
-B. ff resume                → "already complete: 1/1 rounds committed"
-C. 造 round-0002（无 COMMIT）+ rounds_planned=2
-D. ff resume                → "丢弃未提交的轮次目录 round=0002"
-                              "resuming next_round=2 remaining=1"
-E. 结果                     → round-0001 + round-0002 都有 COMMIT
+1. <smallvec::allocator::global::Global as Allocator>::shrink  — src/allocator/... — 0.4
+2. <smallvec::rawsmallvec::RawSmallVec<_,_> as Debug>::fmt    — src/rawsmallvec.rs:40 — 0.4
+3. <smallvec::rawsmallvec::RawSmallVec<_,_>>::new             — src/rawsmallvec.rs:57 — 0.444
+4. <smallvec::rawsmallvec::RawSmallVec<_,_>>::inline          — src/rawsmallvec.rs:62 — 0.444
+5. <smallvec::rawsmallvec::RawSmallVec<_,_>>::heap            — src/rawsmallvec.rs:69 — 0.444
 ```
 
-## 覆盖率改进前后
+这就是演化闭环的输入：下一轮 harness 应该去打这些函数。
 
-| | 之前 | 之后 |
-|---|---|---|
-| 函数总数 | 729（含 arbitrary 等依赖） | **254（只有 smallvec/src）** |
-| 覆盖率 | 7.8% | **16.1%** |
-| gap 函数名 | `_RNvXNtNtNtCs5WdZ...` | `<smallvec::SmallVec<u16, 4>>::new` |
-
-## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
@@ -56,6 +44,10 @@ E. 结果                     → round-0001 + round-0002 都有 COMMIT
 源码     WSL ~/rustfuzz
 target   /tmp/target-<builder>
 ```
+
+13. **改完依赖后必须 `cargo build -p ff-cli` 再跑**：`cargo test` 只编测试，不重建 bin。
+    已经因为旧二进制误判过两次（一次是 ff-exec 修好但 CLI 还是旧的，一次是 ff-cov 修好但 CLI 还是旧的）。
+    跑 e2e 的脚本里必须显式 `cargo build -p ff-cli`，并打印二进制时间戳自证。
 
 ## 里程碑标记
 
