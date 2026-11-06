@@ -7,40 +7,35 @@
 
 ## 当前状态（2026-11-06 22:30）
 
-- [x] **138 个测试全绿**，严格 clippy 零错误
+- [x] **143 个测试全绿**
 - [x] M0：闭环 / resume / 结构化报告 / 覆盖率归属
-- [x] **M1a：画像驱动 harness 生成**（自动产物，非手写）
-- [x] 假阳性两道闸：数值参数上界 + artifact 前缀分类
-- [x] `scripts/e2e.sh`：唯一被认可的端到端入口（强制重建，见坑 13）
-- [ ] **M1b**：从 rustdoc JSON 自动产出 `profile.json`
-- [ ] **M2**：按 gap 重造 harness（第二轮 generator 仍返回空）
+- [x] M1a：画像驱动 harness 生成
+- [x] **M2a：覆盖率响应的变体生成**（第二轮从源码扫出更多实例方法）
+- [ ] **M2b（阻塞中，已派 b4）**：manager 跨轮次状态机 bug——第二轮不编译新 harness
+- [ ] M1b：从 rustdoc JSON 自动产出 profile.json
 
-## 干净验证（2026-11-06 22:30，走 scripts/e2e.sh）
+## M2a 实现（ff-cli/src/variant.rs）
 
-```
-rounds=1 targets=1 candidates=5 crashes=0 gaps=5
-execs=7,850,517   覆盖率 33/246 = 13.4%
-artifact 目录：空（无 crash-*/oom-*/timeout-*）
-```
-
-## 假阳性事件记录（重要）
-
-第一次用自动生成的 harness 跑出 `crashes=1`，看似首个漏洞，实际是：
+第一轮结束后，从目标 crate 源码里扫描 `impl <类型>` 块的其它 `&self`/`&mut self` 方法，
+筛出参数可 fuzz 的（`usize`/`u8..u64`/元素类型，≤2 个参数），扩成变体画像：
 
 ```
-ERROR: libFuzzer: out-of-memory (malloc(2147483648))
+base 画像 7 个 op → 变体 10 个 op（新加 shrink_to_fit / into_vec / ...）
+max_ops 16 → 24
 ```
 
-排查链条（值得记住）：
-1. harness 调 `reserve(u.arbitrary::<usize>())` → 随机大数 → 2~4 GB 分配；
-2. 根因是**旧二进制**：`cargo fuzz build` 用的是 22:20:21 的产物，而带 `%4096` 上界的源码是 22:21:02 写的；
-3. 强制重建后同一 artifact 变成 `Executed ... in 0 ms`（不再 OOM）。
+实测第二轮确实生成了 `auto_96d06cca.rs`（10 个 match 分支 vs 第一轮 7 个）。
 
-两道闸：
-- `ff-agents::render_profile::NUMERIC_ARG_CAP = 4096`（数值参数一律取模）
-- `ff-exec::corpus::ArtifactKind`（`crash-`/`leak-` 才算 finding；`oom-`/`timeout-` 单列）
+## M2b 已知 bug（已派 b4）
 
-## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+```
+actions=[build×1, coverage×2, fuzz×2, harness×3, ...]   ← 两轮只 build 一次
+```
+
+`advance_round` 把上一轮的 `runnable` 算成 `unrun_fuzzers`，导致第二轮先派 Fuzz（跑旧 target），
+新 harness 的 Build 被跳过 → 二进制不存在 → 语料为空 → Coverage 失败。
+
+## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
