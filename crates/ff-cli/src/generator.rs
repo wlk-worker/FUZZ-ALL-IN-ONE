@@ -91,7 +91,7 @@ impl ProfileHarnessGenerator {
 
 /// 把 harness 源写入 `fuzz/fuzz_targets/<target>.rs` 并确保 `fuzz/Cargo.toml`
 /// 里有对应的 `[[bin]]`。重复调用不会重复登记。
-fn ensure_fuzz_target(
+pub(crate) fn ensure_fuzz_target(
     workspace: &Path,
     target: &str,
     source: &str,
@@ -213,16 +213,28 @@ impl HarnessGenerator for ProfileHarnessGenerator {
 }
 
 /// 按 workspace 里有没有 `profile.json` 选择生成器。
-#[derive(Debug, Clone)]
 pub enum AnyGenerator {
     Profile(ProfileHarnessGenerator),
     Files(FileHarnessGenerator),
+    Llm(crate::llm_generator::LlmHarnessGenerator),
 }
 
 impl AnyGenerator {
-    /// 一律走 Profile 生成器：它在内部处理"有画像 / 自动推断 / 回退扫描"三种情况。
+    /// 默认走 Profile 生成器：内部处理"有画像 / 自动推断 / 回退扫描"三种情况。
     pub fn for_workspace(workspace: impl Into<PathBuf>) -> Self {
         Self::Profile(ProfileHarnessGenerator::new(workspace))
+    }
+
+    /// 接上 LLM：模型决定 ops 与 oracle，失败自动回退模板生成器。
+    pub fn with_llm(
+        workspace: impl Into<PathBuf>,
+        client: crate::llm_generator::Client,
+    ) -> Self {
+        Self::Llm(crate::llm_generator::LlmHarnessGenerator {
+            workspace: workspace.into(),
+            client,
+            max_attempts: 2,
+        })
     }
 }
 
@@ -237,6 +249,7 @@ impl HarnessGenerator for AnyGenerator {
             match self {
                 Self::Profile(inner) => inner.propose(&ctx).await,
                 Self::Files(inner) => inner.propose(&ctx).await,
+                Self::Llm(inner) => inner.propose(&ctx).await,
             }
         }
     }

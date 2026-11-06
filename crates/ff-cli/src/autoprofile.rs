@@ -139,6 +139,26 @@ fn has_new(files: &[PathBuf], type_name: &str) -> bool {
     false
 }
 
+
+/// 优先读 `profile.json`，没有就自动推断并落盘。两者都失败返回 None。
+pub fn load_or_infer(workspace: &Path, crate_name: &str) -> Option<TargetProfile> {
+    let path = workspace.join("profile.json");
+    if path.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(profile) = serde_json::from_str::<TargetProfile>(&text) {
+                if profile.validate().is_ok() {
+                    return Some(profile);
+                }
+            }
+        }
+    }
+    let profile = infer_profile(workspace, crate_name)?;
+    if let Ok(text) = serde_json::to_string_pretty(&profile) {
+        let _ = std::fs::write(&path, text);
+    }
+    Some(profile)
+}
+
 /// 自动推断画像。`crate_name` 用于拼路径。
 pub fn infer_profile(workspace: &Path, crate_name: &str) -> Option<TargetProfile> {
     let mut files = Vec::new();

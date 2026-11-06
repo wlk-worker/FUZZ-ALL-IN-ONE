@@ -57,7 +57,7 @@ fn map_arg_type(raw: &str, element_type: &str) -> Option<String> {
 }
 
 /// 把 `impl` 块里的方法签名解析出来。返回 (方法名, 参数类型列表, 是否实例方法)。
-fn parse_signature(line: &str) -> Option<(String, Vec<String>, bool)> {
+fn parse_signature(line: &str) -> Option<(String, Vec<String>, bool, bool)> {
     let trimmed = line.trim_start();
     // 同时支持 `pub fn` 与 `pub const fn`（smallvec 2.0 的构造器就是 const fn）。
     let rest = trimmed
@@ -113,10 +113,14 @@ fn parse_signature(line: &str) -> Option<(String, Vec<String>, bool)> {
     }
     if parts.is_empty() {
         // 无参函数：合法签名，但不是实例方法（`fn new() -> Self`）。
-        return Some((name, Vec::new(), false));
+        return Some((name, Vec::new(), false, false));
     }
 
-    let takes_self = parts[0].contains("self");
+    let receiver = parts[0].trim();
+    let takes_self = receiver.contains("self");
+    // `self` 按值（不是 `&self`/`&mut self`）= 消耗对象，循环里调用会把 obj move 掉，
+    // 生成出来的 harness 必定编译失败（实测：into_vec / into_boxed_slice）。
+    let consumes_self = receiver == "self" || receiver.starts_with("self:");
     let mut types = Vec::new();
     for p in parts.iter().skip(1) {
         // `name: Type`
@@ -125,7 +129,7 @@ fn parse_signature(line: &str) -> Option<(String, Vec<String>, bool)> {
         };
         types.push(p[colon + 1..].trim().to_string());
     }
-    Some((name, types, takes_self))
+    Some((name, types, takes_self, consumes_self))
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -203,10 +207,10 @@ pub fn discover_methods(
             if current != type_name {
                 continue;
             }
-            let Some((name, types, takes_self)) = parse_signature(line) else {
+            let Some((name, types, takes_self, consumes_self)) = parse_signature(line) else {
                 continue;
             };
-            if !takes_self || existing.iter().any(|m| m == &name) {
+            if !takes_self || consumes_self || existing.iter().any(|m| m == &name) {
                 continue;
             }
             if is_index_taking(&name) {
@@ -249,6 +253,22 @@ pub fn discover_methods(
         .collect()
 }
 
+
+/// 给 LLM 的"方法菜单"：返回 (方法名, 参数类型) 列表。
+/// 与 `discover_methods` 的区别：这里**不排除**已用过的方法（模型需要看到全貌），
+/// 但仍然排除索引语义方法（否则必然越界 panic）。
+pub fn method_signatures(
+    workspace: &std::path::Path,
+    type_name: &str,
+    element_type: &str,
+    existing: &[String],
+) -> Vec<(String, Vec<String>)> {
+    discover_methods(workspace, type_name, element_type, existing, 32)
+        .into_iter()
+        .map(|op| (op.method, op.args))
+        .collect()
+}
+
 /// 在基础画像上追加新发现的方法，得到一个变体画像。没有新方法则返回 None。
 pub fn build_variant(base: &TargetProfile, extra: Vec<ProfileOp>) -> Option<TargetProfile> {
     if extra.is_empty() {
@@ -287,7 +307,7 @@ mod tests {
     #[test]
     fn parses_instance_method() {
         let line = "    pub fn insert(&mut self, index: usize, element: u16) -> u16 {";
-        let (name, types, takes_self) = parse_signature(line).expect("should parse");
+        let (name, types, takes_self, _consumes) = parse_signature(line).expect("should parse");
         assert_eq!(name, "insert");
         assert_eq!(types, vec!["usize".to_string(), "u16".to_string()]);
         assert!(takes_self);
@@ -296,7 +316,7 @@ mod tests {
     #[test]
     fn rejects_associated_function() {
         let line = "    pub fn new() -> Self {";
-        let (_, _, takes_self) = parse_signature(line).expect("should parse");
+        let (_, _, takes_self, _consumes) = parse_signature(line).expect("should parse");
         assert!(!takes_self);
     }
 

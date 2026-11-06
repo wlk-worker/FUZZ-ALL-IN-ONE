@@ -23,6 +23,7 @@
 mod adapter;
 mod autoprofile;
 mod generator;
+mod llm_generator;
 mod sink;
 mod variant;
 
@@ -126,6 +127,38 @@ fn init_tracing() {
         .try_init();
 }
 
+
+/// 从环境变量装配 LLM 客户端；缺任何一项就返回 None（回退确定性路径）。
+///
+/// 需要的变量：
+/// - API key: `RUSTFUZZ_LLM_API_KEY` 或 `OPENAI_API_KEY`
+/// - 端点:   `RUSTFUZZ_LLM_BASE_URL` 或 `OPENAI_BASE_URL`
+/// - 模型:   `RUSTFUZZ_LLM_MODEL` 或 `OPENAI_MODEL`
+fn llm_client_from_env() -> Option<llm_generator::Client> {
+    fn pick(primary: &str, fallback: &str) -> Option<String> {
+        std::env::var(primary)
+            .ok()
+            .or_else(|| std::env::var(fallback).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+    let base_url = pick("RUSTFUZZ_LLM_BASE_URL", "OPENAI_BASE_URL")?;
+    let model = pick("RUSTFUZZ_LLM_MODEL", "OPENAI_MODEL")?;
+    let mut config = LlmConfig {
+        base_url,
+        model,
+        ..LlmConfig::default()
+    };
+    config.max_tokens = 2048;
+    match ff_llm::OpenAiLlmClient::from_env(config) {
+        Ok(client) => Some(llm_generator::Client::Real(client)),
+        Err(error) => {
+            tracing::warn!(%error, "LLM 客户端初始化失败，回退确定性路径");
+            None
+        }
+    }
+}
+
 /// `ff run`：折配置 → 写 manifest 与 workspace 指针 → 交给 `execute`。
 async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
     let workspace = std::env::current_dir().map_err(|error| FuzzForgeError::io(".", error))?;
@@ -227,7 +260,16 @@ async fn execute(config: RunConfig) -> Result<(), FuzzForgeError> {
     let store = ff_store::RunStore::open(&config.workdir);
 
     let adapter = adapter::RustAdapter::new(&config.workspace);
-    let generator = generator::AnyGenerator::for_workspace(&config.workspace);
+    let generator = match llm_client_from_env() {
+        Some(client) => {
+            tracing::info!("LLM 已启用：harness 由模型生成，失败回退模板");
+            generator::AnyGenerator::with_llm(&config.workspace, client)
+        }
+        None => {
+            tracing::info!("未检测到 LLM 凭据：使用确定性的模板/自动推断路径");
+            generator::AnyGenerator::for_workspace(&config.workspace)
+        }
+    };
     let coverage = ff_cov::CoverageEngine::new();
     let executor =
         ff_exec::ProcessExecutor::new(std::sync::Arc::new(adapter::RustAdapter::new(&config.workspace)));
