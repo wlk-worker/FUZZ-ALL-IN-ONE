@@ -10,6 +10,30 @@
 use ff_core::{ProfileOp, TargetProfile};
 use std::path::{Path, PathBuf};
 
+
+/// 这些方法吃"索引/指针"参数，随机值必然越界 => 目标库 panic，属调用者违约，
+/// 报成 crash 就是假阳性。自动推断时一律排除。
+pub fn is_index_taking(name: &str) -> bool {
+    const DENY: [&str; 15] = [
+        "remove",
+        "swap_remove",
+        "swap_pop",
+        "pop_at",
+        "insert",
+        "swap_insert",
+        "drain",
+        "split_off",
+        "splice",
+        "swap",
+        "get",
+        "get_mut",
+        "set_len",
+        "as_ptr",
+        "as_mut_ptr",
+    ];
+    DENY.contains(&name)
+}
+
 /// 能被安全地当作 fuzz 参数的类型。
 fn map_arg_type(raw: &str, element_type: &str) -> Option<String> {
     let mut t = raw.trim().to_string();
@@ -35,7 +59,10 @@ fn map_arg_type(raw: &str, element_type: &str) -> Option<String> {
 /// 把 `impl` 块里的方法签名解析出来。返回 (方法名, 参数类型列表, 是否实例方法)。
 fn parse_signature(line: &str) -> Option<(String, Vec<String>, bool)> {
     let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix("pub fn ")?;
+    // 同时支持 `pub fn` 与 `pub const fn`（smallvec 2.0 的构造器就是 const fn）。
+    let rest = trimmed
+        .strip_prefix("pub const fn ")
+        .or_else(|| trimmed.strip_prefix("pub fn "))?;
     let name: String = rest
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -180,6 +207,9 @@ pub fn discover_methods(
                 continue;
             };
             if !takes_self || existing.iter().any(|m| m == &name) {
+                continue;
+            }
+            if is_index_taking(&name) {
                 continue;
             }
             if types.len() > 2 {

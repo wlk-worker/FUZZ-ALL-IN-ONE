@@ -21,6 +21,7 @@
 )]
 
 mod adapter;
+mod autoprofile;
 mod generator;
 mod sink;
 mod variant;
