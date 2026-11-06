@@ -5,37 +5,31 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态（2026-11-06 22:30）
+## 当前状态（2026-11-06 22:40）
 
-- [x] **143 个测试全绿**
+- [x] **145 个测试全绿**，clippy 严格模式零错误
 - [x] M0：闭环 / resume / 结构化报告 / 覆盖率归属
 - [x] M1a：画像驱动 harness 生成
-- [x] **M2a：覆盖率响应的变体生成**（第二轮从源码扫出更多实例方法）
-- [ ] **M2b（阻塞中，已派 b4）**：manager 跨轮次状态机 bug——第二轮不编译新 harness
-- [ ] M1b：从 rustdoc JSON 自动产出 profile.json
+- [x] **M2：两轮闭环真实跑通**（变体 harness 生成 → 编译 → fuzz → 覆盖率）
+- [ ] M1b：从 rustdoc JSON 自动产出 profile.json（现在仍需手写）
 
-## M2a 实现（ff-cli/src/variant.rs）
-
-第一轮结束后，从目标 crate 源码里扫描 `impl <类型>` 块的其它 `&self`/`&mut self` 方法，
-筛出参数可 fuzz 的（`usize`/`u8..u64`/元素类型，≤2 个参数），扩成变体画像：
+## M2 验收（Lead 独立复核，非建造者自述）
 
 ```
-base 画像 7 个 op → 变体 10 个 op（新加 shrink_to_fit / into_vec / ...）
-max_ops 16 → 24
+ff-cli run --crate smallvec --rounds 2 --fuzz-secs 5 --instances 1
+rounds=2 targets=2 candidates=5 crashes=0 gaps=5 execs=5,868,823
+actions=[build×2, coverage×3, done×2, fuzz×3, harness×4, recon×1, report×2]
+
+round-0001: 33/246 = 13.4%
+round-0002: 69/493 = 14.0%
+两个 target 的二进制都存在：auto_1d54c398 / auto_96d06cca
 ```
 
-实测第二轮确实生成了 `auto_96d06cca.rs`（10 个 match 分支 vs 第一轮 7 个）。
+关键修复：`WorkspaceState.pending_harness` + 判定表插入
+「Build(needs_build) → Harness(pending_harness) → Fuzz」，
+保证**新 harness 永远先编译再 fuzz**。
 
-## M2b 已知 bug（已派 b4）
-
-```
-actions=[build×1, coverage×2, fuzz×2, harness×3, ...]   ← 两轮只 build 一次
-```
-
-`advance_round` 把上一轮的 `runnable` 算成 `unrun_fuzzers`，导致第二轮先派 Fuzz（跑旧 target），
-新 harness 的 Build 被跳过 → 二进制不存在 → 语料为空 → Coverage 失败。
-
-## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
