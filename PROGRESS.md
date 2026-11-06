@@ -95,3 +95,15 @@ target   /tmp/target-<builder>
 **新增铁律（第 11 条）**：**任何 `git commit` 都必须带 pathspec**。
 绝不允许裸 `git commit`、`git commit -a`、`git add -A`。
 统一走 `scripts/commit-crate`。
+
+## 建造者文件写入规范（第 12 条）
+
+`write` 工具**写不了 WSL**（`\\wsl.localhost\...` 返回 ENOTSUP，9p 不支持 rename）。
+所以建造者的正确做法是二选一：
+
+1. **推荐**：用 `wsl -d Ubuntu-22.04 -- bash -lc "cat > ... <<'EOF' ... EOF"` 直接写进 ext4；
+2. 必须用 `write` 时，统一暂存到 `C:\Users\Lenovo\AppData\Local\Temp\ff-staging\<builder>\`，
+   **拷入 WSL 并校验后立刻删除暂存目录**（`rm -rf`），不允许留副本。
+
+Lead 在集成时统一扫一遍 `\%TEMP\%\ff-staging` 和 `\%TEMP\%\ffb*`，发现残留即清理。
+另：从 Windows 拷入的文件会带 0755 权限，`git add` 前必须 `chmod 644`。
