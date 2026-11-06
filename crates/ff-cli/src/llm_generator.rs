@@ -41,6 +41,7 @@ pub fn build_prompt(
     crate_name: &str,
     base: &TargetProfile,
     methods: &[(String, Vec<String>)],
+    contexts: &[crate::source_context::MethodContext],
     gaps: &[Gap],
     round: RoundId,
 ) -> String {
@@ -54,6 +55,19 @@ pub fn build_prompt(
     prompt.push_str("## 可用的实例方法（只能从这里选，不能发明新方法）\n");
     for (name, args) in methods {
         prompt.push_str(&format!("- {}({})\n", name, args.join(", ")));
+    }
+
+    if !contexts.is_empty() {
+        prompt.push_str("\n## 候选方法的源码（含文档注释与函数体，用于理解前置条件）\n");
+        for ctx in contexts {
+            prompt.push_str(&format!(
+                "\n### `{}` ({}:{})\n```rust\n{}\n```\n",
+                ctx.method,
+                ctx.file.display(),
+                ctx.line,
+                ctx.snippet.trim_end()
+            ));
+        }
     }
 
     if !gaps.is_empty() {
@@ -215,9 +229,19 @@ impl HarnessGenerator for LlmHarnessGenerator {
                 return ProfileHarnessGenerator::new(workspace).propose(ctx).await;
             }
 
+            // 读源码正文：注释里的 `# Safety`、函数体里的 assert 才是契约所在。
+            let contexts =
+                crate::source_context::collect_context(&workspace, &methods, 12_000, 40);
+            tracing::info!(
+                methods = methods.len(),
+                with_source = contexts.len(),
+                "已收集源码上下文"
+            );
+
             let mut last_error = String::new();
             for attempt in 0..max_attempts {
-                let mut prompt = build_prompt(&crate_name, &base, &methods, &gaps, round);
+                let mut prompt =
+                    build_prompt(&crate_name, &base, &methods, &contexts, &gaps, round);
                 if !last_error.is_empty() {
                     prompt.push_str(&format!(
                         "\n## 上一次尝试被拒绝，原因：{}\n请修正后重新输出 JSON。\n",
@@ -343,7 +367,7 @@ mod tests {
             reachable_neighbours: vec![],
             score: 0.5,
         }];
-        let prompt = build_prompt("c", &base(), &allowed(), &gaps, RoundId(2));
+        let prompt = build_prompt("c", &base(), &allowed(), &[], &gaps, RoundId(2));
         assert!(prompt.contains("push(u16)"));
         assert!(prompt.contains("c::inner"));
         assert!(prompt.contains("轮次: 0002"));

@@ -25,6 +25,7 @@ mod autoprofile;
 mod generator;
 mod llm_generator;
 mod sink;
+mod source_context;
 mod variant;
 
 use clap::{Args, Parser, Subcommand};
