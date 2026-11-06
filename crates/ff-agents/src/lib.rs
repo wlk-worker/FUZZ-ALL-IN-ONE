@@ -1,1 +1,27 @@
-//! ff-agents
+//! ff-agents — 轮次编排、确定性判定表与 harness 模板渲染。
+//!
+//! 设计约束：
+//! - 只依赖 `ff-core` 的契约类型与 trait，**不 import** `ff-store` / `ff-exec` /
+//!   `ff-cov` / `ff-llm` 的具体类型；真实实现由集成层注入。
+//! - 判定表（[`dispatch`]）与模板渲染（[`render`]）是纯函数，不依赖 LLM、不做 I/O。
+//! - 编排骨架（[`manager`]）把每个阶段委托给注入的 trait 对象，负责循环、
+//!   轮次推进与错误传播。
+//!
+//! 关于 `&dyn`：`ff-core` 的 `LanguageAdapter` / `HarnessGenerator` /
+//! `FuzzExecutor` 使用了 RPITIT（`-> impl Future`），**不能直接构成 trait 对象**。
+//! `manager` 因此提供对象安全的包装 trait（`Adapter` / `HarnessGen` / `Executor`），
+//! 并对所有 `ff-core` 实现提供 blanket impl；调用方仍然以 `&dyn ...` 注入。
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+pub mod dispatch;
+pub mod entry;
+pub mod manager;
+pub mod render;
+
+pub use dispatch::{decide, Action, WorkspaceState};
+pub use manager::{drive, Deps, NullSink, ProgressSink, RunSummary};
+pub use render::render_harness;

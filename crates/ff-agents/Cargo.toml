@@ -4,16 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# 只依赖 ff-core 的契约（trait + 类型）与通用库。
+# store/exec/cov/llm 的具体实现由集成层注入，本 crate 不 import 它们的类型，
+# 因此这里不声明对它们的依赖（避免编译期被并行开发的实现绑死）。
 [dependencies]
 ff-core.workspace = true
-ff-store.workspace = true
-ff-exec.workspace = true
-ff-cov.workspace = true
-ff-llm.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
-chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
