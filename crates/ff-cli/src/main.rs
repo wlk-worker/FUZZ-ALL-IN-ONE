@@ -225,7 +225,7 @@ async fn execute(config: RunConfig) -> Result<(), FuzzForgeError> {
     let store = ff_store::RunStore::open(&config.workdir);
 
     let adapter = adapter::RustAdapter::new(&config.workspace);
-    let generator = generator::FileHarnessGenerator::new(&config.workspace);
+    let generator = generator::AnyGenerator::for_workspace(&config.workspace);
     let coverage = ff_cov::CoverageEngine::new();
     let executor =
         ff_exec::ProcessExecutor::new(std::sync::Arc::new(adapter::RustAdapter::new(&config.workspace)));
