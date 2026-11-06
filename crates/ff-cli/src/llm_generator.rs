@@ -86,7 +86,7 @@ pub fn build_prompt(
         "\n## 输出要求\n\
          只输出一个 JSON 对象，不要 markdown 代码块、不要解释。字段：\n\
          {\"ops\":[{\"method\":\"<方法名>\",\"args\":[\"<类型>\"]}],\
-         \"oracles\":[\"Invariant\"|\"RoundTrip\"|\"Idempotent\"|\"LeakCount\"|\"None\"],\
+         \"oracles\":[\"Invariant\"],\
          \"max_ops\":<1-32>,\"reasoning\":\"<一句话>\"}\n\
          约束：\n\
          - ops 最多 8 个，每个 method 必须在上面列表里；\n\
@@ -176,12 +176,17 @@ pub fn merge_ops(
 
     let mut profile = base.clone();
     profile.ops = ops;
-    let oracles = parse_oracles(&parsed.oracles);
-    profile.oracles = if oracles.is_empty() {
-        vec![OracleKind::Invariant]
-    } else {
-        oracles
-    };
+    // 渲染器目前只能真实实现 Invariant；其余 oracle 只会写成注释，
+    // 等于给了模型一个"假能力"。这里显式拒绝，让模型重试或退回默认。
+    for name in &parsed.oracles {
+        let supported = matches!(name.as_str(), "Invariant" | "None" | "");
+        if !supported {
+            return Err(format!(
+                "oracle {name} 暂不支持（当前只实现了 Invariant），请改用 Invariant"
+            ));
+        }
+    }
+    profile.oracles = vec![OracleKind::Invariant];
     profile.max_ops = parsed.max_ops.unwrap_or(16).clamp(1, 32);
     profile.validate().map_err(|e| format!("画像校验失败: {e}"))?;
     Ok((profile, parsed.reasoning))
@@ -355,6 +360,14 @@ mod tests {
         let reply = r#"{"ops":[{"method":"remove","args":["usize"]}],"max_ops":8}"#;
         let err = merge_ops(&base(), reply, &allowed()).expect_err("should reject");
         assert!(err.contains("索引"));
+    }
+
+
+    #[test]
+    fn rejects_unsupported_oracle() {
+        let reply = r#"{"ops":[{"method":"push","args":["u16"]}],"oracles":["LeakCount"],"max_ops":8}"#;
+        let err = merge_ops(&base(), reply, &allowed()).expect_err("should reject");
+        assert!(err.contains("oracle"));
     }
 
     #[test]
