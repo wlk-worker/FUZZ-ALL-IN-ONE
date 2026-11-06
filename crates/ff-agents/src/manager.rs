@@ -136,6 +136,18 @@ pub trait ProgressSink: Send + Sync {
     async fn stage_finished(&self, round: RoundId, stage: Stage) -> Result<(), FuzzForgeError>;
     /// 一轮结束。
     async fn round_finished(&self, round: RoundId) -> Result<(), FuzzForgeError>;
+    /// harness 源码已就绪，需要落盘（默认不做事，便于测试替身）。
+    ///
+    /// 集成层必须实现它，否则 `build_spec` 拿不到源码。
+    async fn harness_ready(
+        &self,
+        _round: RoundId,
+        _target: &TargetId,
+        _source: &str,
+    ) -> Result<(), FuzzForgeError> {
+        Ok(())
+    }
+
     /// 规划出一个新 target。
     async fn target_planned(
         &self,
@@ -428,6 +440,9 @@ async fn stage_harness(
         }
         set.targets.push(proposal.target.clone());
         set.pending_build.push(proposal.target.clone());
+        deps.sink
+            .harness_ready(round, &proposal.target, &source)
+            .await?;
         deps.sink.target_planned(round, &proposal.target).await?;
         added = added.saturating_add(1);
     }
