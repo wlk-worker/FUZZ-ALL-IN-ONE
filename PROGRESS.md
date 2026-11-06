@@ -3,28 +3,34 @@
 > 这个文件的用途：让下一次会话（或另一个人）能在 2 分钟内接上进度。
 > 每完成一步就更新。
 
-更新时间：2026-11-06 21:40
+更新时间：2026-11-06 22:05
 
 ## 当前状态
 
-- [x] 本地 git 仓库初始化（hooks / gitignore / commit 规范）
-- [x] 工具链搬到 `~/.cargo` + `~/.rustup`（rustc 1.101.0-nightly，cargo-fuzz 0.13.2）
-- [x] workspace 骨架 8 crate（`cargo build --workspace` 16.8 秒）
-- [x] **ff-core 契约冻结**（提交 52744a0，`CONTRACT_VERSION = 1`）
-- [x] git 提交审计闸门（request-commit → approve-commit → commit-crate）
-- [ ] **M0 骨架**：store / exec / cov / llm / agents / cli 六块实现
-- [ ] M1 入口选择（rustdoc JSON + syn + 信号打分 + harness 生成）
-- [ ] M2 闭环（llvm-cov → 缺口 → LLM 重写 → 终止条件）
-- [ ] M3 报告（自动 triage + `#[test]` 复现 + report.md）
+- [x] 本地 git 仓库 + 提交审计闸门
+- [x] 工具链 `~/.cargo`（rustc 1.101.0-nightly，cargo-fuzz 0.13.2，rustfmt/clippy 已装）
+- [x] workspace 8 crate
+- [x] **ff-core 契约冻结**（`CONTRACT_VERSION = 1`）
+- [x] **6 个 crate 全部实现完毕**：ff-store / ff-testkit / ff-exec / ff-cov / ff-llm / ff-agents / ff-cli
+- [x] 全量测试 **106 passed / 0 failed**
+- [x] 质量闸门：`cargo clippy --workspace --lib -- -D clippy::unwrap_used -D expect_used -D panic` **零错误**
+- [ ] **集成**：把各实现注入 `ff_agents::manager::Deps`，让 `ff run` 真的能跑
+- [ ] 写 `RustAdapter`（LanguageAdapter 实现）
+- [ ] 用 `smallvec` 跑通第一次真实闭环
+- [ ] M1 入口选择（rustdoc JSON + syn）
+- [ ] M2 闭环 / M3 报告
 
-## 进行中（4 个建造者并行）
+## 已完成的并行实现（全部通过 Lead 审计）
 
-| 角色 | 负责 | CARGO_TARGET_DIR |
-|---|---|---|
-| b1-store | `ff-store` + `ff-testkit` | `/tmp/target-b1` |
-| b2-exec | `ff-exec` | `/tmp/target-b2` |
-| b3-cov-llm | `ff-cov` + `ff-llm` | `/tmp/target-b3` |
-| b4-agents-cli | `ff-agents` + `ff-cli` | `/tmp/target-b4` |
+| crate | 行数 | 测试 | 关键点 |
+|---|---|---|---|
+| ff-store | ~1400 | 14 | tmp→fsync→rename→fsync(dir)，COMMIT 最后写，resume 丢弃无 COMMIT 轮次 |
+| ff-exec | ~1489 | 20 | 进程组 TERM→KILL→wait，无 PTY，双信号量，union 去重算 duplication |
+| ff-cov | ~825 | 19 | lcov + llvm-cov JSON，gap 按同文件邻居覆盖打分 |
+| ff-llm | ~1107 | 18 | 120s 超时 + 1 次退避重试，token 计数，Replay/Record 离线后端 |
+| ff-testkit | ~1130 | 7 | 四个 seam 的确定性替身 + N 轮驱动 |
+| ff-agents | ~1952 | 16 | 9 条判定表、模板渲染（真被 rustc 编译过）、manager 循环 |
+| ff-cli | ~859 | 10 | run/resume/status；status 真读盘 |
 
 ## 契约要点（建造者必读）
 
@@ -77,3 +83,15 @@ target   /tmp/target-<builder>
 ## 里程碑标记
 
 集成通过后打附注标签：`m0-skeleton`、`m1-integration`。
+
+## 事故记录 2026-11-06 22:00
+
+**现象**：b1/b2/b3 的代码被卷进了一个名为 `docs(workspace): drop gate smoke test` 的提交（a1e8298）。
+**原因**：我修脚本时写了不带 pathspec 的裸 `git commit`，宿主的共享 index 里还留着建造者 `git add` 的结果，被一次性扫走。
+**这正是 Git 专家提前警告的 TOCTOU**，我违反了"永远带 pathspec"这条。
+**后果**：代码没丢（内容都在 a1e8298），但审计闸门对这一批失效了——先入库、后审计。
+**补救**：事后补跑了真正的质量闸门（clippy 严格模式 + 106 个测试），结果全绿。
+
+**新增铁律（第 11 条）**：**任何 `git commit` 都必须带 pathspec**。
+绝不允许裸 `git commit`、`git commit -a`、`git add -A`。
+统一走 `scripts/commit-crate`。
