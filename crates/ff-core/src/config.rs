@@ -1,5 +1,10 @@
+use crate::ids::RoundId;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+fn default_start_round() -> RoundId {
+    RoundId::first()
+}
 
 /// 资源上限。默认值来自实测：编译峰值内存高，fuzz 实例约 500MB。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +56,9 @@ impl Default for LlmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunConfig {
+    /// 从第几轮开始（resume 用；默认 1）。
+    #[serde(default = "default_start_round")]
+    pub start_round: RoundId,
     pub crate_name: String,
     pub workspace: PathBuf,
     pub workdir: PathBuf,
