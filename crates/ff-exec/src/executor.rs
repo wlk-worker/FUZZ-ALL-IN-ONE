@@ -28,7 +28,7 @@
 //! artifact 目录里已经有东西，则优先保留可能是真 finding 的
 //! [`ff_core::TargetObservation::Crashed`]（宁可多报一条，不丢 crash）。
 
-use crate::corpus;
+use crate::corpus::{self, InstanceArtifacts};
 use crate::process::run_command;
 use crate::tail::read_tail;
 use ff_core::{
@@ -164,6 +164,8 @@ impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
                 .total_new_units
                 .saturating_add(outcome.report.new_units);
             report.timeouts = report.timeouts.saturating_add(outcome.stats_timeouts);
+            // timeout-* artifact 单独计数（OOM 不计入超时，也不进 crashes）。
+            report.timeouts = report.timeouts.saturating_add(outcome.artifact_timeouts);
             if outcome.hard_timeout {
                 report.timeouts = report.timeouts.saturating_add(1);
             }
@@ -178,9 +180,12 @@ impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
 /// 单个实例的产出（`InstanceReport` + 不进入报告的辅助信息）。
 struct InstanceOutcome {
     report: InstanceReport,
+    /// 只有 `crash-*` / `leak-*`；`oom-*` / `timeout-*` 不在这里。
     crashes: Vec<CrashArtifact>,
     /// libFuzzer 自己统计到的 target 超时数。
     stats_timeouts: u32,
+    /// artifact 目录里 `timeout-*` 的个数。
+    artifact_timeouts: u32,
     /// 是不是被我们的硬超时砍掉的。
     hard_timeout: bool,
 }
@@ -198,6 +203,7 @@ impl InstanceOutcome {
             },
             crashes: Vec::new(),
             stats_timeouts: 0,
+            artifact_timeouts: 0,
             hard_timeout: false,
         }
     }
@@ -237,7 +243,7 @@ async fn run_instance<A: LanguageAdapter>(
 
     // 记录跑之前就存在的 artifact：重试复用时只报告本轮新产生的。
     let pre_existing: HashSet<PathBuf> = match corpus::collect_artifacts(&artifact_dir, &id) {
-        Ok(artifacts) => artifacts.into_iter().map(|artifact| artifact.path).collect(),
+        Ok(artifacts) => artifacts.all_paths().map(Path::to_path_buf).collect(),
         Err(error) => {
             tracing::warn!(instance = %id, %error, "扫描初始 artifact_dir 失败，按空处理");
             HashSet::new()
@@ -278,14 +284,16 @@ async fn run_instance<A: LanguageAdapter>(
     };
 
     // artifact 扫描失败只降级，不让整轮失败；只保留本轮新产生的文件。
+    // 扫描结果按前缀分类：只有 crash-* / leak-* 会进 crashes，
+    // oom-* 决定观察值 Oom、timeout-* 计入 report.timeouts。
     let artifacts = match corpus::collect_artifacts(&artifact_dir, &id) {
-        Ok(artifacts) => artifacts
-            .into_iter()
-            .filter(|artifact| !pre_existing.contains(&artifact.path))
-            .collect(),
+        Ok(mut artifacts) => {
+            artifacts.retain_not_in(&pre_existing);
+            artifacts
+        }
         Err(error) => {
             tracing::warn!(instance = %id, %error, "扫描 artifact_dir 失败，按空处理");
-            Vec::new()
+            InstanceArtifacts::default()
         }
     };
 
@@ -301,25 +309,14 @@ async fn run_instance<A: LanguageAdapter>(
     let stats = adapter.parse_stats(&log_text);
     let hard_timeout = outcome.timed_out();
 
-    let (observation, effective_stats) = match stats {
-        Some(stats) => (classify_observation(&outcome, &artifacts, &stats), stats),
-        None => {
-            tracing::warn!(instance = %id, "实例日志解析失败，标记为 Infra");
-            let observation = if !artifacts.is_empty() {
-                // 日志坏了但 artifact 有东西：宁可当成 finding，不丢 crash。
-                TargetObservation::Crashed {
-                    artifacts: artifact_paths(&artifacts),
-                }
-            } else if hard_timeout {
-                TargetObservation::TimedOut
-            } else {
-                TargetObservation::Infra {
-                    reason: infra_reason(&outcome),
-                }
-            };
-            (observation, FuzzStats::default())
-        }
-    };
+    // 观察值分类顺序：Oom > Crashed > TimedOut > Completed/Infra。
+    // libFuzzer 每次运行通常只落一个 artifact，混合目录按"资源类优先"归类，
+    // 但 crash/leak 文件仍然会进入 report.crashes，不会被吞掉。
+    let observation = classify_observation(&outcome, &artifacts, stats.as_ref());
+    if matches!(observation, TargetObservation::Infra { .. }) {
+        tracing::warn!(instance = %id, "实例被标记为 Infra（日志解析失败或 fuzzer 非正常退出）");
+    }
+    let effective_stats = stats.unwrap_or_default();
 
     let report = InstanceReport {
         id: id.clone(),
@@ -330,10 +327,13 @@ async fn run_instance<A: LanguageAdapter>(
         new_units: effective_stats.new_units,
     };
 
+    // timeout-* 单独计数，不能混进 crashes。
+    let artifact_timeouts = artifacts.timeouts.len() as u32;
     InstanceOutcome {
         report,
-        crashes: artifacts,
+        crashes: artifacts.crashes,
         stats_timeouts: effective_stats.timeouts,
+        artifact_timeouts,
         hard_timeout,
     }
 }
@@ -403,36 +403,44 @@ pub fn enforce_min_timeout(spec: &mut CommandSpec, ctx: &FuzzRunContext) {
     }
 }
 
+/// 把"进程退出方式 + 已分类 artifact + 解析出的统计"归并成一个观察值。
+///
+/// 顺序很重要：
+/// 1. **OOM 优先**：libFuzzer 因内存超限被杀时会写 `oom-*`，绝不能当崩溃上报。
+///    即使同一目录里还有 `crash-*`（libFuzzer 正常每次只落一个 artifact），
+///    该实例也标 `Oom`；crash 文件仍会进 `report.crashes`，不会丢。
+/// 2. `crash-*` / `leak-*`：真 finding。
+/// 3. `timeout-*` 或实例被我们的硬超时砍掉：`TimedOut`。
+/// 4. 正常退出 + 统计：`Completed`；日志解析失败或非正常退出：`Infra`。
 fn classify_observation(
     outcome: &ProcessOutcome,
-    artifacts: &[CrashArtifact],
-    stats: &FuzzStats,
+    artifacts: &InstanceArtifacts,
+    stats: Option<&FuzzStats>,
 ) -> TargetObservation {
-    let has_prefix = |prefix: &str| {
-        artifacts.iter().any(|artifact| {
-            artifact
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.starts_with(prefix))
-                .unwrap_or(false)
-        })
-    };
-
-    if has_prefix("crash-") || has_prefix("leak-") {
-        return TargetObservation::Crashed {
-            artifacts: artifact_paths(artifacts),
-        };
-    }
-    if has_prefix("timeout-") {
-        return TargetObservation::TimedOut;
-    }
-    if has_prefix("oom-") {
+    if !artifacts.oom.is_empty() {
         return TargetObservation::Oom;
     }
-    if outcome.timed_out() {
+    if !artifacts.crashes.is_empty() {
+        return TargetObservation::Crashed {
+            artifacts: artifact_paths(&artifacts.crashes),
+        };
+    }
+    if !artifacts.timeouts.is_empty() || outcome.timed_out() {
         return TargetObservation::TimedOut;
     }
+
+    let Some(stats) = stats else {
+        // 日志解析失败：artifact 里只剩未知前缀（如 slow-unit-*）时仍标 Infra。
+        let mut reason = infra_reason(outcome);
+        if !artifacts.other.is_empty() {
+            reason.push_str(&format!(
+                "；另有 {} 个未知前缀 artifact",
+                artifacts.other.len()
+            ));
+        }
+        reason.push_str("；实例日志解析失败");
+        return TargetObservation::Infra { reason };
+    };
 
     match outcome.kind {
         ProcessKind::Exited(0) => TargetObservation::Completed {
@@ -443,9 +451,6 @@ fn classify_observation(
         },
         ProcessKind::SpawnFailed => TargetObservation::Infra {
             reason: outcome.stderr_tail.clone(),
-        },
-        _ if !artifacts.is_empty() => TargetObservation::Crashed {
-            artifacts: artifact_paths(artifacts),
         },
         _ => TargetObservation::Infra {
             reason: infra_reason(outcome),
@@ -547,6 +552,8 @@ mod tests {
         GarbageLog,
         /// 往 artifact_dir 写一个 crash 文件。
         CrashWriter,
+        /// 往 artifact_dir 写 crash / oom / timeout / leak 四种 artifact。
+        AllArtifacts,
         /// 长睡眠，触发硬超时。
         Sleeper,
         /// 短睡眠（0.3 秒），用来验证信号量串行化。
@@ -622,6 +629,14 @@ mod tests {
                 MockBehavior::GarbageLog => "printf 'not a libfuzzer log\\n' >&2\n".to_string(),
                 MockBehavior::CrashWriter => format!(
                     "printf 'boom\\n' > '{dir}/crash-deadbeef'\n\
+                     printf 'EXECS 10\\nNEW 1\\n' >&2\n",
+                    dir = ctx.artifact_dir.display()
+                ),
+                MockBehavior::AllArtifacts => format!(
+                    "printf 'crash\\n' > '{dir}/crash-aaa'\n\
+                     printf 'oom\\n' > '{dir}/oom-bbb'\n\
+                     printf 'timeout\\n' > '{dir}/timeout-ccc'\n\
+                     printf 'leak\\n' > '{dir}/leak-ddd'\n\
                      printf 'EXECS 10\\nNEW 1\\n' >&2\n",
                     dir = ctx.artifact_dir.display()
                 ),
@@ -755,6 +770,50 @@ mod tests {
                 .is_some_and(|name| name.starts_with("crash-")));
         }
         assert!(report.instances.iter().all(|i| i.observation.is_finding()));
+    }
+
+    /// 回归：libFuzzer 的 artifact 前缀有语义。
+    ///
+    /// `oom-*` 被 OOM kill 写出来，**不是崩溃**；`timeout-*` 计入 timeouts。
+    /// 以前把它们一起塞进 `crashes`，导致实验报告把 OOM 当成"发现 1 个崩溃"。
+    #[tokio::test]
+    async fn run_classifies_oom_and_timeout_apart_from_crashes() {
+        let dir = TestDir::new("run-artifact-kinds");
+        let adapter = MockAdapter::new(MockBehavior::AllArtifacts);
+        let executor = ProcessExecutor::new(Arc::clone(&adapter));
+        let ctx = run_ctx(dir.path(), 1, Duration::from_millis(100));
+
+        let report = executor.run(&ctx).await.unwrap();
+
+        // crashes 只含 crash-aaa 与 leak-ddd。
+        let crash_names: Vec<&str> = report
+            .crashes
+            .iter()
+            .filter_map(|crash| crash.path.file_name().and_then(|name| name.to_str()))
+            .collect();
+        assert_eq!(crash_names, vec!["crash-aaa", "leak-ddd"]);
+        // 前缀保留在路径里，triage 才能区分 crash / leak。
+        assert!(report
+            .crashes
+            .iter()
+            .any(|crash| crash.path.to_string_lossy().contains("leak-")));
+        // oom-* / timeout-* 绝不能混进 crashes。
+        assert!(!report
+            .crashes
+            .iter()
+            .any(|crash| crash.path.to_string_lossy().contains("oom-")));
+        assert!(!report
+            .crashes
+            .iter()
+            .any(|crash| crash.path.to_string_lossy().contains("timeout-")));
+
+        // oom-bbb 让该实例变成 Oom，而不是 Crashed。
+        assert_eq!(report.instances.len(), 1);
+        assert_eq!(report.instances[0].observation, TargetObservation::Oom);
+        assert!(!report.instances[0].observation.is_finding());
+
+        // timeout-* 计入 timeouts。
+        assert_eq!(report.timeouts, 1);
     }
 
     #[tokio::test]

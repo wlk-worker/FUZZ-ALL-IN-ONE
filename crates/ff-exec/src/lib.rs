@@ -41,7 +41,9 @@ pub mod tail;
 #[cfg(test)]
 mod test_support;
 
-pub use corpus::{collect_artifacts, corpus_hashes, new_hashes_since};
+pub use corpus::{
+    collect_artifacts, corpus_hashes, new_hashes_since, ArtifactKind, InstanceArtifacts,
+};
 pub use executor::{
     apply_instance_flags, enforce_min_timeout, instance_seed, ProcessExecutor, LOG_TAIL_LIMIT,
     MIN_TIMEOUT_MARGIN,

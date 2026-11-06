@@ -39,26 +39,127 @@ pub fn new_hashes_since(before: &HashSet<String>, after: &HashSet<String>) -> u6
     after.difference(before).count() as u64
 }
 
-/// 扫描一个实例的 artifact 目录，产出 crash artifact 列表。
+/// libFuzzer artifact 文件名前缀的语义。
+///
+/// | 前缀 | 含义 | 是否 finding |
+/// |---|---|---|
+/// | `crash-*` | 真崩溃（signal / abort） | 是 |
+/// | `leak-*` | LSan 泄漏 | 是（路径保留前缀，便于 triage 区分） |
+/// | `oom-*` | 内存超限被杀 | **否**（资源问题，不是崩溃） |
+/// | `timeout-*` | 单输入超时 | 否（计入 `FuzzRunReport::timeouts`） |
+/// | 其他（如 `slow-unit-*`） | 未知/非崩溃产物 | 否 |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    /// `crash-*`：真崩溃。
+    Crash,
+    /// `leak-*`：内存泄漏，也是 finding。
+    Leak,
+    /// `oom-*`：内存超限被杀。
+    Oom,
+    /// `timeout-*`：单输入超时。
+    Timeout,
+    /// 未知前缀（例如 `slow-unit-*`）：不算 finding。
+    Other,
+}
+
+impl ArtifactKind {
+    /// 按文件名前缀判定 artifact 语义。
+    pub fn of(path: &Path) -> Self {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if name.starts_with("crash-") {
+            Self::Crash
+        } else if name.starts_with("leak-") {
+            Self::Leak
+        } else if name.starts_with("oom-") {
+            Self::Oom
+        } else if name.starts_with("timeout-") {
+            Self::Timeout
+        } else {
+            Self::Other
+        }
+    }
+
+    /// 是否算"发现"：只有真崩溃与泄漏算。
+    pub fn is_finding(self) -> bool {
+        matches!(self, Self::Crash | Self::Leak)
+    }
+}
+
+/// 一个实例 artifact 目录的分类结果。
+///
+/// 关键约束：`crashes` **只**包含 `crash-*` / `leak-*`。`oom-*` 与 `timeout-*`
+/// 各自单列，绝不能混进崩溃计数——把 OOM 当 crash 上报会直接污染实验结论。
+#[derive(Debug, Clone, Default)]
+pub struct InstanceArtifacts {
+    /// `crash-*` + `leak-*`（finding）。
+    pub crashes: Vec<CrashArtifact>,
+    /// `oom-*`。
+    pub oom: Vec<CrashArtifact>,
+    /// `timeout-*`。
+    pub timeouts: Vec<CrashArtifact>,
+    /// 未知前缀（`slow-unit-*` 等），不参与 finding / 超时统计。
+    pub other: Vec<CrashArtifact>,
+}
+
+impl InstanceArtifacts {
+    /// 四类都为空。
+    pub fn is_empty(&self) -> bool {
+        self.crashes.is_empty()
+            && self.oom.is_empty()
+            && self.timeouts.is_empty()
+            && self.other.is_empty()
+    }
+
+    /// 所有 artifact 路径（分类前）。
+    pub fn all_paths(&self) -> impl Iterator<Item = &Path> {
+        self.crashes
+            .iter()
+            .chain(&self.oom)
+            .chain(&self.timeouts)
+            .chain(&self.other)
+            .map(|artifact| artifact.path.as_path())
+    }
+
+    /// 丢掉 `existing` 里已经存在的文件（重试复用时只保留本轮新产物）。
+    pub fn retain_not_in(&mut self, existing: &HashSet<PathBuf>) {
+        self.crashes.retain(|artifact| !existing.contains(&artifact.path));
+        self.oom.retain(|artifact| !existing.contains(&artifact.path));
+        self.timeouts
+            .retain(|artifact| !existing.contains(&artifact.path));
+        self.other.retain(|artifact| !existing.contains(&artifact.path));
+    }
+
+    fn push(&mut self, artifact: CrashArtifact) {
+        match ArtifactKind::of(&artifact.path) {
+            ArtifactKind::Crash | ArtifactKind::Leak => self.crashes.push(artifact),
+            ArtifactKind::Oom => self.oom.push(artifact),
+            ArtifactKind::Timeout => self.timeouts.push(artifact),
+            ArtifactKind::Other => self.other.push(artifact),
+        }
+    }
+}
+
+/// 扫描一个实例的 artifact 目录，**按文件名前缀分类**。
 ///
 /// `stack_hash` 本轮留 `None`（归因在 triage 阶段做）。
 pub fn collect_artifacts(
     dir: &Path,
     instance: &InstanceId,
-) -> Result<Vec<CrashArtifact>, FuzzForgeError> {
+) -> Result<InstanceArtifacts, FuzzForgeError> {
     let mut files = Vec::new();
     if dir.exists() {
         walk_files(dir, 0, &mut files)?;
     }
     files.sort();
-    Ok(files
-        .into_iter()
-        .map(|path| CrashArtifact {
+    let mut artifacts = InstanceArtifacts::default();
+    for path in files {
+        artifacts.push(CrashArtifact {
             path,
             instance: instance.clone(),
             stack_hash: None,
-        })
-        .collect())
+        });
+    }
+    Ok(artifacts)
 }
 
 fn walk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), FuzzForgeError> {
@@ -128,9 +229,78 @@ mod tests {
 
         let artifacts = collect_artifacts(dir.path(), &instance).unwrap();
 
-        assert_eq!(artifacts.len(), 2);
-        assert!(artifacts[0].path.ends_with("crash-a"));
-        assert!(artifacts.iter().all(|a| a.stack_hash.is_none()));
-        assert!(artifacts.iter().all(|a| a.instance == instance));
+        assert_eq!(artifacts.crashes.len(), 2);
+        assert!(artifacts.crashes[0].path.ends_with("crash-a"));
+        assert!(artifacts.crashes.iter().all(|a| a.stack_hash.is_none()));
+        assert!(artifacts.crashes.iter().all(|a| a.instance == instance));
+        assert!(artifacts.oom.is_empty());
+        assert!(artifacts.timeouts.is_empty());
+        assert!(artifacts.other.is_empty());
+    }
+
+    #[test]
+    fn artifacts_are_classified_by_prefix() {
+        let dir = TestDir::new("corpus-kinds");
+        let instance = InstanceId::new("target-a-00");
+        std::fs::write(dir.join("crash-aaa"), b"c").unwrap();
+        std::fs::write(dir.join("oom-bbb"), b"o").unwrap();
+        std::fs::write(dir.join("timeout-ccc"), b"t").unwrap();
+        std::fs::write(dir.join("leak-ddd"), b"l").unwrap();
+
+        let artifacts = collect_artifacts(dir.path(), &instance).unwrap();
+
+        // crash-* 与 leak-* 才是 finding；oom-* / timeout-* 绝不能混进来。
+        let crash_names: Vec<&str> = artifacts
+            .crashes
+            .iter()
+            .filter_map(|a| a.path.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(crash_names, vec!["crash-aaa", "leak-ddd"]);
+
+        assert_eq!(artifacts.oom.len(), 1);
+        assert!(artifacts.oom[0].path.ends_with("oom-bbb"));
+        assert_eq!(artifacts.timeouts.len(), 1);
+        assert!(artifacts.timeouts[0].path.ends_with("timeout-ccc"));
+        assert!(artifacts.other.is_empty());
+
+        // 前缀必须保留在路径里，triage 才能区分 crash 与 leak。
+        assert!(artifacts.crashes[1].path.to_string_lossy().contains("leak-"));
+
+        // 分类谓词本身。
+        assert_eq!(ArtifactKind::of(&dir.join("crash-x")), ArtifactKind::Crash);
+        assert_eq!(ArtifactKind::of(&dir.join("leak-x")), ArtifactKind::Leak);
+        assert_eq!(ArtifactKind::of(&dir.join("oom-x")), ArtifactKind::Oom);
+        assert_eq!(ArtifactKind::of(&dir.join("timeout-x")), ArtifactKind::Timeout);
+        assert_eq!(
+            ArtifactKind::of(&dir.join("slow-unit-x")),
+            ArtifactKind::Other
+        );
+        assert!(ArtifactKind::Crash.is_finding());
+        assert!(ArtifactKind::Leak.is_finding());
+        assert!(!ArtifactKind::Oom.is_finding());
+        assert!(!ArtifactKind::Timeout.is_finding());
+        assert!(!ArtifactKind::Other.is_finding());
+    }
+
+    #[test]
+    fn retain_not_in_drops_previous_files() {
+        let dir = TestDir::new("corpus-retain");
+        let instance = InstanceId::new("target-a-00");
+        std::fs::write(dir.join("crash-old"), b"old").unwrap();
+        std::fs::write(dir.join("oom-old"), b"old").unwrap();
+        std::fs::write(dir.join("crash-new"), b"new").unwrap();
+
+        let mut artifacts = collect_artifacts(dir.path(), &instance).unwrap();
+        let previous: HashSet<PathBuf> = [
+            dir.join("crash-old"),
+            dir.join("oom-old"),
+        ]
+        .into_iter()
+        .collect();
+        artifacts.retain_not_in(&previous);
+
+        assert_eq!(artifacts.crashes.len(), 1);
+        assert!(artifacts.crashes[0].path.ends_with("crash-new"));
+        assert!(artifacts.oom.is_empty());
     }
 }
