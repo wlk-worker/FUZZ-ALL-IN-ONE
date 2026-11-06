@@ -22,7 +22,7 @@ CV=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov
 RAW=fuzz/coverage/$T/cov.raw.json
 OUT=fuzz/coverage/$T/cov.json
 BIN=
-for CAND in target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/release/$T; do
+for CAND in $CARGO_TARGET_DIR/$TRIPLE/coverage/$TRIPLE/release/$T target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/release/$T; do
   if [ -f "$CAND" ]; then BIN=$CAND; break; fi
 done
 if [ -z "$BIN" ]; then echo "coverage: no instrumented binary for $T" >&2; exit 1; fi
@@ -92,6 +92,14 @@ impl RustAdapter {
         }
     }
 
+    /// 固定的 fuzz 构建目录。
+    ///
+    /// **必须显式设置**：宿主环境里常见的 `CARGO_TARGET_DIR` 会被子进程继承，
+    /// 导致 harness 二进制落到外面去（实测踩过：全都跑进 /tmp/target-lead）。
+    pub fn fuzz_target_dir(&self) -> PathBuf {
+        self.workspace.join("target").join("rustfuzz-fuzz")
+    }
+
     /// 二进制真实路径（cargo-fuzz 把产物放在 `<crate>/fuzz/target/...`）。
     pub fn binary_path(&self, target: &str) -> PathBuf {
         Self::binary_path_in(&self.workspace, target)
@@ -101,7 +109,12 @@ impl RustAdapter {
     /// 1. fuzz 是独立工程 → `<crate>/fuzz/target/...`
     /// 2. fuzz 是 workspace 成员 → `<crate>/target/...`
     fn binary_path_in(workspace: &Path, target: &str) -> PathBuf {
+        let fixed = workspace.join("target").join("rustfuzz-fuzz");
         let candidates = [
+            fixed.join("x86_64-unknown-linux-gnu/release").join(target),
+            fixed
+                .join("x86_64-unknown-linux-gnu/coverage/x86_64-unknown-linux-gnu/release")
+                .join(target),
             workspace.join(BIN_REL).join(target),
             workspace
                 .join("target/x86_64-unknown-linux-gnu/release")
@@ -241,6 +254,10 @@ impl LanguageAdapter for RustAdapter {
             .arg("fuzz")
             .arg("build")
             .arg(ctx.target.as_str())
+            .env(
+                "CARGO_TARGET_DIR",
+                self.fuzz_target_dir().to_string_lossy().to_string(),
+            )
             .timeout(Duration::from_secs(900)))
     }
 
@@ -311,6 +328,10 @@ impl LanguageAdapter for RustAdapter {
         Ok(CommandSpec::new("bash", &self.workspace)
             .arg("-lc")
             .arg(script)
+            .env(
+                "CARGO_TARGET_DIR",
+                self.fuzz_target_dir().to_string_lossy().to_string(),
+            )
             .timeout(Duration::from_secs(900)))
     }
 
