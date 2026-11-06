@@ -7,24 +7,34 @@
 
 ## 当前状态（2026-11-06 22:20）
 
-- [x] 8 个 crate，**120 个测试全绿**，严格 clippy 零错误
-- [x] 端到端闭环 + `ff resume` + 结构化 report.md
-- [x] 覆盖率只统计目标 crate、符号 demangle、gap 文件行归属正确
-- [ ] **M1**：入口选择（rustdoc JSON + syn）与 harness 自动生成
+- [x] 8 个 crate，**133 个测试全绿**
+- [x] M0：闭环 + resume + 结构化报告 + 覆盖率归属正确
+- [x] **M1a：画像驱动 harness 生成（已端到端验证）**
+  - `profile.json`（声明类型/构造/方法/断言）→ `render_profile_harness` →
+    写进 `fuzz/fuzz_targets/auto_<hash>.rs` + 登记 `[[bin]]` → 编译 → fuzz → 覆盖率
+  - 实测：自动生成的 harness 调用真实 `smallvec::SmallVec<u16,4>`，覆盖 33/246 = 13.4%
+- [ ] **M1b：从 rustdoc JSON 自动产出 profile.json**（现在仍需手写）
+- [ ] M2：按 gap 重造 harness（现在第二轮 generator 返回空）
 
-## 当前 gap 样例（真实可用）
+## M1a 生成样例（自动产物）
 
+```rust
+fuzz_target!(|data: &[u8]| {
+    let mut u = Unstructured::new(data);
+    let mut obj = smallvec::SmallVec::<u16, 4>::new();
+    for _ in 0..16u8 {
+        let Ok(op) = u.arbitrary::<u8>() else { break };
+        match op % 7u8 {
+            0 => { let Ok(a0) = u.arbitrary::<u16>() else { break }; let _ = obj.push(a0); }
+            1 => { let _ = obj.pop(); }
+            ...
+        }
+        assert!(obj.len() <= obj.capacity());   // Invariant oracle
+    }
+});
 ```
-1. <smallvec::allocator::global::Global as Allocator>::shrink  — src/allocator/... — 0.4
-2. <smallvec::rawsmallvec::RawSmallVec<_,_> as Debug>::fmt    — src/rawsmallvec.rs:40 — 0.4
-3. <smallvec::rawsmallvec::RawSmallVec<_,_>>::new             — src/rawsmallvec.rs:57 — 0.444
-4. <smallvec::rawsmallvec::RawSmallVec<_,_>>::inline          — src/rawsmallvec.rs:62 — 0.444
-5. <smallvec::rawsmallvec::RawSmallVec<_,_>>::heap            — src/rawsmallvec.rs:69 — 0.444
-```
 
-这就是演化闭环的输入：下一轮 harness 应该去打这些函数。
-
-## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
