@@ -1,0 +1,30 @@
+# build artifacts (target lives in /tmp, this is the double safety net)
+/target/
+**/target/
+
+# local agent/run state
+.agent-state/
+.cache/
+.tmp/
+logs/
+*.log
+*.local.toml
+
+# secrets
+.env
+.env.*
+!.env.example
+secrets/
+
+# coverage / profiles
+*.profraw
+*.profdata
+coverage/
+
+# editors / os
+.idea/
+.vscode/*
+!.vscode/settings.json
+*.swp
+*~
+.DS_Store
