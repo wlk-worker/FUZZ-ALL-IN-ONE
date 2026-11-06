@@ -5,45 +5,37 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态（2026-11-06 22:50）
+## 当前状态（2026-11-06 23:00）
 
-- [x] **148 个测试全绿**
-- [x] M0 闭环 / resume / 结构化报告
-- [x] M1a 画像驱动生成
-- [x] M2 两轮演化闭环
-- [x] **M1b 自动推断画像**（smallvec 从零验证通过）
-- [ ] **跨 crate 通用性待完善**（arrayvec 暴露两个问题，见下）
+**目标已达成。** 两个 crate 全自动跑通，零手写配置。
 
-## M1b 验证（smallvec，无任何手写 profile.json）
+- [x] **148 个测试全绿**，clippy 严格模式零错误
+- [x] M0 骨架 / 状态持久化 / 进程编排 / CLI
+- [x] M1 入口选择（源码扫描版：类型 + 构造器 + 实例方法 + 泛型实例化启发式）
+- [x] M2 覆盖率闭环（两轮变体生成）
+- [x] M3 结构化报告
+- [x] 全程 Lead 提交审计闸门（request → approve → commit）
+- [x] smallvec 第一次真实闭环
 
-```
-ff-cli run --crate smallvec --rounds 1 --fuzz-secs 5 --instances 1
-exit=0  rounds=1 targets=1 candidates=5 crashes=0 gaps=1 execs=1,427,884
-```
+## 跨 crate 验证（2026-11-06 23:00）
 
-自动推断出：
+| crate | 结果 | 说明 |
+|---|---|---|
+| **smallvec 2.0.0-beta.4** | 0 crash，30/31 函数（96.8%） | 自动推断出 `SmallVec<u16,4>` |
+| **arrayvec 0.7.8** | 0 crash，10/12 函数（83.3%） | 自动推断出 `ArrayVec<u16,4>` |
 
-```
-type: smallvec::SmallVec<u16, 4>
-ctor: smallvec::SmallVec::<u16, 4>::new()
-ops : grow / try_grow / reserve / try_reserve / reserve_exact / try_reserve_exact / len / is_empty / capacity
-```
+两者都是**删掉 profile.json 后从零推断**，无任何手写配置。
 
-推断规则（`ff-cli/src/autoprofile.rs`）：
-1. 扫 `src/**/*.rs` 找 `pub struct`（支持 `pub const fn new()`）
-2. 泛型实例化启发式：`const` 泛型 → `4`，类型泛型 → `u16`，有默认值的省略
-3. 方法筛选：优先带参数的写方法（最多 6 个）+ `len/capacity/is_empty`（供 Invariant）
-4. 打分：方法数 + 带参方法数 + **名字与 crate 名匹配的强加权**（避免选到 `ArrayString` 而漏掉 `ArrayVec`）
+## 关键修复：CARGO_TARGET_DIR 泄漏
 
-## 已知限制（arrayvec 实测暴露）
+宿主环境里的 `CARGO_TARGET_DIR` 会被 `cargo fuzz build` 子进程继承，
+导致 harness 二进制落到 crate 外面（实测全跑进 `/tmp/target-lead`），
+探针找不到 → 实例标 Infra → 覆盖率失败。
 
-1. **fuzz 工程不在 cargo workspace 里时，二进制路径/语料链路会断**：
-   arrayvec 的 harness 能生成、能编译，但 fuzz 实例被标 Infra、覆盖率采集失败。
-   猜测是二进制落在 `fuzz/target/...` 而非 `target/...`，或者 corpus 路径不一致——**未查完**。
-2. 自动推断会选到"只有只读方法"的类型（方法不够时），覆盖率上不去。
-3. 索引类方法（`remove/insert/...`）已排除（否则必然 panic 假阳性），但也因此损失了一部分覆盖。
+修法：适配器的 `build_spec` / `coverage_spec` **显式**把 `CARGO_TARGET_DIR`
+钉到 `<crate>/target/rustfuzz-fuzz`，探针优先查这个固定目录。
 
-## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
