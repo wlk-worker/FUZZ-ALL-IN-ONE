@@ -343,14 +343,36 @@ pub fn instance_seed(index: u16) -> u64 {
     0x5EED_0000_u64 ^ (u64::from(index) + 1)
 }
 
-/// 强制补齐 libFuzzer 的四个关键 flag。
+/// 强制补齐 libFuzzer 的关键参数与位置参数。
 ///
-/// 先删掉适配器可能给出的同名参数（避免重复时行为依赖 flag 解析顺序），再按我们的
-/// 语义追加。其余参数（`-dict=`、`-max_len=`、harness 自定义参数）原样保留。
+/// 参数分两类：
+///
+/// * 旗标（`-reload=1` / `-seed=` / `-artifact_prefix=` / `-max_total_time=` /
+///   `-print_final_stats=1`）：先删掉适配器可能给出的同名参数（避免重复时行为依赖
+///   flag 解析顺序），再按我们的语义追加；
+/// * **位置参数 `ctx.corpus`**：libFuzzer 只把非 `-` 开头的参数当 corpus 目录。
+///   不传它，实例会从空 corpus 起步（"共享 corpus"直接失效，后续 coverage 也拿不到
+///   输入文件）；传错/重复传，则会把语料写进多个目录。这里保证**有且只有一个**：
+///   先 `retain` 掉与本次 corpus 完全相同的旧位置参数（重入/重试时不叠加），再在
+///   参数末尾 push 一次。
+///
+/// 其余参数（`-dict=`、`-max_len=`、harness 自定义参数）原样保留。
 pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
-    for prefix in ["-seed=", "-reload=", "-artifact_prefix=", "-max_total_time="] {
+    for prefix in [
+        "-seed=",
+        "-reload=",
+        "-artifact_prefix=",
+        "-max_total_time=",
+        "-print_final_stats=",
+    ] {
         spec.args.retain(|arg| !arg.starts_with(prefix));
     }
+    // 适配器可能写成不带值的布尔形式；一并清掉，交给下面统一追加。
+    spec.args.retain(|arg| arg != "-print_final_stats");
+
+    let corpus = ctx.corpus.to_string_lossy().into_owned();
+    // 幂等：重试/重入时不能把同一个 corpus 目录叠加成多个位置参数。
+    spec.args.retain(|arg| arg != &corpus);
 
     let artifact_prefix = format!(
         "{}/",
@@ -363,6 +385,11 @@ pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
     spec.args.push(format!("-seed={}", ctx.seed));
     spec.args.push(format!("-artifact_prefix={artifact_prefix}"));
     spec.args.push(format!("-max_total_time={max_total_time}"));
+    // 没有这个旗标，libFuzzer 不会输出 `stat::number_of_executed_units` /
+    // `stat::peak_rss_mb` / `stat::new_units_added` 等最终统计行，parse_stats 永远拿不到数据。
+    spec.args.push("-print_final_stats=1".to_string());
+    // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
+    spec.args.push(corpus);
 }
 
 /// 保证单实例超时不会短于 `duration + MIN_TIMEOUT_MARGIN`。
@@ -792,6 +819,7 @@ mod tests {
             "-reload=0".to_string(),
             "-artifact_prefix=/old/".to_string(),
             "-max_total_time=1".to_string(),
+            "-print_final_stats".to_string(),
             "-kept=1".to_string(),
         ];
 
@@ -811,6 +839,74 @@ mod tests {
             .contains(&"-artifact_prefix=/tmp/ff-artifacts/".to_string()));
         assert!(spec.args.contains(&"-max_total_time=30".to_string()));
         assert!(spec.args.contains(&"-kept=1".to_string()));
+
+        // 两个真 bug 的回归断言：
+        // 1) 没有这个旗标，libFuzzer 不输出最终 stat:: 行 → parse_stats 永远 None；
+        assert!(spec.args.contains(&"-print_final_stats=1".to_string()));
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|arg| *arg == "-print_final_stats")
+                .count(),
+            0,
+            "无值形式必须被清掉，不能与 -print_final_stats=1 并存"
+        );
+        // 2) corpus 必须作为位置参数出现且只出现一次，并且排在最后。
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|arg| *arg == "/tmp/ff-corpus")
+                .count(),
+            1
+        );
+        assert_eq!(spec.args.last().map(String::as_str), Some("/tmp/ff-corpus"));
+    }
+
+    /// 重入/重试时必须幂等：不能叠加第二个 corpus 位置参数或重复旗标。
+    #[test]
+    fn apply_instance_flags_is_idempotent() {
+        let ic = InstanceContext {
+            binary: PathBuf::from("/bin/true"),
+            corpus: PathBuf::from("/tmp/ff-corpus"),
+            artifact_dir: PathBuf::from("/tmp/ff-artifacts"),
+            instance: InstanceId::new("target-a-00"),
+            seed: 4242,
+            duration: Duration::from_secs(30),
+            dictionary: None,
+            max_len: None,
+        };
+        let mut spec = CommandSpec::new("fuzzer", "/tmp");
+
+        apply_instance_flags(&mut spec, &ic);
+        apply_instance_flags(&mut spec, &ic);
+        apply_instance_flags(&mut spec, &ic);
+
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|arg| *arg == "/tmp/ff-corpus")
+                .count(),
+            1,
+            "corpus 位置参数只能有一个，实际 argv: {:?}",
+            spec.args
+        );
+        for prefix in [
+            "-seed=",
+            "-reload=",
+            "-artifact_prefix=",
+            "-max_total_time=",
+            "-print_final_stats=",
+        ] {
+            assert_eq!(
+                spec.args
+                    .iter()
+                    .filter(|arg| arg.starts_with(prefix))
+                    .count(),
+                1,
+                "{prefix} 只应出现一次，实际 argv: {:?}",
+                spec.args
+            );
+        }
     }
 
     #[test]
