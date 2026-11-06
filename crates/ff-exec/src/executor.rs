@@ -1,0 +1,826 @@
+//! 编译池 / fuzz 池：[`ff_core::FuzzExecutor`] 的唯一实现。
+//!
+//! # 资源模型
+//!
+//! * 编译与 fuzz 各一个 [`tokio::sync::Semaphore`]，容量来自 [`ff_core::Limits`]
+//!   （默认 `compile=8`、`fuzz=16`）；
+//! * 许可用 [`tokio::sync::OwnedSemaphorePermit`] 持有 —— 纯 RAII，正常返回、
+//!   `?` 提前返回、panic 展开都会释放，不存在泄漏；
+//! * 可用 fuzz 许可不足时，超出的实例在自己的任务里排队等待，不占进程、不占内存。
+//!
+//! # 多实例模型
+//!
+//! `ctx.instances` 个 libFuzzer 进程**共享同一个 corpus 目录**（每个实例 `-reload=1`，
+//! 能读到别人新增的 unit），但每个实例有：
+//!
+//! * 独立的 artifact 目录：`<artifact_root>/instance-NN/`；
+//! * 独立的 stdout / stderr 日志：`<artifact_root>/logs/instance-NN.{stdout,stderr}.log`；
+//! * 不同的 `-seed`（由实例序号确定性派生，方便复现）。
+//!
+//! 每个实例的命令由 [`ff_core::LanguageAdapter::instance_spec`] 产出；本层在其基础上
+//! **强制补齐**四个 flag（`-reload=1` / `-seed=<不同值>` / `-artifact_prefix=<自己目录>/` /
+//! `-max_total_time=<duration>`），避免适配器漏传。
+//!
+//! # 日志解析兜底
+//!
+//! [`ff_core::LanguageAdapter::parse_stats`] 返回 `None` 时，本层**绝不 panic**：
+//! 该实例记 `execs=0`，观察值置为 [`ff_core::TargetObservation::Infra`]；如果
+//! artifact 目录里已经有东西，则优先保留可能是真 finding 的
+//! [`ff_core::TargetObservation::Crashed`]（宁可多报一条，不丢 crash）。
+
+use crate::corpus;
+use crate::process::run_command;
+use crate::tail::read_tail;
+use ff_core::{
+    CommandSpec, CrashArtifact, FuzzForgeError, FuzzExecutor, FuzzRunContext, FuzzRunReport,
+    FuzzStats, InstanceContext, InstanceId, InstanceReport, LanguageAdapter, Limits, ProcessKind,
+    ProcessOutcome, TargetObservation,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
+
+/// 单实例日志尾部读取上限（8 MiB）。
+///
+/// libFuzzer 的 `stat::` 行持续输出、最终统计在文件末尾，读尾部既能拿到统计又不会
+/// 因日志过大吃内存。
+pub const LOG_TAIL_LIMIT: usize = 8 * 1024 * 1024;
+
+/// 适配器给出的单实例超时至少要比 `-max_total_time` 多这么多，避免在 libFuzzer
+/// 正常退出前就被我们砍掉。
+pub const MIN_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
+/// 编译 / fuzz 执行器。
+///
+/// 泛型参数 `A` 是为了持有具体的 [`LanguageAdapter`]（该 trait 有 RPITIT 方法，
+/// 不能直接 `dyn`）。同一个 executor 实例内部的信号量是共享的，所以**一个进程里
+/// 应该只建一个 executor**（或者用同一个 `Arc<ProcessExecutor>`）。
+pub struct ProcessExecutor<A: LanguageAdapter> {
+    adapter: Arc<A>,
+    limits: Limits,
+    compile_semaphore: Arc<Semaphore>,
+    fuzz_semaphore: Arc<Semaphore>,
+}
+
+impl<A: LanguageAdapter> ProcessExecutor<A> {
+    /// 用默认 [`Limits`] 构造（编译并发 8、fuzz 并发 16）。
+    pub fn new(adapter: Arc<A>) -> Self {
+        Self::with_limits(adapter, Limits::default())
+    }
+
+    /// 用指定上限构造。`0` 会被夹到 `1`，避免信号量永远拿不到许可。
+    pub fn with_limits(adapter: Arc<A>, limits: Limits) -> Self {
+        let compile = limits.compile_concurrency.max(1);
+        let fuzz = limits.fuzz_concurrency.max(1);
+        Self {
+            adapter,
+            limits,
+            compile_semaphore: Arc::new(Semaphore::new(compile)),
+            fuzz_semaphore: Arc::new(Semaphore::new(fuzz)),
+        }
+    }
+
+    /// 当前生效的资源上限。
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// 底层适配器（便于调用方复用同一个实例）。
+    pub fn adapter(&self) -> &Arc<A> {
+        &self.adapter
+    }
+}
+
+impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
+    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FuzzForgeError> {
+        // 编译许可：RAII，作用域结束（含 panic 展开）自动释放。
+        let _permit = acquire_permit(&self.compile_semaphore, "compile").await?;
+        let log = TempLog::new("build")?;
+        // stdout 丢弃，stderr 落临时文件：run_command 会回读尾部 64 KiB。
+        run_command(spec, None, Some(log.path())).await
+    }
+
+    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FuzzForgeError> {
+        if ctx.instances == 0 {
+            return Err(FuzzForgeError::config(
+                "FuzzRunContext.instances 必须 >= 1（否则这轮 fuzz 没有意义）",
+            ));
+        }
+        create_dir(&ctx.corpus)?;
+        create_dir(&ctx.artifact_root)?;
+
+        // 跑之前的 corpus 快照：用于算 union_new_units（真实去重新增）。
+        let before = {
+            let corpus_dir = ctx.corpus.clone();
+            tokio::task::spawn_blocking(move || corpus::corpus_hashes(&corpus_dir))
+                .await
+                .map_err(join_error)??
+        };
+
+        let mut tasks = JoinSet::new();
+        for index in 0..ctx.instances {
+            let run_ctx = ctx.clone();
+            let adapter = Arc::clone(&self.adapter);
+            let semaphore = Arc::clone(&self.fuzz_semaphore);
+            tasks.spawn(async move { run_instance(adapter, semaphore, run_ctx, index).await });
+        }
+
+        let mut outcomes = Vec::with_capacity(ctx.instances as usize);
+        while let Some(joined) = tasks.join_next().await {
+            // 实例任务 panic 不能静默：返回错误让轮次边界去处理。
+            outcomes.push(joined.map_err(join_error)?);
+        }
+        outcomes.sort_by(|a, b| a.report.id.as_str().cmp(b.report.id.as_str()));
+
+        let after = {
+            let corpus_dir = ctx.corpus.clone();
+            tokio::task::spawn_blocking(move || corpus::corpus_hashes(&corpus_dir))
+                .await
+                .map_err(join_error)??
+        };
+        let union_new_units = corpus::new_hashes_since(&before, &after);
+
+        let mut report = FuzzRunReport {
+            target: ctx.target.clone(),
+            instances: Vec::with_capacity(outcomes.len()),
+            total_execs: 0,
+            total_exec_per_sec: 0,
+            total_new_units: 0,
+            union_new_units,
+            crashes: Vec::new(),
+            timeouts: 0,
+        };
+
+        for outcome in outcomes {
+            report.total_execs = report.total_execs.saturating_add(outcome.report.execs);
+            report.total_exec_per_sec = report
+                .total_exec_per_sec
+                .saturating_add(outcome.report.exec_per_sec);
+            report.total_new_units = report
+                .total_new_units
+                .saturating_add(outcome.report.new_units);
+            report.timeouts = report.timeouts.saturating_add(outcome.stats_timeouts);
+            if outcome.hard_timeout {
+                report.timeouts = report.timeouts.saturating_add(1);
+            }
+            report.crashes.extend(outcome.crashes);
+            report.instances.push(outcome.report);
+        }
+
+        Ok(report)
+    }
+}
+
+/// 单个实例的产出（`InstanceReport` + 不进入报告的辅助信息）。
+struct InstanceOutcome {
+    report: InstanceReport,
+    crashes: Vec<CrashArtifact>,
+    /// libFuzzer 自己统计到的 target 超时数。
+    stats_timeouts: u32,
+    /// 是不是被我们的硬超时砍掉的。
+    hard_timeout: bool,
+}
+
+impl InstanceOutcome {
+    fn infra(id: InstanceId, reason: String) -> Self {
+        Self {
+            report: InstanceReport {
+                id,
+                observation: TargetObservation::Infra { reason },
+                execs: 0,
+                exec_per_sec: 0,
+                peak_rss_kb: 0,
+                new_units: 0,
+            },
+            crashes: Vec::new(),
+            stats_timeouts: 0,
+            hard_timeout: false,
+        }
+    }
+}
+
+/// 跑一个 libFuzzer 实例。
+async fn run_instance<A: LanguageAdapter>(
+    adapter: Arc<A>,
+    semaphore: Arc<Semaphore>,
+    ctx: FuzzRunContext,
+    index: u16,
+) -> InstanceOutcome {
+    let id = InstanceId::new(format!("{}-{index:02}", ctx.target));
+    let artifact_dir = ctx.artifact_root.join(format!("instance-{index:02}"));
+    let log_dir = ctx.artifact_root.join("logs");
+    let stdout_path = log_dir.join(format!("instance-{index:02}.stdout.log"));
+    let stderr_path = log_dir.join(format!("instance-{index:02}.stderr.log"));
+
+    for dir in [&artifact_dir, &log_dir] {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            return InstanceOutcome::infra(
+                id,
+                format!("创建实例目录 {} 失败: {error}", dir.display()),
+            );
+        }
+    }
+
+    // 日志一律重建：同一 artifact_root 被重试复用时，不能让上一轮的日志混进解析。
+    for path in [&stdout_path, &stderr_path] {
+        if let Err(error) = std::fs::File::create(path) {
+            return InstanceOutcome::infra(
+                id,
+                format!("创建实例日志 {} 失败: {error}", path.display()),
+            );
+        }
+    }
+
+    // 记录跑之前就存在的 artifact：重试复用时只报告本轮新产生的。
+    let pre_existing: HashSet<PathBuf> = match corpus::collect_artifacts(&artifact_dir, &id) {
+        Ok(artifacts) => artifacts.into_iter().map(|artifact| artifact.path).collect(),
+        Err(error) => {
+            tracing::warn!(instance = %id, %error, "扫描初始 artifact_dir 失败，按空处理");
+            HashSet::new()
+        }
+    };
+
+    // fuzz 并发许可：RAII，drop（含 panic 展开）即释放。
+    let _permit = match acquire_permit(&semaphore, "fuzz").await {
+        Ok(permit) => permit,
+        Err(error) => return InstanceOutcome::infra(id, error.to_string()),
+    };
+
+    let instance_ctx = InstanceContext {
+        binary: ctx.binary.clone(),
+        corpus: ctx.corpus.clone(),
+        artifact_dir: artifact_dir.clone(),
+        instance: id.clone(),
+        seed: instance_seed(index),
+        duration: ctx.duration,
+        dictionary: ctx.dictionary.clone(),
+        max_len: None,
+    };
+
+    let mut spec = match adapter.instance_spec(&instance_ctx) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return InstanceOutcome::infra(id, format!("instance_spec 失败: {error}"));
+        }
+    };
+    apply_instance_flags(&mut spec, &instance_ctx);
+    enforce_min_timeout(&mut spec, &ctx);
+
+    let outcome = match run_command(&spec, Some(&stdout_path), Some(&stderr_path)).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return InstanceOutcome::infra(id, format!("执行 fuzz 实例失败: {error}"));
+        }
+    };
+
+    // artifact 扫描失败只降级，不让整轮失败；只保留本轮新产生的文件。
+    let artifacts = match corpus::collect_artifacts(&artifact_dir, &id) {
+        Ok(artifacts) => artifacts
+            .into_iter()
+            .filter(|artifact| !pre_existing.contains(&artifact.path))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(instance = %id, %error, "扫描 artifact_dir 失败，按空处理");
+            Vec::new()
+        }
+    };
+
+    // 日志读失败按空日志处理 → parse_stats 会返回 None → Infra 兜底。
+    let log_text = match read_tail(&stderr_path, LOG_TAIL_LIMIT) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(instance = %id, %error, "读取实例 stderr 日志失败，按空日志处理");
+            String::new()
+        }
+    };
+
+    let stats = adapter.parse_stats(&log_text);
+    let hard_timeout = outcome.timed_out();
+
+    let (observation, effective_stats) = match stats {
+        Some(stats) => (classify_observation(&outcome, &artifacts, &stats), stats),
+        None => {
+            tracing::warn!(instance = %id, "实例日志解析失败，标记为 Infra");
+            let observation = if !artifacts.is_empty() {
+                // 日志坏了但 artifact 有东西：宁可当成 finding，不丢 crash。
+                TargetObservation::Crashed {
+                    artifacts: artifact_paths(&artifacts),
+                }
+            } else if hard_timeout {
+                TargetObservation::TimedOut
+            } else {
+                TargetObservation::Infra {
+                    reason: infra_reason(&outcome),
+                }
+            };
+            (observation, FuzzStats::default())
+        }
+    };
+
+    let report = InstanceReport {
+        id: id.clone(),
+        observation,
+        execs: effective_stats.execs,
+        exec_per_sec: effective_stats.exec_per_sec,
+        peak_rss_kb: effective_stats.peak_rss_kb,
+        new_units: effective_stats.new_units,
+    };
+
+    InstanceOutcome {
+        report,
+        crashes: artifacts,
+        stats_timeouts: effective_stats.timeouts,
+        hard_timeout,
+    }
+}
+
+/// 由实例序号确定性地派生 seed：不同实例必不同，同一输入可复现。
+pub fn instance_seed(index: u16) -> u64 {
+    0x5EED_0000_u64 ^ (u64::from(index) + 1)
+}
+
+/// 强制补齐 libFuzzer 的四个关键 flag。
+///
+/// 先删掉适配器可能给出的同名参数（避免重复时行为依赖 flag 解析顺序），再按我们的
+/// 语义追加。其余参数（`-dict=`、`-max_len=`、harness 自定义参数）原样保留。
+pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
+    for prefix in ["-seed=", "-reload=", "-artifact_prefix=", "-max_total_time="] {
+        spec.args.retain(|arg| !arg.starts_with(prefix));
+    }
+
+    let artifact_prefix = format!(
+        "{}/",
+        ctx.artifact_dir.to_string_lossy().trim_end_matches('/')
+    );
+    // `-max_total_time` 以秒为单位，0 在 libFuzzer 里表示"无限跑"，这里兜底成 1。
+    let max_total_time = ctx.duration.as_secs().max(1);
+
+    spec.args.push("-reload=1".to_string());
+    spec.args.push(format!("-seed={}", ctx.seed));
+    spec.args.push(format!("-artifact_prefix={artifact_prefix}"));
+    spec.args.push(format!("-max_total_time={max_total_time}"));
+}
+
+/// 保证单实例超时不会短于 `duration + MIN_TIMEOUT_MARGIN`。
+///
+/// 适配器在 `instance_spec` 里给超时；如果它给得太紧（<= duration），libFuzzer 还没
+/// 跑到 `-max_total_time` 就被我们砍了，统计会失真。
+pub fn enforce_min_timeout(spec: &mut CommandSpec, ctx: &FuzzRunContext) {
+    let floor = ctx.duration.saturating_add(MIN_TIMEOUT_MARGIN);
+    if spec.timeout < floor {
+        spec.timeout = floor;
+    }
+}
+
+fn classify_observation(
+    outcome: &ProcessOutcome,
+    artifacts: &[CrashArtifact],
+    stats: &FuzzStats,
+) -> TargetObservation {
+    let has_prefix = |prefix: &str| {
+        artifacts.iter().any(|artifact| {
+            artifact
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with(prefix))
+                .unwrap_or(false)
+        })
+    };
+
+    if has_prefix("crash-") || has_prefix("leak-") {
+        return TargetObservation::Crashed {
+            artifacts: artifact_paths(artifacts),
+        };
+    }
+    if has_prefix("timeout-") {
+        return TargetObservation::TimedOut;
+    }
+    if has_prefix("oom-") {
+        return TargetObservation::Oom;
+    }
+    if outcome.timed_out() {
+        return TargetObservation::TimedOut;
+    }
+
+    match outcome.kind {
+        ProcessKind::Exited(0) => TargetObservation::Completed {
+            execs: stats.execs,
+            exec_per_sec: stats.exec_per_sec,
+            peak_rss_kb: stats.peak_rss_kb,
+            new_units: stats.new_units,
+        },
+        ProcessKind::SpawnFailed => TargetObservation::Infra {
+            reason: outcome.stderr_tail.clone(),
+        },
+        _ if !artifacts.is_empty() => TargetObservation::Crashed {
+            artifacts: artifact_paths(artifacts),
+        },
+        _ => TargetObservation::Infra {
+            reason: infra_reason(outcome),
+        },
+    }
+}
+
+fn artifact_paths(artifacts: &[CrashArtifact]) -> Vec<PathBuf> {
+    artifacts.iter().map(|artifact| artifact.path.clone()).collect()
+}
+
+fn infra_reason(outcome: &ProcessOutcome) -> String {
+    format!(
+        "{}；stderr 尾部: {}",
+        describe_kind(&outcome.kind),
+        short(&outcome.stderr_tail, 512)
+    )
+}
+
+fn describe_kind(kind: &ProcessKind) -> String {
+    match kind {
+        ProcessKind::Exited(code) => format!("非零退出（退出码 {code}）"),
+        ProcessKind::Signaled(signal) => format!("被信号 {signal} 终止"),
+        ProcessKind::TimedOut => "实例超时（已被 TERM/KILL 回收）".to_string(),
+        ProcessKind::SpawnFailed => "spawn 失败（检查二进制路径与参数）".to_string(),
+    }
+}
+
+fn short(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+async fn acquire_permit(
+    semaphore: &Arc<Semaphore>,
+    kind: &str,
+) -> Result<OwnedSemaphorePermit, FuzzForgeError> {
+    Arc::clone(semaphore)
+        .acquire_owned()
+        .await
+        .map_err(|error| FuzzForgeError::Process(format!("{kind} 信号量已关闭: {error}")))
+}
+
+fn create_dir(path: &Path) -> Result<(), FuzzForgeError> {
+    std::fs::create_dir_all(path).map_err(|error| FuzzForgeError::io(path, error))
+}
+
+fn join_error(error: tokio::task::JoinError) -> FuzzForgeError {
+    FuzzForgeError::Process(format!("并发任务 panic 或取消: {error}"))
+}
+
+/// 临时日志文件；Drop 时删除（panic 展开也会走 Drop）。
+struct TempLog {
+    path: PathBuf,
+}
+
+impl TempLog {
+    fn new(tag: &str) -> Result<Self, FuzzForgeError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ff-exec-{tag}-{}-{seq}.log",
+            std::process::id()
+        ));
+        // 先建出来，确保 run_command 之前路径可用、Drop 时删得到。
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| FuzzForgeError::io(&path, error))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDir;
+    use ff_core::{
+        BuildContext, CoverageContext, HarnessProposal, ReconRequest, Signals, TargetId,
+    };
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MockBehavior {
+        /// 写 corpus（一份内容相同、一份按 seed 唯一），并输出可解析统计。
+        CorpusWriter,
+        /// 输出不可解析日志。
+        GarbageLog,
+        /// 往 artifact_dir 写一个 crash 文件。
+        CrashWriter,
+        /// 长睡眠，触发硬超时。
+        Sleeper,
+        /// 短睡眠（0.3 秒），用来验证信号量串行化。
+        SleeperShort,
+    }
+
+    struct SeenInstance {
+        corpus: PathBuf,
+        artifact_dir: PathBuf,
+        seed: u64,
+    }
+
+    struct MockAdapter {
+        behavior: MockBehavior,
+        seen: Mutex<Vec<SeenInstance>>,
+    }
+
+    impl MockAdapter {
+        fn new(behavior: MockBehavior) -> Arc<Self> {
+            Arc::new(Self {
+                behavior,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl LanguageAdapter for MockAdapter {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+
+        fn detect(&self, _workspace: &Path) -> bool {
+            false
+        }
+
+        fn extract_signals(
+            &self,
+            _req: &ReconRequest,
+        ) -> impl std::future::Future<Output = Result<Signals, FuzzForgeError>> + Send {
+            async { Err(FuzzForgeError::config("mock adapter 不支持 recon")) }
+        }
+
+        fn scaffold(&self, _proposal: &HarnessProposal) -> Result<String, FuzzForgeError> {
+            Err(FuzzForgeError::config("mock adapter 不支持 scaffold"))
+        }
+
+        fn build_spec(&self, _ctx: &BuildContext) -> Result<CommandSpec, FuzzForgeError> {
+            Err(FuzzForgeError::config("mock adapter 不支持 build"))
+        }
+
+        fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FuzzForgeError> {
+            {
+                let mut seen = self
+                    .seen
+                    .lock()
+                    .map_err(|_| FuzzForgeError::Process("mock seen 锁中毒".to_string()))?;
+                seen.push(SeenInstance {
+                    corpus: ctx.corpus.clone(),
+                    artifact_dir: ctx.artifact_dir.clone(),
+                    seed: ctx.seed,
+                });
+            }
+
+            let script = match self.behavior {
+                MockBehavior::CorpusWriter => format!(
+                    "mkdir -p '{corpus}'\n\
+                     printf 'shared\\n' > '{corpus}/shared.txt'\n\
+                     printf 'unique-{seed}\\n' > '{corpus}/unique-{seed}.txt'\n\
+                     printf 'EXECS 100\\nNEW 2\\n' >&2\n",
+                    corpus = ctx.corpus.display(),
+                    seed = ctx.seed
+                ),
+                MockBehavior::GarbageLog => "printf 'not a libfuzzer log\\n' >&2\n".to_string(),
+                MockBehavior::CrashWriter => format!(
+                    "printf 'boom\\n' > '{dir}/crash-deadbeef'\n\
+                     printf 'EXECS 10\\nNEW 1\\n' >&2\n",
+                    dir = ctx.artifact_dir.display()
+                ),
+                MockBehavior::Sleeper => "sleep 60\n".to_string(),
+                MockBehavior::SleeperShort => "sleep 0.3\n".to_string(),
+            };
+
+            let mut spec = CommandSpec::new("sh", ctx.artifact_dir.clone())
+                .arg("-c")
+                .arg(script);
+            // 故意给一个"够紧但合理"的超时：run 会把它抬到 duration + 1s。
+            spec.timeout = Duration::from_millis(400);
+            Ok(spec)
+        }
+
+        fn parse_stats(&self, log: &str) -> Option<FuzzStats> {
+            let mut stats = FuzzStats::default();
+            let mut found = false;
+            for line in log.lines() {
+                if let Some(rest) = line.strip_prefix("EXECS ") {
+                    stats.execs = rest.trim().parse::<u64>().ok()?;
+                    found = true;
+                } else if let Some(rest) = line.strip_prefix("NEW ") {
+                    stats.new_units = rest.trim().parse::<u64>().ok()?;
+                    found = true;
+                }
+            }
+            if found {
+                stats.exec_per_sec = 50;
+                stats.peak_rss_kb = 1024;
+                Some(stats)
+            } else {
+                None
+            }
+        }
+
+        fn coverage_spec(&self, _ctx: &CoverageContext) -> Result<CommandSpec, FuzzForgeError> {
+            Err(FuzzForgeError::config("mock adapter 不支持 coverage"))
+        }
+
+        fn coverage_raw_path(&self, _ctx: &CoverageContext) -> PathBuf {
+            PathBuf::new()
+        }
+    }
+
+    fn run_ctx(dir: &Path, instances: u16, duration: Duration) -> FuzzRunContext {
+        FuzzRunContext {
+            target: TargetId::new("target-a"),
+            binary: PathBuf::from("/bin/true"),
+            corpus: dir.join("corpus"),
+            artifact_root: dir.join("artifacts"),
+            instances,
+            duration,
+            dictionary: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shares_corpus_and_reports_union_new_units() {
+        let dir = TestDir::new("run-union");
+        let adapter = MockAdapter::new(MockBehavior::CorpusWriter);
+        let executor = ProcessExecutor::new(Arc::clone(&adapter));
+        let ctx = run_ctx(dir.path(), 3, Duration::from_millis(200));
+
+        let report = executor.run(&ctx).await.unwrap();
+
+        assert_eq!(report.instances.len(), 3);
+        assert_eq!(report.total_execs, 300);
+        assert_eq!(report.total_exec_per_sec, 150);
+        // 每个实例报 2 个新 unit，但 3 份 "shared" 内容相同 → 真实去重后是 4。
+        assert_eq!(report.total_new_units, 6);
+        assert_eq!(report.union_new_units, 4);
+        let expected = 1.0 - (4.0_f32 / 6.0);
+        assert!((report.duplication() - expected).abs() < 1e-6);
+        assert!(report.crashes.is_empty());
+        assert!(report
+            .instances
+            .iter()
+            .all(|instance| !instance.observation.is_finding()));
+
+        let seen = adapter.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let corpora: HashSet<PathBuf> = seen.iter().map(|s| s.corpus.clone()).collect();
+        let artifact_dirs: HashSet<PathBuf> = seen.iter().map(|s| s.artifact_dir.clone()).collect();
+        let seeds: HashSet<u64> = seen.iter().map(|s| s.seed).collect();
+        // 共享同一个 corpus；artifact 目录与 seed 各自独立。
+        assert_eq!(corpora.len(), 1);
+        assert_eq!(artifact_dirs.len(), 3);
+        assert_eq!(seeds.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn run_marks_unparsable_log_as_infra() {
+        let dir = TestDir::new("run-infra");
+        let adapter = MockAdapter::new(MockBehavior::GarbageLog);
+        let executor = ProcessExecutor::new(Arc::clone(&adapter));
+        let ctx = run_ctx(dir.path(), 2, Duration::from_millis(100));
+
+        let report = executor.run(&ctx).await.unwrap();
+
+        assert_eq!(report.instances.len(), 2);
+        for instance in &report.instances {
+            assert!(
+                matches!(instance.observation, TargetObservation::Infra { .. }),
+                "解析失败应标 Infra，实际 {:?}",
+                instance.observation
+            );
+            assert_eq!(instance.execs, 0);
+            assert_eq!(instance.new_units, 0);
+        }
+        assert_eq!(report.total_execs, 0);
+        assert_eq!(report.union_new_units, 0);
+    }
+
+    #[tokio::test]
+    async fn run_collects_crash_artifacts() {
+        let dir = TestDir::new("run-crash");
+        let adapter = MockAdapter::new(MockBehavior::CrashWriter);
+        let executor = ProcessExecutor::new(Arc::clone(&adapter));
+        let ctx = run_ctx(dir.path(), 2, Duration::from_millis(100));
+
+        let report = executor.run(&ctx).await.unwrap();
+
+        assert_eq!(report.crashes.len(), 2);
+        for crash in &report.crashes {
+            assert!(crash.stack_hash.is_none());
+            assert!(crash
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("crash-")));
+        }
+        assert!(report.instances.iter().all(|i| i.observation.is_finding()));
+    }
+
+    #[tokio::test]
+    async fn run_marks_hard_timeout() {
+        let dir = TestDir::new("run-timeout");
+        let adapter = MockAdapter::new(MockBehavior::Sleeper);
+        let executor = ProcessExecutor::new(Arc::clone(&adapter));
+        let ctx = run_ctx(dir.path(), 1, Duration::from_millis(100));
+
+        let started = std::time::Instant::now();
+        let report = executor.run(&ctx).await.unwrap();
+
+        assert_eq!(report.instances.len(), 1);
+        assert_eq!(
+            report.instances[0].observation,
+            TargetObservation::TimedOut
+        );
+        assert_eq!(report.timeouts, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "硬超时回收耗时异常: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn fuzz_semaphore_serializes_instances_when_capacity_is_one() {
+        let dir = TestDir::new("run-serial");
+        let adapter = MockAdapter::new(MockBehavior::SleeperShort);
+        let mut limits = Limits::default();
+        limits.fuzz_concurrency = 1;
+        let executor = ProcessExecutor::with_limits(Arc::clone(&adapter), limits);
+        let ctx = run_ctx(dir.path(), 2, Duration::from_millis(100));
+
+        let started = std::time::Instant::now();
+        let report = executor.run(&ctx).await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(report.instances.len(), 2);
+        // 两个实例各睡 0.3 秒；fuzz 并发为 1 时必须串行，总耗时 ≥ 0.5 秒。
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "fuzz 并发为 1 时两个 0.3s 实例应串行，实际耗时 {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn instance_flags_are_enforced_exactly_once() {
+        let ic = InstanceContext {
+            binary: PathBuf::from("/bin/true"),
+            corpus: PathBuf::from("/tmp/ff-corpus"),
+            artifact_dir: PathBuf::from("/tmp/ff-artifacts"),
+            instance: InstanceId::new("target-a-00"),
+            seed: 4242,
+            duration: Duration::from_secs(30),
+            dictionary: None,
+            max_len: None,
+        };
+        let mut spec = CommandSpec::new("fuzzer", "/tmp");
+        spec.args = vec![
+            "-seed=1".to_string(),
+            "-reload=0".to_string(),
+            "-artifact_prefix=/old/".to_string(),
+            "-max_total_time=1".to_string(),
+            "-kept=1".to_string(),
+        ];
+
+        apply_instance_flags(&mut spec, &ic);
+
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|arg| arg.starts_with("-seed="))
+                .count(),
+            1
+        );
+        assert!(spec.args.contains(&"-seed=4242".to_string()));
+        assert!(spec.args.contains(&"-reload=1".to_string()));
+        assert!(spec
+            .args
+            .contains(&"-artifact_prefix=/tmp/ff-artifacts/".to_string()));
+        assert!(spec.args.contains(&"-max_total_time=30".to_string()));
+        assert!(spec.args.contains(&"-kept=1".to_string()));
+    }
+
+    #[test]
+    fn instance_timeout_floor_is_applied() {
+        let dir = TestDir::new("timeout-floor");
+        let ctx = run_ctx(dir.path(), 1, Duration::from_secs(30));
+        let mut spec = CommandSpec::new("fuzzer", "/tmp").timeout(Duration::from_secs(5));
+
+        enforce_min_timeout(&mut spec, &ctx);
+
+        assert_eq!(spec.timeout, Duration::from_secs(31));
+    }
+}
