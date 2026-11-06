@@ -5,42 +5,38 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态（2026-11-06 22:00）
+## 当前状态（2026-11-06 22:15）
 
-- [x] 仓库 + 提交审计闸门（request → approve → commit）
-- [x] 工具链 `~/.cargo`（rustc 1.101.0-nightly / cargo-fuzz 0.13.2 / rustfmt+clippy / llvm-tools）
-- [x] 8 个 crate + 冻结契约（`CONTRACT_VERSION = 1`）
-- [x] 全量测试 106+ passed，严格 clippy（deny unwrap/expect/panic）零错误
-- [x] **端到端闭环跑通（smallvec 实验）**
-- [ ] `ff resume`（当前只有 `run` / `status` 真实可用）
-- [ ] report.md 还是单行摘要，需要结构化（M3）
-- [ ] M1 入口选择（rustdoc JSON + syn，替换现在的源码扫描）
-- [ ] M1 harness 自动生成（现在是读 `fuzz/fuzz_targets/*.rs` 手写文件）
+- [x] 8 个 crate + 冻结契约（`CONTRACT_VERSION = 1`，`RunConfig.start_round` 已加）
+- [x] **116 个测试全绿**，严格 clippy 零错误
+- [x] 端到端闭环（smallvec）
+- [x] **`ff resume` 真实可用**（断电模拟已验证）
+- [x] **结构化 report.md**（7 个小节）
+- [x] **覆盖率只统计目标 crate + 符号 demangle**：41/254 = 16.1%
+- [ ] ff-cov 的文件归属 bug（region 索引 vs 函数自带 filenames）—— 已派给 b3
+- [ ] M1 入口选择（rustdoc JSON + syn）
+- [ ] M1 harness 自动生成（现在读 `fuzz/fuzz_targets/*.rs`）
 
-## 第一次端到端实验结果（2026-11-06 21:57）
+## resume 验证（2026-11-06 22:06）
 
 ```
-ff run --crate smallvec --rounds 1 --fuzz-secs 10 --instances 2 --workdir ~/pilot-run
-→ rounds=1 targets=1 candidates=5 crashes=0 gaps=5 execs=5,118,301
-→ actions=[recon×1, harness×2, build×1, fuzz×1, coverage×1, report×1]
+A. ff run --rounds 1        → round-0001 有 COMMIT
+B. ff resume                → "already complete: 1/1 rounds committed"
+C. 造 round-0002（无 COMMIT）+ rounds_planned=2
+D. ff resume                → "丢弃未提交的轮次目录 round=0002"
+                              "resuming next_round=2 remaining=1"
+E. 结果                     → round-0001 + round-0002 都有 COMMIT
 ```
 
-| 指标 | 数值 |
-|---|---|
-| 单实例吞吐 | **233,843 exec/s**（10 秒 4.9M 次） |
-| 峰值内存 | 501 MB / 实例 |
-| 新语料 | 352 个（2 实例共享 corpus） |
-| 覆盖率缺口 | 5 个未覆盖函数 |
-| 落盘 | `round-0001/` 有 COMMIT，`ff status` 可读 |
+## 覆盖率改进前后
 
-**验证的关键接线**：
-- harness 源码经 `harness_ready` 落盘到轮次目录
-- `ff-exec` 把 corpus 作为位置参数传给 libFuzzer（多实例共享生效）
-- `-print_final_stats=1` → `parse_stats` 能解析出 exec/s 与内存
-- 覆盖率链路：运行时语料 → `fuzz/corpus/<t>` → `cargo fuzz coverage` → profdata →
-  `llvm-cov export` → `cov.json` → `CoverageEngine::ingest` → gaps
+| | 之前 | 之后 |
+|---|---|---|
+| 函数总数 | 729（含 arbitrary 等依赖） | **254（只有 smallvec/src）** |
+| 覆盖率 | 7.8% | **16.1%** |
+| gap 函数名 | `_RNvXNtNtNtCs5WdZ...` | `<smallvec::SmallVec<u16, 4>>::new` |
 
-## 已知坑## 已知坑（踩过一次就别再踩）
+## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
