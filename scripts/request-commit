@@ -5,6 +5,8 @@ set -euo pipefail
 crate="${1:?usage: request-commit <crate-path> <message>}"
 msg="${2:?missing message}"
 cd "$(git rev-parse --show-toplevel)"
+. scripts/_review_key
+key="$(review_key "$crate")"
 case "$crate" in -*|/*|*..*) echo "REJECT: bad path: $crate" >&2; exit 2 ;; esac
 [ -e "$crate" ] || { echo "REJECT: no such path: $crate" >&2; exit 2; }
 printf '%s' "$msg" | grep -qE '^(feat|fix|chore|docs|test|refactor|perf|build|ci|integrate)(\([a-z0-9_-]+\))?: .+' \
@@ -12,12 +14,11 @@ printf '%s' "$msg" | grep -qE '^(feat|fix|chore|docs|test|refactor|perf|build|ci
 
 mkdir -p .review
 git add -- "$crate"
-git diff --cached -- "$crate" > ".review/$crate.diff"
-printf '%s\n' "$msg" > ".review/$crate.msg"
-printf 'PENDING %s\n' "$(date -Is)" > ".review/$crate.status"
+git diff --cached -- "$crate" > ".review/$key.diff"
+printf '%s\n' "$msg" > ".review/$key.msg"
+printf 'PENDING %s\n' "$(date -Is)" > ".review/$key.status"
 
 echo "== 已准备，等待 Lead 审计 =="
-echo "crate   : $crate"
+echo "crate   : $crate (key: $key)"
 echo "message : $msg"
-echo "diff    : .review/$crate.diff  ($(wc -l < ".review/$crate.diff") 行)"
-echo "下一步：通知 Lead 审计，不要自行 git commit"
+echo "diff    : .review/$key.diff  ($(wc -l < ".review/$key.diff") 行)"
