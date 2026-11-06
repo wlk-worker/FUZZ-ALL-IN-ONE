@@ -5,36 +5,42 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态（2026-11-06 22:20）
+## 当前状态（2026-11-06 22:30）
 
-- [x] 8 个 crate，**133 个测试全绿**
-- [x] M0：闭环 + resume + 结构化报告 + 覆盖率归属正确
-- [x] **M1a：画像驱动 harness 生成（已端到端验证）**
-  - `profile.json`（声明类型/构造/方法/断言）→ `render_profile_harness` →
-    写进 `fuzz/fuzz_targets/auto_<hash>.rs` + 登记 `[[bin]]` → 编译 → fuzz → 覆盖率
-  - 实测：自动生成的 harness 调用真实 `smallvec::SmallVec<u16,4>`，覆盖 33/246 = 13.4%
-- [ ] **M1b：从 rustdoc JSON 自动产出 profile.json**（现在仍需手写）
-- [ ] M2：按 gap 重造 harness（现在第二轮 generator 返回空）
+- [x] **138 个测试全绿**，严格 clippy 零错误
+- [x] M0：闭环 / resume / 结构化报告 / 覆盖率归属
+- [x] **M1a：画像驱动 harness 生成**（自动产物，非手写）
+- [x] 假阳性两道闸：数值参数上界 + artifact 前缀分类
+- [x] `scripts/e2e.sh`：唯一被认可的端到端入口（强制重建，见坑 13）
+- [ ] **M1b**：从 rustdoc JSON 自动产出 `profile.json`
+- [ ] **M2**：按 gap 重造 harness（第二轮 generator 仍返回空）
 
-## M1a 生成样例（自动产物）
+## 干净验证（2026-11-06 22:30，走 scripts/e2e.sh）
 
-```rust
-fuzz_target!(|data: &[u8]| {
-    let mut u = Unstructured::new(data);
-    let mut obj = smallvec::SmallVec::<u16, 4>::new();
-    for _ in 0..16u8 {
-        let Ok(op) = u.arbitrary::<u8>() else { break };
-        match op % 7u8 {
-            0 => { let Ok(a0) = u.arbitrary::<u16>() else { break }; let _ = obj.push(a0); }
-            1 => { let _ = obj.pop(); }
-            ...
-        }
-        assert!(obj.len() <= obj.capacity());   // Invariant oracle
-    }
-});
+```
+rounds=1 targets=1 candidates=5 crashes=0 gaps=5
+execs=7,850,517   覆盖率 33/246 = 13.4%
+artifact 目录：空（无 crash-*/oom-*/timeout-*）
 ```
 
-## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+## 假阳性事件记录（重要）
+
+第一次用自动生成的 harness 跑出 `crashes=1`，看似首个漏洞，实际是：
+
+```
+ERROR: libFuzzer: out-of-memory (malloc(2147483648))
+```
+
+排查链条（值得记住）：
+1. harness 调 `reserve(u.arbitrary::<usize>())` → 随机大数 → 2~4 GB 分配；
+2. 根因是**旧二进制**：`cargo fuzz build` 用的是 22:20:21 的产物，而带 `%4096` 上界的源码是 22:21:02 写的；
+3. 强制重建后同一 artifact 变成 `Executed ... in 0 ms`（不再 OOM）。
+
+两道闸：
+- `ff-agents::render_profile::NUMERIC_ARG_CAP = 4096`（数值参数一律取模）
+- `ff-exec::corpus::ArtifactKind`（`crash-`/`leak-` 才算 finding；`oom-`/`timeout-` 单列）
+
+## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
