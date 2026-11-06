@@ -101,6 +101,12 @@ pub struct WorkspaceState {
     pub has_harnesses: bool,
     /// 是否存在"已有 harness 但尚未成功编译"的情况。
     pub needs_build: bool,
+    /// 是否需要在轮次边界重新生成 harness 变体（第 2 轮起的 Harness 触发条件）。
+    ///
+    /// 由 manager 在轮次推进时置 true，Harness 阶段消费后置 false。它与
+    /// `needs_build` 的区别：后者表示"已有 harness 待编译"，本字段表示
+    /// "本轮还没有 harness 计划"。判定表里 Build 先于它，保证新 target 先编译。
+    pub pending_harness: bool,
     /// 已编译、但本轮尚未跑过的 fuzzer 数量。
     pub unrun_fuzzers: usize,
     /// 已有新覆盖率、但尚未分析的条目数。
@@ -135,6 +141,9 @@ pub fn decide(state: &WorkspaceState) -> Action {
     }
     if state.needs_build {
         return Action::Build;
+    }
+    if state.pending_harness {
+        return Action::Harness;
     }
     if state.unrun_fuzzers > 0 {
         return Action::Fuzz;
@@ -174,12 +183,19 @@ mod tests {
             has_signals: signals,
             has_harnesses: harnesses,
             needs_build,
+            pending_harness: false,
             unrun_fuzzers,
             unanalyzed_coverage,
             gaps,
             crashes,
             report_written,
         }
+    }
+
+    /// 标记"轮次边界需要重新生成 harness"。
+    fn pending(mut state: WorkspaceState) -> WorkspaceState {
+        state.pending_harness = true;
+        state
     }
 
     /// 每条判定规则 + 关键优先级组合的显式真值表。
@@ -189,6 +205,11 @@ mod tests {
             (state(false, false, false, 0, 0, 0, 0, false), Action::Recon, "signals 空"),
             (state(true, false, false, 0, 0, 0, 0, false), Action::Harness, "harnesses 空"),
             (state(true, true, true, 0, 0, 0, 0, false), Action::Build, "未编译"),
+            (
+                pending(state(true, true, false, 0, 0, 0, 0, false)),
+                Action::Harness,
+                "轮次边界待造 harness",
+            ),
             (state(true, true, false, 2, 0, 0, 0, false), Action::Fuzz, "有未跑的 fuzzer"),
             (state(true, true, false, 0, 3, 0, 0, false), Action::Coverage, "有未分析的覆盖率"),
             (state(true, true, false, 0, 0, 4, 0, false), Action::Harness, "gap 驱动重造"),
@@ -199,6 +220,16 @@ mod tests {
             (state(false, true, true, 9, 9, 9, 9, false), Action::Recon, "Recon 最高"),
             (state(true, false, true, 9, 9, 9, 9, false), Action::Harness, "Harness 压过 Build"),
             (state(true, true, true, 9, 9, 9, 9, false), Action::Build, "Build 压过 Fuzz"),
+            (
+                pending(state(true, true, true, 9, 9, 9, 9, false)),
+                Action::Build,
+                "pending_build 压过 pending_harness",
+            ),
+            (
+                pending(state(true, true, false, 9, 9, 9, 9, false)),
+                Action::Harness,
+                "pending_harness 压过 Fuzz",
+            ),
             (state(true, true, false, 9, 9, 9, 9, false), Action::Fuzz, "Fuzz 压过 Coverage"),
             (state(true, true, false, 0, 9, 9, 9, false), Action::Coverage, "Coverage 压过 gaps"),
             (state(true, true, false, 0, 0, 9, 9, false), Action::Harness, "gaps 压过 crashes"),
@@ -209,11 +240,11 @@ mod tests {
         }
     }
 
-    /// 穷举全部布尔组合（256 种），用"规则列表取第一个命中"的独立实现交叉验证。
+    /// 穷举全部布尔组合（512 种），用"规则列表取第一个命中"的独立实现交叉验证。
     #[test]
     fn exhaustive_boolean_table_matches_rule_list() {
-        for bits in 0u32..(1 << 8) {
-            let input = state(
+        for bits in 0u32..(1 << 9) {
+            let mut input = state(
                 bits & 0b0000_0001 != 0,
                 bits & 0b0000_0010 != 0,
                 bits & 0b0000_0100 != 0,
@@ -223,10 +254,12 @@ mod tests {
                 usize::from(bits & 0b0100_0000 != 0),
                 bits & 0b1000_0000 != 0,
             );
-            let rules: [(bool, Action); 8] = [
+            input.pending_harness = bits & 0b1_0000_0000 != 0;
+            let rules: [(bool, Action); 9] = [
                 (!input.has_signals, Action::Recon),
                 (!input.has_harnesses, Action::Harness),
                 (input.needs_build, Action::Build),
+                (input.pending_harness, Action::Harness),
                 (input.unrun_fuzzers > 0, Action::Fuzz),
                 (input.unanalyzed_coverage > 0, Action::Coverage),
                 (input.gaps > 0, Action::Harness),
@@ -238,8 +271,17 @@ mod tests {
                 .find(|(hit, _)| *hit)
                 .map(|(_, action)| *action)
                 .unwrap_or(Action::Done);
-            assert_eq!(decide(&input), expected, "bits={bits:08b}, input={input:?}");
+            assert_eq!(decide(&input), expected, "bits={bits:09b}, input={input:?}");
         }
+    }
+
+    /// 轮次边界：即使有未跑的旧 fuzzer 也先造 Harness；有待编译 target 则先 Build。
+    #[test]
+    fn round_boundary_harness_does_not_starve_build() {
+        let mut state = pending(state(true, true, false, 5, 0, 0, 0, false));
+        assert_eq!(decide(&state), Action::Harness);
+        state.needs_build = true;
+        assert_eq!(decide(&state), Action::Build);
     }
 
     /// 数量字段的语义是"是否非零"，大于 1 的值不应改变判定。

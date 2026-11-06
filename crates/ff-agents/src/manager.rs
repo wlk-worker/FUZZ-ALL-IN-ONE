@@ -420,12 +420,15 @@ async fn stage_harness(
     let Some(signals) = set.signals.clone() else {
         return Err(FuzzForgeError::stage(Stage::Harness, "缺少 signals，无法生成 harness"));
     };
+    // 本轮的 harness 生成请求已被消费（无论后面是否真的新增 target）。
+    state.pending_harness = false;
 
     if set.targets.len() >= config.max_targets {
         // 已达 target 上限：消费掉 gap，进入下一阶段，避免无谓的 LLM 预算。
         set.gaps.clear();
         state.gaps = 0;
         state.has_harnesses = !set.targets.is_empty();
+        state.unrun_fuzzers = unrun_count(set);
         return Ok(());
     }
 
@@ -447,6 +450,7 @@ async fn stage_harness(
         }
         set.gaps.clear();
         state.gaps = 0;
+        state.unrun_fuzzers = unrun_count(set);
         return Ok(());
     }
 
@@ -821,7 +825,12 @@ fn build_report_data(
 /// 轮次推进：保留 signals/harness，重置本轮的一次性进度。
 fn advance_round(state: &mut WorkspaceState, set: &mut WorkingSet) {
     state.needs_build = !set.pending_build.is_empty();
-    state.unrun_fuzzers = set.runnable.len();
+    // 不要沿用上一轮的 runnable：新一轮按"生成变体 → 编译 → fuzz"重新开始，
+    // unrun_fuzzers 由 Harness/Build 阶段自己填。否则第二轮会先跑旧 target，
+    // 新计划的 target 轮不到 Build（历史 bug：两轮只 build 一次）。
+    state.unrun_fuzzers = 0;
+    // 第 2 轮起生成器按 round > 1 产出变体 harness；首轮由 `!has_harnesses` 触发。
+    state.pending_harness = true;
     state.unanalyzed_coverage = 0;
     state.gaps = 0;
     state.crashes = 0;
@@ -1213,17 +1222,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_round_refuzzes_without_regenerating_harness() -> Result<(), String> {
+    async fn second_round_builds_variant_before_fuzzing() -> Result<(), String> {
         let dir = temp_dir("two-rounds")?;
         let (result, executor, harness, sink) = drive_with(&dir, 2, false).await;
         let summary = result.map_err(|error| error.to_string())?;
 
         assert_eq!(summary.rounds_completed, 2);
-        assert_eq!(harness.calls.load(Ordering::SeqCst), 1, "harness 只应生成一次");
-        assert_eq!(executor.run_calls.load(Ordering::SeqCst), 2, "两轮各跑一次");
+        assert_eq!(
+            harness.calls.load(Ordering::SeqCst),
+            2,
+            "第二轮必须重新生成变体 harness"
+        );
+        assert_eq!(
+            executor.run_calls.load(Ordering::SeqCst),
+            3,
+            "第一轮 1 个 target + 第二轮旧 target + 新变体"
+        );
         assert_eq!(sink.rounds.load(Ordering::SeqCst), 2);
-        assert_eq!(summary.total_execs, 200);
-        // 第二轮不再有 Recon/Harness，直接从 Fuzz 开始。
+        assert_eq!(summary.total_execs, 300);
+
         let second_round_start = summary
             .actions
             .iter()
@@ -1234,9 +1251,87 @@ mod tests {
             .actions
             .get(second_round_start..)
             .unwrap_or(&[]);
-        assert!(!second_round.contains(&Action::Recon));
-        assert!(!second_round.contains(&Action::Harness));
-        assert!(second_round.contains(&Action::Fuzz));
+        assert!(!second_round.contains(&Action::Recon), "第二轮不应重跑 Recon");
+        let first_harness = second_round
+            .iter()
+            .position(|action| *action == Action::Harness)
+            .ok_or_else(|| "第二轮应先派 Harness".to_string())?;
+        let first_build = second_round
+            .iter()
+            .position(|action| *action == Action::Build)
+            .ok_or_else(|| "第二轮必须编译新变体".to_string())?;
+        let first_fuzz = second_round
+            .iter()
+            .position(|action| *action == Action::Fuzz)
+            .ok_or_else(|| "第二轮必须 fuzz".to_string())?;
+        // 回归断言：Build 必须出现在 Fuzz 之前（历史 bug：build×1 + 空语料）。
+        assert!(
+            first_harness < first_build,
+            "第二轮顺序应为 Harness→Build，实际: {second_round:?}"
+        );
+        assert!(
+            first_build < first_fuzz,
+            "第二轮 Build 必须先于 Fuzz，实际: {second_round:?}"
+        );
+
+        // 第二轮报告应包含 base + 变体两个 target。
+        let texts = match sink.report_texts.lock() {
+            Ok(texts) => texts.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        assert_eq!(texts.len(), 2);
+        let second_report = texts
+            .get(1)
+            .ok_or_else(|| "缺少第二轮报告".to_string())?;
+        assert!(
+            second_report.contains("| target 数 | 2 |"),
+            "第二轮报告应有 2 个 target: {second_report}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn round_boundary_starts_with_harness_not_old_fuzzer() -> Result<(), String> {
+        // 显式模拟失败场景：第一轮结束（runnable 有 1 个、fuzzed 清空），
+        // 第二轮 Harness 产出新 target；断言 Build 在 Fuzz 之前。
+        let dir = temp_dir("round-boundary")?;
+        let (result, executor, harness, _sink) = drive_with(&dir, 2, false).await;
+        let summary = result.map_err(|error| error.to_string())?;
+        assert_eq!(harness.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            executor.build_calls.load(Ordering::SeqCst) >= 4,
+            "两轮必须都发生编译"
+        );
+
+        let second_round_start = summary
+            .actions
+            .iter()
+            .position(|action| *action == Action::Done)
+            .map(|index| index.saturating_add(1))
+            .unwrap_or(0);
+        let second_round = summary
+            .actions
+            .get(second_round_start..)
+            .unwrap_or(&[]);
+        assert_eq!(
+            second_round.first(),
+            Some(&Action::Harness),
+            "第二轮第一步必须是 Harness（变体生成），实际: {second_round:?}"
+        );
+        let build_index = second_round
+            .iter()
+            .position(|action| *action == Action::Build)
+            .ok_or_else(|| "第二轮没有 Build".to_string())?;
+        let fuzz_index = second_round
+            .iter()
+            .position(|action| *action == Action::Fuzz)
+            .ok_or_else(|| "第二轮没有 Fuzz".to_string())?;
+        assert!(
+            build_index < fuzz_index,
+            "第二轮 Build 必须先于 Fuzz，实际: {second_round:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
