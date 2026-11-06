@@ -8,6 +8,8 @@
 //! - 每个输入最多 `max_ops` 次操作，操作选择值用 `op % ops.len()` 归一；
 //! - 非法/越界 opcode 走 `_ =>` 的**确定性 fallback**（落到第一个 op），不 early-return；
 //! - 参数按 `args` 顺序用 `u.arbitrary::<T>()` 解析，失败 `break`（不 panic）；
+//! - 数值型参数（`usize`/`u64`/`i64`/`isize`）默认对 [`NUMERIC_ARG_CAP`] 取模，
+//!   避免随机大数让 `reserve`/`with_capacity` 申请 GB 级内存、制造 OOM 假崩溃；
 //! - 调用结果统一 `let _ =`，避免 unused 警告；
 //! - oracle 只在能安全自动生成时插断言（`Invariant` + 画像含 `len`/`capacity`），
 //!   其它 oracle 只写注释，不生成可能误报的断言。
@@ -18,6 +20,15 @@ use std::fmt::Write as _;
 
 /// opcode 空间上限（选择值取模后要能放进 `u8`）。
 pub const MAX_PROFILE_OPS: usize = 256;
+
+/// 数值型参数（`usize`/`u64`/`i64`/`isize`）的默认上界。
+///
+/// 直接使用随机 `usize` 可能得到接近 `usize::MAX` 的值；一旦传给
+/// `reserve` / `with_capacity` / `truncate` / `set_len`，目标库会尝试申请数 GB
+/// 内存，libFuzzer 直接报 `out-of-memory`。**这不是目标库的 bug，是 harness
+/// 制造的假崩溃**，所以数值参数默认取模 4096：足够触发容量增长/截断路径，
+/// 又不至于 OOM。
+pub const NUMERIC_ARG_CAP: usize = 4096;
 
 /// 把 [`TargetProfile`] 渲染成可直接放进 `cargo fuzz` target 的 Rust 源码。
 ///
@@ -50,6 +61,10 @@ pub fn render_profile_harness(profile: &TargetProfile) -> Result<String, FuzzFor
         out,
         "//! - ops: {op_count}（max_ops = {}）",
         profile.max_ops
+    );
+    let _ = writeln!(
+        out,
+        "//! - numeric arg cap: {NUMERIC_ARG_CAP}（usize/u64/i64/isize）"
     );
     let _ = writeln!(out, "//! - oracles: {oracle_label}");
     out.push('\n');
@@ -90,12 +105,25 @@ pub fn render_profile_harness(profile: &TargetProfile) -> Result<String, FuzzFor
 
 /// 生成一个 op 的调用体（含按 args 顺序解析参数）。
 fn render_op_body(out: &mut String, op: &ProfileOp) {
+    let mut cap_comment_written = false;
     for (index, arg) in op.args.iter().enumerate() {
         let ty = arg.trim();
         let _ = writeln!(
             out,
             "                let Ok(a{index}) = u.arbitrary::<{ty}>() else {{ break }};"
         );
+        if needs_numeric_cap(ty) {
+            if !cap_comment_written {
+                out.push_str(
+                    "                // 数值参数加 4096 上界：随机大数会让 reserve/with_capacity 申请 GB 级内存，\n                // 制造 OOM 假崩溃（是 harness 的问题，不是目标库的 bug）。\n",
+                );
+                cap_comment_written = true;
+            }
+            let _ = writeln!(
+                out,
+                "                let a{index} = a{index} % {NUMERIC_ARG_CAP};"
+            );
+        }
     }
     let mut arguments = String::new();
     for index in 0..op.arity() {
@@ -168,6 +196,11 @@ fn validate_renderable(profile: &TargetProfile) -> Result<(), FuzzForgeError> {
 /// 取方法名最后一段（兼容 `SmallVec::push` 这类写法）。
 fn method_tail(method: &str) -> &str {
     method.rsplit("::").next().unwrap_or("").trim()
+}
+
+/// 该参数类型是否需要加上界（只处理会直接变成分配/长度参数的宽数值类型）。
+fn needs_numeric_cap(type_name: &str) -> bool {
+    matches!(type_name.trim(), "usize" | "u64" | "i64" | "isize")
 }
 
 /// 画像里是否包含某个方法（按最后一段方法名比较）。
@@ -371,6 +404,53 @@ mod tests {
         let source = render_profile_harness(&minimal_with_oracles(vec![]))
             .map_err(|error| error.to_string())?;
         assert!(source.contains("未启用 oracle"), "{source}");
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_args_are_capped_to_avoid_oom() -> Result<(), String> {
+        for ty in ["usize", "u64", "i64", "isize"] {
+            let data = profile(vec![op(0, "reserve", &[ty])], vec![]);
+            let source = render_profile_harness(&data).map_err(|error| error.to_string())?;
+            assert!(
+                source.contains(&format!(
+                    "let Ok(a0) = u.arbitrary::<{ty}>() else {{ break }};"
+                )),
+                "{ty} 原样解析缺失:\n{source}"
+            );
+            assert!(
+                source.contains("let a0 = a0 % 4096;"),
+                "{ty} 没有加 4096 上界:\n{source}"
+            );
+            assert!(
+                source.contains("OOM 假崩溃"),
+                "{ty} 缺少 OOM 说明注释:\n{source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_numeric_args_are_not_capped() -> Result<(), String> {
+        for ty in ["u8", "u16", "bool", "MyType"] {
+            let data = profile(vec![op(0, "push", &[ty])], vec![]);
+            let source = render_profile_harness(&data).map_err(|error| error.to_string())?;
+            assert!(
+                source.contains(&format!("u.arbitrary::<{ty}>()")),
+                "{ty} 原样解析缺失:\n{source}"
+            );
+            assert!(!source.contains("% 4096"), "{ty} 不应被加上界:\n{source}");
+            assert!(
+                !source.contains("OOM 假崩溃"),
+                "{ty} 不应出现上界注释:\n{source}"
+            );
+        }
+
+        // 混合参数：只有数值那个被 cap，且各自顺序不变。
+        let mixed = profile(vec![op(0, "resize", &["u16", "usize"])], vec![]);
+        let source = render_profile_harness(&mixed).map_err(|error| error.to_string())?;
+        assert!(!source.contains("let a0 = a0 % 4096;"), "{source}");
+        assert!(source.contains("let a1 = a1 % 4096;"), "{source}");
         Ok(())
     }
 
