@@ -5,31 +5,45 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态（2026-11-06 22:40）
+## 当前状态（2026-11-06 22:50）
 
-- [x] **145 个测试全绿**，clippy 严格模式零错误
-- [x] M0：闭环 / resume / 结构化报告 / 覆盖率归属
-- [x] M1a：画像驱动 harness 生成
-- [x] **M2：两轮闭环真实跑通**（变体 harness 生成 → 编译 → fuzz → 覆盖率）
-- [ ] M1b：从 rustdoc JSON 自动产出 profile.json（现在仍需手写）
+- [x] **148 个测试全绿**
+- [x] M0 闭环 / resume / 结构化报告
+- [x] M1a 画像驱动生成
+- [x] M2 两轮演化闭环
+- [x] **M1b 自动推断画像**（smallvec 从零验证通过）
+- [ ] **跨 crate 通用性待完善**（arrayvec 暴露两个问题，见下）
 
-## M2 验收（Lead 独立复核，非建造者自述）
+## M1b 验证（smallvec，无任何手写 profile.json）
 
 ```
-ff-cli run --crate smallvec --rounds 2 --fuzz-secs 5 --instances 1
-rounds=2 targets=2 candidates=5 crashes=0 gaps=5 execs=5,868,823
-actions=[build×2, coverage×3, done×2, fuzz×3, harness×4, recon×1, report×2]
-
-round-0001: 33/246 = 13.4%
-round-0002: 69/493 = 14.0%
-两个 target 的二进制都存在：auto_1d54c398 / auto_96d06cca
+ff-cli run --crate smallvec --rounds 1 --fuzz-secs 5 --instances 1
+exit=0  rounds=1 targets=1 candidates=5 crashes=0 gaps=1 execs=1,427,884
 ```
 
-关键修复：`WorkspaceState.pending_harness` + 判定表插入
-「Build(needs_build) → Harness(pending_harness) → Fuzz」，
-保证**新 harness 永远先编译再 fuzz**。
+自动推断出：
 
-## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
+```
+type: smallvec::SmallVec<u16, 4>
+ctor: smallvec::SmallVec::<u16, 4>::new()
+ops : grow / try_grow / reserve / try_reserve / reserve_exact / try_reserve_exact / len / is_empty / capacity
+```
+
+推断规则（`ff-cli/src/autoprofile.rs`）：
+1. 扫 `src/**/*.rs` 找 `pub struct`（支持 `pub const fn new()`）
+2. 泛型实例化启发式：`const` 泛型 → `4`，类型泛型 → `u16`，有默认值的省略
+3. 方法筛选：优先带参数的写方法（最多 6 个）+ `len/capacity/is_empty`（供 Invariant）
+4. 打分：方法数 + 带参方法数 + **名字与 crate 名匹配的强加权**（避免选到 `ArrayString` 而漏掉 `ArrayVec`）
+
+## 已知限制（arrayvec 实测暴露）
+
+1. **fuzz 工程不在 cargo workspace 里时，二进制路径/语料链路会断**：
+   arrayvec 的 harness 能生成、能编译，但 fuzz 实例被标 Infra、覆盖率采集失败。
+   猜测是二进制落在 `fuzz/target/...` 而非 `target/...`，或者 corpus 路径不一致——**未查完**。
+2. 自动推断会选到"只有只读方法"的类型（方法不够时），覆盖率上不去。
+3. 索引类方法（`remove/insert/...`）已排除（否则必然 panic 假阳性），但也因此损失了一部分覆盖。
+
+## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
@@ -53,6 +67,10 @@ target   /tmp/target-<builder>
 13. **改完依赖后必须 `cargo build -p ff-cli` 再跑**：`cargo test` 只编测试，不重建 bin。
     已经因为旧二进制误判过两次（一次是 ff-exec 修好但 CLI 还是旧的，一次是 ff-cov 修好但 CLI 还是旧的）。
     跑 e2e 的脚本里必须显式 `cargo build -p ff-cli`，并打印二进制时间戳自证。
+
+14. **ad-hoc 测试脚本必须显式设 `CARGO_TARGET_DIR=/tmp/target-lead`**，否则
+    `cargo build` 去 `~/rustfuzz/target`、而脚本执行的是 `/tmp/target-lead` 的旧二进制。
+    这是同一个"旧二进制"坑的第 4 次变体。
 
 ## 里程碑标记
 
