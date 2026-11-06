@@ -21,9 +21,11 @@ pub mod dispatch;
 pub mod entry;
 pub mod manager;
 pub mod render;
+pub mod render_profile;
 pub mod report;
 
 pub use dispatch::{decide, Action, WorkspaceState};
 pub use manager::{drive, Deps, NullSink, ProgressSink, RunSummary};
 pub use render::render_harness;
+pub use render_profile::render_profile_harness;
 pub use report::{render as render_report, ReportData};
