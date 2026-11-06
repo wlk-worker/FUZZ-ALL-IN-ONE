@@ -304,9 +304,13 @@ dependencies = [
 name = "ff-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "ff-agents",
  "ff-core",
+ "ff-cov",
+ "ff-exec",
+ "ff-store",
  "serde_json",
  "tokio",
  "tracing",
