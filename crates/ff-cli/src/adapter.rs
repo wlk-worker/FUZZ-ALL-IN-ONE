@@ -13,20 +13,63 @@ const COVERAGE_SCRIPT: &str = r#"set -eu
 TRIPLE=x86_64-unknown-linux-gnu
 T=__T__
 SRC=__CORPUS__
+ROOT=__ROOT__
 mkdir -p fuzz/corpus/$T
 if [ -d "$SRC" ]; then cp -fn "$SRC"/* fuzz/corpus/$T/ 2>/dev/null || true; fi
 cargo +nightly fuzz coverage $T
 PD=fuzz/coverage/$T/coverage.profdata
 CV=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov
-for BIN in target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/release/$T; do
-  if [ -f "$BIN" ]; then
-    if "$CV" export -format=text -instr-profile "$PD" "$BIN" > fuzz/coverage/$T/cov.json; then
-      exit 0
-    fi
-  fi
+RAW=fuzz/coverage/$T/cov.raw.json
+OUT=fuzz/coverage/$T/cov.json
+BIN=
+for CAND in target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/release/$T; do
+  if [ -f "$CAND" ]; then BIN=$CAND; break; fi
 done
-echo "coverage export failed: no instrumented binary or llvm-cov error" >&2
-exit 1
+if [ -z "$BIN" ]; then echo "coverage: no instrumented binary for $T" >&2; exit 1; fi
+"$CV" export -format=text -instr-profile "$PD" "$BIN" > "$RAW"
+ROOT=$ROOT RAW=$RAW OUT=$OUT python3 - <<'PYEOF'
+import json, os, subprocess
+root = os.path.abspath(os.environ['ROOT'])
+raw_path = os.environ['RAW']
+out_path = os.environ['OUT']
+with open(raw_path, encoding='utf-8') as fh:
+    raw = json.load(fh)
+entry = (raw.get('data') or [{}])[0]
+prefix = root + os.sep + 'src'
+files = entry.get('files') or []
+def keep(func):
+    paths = func.get('filenames') or []
+    if paths:
+        return any(isinstance(p, str) and os.path.abspath(p).startswith(prefix) for p in paths)
+    for region in func.get('regions') or []:
+        if len(region) > 5 and isinstance(region[5], int):
+            idx = region[5]
+            if 0 <= idx < len(files):
+                fn = files[idx].get('filename', '')
+                if os.path.abspath(fn).startswith(prefix):
+                    return True
+    return False
+funcs = [f for f in (entry.get('functions') or []) if keep(f)]
+mangled = [f.get('name') for f in funcs if (f.get('name') or '').startswith('_R')]
+uniq = list(dict.fromkeys(mangled))
+mapping = {}
+if uniq:
+    try:
+        proc = subprocess.run(['rustfilt'], input='\n'.join(uniq), capture_output=True, text=True, timeout=60)
+        out = proc.stdout.splitlines()
+        if len(out) == len(uniq):
+            mapping = dict(zip(uniq, out))
+    except Exception:
+        mapping = {}
+for f in funcs:
+    n = f.get('name') or ''
+    if n in mapping:
+        f['name'] = mapping[n]
+entry['functions'] = funcs
+with open(out_path, 'w', encoding='utf-8') as fh:
+    json.dump(raw, fh, ensure_ascii=False)
+print('coverage: kept %d functions, demangled %d' % (len(funcs), len(mapping)))
+PYEOF
 "#;
 
 /// cargo-fuzz 工程相对目标 crate 根目录的位置。
@@ -262,7 +305,8 @@ impl LanguageAdapter for RustAdapter {
         let corpus = ctx.fuzz_dir.join("corpus").to_string_lossy().to_string();
         let script = COVERAGE_SCRIPT
             .replace("__T__", &target)
-            .replace("__CORPUS__", &corpus);
+            .replace("__CORPUS__", &corpus)
+            .replace("__ROOT__", &self.workspace.to_string_lossy());
 
         Ok(CommandSpec::new("bash", &self.workspace)
             .arg("-lc")
