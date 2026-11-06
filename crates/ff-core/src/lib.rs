@@ -10,6 +10,7 @@ pub mod exec;
 pub mod harness;
 pub mod ids;
 pub mod outcome;
+pub mod profile;
 pub mod signals;
 pub mod state;
 pub mod traits;
@@ -21,9 +22,10 @@ pub use exec::*;
 pub use harness::*;
 pub use ids::*;
 pub use outcome::*;
+pub use profile::*;
 pub use signals::*;
 pub use state::*;
 pub use traits::*;
 
 /// 契约版本。任何字段/方法签名变更都必须递增。
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
