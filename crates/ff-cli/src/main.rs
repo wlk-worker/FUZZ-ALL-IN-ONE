@@ -1,1 +1,830 @@
-fn main() {}
+//! `ff` — RustFuzz 命令行入口。
+//!
+//! 子命令（与 `docs/plan-v1.md` 的 CLI 约定一致）：
+//!
+//! ```text
+//! ff run     --crate <name> [--rounds N] [--fuzz-secs N] [--instances N] [--workdir PATH]
+//! ff resume  [--workdir PATH]
+//! ff status  [--workdir PATH]
+//! ```
+//!
+//! `status` 真实读取落盘状态：`<workdir>/manifest.json` 与
+//! `<workdir>/crates/<crate_id>/round-XXXX/progress.json`（ff-store 的 canonical
+//! 布局，每轮一份 `RoundState`）；没有 run 时打印 `no run found`。
+//!
+//! `run` / `resume` 已接到 `ff_agents::entry` 的编排入口：参数解析、日志初始化、
+//! 配置校验与非零退出码都是完整的；编排本体由集成层注入。
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+use clap::{Args, Parser, Subcommand};
+use ff_core::{
+    layout, FuzzForgeError, Limits, LlmConfig, RoundState, RunConfig, RunManifest, Stage,
+    StageStatus,
+};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use tracing_subscriber::EnvFilter;
+
+/// run 目录下按 crate 分组子目录的目录名（ff-store canonical 布局）。
+const CRATES_DIR: &str = "crates";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ff",
+    version,
+    about = "RustFuzz：crate 入口选择 → harness 生成 → fuzz → 覆盖率闭环",
+    propagate_version = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// 启动一次新的 fuzz run
+    Run(RunArgs),
+    /// 从 workdir 的落盘状态续跑（幂等，已完成阶段不重做）
+    Resume(WorkdirArgs),
+    /// 打印 workdir 里的当前进度
+    Status(WorkdirArgs),
+}
+
+/// `ff run` 的参数。
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// 目标 crate 名称
+    #[arg(long = "crate", value_name = "NAME")]
+    crate_name: String,
+    /// 演化轮次（>= 1）
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    rounds: u32,
+    /// 每轮每个 target 的 fuzz 秒数（> 0）
+    #[arg(long = "fuzz-secs", value_name = "N", default_value_t = 60)]
+    fuzz_secs: u64,
+    /// 每个 target 起几个 fuzz 实例（>= 1）
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    instances: u16,
+    /// run 目录（manifest.json 所在目录）
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    workdir: PathBuf,
+}
+
+/// `ff resume` / `ff status` 共用的参数。
+#[derive(Debug, Args)]
+struct WorkdirArgs {
+    /// run 目录（manifest.json 所在目录）
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    workdir: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Run(args) => run_command(args).await,
+        Command::Resume(args) => {
+            tracing::info!(workdir = %args.workdir.display(), "resume");
+            ff_agents::entry::resume(&args.workdir).await.map(|_| ())
+        }
+        Command::Status(args) => {
+            println!("{}", collect_status(&args.workdir).render());
+            Ok(())
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // 错误走 stderr（日志），退出码非零；stdout 留给 status 等正常输出。
+            tracing::error!(%error, "ff: command failed");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 日志初始化：默认 info，可用 `RUST_LOG` 覆盖；输出到 stderr 以免污染 status。
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+}
+
+/// `ff run`：把 CLI 参数折成 [`RunConfig`]，校验后交给编排入口。
+async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
+    let workspace = std::env::current_dir().map_err(|error| FuzzForgeError::io(".", error))?;
+    let config = RunConfig {
+        crate_name: args.crate_name,
+        workspace,
+        workdir: args.workdir,
+        rounds: args.rounds,
+        fuzz_duration_secs: args.fuzz_secs,
+        instances_per_target: args.instances,
+        max_targets: 5,
+        limits: Limits::default(),
+        llm: LlmConfig::default(),
+    };
+    config.validate()?;
+    tracing::info!(
+        crate_name = %config.crate_name,
+        rounds = config.rounds,
+        fuzz_secs = config.fuzz_duration_secs,
+        instances = config.instances_per_target,
+        workdir = %config.workdir.display(),
+        "starting run"
+    );
+    ff_agents::entry::run(config).await.map(|_| ())
+}
+
+/// manifest 的展示视图（canonical 解析失败时用字段兜底）。
+#[derive(Debug, Clone)]
+struct ManifestView {
+    crate_name: String,
+    rounds_planned: u32,
+    started_at: String,
+}
+
+/// 进度表的一行。status 保留落盘原文的小写形式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProgressRow {
+    crate_name: String,
+    round: u32,
+    stage: String,
+    status: String,
+    /// 该轮目录是否有 COMMIT（未提交的轮次不算完成）。
+    committed: bool,
+}
+
+/// `ff status` 的完整结果（与打印解耦，便于单测）。
+#[derive(Debug, Default)]
+struct StatusReport {
+    workdir: PathBuf,
+    run_found: bool,
+    manifest: Option<ManifestView>,
+    rows: Vec<ProgressRow>,
+    notes: Vec<String>,
+}
+
+impl StatusReport {
+    /// 渲染成人可读文本；没有 run 时严格输出 `no run found`。
+    fn render(&self) -> String {
+        if !self.run_found {
+            return "no run found".to_string();
+        }
+        let mut lines = vec![format!("workdir: {}", self.workdir.display())];
+        if let Some(manifest) = &self.manifest {
+            lines.push(format!(
+                "crate: {}  rounds_planned: {}  started_at: {}",
+                manifest.crate_name, manifest.rounds_planned, manifest.started_at
+            ));
+        }
+        if self.rows.is_empty() {
+            lines.push("(progress.json 里没有可识别条目)".to_string());
+        } else {
+            // 每个 crate 只展示最新一轮（RoundId 最大）。
+            let mut current: std::collections::BTreeMap<&str, &ProgressRow> =
+                std::collections::BTreeMap::new();
+            for row in &self.rows {
+                let replace = match current.get(row.crate_name.as_str()) {
+                    Some(existing) => existing.round < row.round,
+                    None => true,
+                };
+                if replace {
+                    current.insert(row.crate_name.as_str(), row);
+                }
+            }
+            lines.push(format!(
+                "{:<24} {:>5}  {:<10} {:<10} {}",
+                "crate", "round", "stage", "status", "committed"
+            ));
+            for row in current.values() {
+                lines.push(format!(
+                    "{:<24} {:>5}  {:<10} {:<10} {}",
+                    row.crate_name,
+                    format!("{:04}", row.round),
+                    row.stage,
+                    row.status,
+                    if row.committed { "yes" } else { "no" }
+                ));
+            }
+        }
+        for note in &self.notes {
+            lines.push(format!("note: {note}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// 读取 workdir 的落盘状态。纯读，不写盘、不 panic。
+fn collect_status(workdir: &Path) -> StatusReport {
+    let mut report = StatusReport {
+        workdir: workdir.to_path_buf(),
+        ..StatusReport::default()
+    };
+    let manifest_path = workdir.join(layout::MANIFEST);
+    if !manifest_path.is_file() {
+        return report;
+    }
+    report.run_found = true;
+
+    let manifest_text = std::fs::read_to_string(&manifest_path);
+    match manifest_text {
+        Ok(text) => match serde_json::from_str::<RunManifest>(&text) {
+            Ok(manifest) => {
+                report.manifest = Some(ManifestView {
+                    crate_name: manifest.crate_id.0,
+                    rounds_planned: manifest.rounds_planned,
+                    started_at: manifest.started_at,
+                });
+            }
+            Err(error) => {
+                report
+                    .notes
+                    .push(format!("manifest.json 不是 canonical 格式: {error}"));
+                report.manifest = manifest_from_text(&text);
+            }
+        },
+        Err(error) => report
+            .notes
+            .push(format!("manifest.json 读取失败: {error}")),
+    }
+
+    let fallback_crate = report
+        .manifest
+        .as_ref()
+        .map(|manifest| manifest.crate_name.clone())
+        .unwrap_or_else(|| "?".to_string());
+    let mut rows = scan_canonical_rounds(workdir, &fallback_crate, &mut report.notes);
+
+    // 兼容旧布局/其它落盘方式的 <workdir>/progress.json（canonical 没有时）。
+    if rows.is_empty() {
+        let root_progress = workdir.join(layout::PROGRESS);
+        if root_progress.is_file() {
+            match std::fs::read_to_string(&root_progress) {
+                Ok(text) => {
+                    rows = rows_from_loose_progress(&text, &fallback_crate);
+                    if !rows.is_empty() {
+                        report
+                            .notes
+                            .push(format!("使用 legacy 路径 {}", root_progress.display()));
+                    }
+                }
+                Err(error) => report
+                    .notes
+                    .push(format!("progress.json 读取失败: {error}")),
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        if let Some(manifest) = &report.manifest {
+            rows.push(ProgressRow {
+                crate_name: manifest.crate_name.clone(),
+                round: 1,
+                stage: "recon".to_string(),
+                status: "pending".to_string(),
+                committed: false,
+            });
+            report
+                .notes
+                .push("progress.json 尚未生成（run 可能刚开始）".to_string());
+        }
+    }
+
+    rows.sort_by(|left, right| {
+        left.crate_name
+            .cmp(&right.crate_name)
+            .then(left.round.cmp(&right.round))
+    });
+    rows.dedup();
+    report.rows = rows;
+    report
+}
+
+/// 扫描 `<workdir>/crates/<id>/round-XXXX/progress.json`。
+fn scan_canonical_rounds(
+    workdir: &Path,
+    fallback_crate: &str,
+    notes: &mut Vec<String>,
+) -> Vec<ProgressRow> {
+    let mut rows = Vec::new();
+    let crate_root = workdir.join(CRATES_DIR);
+    let Ok(crate_entries) = std::fs::read_dir(&crate_root) else {
+        return rows;
+    };
+    for crate_entry in crate_entries.flatten() {
+        let crate_path = crate_entry.path();
+        if !crate_path.is_dir() {
+            continue;
+        }
+        let Ok(round_entries) = std::fs::read_dir(&crate_path) else {
+            continue;
+        };
+        for round_entry in round_entries.flatten() {
+            let round_path = round_entry.path();
+            if !round_path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = round_path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(dir_round) = round_from_dir_name(dir_name) else {
+                continue;
+            };
+            let progress_path = round_path.join(layout::PROGRESS);
+            if !progress_path.is_file() {
+                continue;
+            }
+            let committed = round_path.join(layout::COMMIT_MARKER).is_file();
+            match std::fs::read_to_string(&progress_path) {
+                Ok(text) => {
+                    let row = round_row(&text, fallback_crate, dir_round, committed);
+                    match row {
+                        Some(row) => rows.push(row),
+                        None => notes.push(format!(
+                            "{} 无法解析为进度记录",
+                            progress_path.display()
+                        )),
+                    }
+                }
+                Err(error) => notes.push(format!(
+                    "{} 读取失败: {error}",
+                    progress_path.display()
+                )),
+            }
+        }
+    }
+    rows
+}
+
+/// 解析单个 round 的 progress.json：优先 canonical `RoundState`，否则按字段兜底。
+fn round_row(
+    text: &str,
+    fallback_crate: &str,
+    fallback_round: u32,
+    committed: bool,
+) -> Option<ProgressRow> {
+    if let Ok(state) = serde_json::from_str::<RoundState>(text) {
+        return Some(row_from_round_state(&state, committed));
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut row = row_from_value(&value, fallback_crate, fallback_round)?;
+    row.committed = committed;
+    Some(row)
+}
+
+/// 从 ff-core 的 `RoundState` 推导"当前阶段/状态"。
+fn row_from_round_state(state: &RoundState, committed: bool) -> ProgressRow {
+    let running = Stage::ALL
+        .iter()
+        .copied()
+        .find(|stage| state.status(*stage) == StageStatus::Running);
+    let (stage, status) = if let Some(stage) = running {
+        (stage.as_str().to_string(), "running".to_string())
+    } else if let Some(stage) = Stage::ALL
+        .iter()
+        .copied()
+        .find(|stage| !matches!(state.status(*stage), StageStatus::Done | StageStatus::Skipped))
+    {
+        (
+            stage.as_str().to_string(),
+            status_text(state.status(stage)).to_string(),
+        )
+    } else {
+        ("done".to_string(), "done".to_string())
+    };
+    ProgressRow {
+        crate_name: state.crate_id.0.clone(),
+        round: state.round.0,
+        stage,
+        status,
+        committed,
+    }
+}
+
+/// 兼容非 canonical 的单个 round 对象。
+fn row_from_value(
+    value: &serde_json::Value,
+    fallback_crate: &str,
+    fallback_round: u32,
+) -> Option<ProgressRow> {
+    let object = value.as_object()?;
+    let crate_name = object
+        .get("crate_id")
+        .or_else(|| object.get("crate"))
+        .or_else(|| object.get("crate_name"))
+        .and_then(value_text)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback_crate.to_string());
+    let round = object
+        .get("round")
+        .or_else(|| object.get("round_id"))
+        .and_then(value_u32)
+        .unwrap_or(fallback_round);
+
+    if let Some(stages) = object.get("stages").and_then(|value| value.as_object()) {
+        let (stage, status) = stage_from_map(stages);
+        return Some(ProgressRow {
+            crate_name,
+            round,
+            stage,
+            status,
+            committed: false,
+        });
+    }
+    let stage = object.get("stage").and_then(value_text)?;
+    let status = object
+        .get("status")
+        .and_then(value_text)
+        .unwrap_or_else(|| "unknown".to_string());
+    Some(ProgressRow {
+        crate_name,
+        round,
+        stage: stage.to_ascii_lowercase(),
+        status: status.to_ascii_lowercase(),
+        committed: false,
+    })
+}
+
+/// 从 stages 映射里挑当前阶段：Running 优先，其次是第一个非 Done/Skipped。
+fn stage_from_map(stages: &serde_json::Map<String, serde_json::Value>) -> (String, String) {
+    let lookup = |stage: Stage| {
+        stages
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(stage.as_str()))
+            .map(|(_, value)| value)
+    };
+    for stage in Stage::ALL {
+        if let Some(value) = lookup(stage) {
+            if value_text(value)
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("running")
+            {
+                return (stage.as_str().to_string(), "running".to_string());
+            }
+        }
+    }
+    for stage in Stage::ALL {
+        if let Some(value) = lookup(stage) {
+            let text = value_text(value)
+                .unwrap_or_else(|| "pending".to_string())
+                .to_ascii_lowercase();
+            if !matches!(text.as_str(), "done" | "skipped") {
+                return (stage.as_str().to_string(), text);
+            }
+        }
+    }
+    ("done".to_string(), "done".to_string())
+}
+
+/// 兼容旧的 `<workdir>/progress.json`：单对象、数组或包装对象。
+fn rows_from_loose_progress(text: &str, fallback_crate: &str) -> Vec<ProgressRow> {
+    if let Ok(state) = serde_json::from_str::<RoundState>(text) {
+        return vec![row_from_round_state(&state, true)];
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    collect_loose_rows(&value, fallback_crate, 1, &mut rows, 0);
+    rows
+}
+
+/// 递归收集 loose JSON 里的行；深度有上限，避免异常数据导致栈问题。
+fn collect_loose_rows(
+    value: &serde_json::Value,
+    fallback_crate: &str,
+    fallback_round: u32,
+    rows: &mut Vec<ProgressRow>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_loose_rows(item, fallback_crate, fallback_round, rows, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let looks_like_row = map.contains_key("stages")
+                || map.contains_key("stage")
+                || map.contains_key("crate_id")
+                || map.contains_key("crate");
+            if looks_like_row {
+                if let Some(mut row) = row_from_value(value, fallback_crate, fallback_round) {
+                    row.committed = true;
+                    rows.push(row);
+                    return;
+                }
+            }
+            for child in map.values() {
+                collect_loose_rows(child, fallback_crate, fallback_round, rows, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// canonical manifest 解析失败时的字段兜底。
+fn manifest_from_text(text: &str) -> Option<ManifestView> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    let crate_name = object
+        .get("crate_id")
+        .or_else(|| object.get("crate"))
+        .and_then(value_text)
+        .filter(|name| !name.is_empty())?;
+    let rounds_planned = object
+        .get("rounds_planned")
+        .and_then(value_u32)
+        .unwrap_or(1);
+    let started_at = object
+        .get("started_at")
+        .and_then(value_text)
+        .unwrap_or_else(|| "unknown".to_string());
+    Some(ManifestView {
+        crate_name,
+        rounds_planned,
+        started_at,
+    })
+}
+
+/// 从目录名 `round-0007` 解析轮次。
+fn round_from_dir_name(name: &str) -> Option<u32> {
+    name.strip_prefix("round-").and_then(|digits| digits.parse().ok())
+}
+
+/// JSON 值转文本：字符串、数字；透明 newtype 也可能是 `{"0": ...}`。
+fn value_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::Object(map) => map
+            .get("0")
+            .or_else(|| map.get("crate_id"))
+            .and_then(value_text),
+        serde_json::Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+/// JSON 值转轮次数字。
+fn value_u32(value: &serde_json::Value) -> Option<u32> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64().and_then(|value| u32::try_from(value).ok()),
+        serde_json::Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+/// StageStatus 的小写文本。
+fn status_text(status: StageStatus) -> &'static str {
+    match status {
+        StageStatus::Pending => "pending",
+        StageStatus::Running => "running",
+        StageStatus::Done => "done",
+        StageStatus::Failed => "failed",
+        StageStatus::Skipped => "skipped",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_core::{CrateId, RoundId, TargetId};
+
+    fn temp_dir(tag: &str) -> Result<PathBuf, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ff-cli-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|error| format!("create temp dir: {error}"))?;
+        Ok(dir)
+    }
+
+    fn write_manifest(workdir: &Path, crate_name: &str) -> Result<(), String> {
+        let manifest = RunManifest {
+            schema_version: 1,
+            crate_id: CrateId::new(crate_name),
+            rounds_planned: 3,
+            started_at: "2026-11-06T21:00:00+00:00".to_string(),
+            fuzz_duration_secs: 60,
+            instances_per_target: 3,
+            contract_version: 1,
+        };
+        let text = serde_json::to_string(&manifest).map_err(|error| error.to_string())?;
+        std::fs::write(workdir.join(layout::MANIFEST), text)
+            .map_err(|error| format!("write manifest: {error}"))
+    }
+
+    fn write_round(
+        workdir: &Path,
+        crate_name: &str,
+        round: u32,
+        build_status: StageStatus,
+        committed: bool,
+    ) -> Result<(), String> {
+        let round_dir = workdir
+            .join(CRATES_DIR)
+            .join(crate_name)
+            .join(RoundId(round).dir_name());
+        std::fs::create_dir_all(&round_dir)
+            .map_err(|error| format!("create round dir: {error}"))?;
+        let mut state = RoundState::new(CrateId::new(crate_name), RoundId(round));
+        state.set(Stage::Recon, StageStatus::Done);
+        state.set(Stage::Harness, StageStatus::Done);
+        state.set(Stage::Build, build_status);
+        state.targets = vec![TargetId::new(format!("t{round}-0"))];
+        let text = serde_json::to_string(&state).map_err(|error| error.to_string())?;
+        std::fs::write(round_dir.join(layout::PROGRESS), text)
+            .map_err(|error| format!("write progress: {error}"))?;
+        if committed {
+            std::fs::write(round_dir.join(layout::COMMIT_MARKER), "{\"schema_version\":1}")
+                .map_err(|error| format!("write commit marker: {error}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_run_with_defaults() -> Result<(), String> {
+        let cli = Cli::try_parse_from(["ff", "run", "--crate", "smallvec"])
+            .map_err(|error| error.to_string())?;
+        let Command::Run(args) = cli.command else {
+            return Err("expected run subcommand".to_string());
+        };
+        assert_eq!(args.crate_name, "smallvec");
+        assert_eq!(args.rounds, 3);
+        assert_eq!(args.fuzz_secs, 60);
+        assert_eq!(args.instances, 3);
+        assert_eq!(args.workdir, PathBuf::from("."));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_run_with_explicit_flags() -> Result<(), String> {
+        let cli = Cli::try_parse_from([
+            "ff",
+            "run",
+            "--crate",
+            "arrayvec",
+            "--rounds",
+            "5",
+            "--fuzz-secs",
+            "120",
+            "--instances",
+            "2",
+            "--workdir",
+            "/tmp/run-x",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Command::Run(args) = cli.command else {
+            return Err("expected run subcommand".to_string());
+        };
+        assert_eq!(args.crate_name, "arrayvec");
+        assert_eq!(args.rounds, 5);
+        assert_eq!(args.fuzz_secs, 120);
+        assert_eq!(args.instances, 2);
+        assert_eq!(args.workdir, PathBuf::from("/tmp/run-x"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_resume_and_status() -> Result<(), String> {
+        let resume = Cli::try_parse_from(["ff", "resume", "--workdir", "/tmp/r"])
+            .map_err(|error| error.to_string())?;
+        match resume.command {
+            Command::Resume(args) => assert_eq!(args.workdir, PathBuf::from("/tmp/r")),
+            other => return Err(format!("expected resume, got {other:?}")),
+        }
+        let status = Cli::try_parse_from(["ff", "status"]).map_err(|error| error.to_string())?;
+        match status.command {
+            Command::Status(args) => assert_eq!(args.workdir, PathBuf::from(".")),
+            other => return Err(format!("expected status, got {other:?}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_requires_crate() {
+        assert!(Cli::try_parse_from(["ff", "run"]).is_err());
+    }
+
+    #[test]
+    fn status_reports_no_run_found() -> Result<(), String> {
+        let dir = temp_dir("no-run")?;
+        let report = collect_status(&dir);
+        assert!(!report.run_found);
+        assert_eq!(report.render(), "no run found");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn status_reads_canonical_manifest_and_progress() -> Result<(), String> {
+        let dir = temp_dir("canonical")?;
+        write_manifest(&dir, "demo")?;
+        write_round(&dir, "demo", 2, StageStatus::Running, true)?;
+
+        let render = collect_status(&dir).render();
+        assert!(render.contains("crate: demo"), "render={render}");
+        assert!(render.contains("rounds_planned: 3"), "render={render}");
+        assert!(render.contains("0002"), "render={render}");
+        assert!(render.contains("build"), "render={render}");
+        assert!(render.contains("running"), "render={render}");
+        assert!(render.contains("yes"), "render={render}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn status_picks_latest_round_and_marks_commit_state() -> Result<(), String> {
+        let dir = temp_dir("latest")?;
+        write_manifest(&dir, "demo")?;
+        write_round(&dir, "demo", 1, StageStatus::Done, true)?;
+        write_round(&dir, "demo", 3, StageStatus::Running, false)?;
+
+        let report = collect_status(&dir);
+        let rendered = report.render();
+        assert!(rendered.contains("0003"), "render={rendered}");
+        assert!(!rendered.contains("0001   "), "render={rendered}");
+        let current = report
+            .rows
+            .iter()
+            .find(|row| row.round == 3)
+            .ok_or_else(|| "missing round 3 row".to_string())?;
+        assert!(!current.committed);
+        assert!(rendered.contains("no"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn status_falls_back_to_legacy_root_progress() -> Result<(), String> {
+        let dir = temp_dir("legacy")?;
+        write_manifest(&dir, "demo")?;
+        let legacy = serde_json::json!({
+            "crates": [{
+                "crate_id": "demo",
+                "round": 4,
+                "stages": {
+                    "Recon": "Done",
+                    "Harness": "Done",
+                    "Build": "Done",
+                    "Fuzz": "Running",
+                    "Coverage": "Pending",
+                    "Triage": "Pending",
+                    "Report": "Pending"
+                }
+            }]
+        });
+        let text = serde_json::to_string(&legacy).map_err(|error| error.to_string())?;
+        std::fs::write(dir.join(layout::PROGRESS), text)
+            .map_err(|error| format!("write legacy progress: {error}"))?;
+
+        let rendered = collect_status(&dir).render();
+        assert!(rendered.contains("0004"), "render={rendered}");
+        assert!(rendered.contains("fuzz"), "render={rendered}");
+        assert!(rendered.contains("running"), "render={rendered}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn status_with_manifest_only_shows_pending_recon() -> Result<(), String> {
+        let dir = temp_dir("manifest-only")?;
+        write_manifest(&dir, "demo")?;
+        let rendered = collect_status(&dir).render();
+        assert!(rendered.contains("demo"), "render={rendered}");
+        assert!(rendered.contains("recon"), "render={rendered}");
+        assert!(rendered.contains("pending"), "render={rendered}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn status_marks_failed_stage() -> Result<(), String> {
+        let dir = temp_dir("failed")?;
+        write_manifest(&dir, "demo")?;
+        write_round(&dir, "demo", 1, StageStatus::Failed, true)?;
+        let rendered = collect_status(&dir).render();
+        assert!(rendered.contains("failed"), "render={rendered}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
