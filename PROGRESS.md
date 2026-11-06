@@ -5,61 +5,42 @@
 
 更新时间：2026-11-06 22:05
 
-## 当前状态
+## 当前状态（2026-11-06 22:00）
 
-- [x] 本地 git 仓库 + 提交审计闸门
-- [x] 工具链 `~/.cargo`（rustc 1.101.0-nightly，cargo-fuzz 0.13.2，rustfmt/clippy 已装）
-- [x] workspace 8 crate
-- [x] **ff-core 契约冻结**（`CONTRACT_VERSION = 1`）
-- [x] **6 个 crate 全部实现完毕**：ff-store / ff-testkit / ff-exec / ff-cov / ff-llm / ff-agents / ff-cli
-- [x] 全量测试 **106 passed / 0 failed**
-- [x] 质量闸门：`cargo clippy --workspace --lib -- -D clippy::unwrap_used -D expect_used -D panic` **零错误**
-- [ ] **集成**：把各实现注入 `ff_agents::manager::Deps`，让 `ff run` 真的能跑
-- [ ] 写 `RustAdapter`（LanguageAdapter 实现）
-- [ ] 用 `smallvec` 跑通第一次真实闭环
-- [ ] M1 入口选择（rustdoc JSON + syn）
-- [ ] M2 闭环 / M3 报告
+- [x] 仓库 + 提交审计闸门（request → approve → commit）
+- [x] 工具链 `~/.cargo`（rustc 1.101.0-nightly / cargo-fuzz 0.13.2 / rustfmt+clippy / llvm-tools）
+- [x] 8 个 crate + 冻结契约（`CONTRACT_VERSION = 1`）
+- [x] 全量测试 106+ passed，严格 clippy（deny unwrap/expect/panic）零错误
+- [x] **端到端闭环跑通（smallvec 实验）**
+- [ ] `ff resume`（当前只有 `run` / `status` 真实可用）
+- [ ] report.md 还是单行摘要，需要结构化（M3）
+- [ ] M1 入口选择（rustdoc JSON + syn，替换现在的源码扫描）
+- [ ] M1 harness 自动生成（现在是读 `fuzz/fuzz_targets/*.rs` 手写文件）
 
-## 已完成的并行实现（全部通过 Lead 审计）
+## 第一次端到端实验结果（2026-11-06 21:57）
 
-| crate | 行数 | 测试 | 关键点 |
-|---|---|---|---|
-| ff-store | ~1400 | 14 | tmp→fsync→rename→fsync(dir)，COMMIT 最后写，resume 丢弃无 COMMIT 轮次 |
-| ff-exec | ~1489 | 20 | 进程组 TERM→KILL→wait，无 PTY，双信号量，union 去重算 duplication |
-| ff-cov | ~825 | 19 | lcov + llvm-cov JSON，gap 按同文件邻居覆盖打分 |
-| ff-llm | ~1107 | 18 | 120s 超时 + 1 次退避重试，token 计数，Replay/Record 离线后端 |
-| ff-testkit | ~1130 | 7 | 四个 seam 的确定性替身 + N 轮驱动 |
-| ff-agents | ~1952 | 16 | 9 条判定表、模板渲染（真被 rustc 编译过）、manager 循环 |
-| ff-cli | ~859 | 10 | run/resume/status；status 真读盘 |
+```
+ff run --crate smallvec --rounds 1 --fuzz-secs 10 --instances 2 --workdir ~/pilot-run
+→ rounds=1 targets=1 candidates=5 crashes=0 gaps=5 execs=5,118,301
+→ actions=[recon×1, harness×2, build×1, fuzz×1, coverage×1, report×1]
+```
 
-## 契约要点（建造者必读）
-
-- 唯一能 `Command::new` 的是 **ff-exec**；唯一能写状态目录的是 **ff-store**
-- 被测对象的崩溃是 `TargetObservation`，**不是 error**
-- 所有 subprocess 必须归一化成 `ProcessOutcome`
-- 生成的 harness 必须带 `#![forbid(unsafe_code)]`
-- lib 代码禁止 `unwrap()` / `expect()` / `panic!`
-
-## 分工（写作用域不相交）
-
-| 角色 | 负责 |
+| 指标 | 数值 |
 |---|---|
-| Lead | `ff-core`（契约）、集成、审计、review |
-| B1 | `ff-store` + `ff-testkit` |
-| B2 | `ff-exec` |
-| B3 | `ff-cov` + `ff-llm` |
-| B4 | `ff-agents` + `ff-cli` |
+| 单实例吞吐 | **233,843 exec/s**（10 秒 4.9M 次） |
+| 峰值内存 | 501 MB / 实例 |
+| 新语料 | 352 个（2 实例共享 corpus） |
+| 覆盖率缺口 | 5 个未覆盖函数 |
+| 落盘 | `round-0001/` 有 COMMIT，`ff status` 可读 |
 
-## 提交铁律（Lead 强制）
+**验证的关键接线**：
+- harness 源码经 `harness_ready` 落盘到轮次目录
+- `ff-exec` 把 corpus 作为位置参数传给 libFuzzer（多实例共享生效）
+- `-print_final_stats=1` → `parse_stats` 能解析出 exec/s 与内存
+- 覆盖率链路：运行时语料 → `fuzz/corpus/<t>` → `cargo fuzz coverage` → profdata →
+  `llvm-cov export` → `cov.json` → `CoverageEngine::ingest` → gaps
 
-1. **建造者不许直接 `git commit`**。只允许 `scripts/request-commit <crate> "<msg>"`，
-   它只做 `git add` + 生成 `.review/<crate>.diff`，状态写 `PENDING`。
-2. **Lead 审计**：读 diff、跑 `cargo test -p <crate>`、检查写作用域与风格。
-3. 审计通过后 Lead 执行 `scripts/approve-commit <crate>` → `scripts/commit-crate <crate> "<msg>"`。
-   `commit-crate` 会拒绝任何没有 `APPROVED` 标记的提交。
-4. 已知局限：钩子可被 `--no-verify` 绕过，所以纪律 + 事后 `git log --stat` 复核仍必要。
-
-## 已知坑（踩过一次就别再踩）
+## 已知坑## 已知坑（踩过一次就别再踩）
 
 1. 每个建造者必须用**独立 `CARGO_TARGET_DIR`**（`/tmp/target-b1`…），否则 cargo 抢 target 目录全局锁，编译全部串行化。
 2. **不要切分支**：4 个 agent 共用一棵工作树，`checkout/stash/restore/reset --hard` 会毁掉别人未提交的文件。全员待在 `main`。
