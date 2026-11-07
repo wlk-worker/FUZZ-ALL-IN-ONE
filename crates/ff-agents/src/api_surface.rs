@@ -235,6 +235,24 @@ fn format_sig(owner: &str, sig: &str) -> String {
     format!("{owner}::{name}({tail}")
 }
 
+
+    #[test]
+    fn extract_rustdoc_uses_parent_and_doc_first_line() {
+        let json = r#"{
+          "index": {
+            "0": {"name": "push", "docs": "Push one element. Panics if full.", "parent": "1",
+                  "inner": {"function": {"sig": {"inputs": []}}}},
+            "1": {"name": "ArrayVec", "inner": {"struct": {}}},
+            "2": {"name": "private", "inner": {"function": {"sig": {"inputs": []}}}}
+          }
+        }"#;
+        let out = extract_rustdoc(json);
+        assert!(out.contains("ArrayVec::push()"), "{out}");
+        assert!(out.contains("Push one element"), "{out}");
+        assert!(!out.contains("Panics if full"), "只取 doc 首句: {out}");
+        assert!(out.contains("crate::private()"), "无 parent 归到 crate: {out}");
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;
