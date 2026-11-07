@@ -693,6 +693,10 @@ impl RoundDispatcher {
         // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
         // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
         let guidances: Vec<(String, String)> = self.load_prev_guidance();
+        // D2：协议级失败（function.arguments 非 JSON）时补槽，而不是把槽丢掉。
+        let tasks: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let mut retried: Vec<String> = Vec::new();
         let mut set = tokio::task::JoinSet::new();
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
@@ -750,6 +754,9 @@ impl RoundDispatcher {
                 slot + 1
             );
             let slot_id = id.clone();
+            if let Ok(mut m) = tasks.lock() {
+                m.insert(id.clone(), task.clone());
+            }
             set.spawn(async move {
                 let out = ctx.run_agent(AgentKind::Harness, &task, &id).await;
                 (slot_id, out)
@@ -820,6 +827,23 @@ impl RoundDispatcher {
                     if llm {
                         self.llm_error
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // D2：协议错误 -> 用同一路任务 + 错误回显重派一次（补槽，不缩 K）
+                    if protocol && !retried.iter().any(|x| x == &id) {
+                        if let Some(text) = tasks.lock().ok().and_then(|m| m.get(&id).cloned()) {
+                            retried.push(id.clone());
+                            let ctx = self.ctx.clone();
+                            let new_id = id.clone();
+                            let retry_task = format!(
+                                "{text}\n\n[补槽] 上一次工具调用失败：`function.arguments` 不是合法 JSON。\n\
+                                 请重新生成 tool call，确保 arguments 是**合法 JSON 对象**（不要带注释/尾逗号）。"
+                            );
+                            set.spawn(async move {
+                                let out = ctx.run_agent(AgentKind::Harness, &retry_task, &new_id).await;
+                                (new_id, out)
+                            });
+                            continue;
+                        }
                     }
                     if let Ok(mut m) = self.slot_status.lock() {
                         m.insert(
