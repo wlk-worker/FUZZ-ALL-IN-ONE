@@ -1,0 +1,267 @@
+//! `ff findings`：把 `crash_reports/*_triage.md` 变成 finding 账本。
+//!
+//! 规则：
+//! - `harness-error` / `flaky` → **不是 finding**，只计数；
+//! - `candidate` / `library-bug` → 尝试构建 finding；字段不齐进 `near_misses/`；
+//! - `unclassified` → 单列计数，**绝不进 findings 总数**（无法定性 ≠ 发现）。
+//!
+//! 字段来源尽量从盘上读，不靠手填：
+//! harness_sha256 ← harnesses/harness_<id>.rs
+//! binary_sha256  ← fuzzers/fuzzer_<id>/binary.json（规则 3 的快照）
+//! cost_tokens    ← round_report.md 的 tokens=
+//! round_id       ← 目录名
+
+use ff_agents::findings::{
+    record, render_index, sha256_file, Finding, FindingReplay, FindingTriage, TriggerInput,
+};
+use ff_core::FuzzForgeError;
+use std::path::{Path, PathBuf};
+
+pub struct FindingsArgs {
+    pub out: PathBuf,
+    pub crate_name: Option<String>,
+    pub crate_version: Option<String>,
+    pub commit: Option<String>,
+}
+
+pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
+    let out = &args.out;
+    let round_id = out
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let crate_name = args
+        .crate_name
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    let crate_version = args
+        .crate_version
+        .clone()
+        .unwrap_or_else(|| read_crate_version(out).unwrap_or_else(|| "unknown".to_string()));
+    let commit = args
+        .commit
+        .clone()
+        .or_else(|| read_git_head(out))
+        .unwrap_or_else(|| "unknown".to_string());
+    let cost_tokens = read_round_tokens(out);
+
+    let mut unclassified = 0usize;
+    let mut skipped = 0usize;
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+
+    let dir = out.join("crash_reports");
+    let mut triages: Vec<PathBuf> = Vec::new();
+    if let Ok(it) = std::fs::read_dir(&dir) {
+        for e in it.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if name.starts_with("harness_") && name.ends_with("_triage.md") {
+                triages.push(p);
+            }
+        }
+    }
+    triages.sort();
+
+    for path in triages {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let Some(harness_id) = parse_harness_id(&text, &path) else {
+            continue;
+        };
+        let verdict = parse_field(&text, "- 判定：`").unwrap_or_default();
+        match verdict.as_str() {
+            "candidate" | "library-bug" => {
+                let finding = build_finding(
+                    out,
+                    &round_id,
+                    &harness_id,
+                    &crate_name,
+                    &crate_version,
+                    &commit,
+                    cost_tokens,
+                    &text,
+                );
+                let artifact = finding.trigger_input.path.clone();
+                let res = record(out, finding, Some(&artifact));
+                accepted.extend(res.accepted);
+                rejected.extend(res.rejected);
+            }
+            "unclassified" => unclassified += 1,
+            _ => skipped += 1, // harness-error / flaky
+        }
+    }
+
+    let index = render_index(out, unclassified);
+    let md = out.join("findings.md");
+    std::fs::write(&md, index.as_bytes()).map_err(|e| FuzzForgeError::io(&md, e))?;
+
+    println!("{index}");
+    println!(
+        "accepted={} rejected={} unclassified={unclassified} not-a-finding={skipped}",
+        accepted.len(),
+        rejected.len()
+    );
+    for (id, missing) in &rejected {
+        println!("  near_miss {id}: 缺 {missing:?}");
+    }
+    println!("账本：{}", md.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_finding(
+    out: &Path,
+    round_id: &str,
+    harness_id: &str,
+    crate_name: &str,
+    crate_version: &str,
+    commit: &str,
+    cost_tokens: u64,
+    triage_text: &str,
+) -> Finding {
+    let anchor = parse_field(triage_text, "- 机械锚点：").unwrap_or_default();
+    let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
+    let artifact = parse_field(triage_text, "- crash artifact：").unwrap_or_default();
+    let artifact_path = PathBuf::from(&artifact);
+    let trigger_sha = sha256_file(&artifact_path).unwrap_or_default();
+    let bytes = std::fs::metadata(&artifact_path).map(|m| m.len()).unwrap_or(0);
+
+    let harness_path = out
+        .join("harnesses")
+        .join(format!("harness_{harness_id}.rs"));
+    let harness_sha = sha256_file(&harness_path).unwrap_or_default();
+
+    let binary_sha = read_binary_sha(out, harness_id);
+
+    let replays = parse_replays(triage_text);
+    let verdict = parse_field(triage_text, "- 判定：`").unwrap_or_default();
+    let finding_triage = if verdict == "library-bug" {
+        FindingTriage::LibraryBug
+    } else {
+        FindingTriage::Candidate
+    };
+
+    Finding {
+        crate_name: crate_name.to_string(),
+        crate_version: crate_version.to_string(),
+        api: anchor.clone(),
+        trigger_input: TriggerInput {
+            path: artifact_path,
+            sha256: trigger_sha,
+            bytes,
+        },
+        expected_vs_actual: format!("expected exit=0；actual 崩溃于 {anchor}"),
+        repro_command: repro,
+        replays,
+        triage: finding_triage,
+        oracle_type: "panic/asan".to_string(),
+        cost_tokens,
+        commit: commit.to_string(),
+        harness_sha256: harness_sha,
+        binary_sha256: binary_sha,
+        round_id: round_id.to_string(),
+        harness_id: harness_id.to_string(),
+    }
+}
+
+/// triad 报告里的 `- 三次重放：#1 exit=77 top=... | #2 ... | #3 ...`
+fn parse_replays(text: &str) -> Vec<FindingReplay> {
+    let Some(line) = text.lines().find(|l| l.contains("- 三次重放：")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for chunk in line.split('|') {
+        let c = chunk.trim();
+        let exit = c
+            .split("exit=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.trim_end_matches(',').parse::<i32>().ok());
+        let top = c
+            .split("top=")
+            .nth(1)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if let Some(exit) = exit {
+            out.push(FindingReplay {
+                exit_code: exit,
+                stack_top: top,
+            });
+        }
+    }
+    out
+}
+
+fn parse_harness_id(text: &str, path: &Path) -> Option<String> {
+    if let Some(line) = text.lines().find(|l| l.starts_with("# Repair 指令：harness_")) {
+        return Some(line.trim_start_matches("# Repair 指令：harness_").trim().to_string());
+    }
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let rest = name.strip_prefix("harness_")?.strip_suffix("_triage.md")?;
+    Some(rest.to_string())
+}
+
+fn parse_field(text: &str, prefix: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.trim_start().starts_with(prefix))
+        .map(|l| {
+            let v = l.trim_start().trim_start_matches(prefix).trim().to_string();
+            v.trim_end_matches('`').to_string()
+        })
+        .filter(|v| !v.is_empty())
+}
+
+fn read_binary_sha(out: &Path, harness_id: &str) -> String {
+    let p = out
+        .join("fuzzers")
+        .join(format!("fuzzer_{harness_id}"))
+        .join("binary.json");
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return String::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return String::new();
+    };
+    v.get("sha256")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn read_round_tokens(out: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(out.join("round_report.md")) else {
+        return 0;
+    };
+    text.split("tokens=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+fn read_crate_version(out: &Path) -> Option<String> {
+    // 产物目录里没有源码树；版本由调用方给，缺就标 unknown
+    let _ = out;
+    None
+}
+
+fn read_git_head(out: &Path) -> Option<String> {
+    // 产物目录不一定在 git 仓库里；能读就读，读不到标 unknown
+    let mut cur = out.to_path_buf();
+    loop {
+        let git = cur.join(".git/HEAD");
+        if let Ok(head) = std::fs::read_to_string(&git) {
+            let head = head.trim().to_string();
+            if let Some(rest) = head.strip_prefix("ref: ") {
+                if let Ok(sha) = std::fs::read_to_string(cur.join(".git").join(rest)) {
+                    return Some(sha.trim().to_string());
+                }
+                return None;
+            }
+            return Some(head);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}

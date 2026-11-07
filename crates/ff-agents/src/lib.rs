@@ -18,6 +18,7 @@
 )]
 
 pub mod environment;
+pub mod findings;
 pub mod campaign;
 pub mod dispatch;
 pub mod entry;

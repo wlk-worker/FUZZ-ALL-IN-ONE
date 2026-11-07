@@ -1,0 +1,364 @@
+//! finding 账本：**只有满足全部字段的发现才允许写进 `findings/`**。
+//!
+//! 为什么这么严：这套流程已经三次被"看起来像结论的陈旧/不完整证据"咬过
+//! （run.json 的 0、panic 表 22 条、guidance 三轮 md5 相同）。finding 是最终产物，
+//! 门槛只能更高——缺一个字段就不叫 finding，叫 near miss。
+//!
+//! 字段（15 项，缺一不可）：
+//! crate / version / api / trigger_input(sha256+path) / expected_vs_actual /
+//! repro_command / replays×3 / triage / oracle_type / cost_tokens / commit /
+//! harness_sha256 / binary_sha256 / round_id / harness_id
+//!
+//! 被拒收的进 `near_misses/<id>/`，带 `missing_fields` 与原始 artifact——
+//! 否则"0 findings"分不清是"没洞"还是"被拒收"。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// 最小化后的触发输入。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TriggerInput {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// 一次重放。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FindingReplay {
+    pub exit_code: i32,
+    pub stack_top: String,
+}
+
+/// findings 只接受这两种定性；`unclassified` 单独计数，绝不进 findings。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FindingTriage {
+    LibraryBug,
+    Candidate,
+}
+
+impl FindingTriage {
+    pub fn label(self) -> &'static str {
+        match self {
+            FindingTriage::LibraryBug => "library-bug",
+            FindingTriage::Candidate => "candidate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub crate_name: String,
+    pub crate_version: String,
+    pub api: String,
+    pub trigger_input: TriggerInput,
+    pub expected_vs_actual: String,
+    pub repro_command: String,
+    pub replays: Vec<FindingReplay>,
+    pub triage: FindingTriage,
+    pub oracle_type: String,
+    pub cost_tokens: u64,
+    pub commit: String,
+    pub harness_sha256: String,
+    pub binary_sha256: String,
+    pub round_id: String,
+    pub harness_id: String,
+}
+
+impl Finding {
+    /// 返回缺失字段名；空表示可以进 findings/。
+    pub fn missing_fields(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        let blank = |s: &str| s.trim().is_empty();
+        if blank(&self.crate_name) {
+            missing.push("crate_name");
+        }
+        if blank(&self.crate_version) {
+            missing.push("crate_version");
+        }
+        if blank(&self.api) {
+            missing.push("api");
+        }
+        if !self.trigger_input.path.is_file() {
+            missing.push("trigger_input.path");
+        }
+        if blank(&self.trigger_input.sha256) {
+            missing.push("trigger_input.sha256");
+        }
+        if blank(&self.expected_vs_actual) {
+            missing.push("expected_vs_actual");
+        }
+        if blank(&self.repro_command) {
+            missing.push("repro_command");
+        }
+        if self.replays.len() != 3 {
+            missing.push("replays(3)");
+        } else {
+            // 三次重放必须都崩、且栈顶一致（否则不是确定性 finding）
+            if self.replays.iter().any(|r| r.exit_code == 0) {
+                missing.push("replays.deterministic(exit)");
+            }
+            let tops: std::collections::BTreeSet<&str> =
+                self.replays.iter().map(|r| r.stack_top.as_str()).collect();
+            if tops.len() > 1 {
+                missing.push("replays.deterministic(stack)");
+            }
+        }
+        if blank(&self.oracle_type) {
+            missing.push("oracle_type");
+        }
+        if blank(&self.commit) {
+            missing.push("commit");
+        }
+        if blank(&self.harness_sha256) {
+            missing.push("harness_sha256");
+        }
+        if blank(&self.binary_sha256) {
+            missing.push("binary_sha256");
+        }
+        if blank(&self.round_id) {
+            missing.push("round_id");
+        }
+        if blank(&self.harness_id) {
+            missing.push("harness_id");
+        }
+        missing
+    }
+
+    pub fn id(&self) -> String {
+        format!("{}-{}", self.round_id, self.harness_id)
+    }
+}
+
+/// 被拒收的草稿。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NearMiss {
+    pub id: String,
+    pub missing_fields: Vec<String>,
+    pub note: String,
+    pub draft: Finding,
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    let mut s = String::with_capacity(64);
+    for b in h.finalize() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+pub fn sha256_file(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| sha256(&b))
+}
+
+#[derive(Debug)]
+pub struct LedgerResult {
+    pub accepted: Vec<String>,
+    pub rejected: Vec<(String, Vec<String>)>,
+}
+
+/// 写入账本：完整的进 findings/，缺字段的进 near_misses/（带原始 artifact 拷贝）。
+pub fn record(out: &Path, finding: Finding, raw_artifact: Option<&Path>) -> LedgerResult {
+    let id = finding.id();
+    let missing = finding.missing_fields();
+    let mut res = LedgerResult {
+        accepted: Vec::new(),
+        rejected: Vec::new(),
+    };
+
+    if missing.is_empty() {
+        let dir = out.join("findings");
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join(format!("{id}.json"));
+        if let Ok(text) = serde_json::to_string_pretty(&finding) {
+            let _ = std::fs::write(&path, text);
+            res.accepted.push(id);
+        }
+    } else {
+        let dir = out.join("near_misses").join(&id);
+        std::fs::create_dir_all(&dir).ok();
+        let miss: Vec<String> = missing.iter().map(|s| s.to_string()).collect();
+        let near = NearMiss {
+            id: id.clone(),
+            missing_fields: miss.clone(),
+            note: "字段不全：不进 findings 总数，只进 near_misses".to_string(),
+            draft: finding,
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&near) {
+            let _ = std::fs::write(dir.join("draft.json"), text);
+        }
+        if let Some(raw) = raw_artifact {
+            if let Some(name) = raw.file_name() {
+                let _ = std::fs::copy(raw, dir.join(name));
+            }
+        }
+        res.rejected.push((id, miss));
+    }
+    res
+}
+
+/// findings.md：headline 只数 confirmed；unclassified / near_misses 单列。
+pub fn render_index(out: &Path, unclassified: usize) -> String {
+    let findings = list_json(&out.join("findings"));
+    let near = list_dirs(&out.join("near_misses"));
+    let mut missing_total: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for d in &near {
+        if let Ok(text) = std::fs::read_to_string(d.join("draft.json")) {
+            if let Ok(nm) = serde_json::from_str::<NearMiss>(&text) {
+                for m in nm.missing_fields {
+                    *missing_total.entry(m).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let missing_note: Vec<String> = missing_total
+        .iter()
+        .map(|(k, v)| format!("{k}×{v}"))
+        .collect();
+
+    let mut s = format!(
+        "findings={}  near_misses={}{}  unclassified={}\n",
+        findings.len(),
+        near.len(),
+        if missing_note.is_empty() {
+            String::new()
+        } else {
+            format!(" (missing: {})", missing_note.join(", "))
+        },
+        unclassified
+    );
+    s.push_str("\n> headline 只数 confirmed findings；`unclassified` 与 `near_misses` 单列，不计入。\n\n");
+    if findings.is_empty() {
+        s.push_str("- （没有 confirmed finding）\n");
+    } else {
+        for f in &findings {
+            s.push_str(&format!("- `{}`\n", f.display()));
+        }
+    }
+    s
+}
+
+fn list_json(dir: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "json").unwrap_or(false) {
+                v.push(p);
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+fn list_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            if e.path().is_dir() {
+                v.push(e.path());
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("dir");
+        let p = dir.join("crash-0a");
+        std::fs::write(&p, b"\x0a").expect("w");
+        p
+    }
+
+    fn complete(_out: &Path, artifact: &Path) -> Finding {
+        Finding {
+            crate_name: "arrayvec".to_string(),
+            crate_version: "0.7.8".to_string(),
+            api: "ArrayString::remove".to_string(),
+            trigger_input: TriggerInput {
+                path: artifact.to_path_buf(),
+                sha256: sha256_file(artifact).unwrap_or_default(),
+                bytes: 1,
+            },
+            expected_vs_actual: "expected exit=0，actual panic at array_string.rs:374".to_string(),
+            repro_command: format!("/tmp/harness_0001 {}", artifact.display()),
+            replays: vec![
+                FindingReplay { exit_code: 77, stack_top: "array_string.rs:374".to_string() },
+                FindingReplay { exit_code: 77, stack_top: "array_string.rs:374".to_string() },
+                FindingReplay { exit_code: 77, stack_top: "array_string.rs:374".to_string() },
+            ],
+            triage: FindingTriage::Candidate,
+            oracle_type: "panic/asan".to_string(),
+            cost_tokens: 1234,
+            commit: "abc123".to_string(),
+            harness_sha256: "h".to_string(),
+            binary_sha256: "b".to_string(),
+            round_id: "r1".to_string(),
+            harness_id: "0001".to_string(),
+        }
+    }
+
+    #[test]
+    fn complete_finding_goes_to_findings_dir() {
+        let d = std::env::temp_dir().join(format!("ff-find-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let a = artifact(&d.join("raw"));
+        let f = complete(&d, &a);
+        let res = record(&d, f, Some(&a));
+        assert_eq!(res.accepted.len(), 1, "{res:?}");
+        assert!(d.join("findings/r1-0001.json").is_file());
+    }
+
+    #[test]
+    fn missing_binary_sha_becomes_near_miss_with_original_artifact() {
+        let d = std::env::temp_dir().join(format!("ff-find-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let a = artifact(&d.join("raw"));
+        let mut f = complete(&d, &a);
+        f.binary_sha256 = String::new(); // 就是 r1 那次"二进制没快照"
+        let res = record(&d, f, Some(&a));
+        assert_eq!(res.accepted.len(), 0);
+        assert_eq!(res.rejected.len(), 1);
+        assert!(res.rejected[0].1.iter().any(|m| m == "binary_sha256"));
+        assert!(d.join("near_misses/r1-0001/draft.json").is_file());
+        assert!(d.join("near_misses/r1-0001/crash-0a").is_file(), "原始 artifact 必须保存");
+    }
+
+    #[test]
+    fn nondeterministic_replays_are_rejected() {
+        let d = std::env::temp_dir().join(format!("ff-find-flaky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let a = artifact(&d.join("raw"));
+        let mut f = complete(&d, &a);
+        f.replays[2].exit_code = 0;
+        let res = record(&d, f, Some(&a));
+        assert_eq!(res.accepted.len(), 0);
+        assert!(res.rejected[0].1.iter().any(|m| m.starts_with("replays.deterministic")));
+    }
+
+    #[test]
+    fn headline_counts_only_confirmed() {
+        let d = std::env::temp_dir().join(format!("ff-find-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let a = artifact(&d.join("raw"));
+        let mut bad = complete(&d, &a);
+        bad.binary_sha256 = String::new();
+        let _ = record(&d, bad, Some(&a));
+        let text = render_index(&d, 1);
+        assert!(text.starts_with("findings=0"), "{text}");
+        assert!(text.contains("near_misses=1"), "{text}");
+        assert!(text.contains("unclassified=1"), "{text}");
+        assert!(text.contains("missing: binary_sha256×1"), "{text}");
+    }
+}

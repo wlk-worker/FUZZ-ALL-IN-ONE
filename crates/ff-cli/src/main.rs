@@ -26,6 +26,7 @@ mod autoprofile;
 mod campaign_cmd;
 mod campaign_runner;
 mod coverage_cmd;
+mod findings_cmd;
 mod guidance_cmd;
 mod panic_cmd;
 mod repair_cmd;
@@ -84,6 +85,8 @@ enum Command {
     Guidances(GuidancesCliArgs),
     /// 重新生成 panic 站点表并落盘（M5 triage 只读带 sha 的那份）
     PanicTable(PanicTableCliArgs),
+    /// 把 crash_reports 变成 finding 账本（缺字段的进 near_misses）
+    Findings(FindingsCliArgs),
     /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
     Triage(TriageCliArgs),
     /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
@@ -167,6 +170,23 @@ struct RepairCliArgs {
     /// 只复验现有产物，不再调 LLM
     #[arg(long = "verify-only", default_value_t = false)]
     verify_only: bool,
+}
+
+/// `ff findings` 的参数。
+#[derive(Debug, Args)]
+struct FindingsCliArgs {
+    /// 产物目录（读 crash_reports/、harnesses/、fuzzers/*/binary.json）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// crate 名
+    #[arg(long = "crate", value_name = "NAME")]
+    crate_name: Option<String>,
+    /// crate 版本（不能叫 --version：clap 会吃掉它打印程序版本）
+    #[arg(long = "crate-version", value_name = "SEMVER")]
+    crate_version: Option<String>,
+    /// 源码 commit（缺省尝试从 out 往上读 .git）
+    #[arg(long, value_name = "SHA")]
+    commit: Option<String>,
 }
 
 /// `ff triage` 的参数。
@@ -298,6 +318,12 @@ async fn main() -> ExitCode {
         Command::AgentRound(args) => agent_round_command(args).await,
         Command::Guidances(args) => guidances_command(args).await,
         Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
+        Command::Findings(args) => findings_cmd::run(findings_cmd::FindingsArgs {
+            out: args.out,
+            crate_name: args.crate_name,
+            crate_version: args.crate_version,
+            commit: args.commit,
+        }),
         Command::Repair(args) => repair_command(args).await,
         Command::Triage(args) => {
             triage_cmd::run(
