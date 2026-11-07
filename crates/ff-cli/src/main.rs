@@ -27,6 +27,7 @@ mod campaign_cmd;
 mod campaign_runner;
 mod coverage_cmd;
 mod findings_cmd;
+mod minimize_cmd;
 mod guidance_cmd;
 mod panic_cmd;
 mod repair_cmd;
@@ -87,6 +88,8 @@ enum Command {
     PanicTable(PanicTableCliArgs),
     /// 把 crash_reports 变成 finding 账本（缺字段的进 near_misses）
     Findings(FindingsCliArgs),
+    /// 用 cargo fuzz tmin 最小化 crash 输入，并要求最小化后三次重放一致
+    Minimize(MinimizeCliArgs),
     /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
     Triage(TriageCliArgs),
     /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
@@ -193,6 +196,23 @@ struct FindingsCliArgs {
     /// 源码 commit（缺省尝试从 out 往上读 .git）
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
+}
+
+/// `ff minimize` 的参数。
+#[derive(Debug, Args)]
+struct MinimizeCliArgs {
+    /// 产物目录（写 crash_reports/harness_<id>.min）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// crate 源码树（cargo fuzz tmin 在这里跑）
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// harness 编号
+    #[arg(long, value_name = "ID")]
+    harness: String,
+    /// 原始 crash 输入
+    #[arg(long, value_name = "PATH")]
+    input: PathBuf,
 }
 
 /// `ff triage` 的参数。
@@ -324,6 +344,13 @@ async fn main() -> ExitCode {
         Command::AgentRound(args) => agent_round_command(args).await,
         Command::Guidances(args) => guidances_command(args).await,
         Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
+        Command::Minimize(args) => minimize_cmd::run(minimize_cmd::MinimizeArgs {
+            out: args.out,
+            src: args.src,
+            harness: args.harness,
+            input: args.input,
+        })
+        .await,
         Command::Findings(args) => findings_cmd::run(findings_cmd::FindingsArgs {
             out: args.out,
             src: args.src,

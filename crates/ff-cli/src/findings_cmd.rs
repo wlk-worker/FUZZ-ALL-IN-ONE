@@ -224,22 +224,34 @@ fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, Option<String>) {
     let Some(fn_name) = fn_name else {
         return fallback;
     };
-    // 向上找最近的 impl 类型
+    // 向上找最近的 impl 类型：impl 头可能跨多行（`impl<T, const CAP: usize>` / `Trait for Type {`）
     let mut ty = None;
     for i in (0..line.min(lines.len())).rev() {
         let l = lines[i].trim();
-        if l.starts_with("impl") && l.contains('{') {
-            let head = l.trim_start_matches("impl").trim();
-            let head = head.strip_prefix('<').map(|h| h.split('>').nth(1).unwrap_or(h)).unwrap_or(head);
-            let name = head
-                .split(|c: char| c == '{' || c.is_whitespace())
-                .find(|s| !s.is_empty() && *s != "for")
-                .unwrap_or("");
-            if !name.is_empty() {
-                ty = Some(name.trim().to_string());
-            }
-            break;
+        if l.starts_with("//") || !l.starts_with("impl") {
+            continue;
         }
+        // 从 impl 行往下拼到 `{`，再取 ` for ` 之后的类型
+        let mut head = String::new();
+        for l2 in lines[i..line.min(lines.len())].iter() {
+            head.push_str(l2.trim());
+            head.push(' ');
+            if l2.contains('{') {
+                break;
+            }
+        }
+        let after_for = head
+            .split(" for ")
+            .nth(1)
+            .unwrap_or_else(|| head.trim_start_matches("impl"));
+        let name = after_for
+            .split(|c: char| c == '{' || c == '<' || c.is_whitespace())
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        if !name.is_empty() && name != "for" {
+            ty = Some(name.trim().to_string());
+        }
+        break;
     }
     let api_impl = match &ty {
         Some(t) => format!("{t}::{fn_name}"),

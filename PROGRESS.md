@@ -639,3 +639,44 @@ repair 会话（275,861 tokens，17 轮，**未主动 exit**）改出的关键 d
   ≥3 次标 Dropped 释放预算。
 - repair 报告加 provenance：修补后源码 sha256 + 会话模式（repair / verify-only）。
 - harness 扇出时把上一轮 guidance 逐槽注入 prompt（进化的输入端）。
+## M5.5 之后：深注入 / 最小化 / M6 K=8（2026-11-07T18:04:45+08:00）
+
+### 深注入（`~/targets/arrayvec-deep`）
+注入：`truncate` 里仅当 `len() == Self::CAPACITY && new_len + 1 == len()` 时
+`copy_nonoverlapping` 的 count 少减 1（ASan 读越界）。
+
+深度**用协议测**，不靠声明：
+```
+无 guidance 随机 harness（步长上限 8，永远填不满 CAP=16）：
+  Done 100000 runs，0 artifacts  ->  1e5 execs 找不到
+确定性触发 harness（填满 16 再 truncate(15)）：
+  libFuzzer deadly signal        ->  注入确实可崩
+```
+完整流水线（`~/runs/deep-loop/r1`，K=2）：R1 `tokens=597,153`，`triage: 0001=candidate`，
+`ROUNDS_TO_FIND=1`，账本 `accepted=1`。
+
+**诚实结论**：它对"无 guidance 随机 harness"是深的（1e5 未命中），但对 LLM 生成器
+不是深的（第 1 轮就命中）——所以它仍然不能当进化基准（`rounds_to_find` 恒为 1）。
+
+### 最小化（`ff minimize`）
+`tmin` 把结果落在 `fuzz/artifacts/<target>/minimized-from-<sha>`（不是就地写），已适配。
+实测：202 B（原 2 B + 200 B 填充）→ **2 B**，三次重放 exit=77、栈顶一致。
+
+### M6 第一轮：K=8 请求，实际扇出 6（预算钳制）
+`~/runs/m6-k8-r1`，2026-11-07T17:57:19 → 18:04:45：
+```
+harnesses=6 campaigns=6 measured=4 tokens=1,534,196
+execs 合计 8,648,158（0001 2.65M / 0002 1.72M / 0003 1.47M / 0005 2.80M）
+triage: 0006=harness-error, 0007=harness-error
+findings_real=0  candidate=0  unclassified=0
+一个 harness 槽位 LLM HTTP 400（function.arguments 非 JSON），该槽 0 tokens
+```
+**0 findings 的解释（三个数）**：`campaigns_measured=4`、`contract_panics/harness-error=2`、
+`unclassified=0` → 不是"有东西没定性"，是 4 条可测 campaign 没崩。
+
+**未满足**：真正的 8 路扇出需要 `--max-round-tokens ≥ 8×450k`；本轮 3.5M 上限把它钳到 6。
+
+### 仍未做
+- oracle（逻辑类注入）：未实现，设计已定（harness 里 `// ORACLE:` 标记 + triage 判别），
+  需要第二个"值错但不崩"的注入靶子来验。
+- M6 的 2 小时无人干预：只跑了单轮 7.5 分钟。
