@@ -262,7 +262,19 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         if denom == "null" || denom == "—" {
             all_have_denominator = false;
         }
-        rows.push((n, get("measured"), get("tokens"), get("llm_error"), denom, triage, findings));
+        let mut cov_line = "null".to_string();
+        if let Ok(it) = std::fs::read_dir(out.join("fuzzers")) {
+            for e in it.flatten() {
+                let cr = e.path().join("coverage/coverage_report.md");
+                if let Ok(ct) = std::fs::read_to_string(&cr) {
+                    if let Some(l) = ct.lines().find(|l| l.contains("固定分母")) {
+                        cov_line = l.trim().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        rows.push((n, get("measured"), get("tokens"), get("llm_error"), denom, cov_line, triage, findings));
     }
 
     let mut md = format!(
@@ -279,12 +291,19 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "未冻结（有轮次缺分母，不可跨轮比较）"
         }
     );
-    md.push_str("| 轮 | measured | tokens | llm_error | 分母 | triage | findings |\n|---|---|---|---|---|---|---|\n");
-    for (n, m, t, e, d, tr, f) in &rows {
-        md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {tr} | {f} |\n"));
+    md.push_str("| 轮 | measured | tokens | llm_error | 分母 | 覆盖(分支) | triage | findings |\n|---|---|---|---|---|---|---|---|\n");
+    for (n, m, t, e, d, c, tr, f) in &rows {
+        md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {c} | {tr} | {f} |\n"));
     }
     md.push_str(&format!(
         "\n**合计**：measured={total_measured}，tokens={total_tokens}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
+    ));
+    md.push_str(&format!(
+        "\n- 源树身份：`{}`\n- crate 版本：`{}`\n",
+        args.commit
+            .clone()
+            .unwrap_or_else(|| source_tree_sha(&args.src)),
+        args.crate_version.clone().unwrap_or_else(|| "unknown".to_string())
     ));
     md.push_str("\n> 断点续跑：再次运行同一命令时，只有写了 `campaign_round_complete.json` 的轮次会被跳过（该标记在 agent-round + coverage + findings 全部成功后写入）。\n");
     let path: PathBuf = args.base.join("report.md");
@@ -336,6 +355,13 @@ fn source_tree_sha(src: &Path) -> String {
             for e in it.flatten() {
                 let p = e.path();
                 if p.is_dir() {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if name == ".git" || name == "target" || name == "node_modules" {
+                        continue;
+                    }
                     stack.push(p);
                 } else if p.is_file() {
                     files.push(p);

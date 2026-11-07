@@ -137,6 +137,8 @@ impl Finding {
         if self.triage == FindingTriage::Confirmed
             && (self.api_impl.contains("fuzz_targets")
                 || self.api_impl.contains("harness_")
+                || self.api_impl.contains('!')
+                || self.api_impl.contains("_mirrored")
                 || self.api_impl.is_empty())
         {
             missing.push("api_impl(crate-api)");
