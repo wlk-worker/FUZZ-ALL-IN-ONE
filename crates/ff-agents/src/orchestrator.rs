@@ -309,8 +309,12 @@ fn write_transcript(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let round = out
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "run".to_string());
     let path = dir.join(format!(
-        "{:?}_{id}_{}_{ms}.json",
+        "{round}_{:?}_{id}_{}_{ms}.json",
         kind,
         std::process::id()
     ));
@@ -326,7 +330,21 @@ fn write_transcript(
         "message_count": history.len(),
     });
     if let Ok(text) = serde_json::to_vec_pretty(&body) {
-        let _ = std::fs::write(&path, text);
+        if std::fs::write(&path, text).is_ok() {
+            // 轮级索引：哪个轮/哪个 agent/结局，方便检索
+            let index = dir.join("index.jsonl");
+            let line = serde_json::json!({
+                "file": path.file_name().map(|n| n.to_string_lossy().to_string()),
+                "round": round,
+                "agent": format!("{:?}", kind),
+                "harness_id": id,
+                "outcome": outcome,
+            });
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&index) {
+                let _ = writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default());
+            }
+        }
     }
 }
 
@@ -745,6 +763,33 @@ impl RoundDispatcher {
                 Ok((id, Ok(run))) => {
                     if let Ok(mut m) = self.slot_outcomes.lock() {
                         m.insert(id.clone(), run.outcome.clone());
+                    }
+                    // D11：非 slot 0 的变体必须与精英源码不同（空 diff 视为未变异）
+                    if let Some(elite) = &elite_path {
+                        let mine = self
+                            .ctx
+                            .env
+                            .root()
+                            .join("harnesses")
+                            .join(format!("harness_{id}.rs"));
+                        let slot_is_elite = mine
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .map(|n| elite.ends_with(&n))
+                            .unwrap_or(false);
+                        if !slot_is_elite {
+                            let same = std::fs::read(&mine)
+                                .ok()
+                                .zip(std::fs::read(elite).ok())
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(false);
+                            if same {
+                                if let Ok(mut m) = self.slot_status.lock() {
+                                    m.insert(id.clone(), "empty_mutation".to_string());
+                                }
+                                tracing::warn!(harness = %id, "变体与精英逐字节相同：标记 empty_mutation");
+                            }
+                        }
                     }
                     let st = if run.outcome.starts_with("exited") {
                         "ok"
