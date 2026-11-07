@@ -603,3 +603,39 @@ repair 会话（275,861 tokens，17 轮，**未主动 exit**）改出的关键 d
 - [ ] 连续 2 轮不出现"Manager 卡在 RepairPending"（要再跑轮次验证）
 - [x] 单轮 tokens ≤ 1.5M（本门 275,861 + campaign 10s，远低于）
 - [ ] Manager 的"同槽 repair 失败 2 次 → 改从头生成 → 再失败标 Dropped"尚未实现
+
+## M5.5 进化实验：**未证实**（guidance 是骨架，+7 不能归因）（2026-11-07T14:25:17+08:00）
+
+### 实验（3 轮，K=2，guidance 逐轮传递，`~/runs/m55-evolve/`）
+| 轮 | tokens | measured | guidance | 固定分母覆盖 | 备注 |
+|---|---|---|---|---|---|
+| R1 | 769,714 | 2 | 1 | 24/34 | guidance 是**骨架** |
+| R2 | 825,200 | 1 | 2 | **31/34（+7）** | triage: 0002=candidate |
+| R3 | 907,714 | 0 | 2 | 无 profile | 0001 在 harness_0001.rs:44 崩 |
+
+合计 **2,502,628 tokens**。
+
+### 结论：进化**没有**被证实
+- 覆盖确实从 24/34 涨到 31/34（+7 ≥ 3 门槛），但**归因失败**：
+  R1 的 guidance（`harness_0001_s1_guidance.md`）在「目标 API 组」里写的是
+  `- 待核对：ArrayVec / ArrayString 公开方法清单` —— 一个具体 API 都没有。
+  静态检查：G1 提取到的 API 集合 = **空**，R2 的 harness 里"出现 G1 API" = 0/0。
+- 所以 +7 只能解释为**生成质量波动**，不能解释为"guidance 驱动了进化"。
+- R3 更直接：0001 崩在 harness 自己写的第 44 行，campaign 没出统计，profile 缺失。
+
+### 根因（已修）
+我自己刚加的"退出邀请"+只查"有没有新文件"的退出门控，让 coverage agent 交一份
+「待核对/待补」的骨架就下班了。M5.5 等于在测"guidance 驱动进化"，而 guidance 是空的。
+
+修法：新增 `CompletionRule::GuidanceReady`（coverage agent 使用）：
+- 必须含「目标 API 组 / 必需 helper / 期望参数值」三节；
+- 「目标 API 组」里至少一个反引号名字，且不允许出现 `待核对`/`待补`；
+- 用**目录快照差异**判"本轮新写"（WSL mtime 比 now() 早几毫秒，用 started 比会永远判否——实测踩过）。
+
+### 其他已落地（本轮）
+- `exit` 的"邀请"半边：产物就绪时在 observation 里邀请退出，连续 3 次无视 → `CompletedForced`
+  （保留产物、不算失败，专门治"活干完了不肯下班"）。
+- Manager repair 失败升级：同槽失败 ≥2 次禁止再打补丁（改为从头生成 + triage 当硬约束），
+  ≥3 次标 Dropped 释放预算。
+- repair 报告加 provenance：修补后源码 sha256 + 会话模式（repair / verify-only）。
+- harness 扇出时把上一轮 guidance 逐槽注入 prompt（进化的输入端）。

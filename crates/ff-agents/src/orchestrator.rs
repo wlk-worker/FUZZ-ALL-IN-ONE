@@ -240,6 +240,7 @@ impl Ctx {
                 SessionConfig {
                     max_epochs: self.agent_epochs,
                     max_token_len: 80_000,
+                    completion: CompletionRule::GuidanceReady,
                     ..SessionConfig::default()
                 },
             ),

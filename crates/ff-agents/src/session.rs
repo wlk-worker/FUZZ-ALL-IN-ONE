@@ -25,6 +25,118 @@ pub const NO_ACTION_REMINDER: &str =
     "你没有发起任何工具调用。不要空转：要么调用工具推进任务，要么在确实完成后调用 exit。";
 
 /// `exit` 不是一个真工具：它由会话拦截，先过退出门控，再决定是否结束。
+/// guidance 是否可执行：本轮新文件里，三节齐全且目标 API 组有具体名字。
+///
+/// 返回 `(是否就绪, 提醒文本)`；读目录失败也算未就绪（不静默放行）。
+fn guidance_ready(
+    dir: &std::path::Path,
+    baseline: &std::collections::BTreeMap<std::path::PathBuf, (SystemTime, u64)>,
+) -> Result<(bool, String), String> {
+    const SECTIONS: [&str; 3] = ["目标 API 组", "必需 helper", "期望参数值"];
+    let mut checked = 0usize;
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            let p = e.path();
+            let meta = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let now = (
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                meta.len(),
+            );
+            // 用快照差异判"本轮新写/改过"：WSL 上 mtime 可能比 now() 早几毫秒
+            let fresh = match baseline.get(&p) {
+                None => true,
+                Some(old) => *old != now,
+            };
+            if !fresh || p.extension().map(|x| x != "md").unwrap_or(true) {
+                continue;
+            }
+            checked += 1;
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let missing: Vec<&str> = SECTIONS
+                .iter()
+                .copied()
+                .filter(|s| !text.contains(s))
+                .collect();
+            if !missing.is_empty() {
+                return Ok((
+                    false,
+                    format!(
+                        "退出被拒绝：`{}` 缺小节 {:?}。guidance 必须含目标 API 组 / 必需 helper / 期望参数值。",
+                        p.display(),
+                        missing
+                    ),
+                ));
+            }
+            // 目标 API 组里必须出现至少一个反引号名字，且不是"待核对/待补"
+            let mut in_section = false;
+            let mut names = 0usize;
+            for line in text.lines() {
+                let tr = line.trim();
+                if tr.starts_with("## ") {
+                    in_section = tr.contains("目标 API");
+                    continue;
+                }
+                if !in_section {
+                    continue;
+                }
+                if tr.contains("待核对") || tr.contains("待补") {
+                    return Ok((
+                        false,
+                        "退出被拒绝：「目标 API 组」里是待核对/待补的占位，下游拿不到 API。\
+                         必须写出具体函数名（先读源码确认签名）。"
+                            .to_string(),
+                    ));
+                }
+                let parts: Vec<&str> = line.split('`').collect();
+                let mut i = 1;
+                while i < parts.len() {
+                    let tok = parts[i].trim();
+                    if !tok.is_empty()
+                        && tok.len() <= 80
+                        && tok.chars().all(|c| c.is_alphanumeric() || c == ':' || c == '_')
+                    {
+                        names += 1;
+                    }
+                    i += 2;
+                }
+            }
+            if names == 0 {
+                return Ok((
+                    false,
+                    "退出被拒绝：「目标 API 组」里没有任何具体 API 名（反引号形式）。".to_string(),
+                ));
+            }
+        }
+    }
+    if checked == 0 {
+        return Ok((
+            false,
+            "退出被拒绝：本轮没有产出 coverage_guidance/*.md。".to_string(),
+        ));
+    }
+    Ok((true, String::new()))
+}
+
+fn snapshot_dir(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (SystemTime, u64)> {
+    let mut map = std::collections::BTreeMap::new();
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            if let Ok(m) = e.metadata() {
+                map.insert(
+                    e.path(),
+                    (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
+                );
+            }
+        }
+    }
+    map
+}
+
 fn exit_schema() -> ff_core::ToolSchema {
     ff_core::ToolSchema {
         name: "exit".to_string(),
@@ -132,6 +244,11 @@ pub enum CompletionRule {
     ///
     /// 这是 FuzzAgent 的 `is_agent_task_completed()`：改完不重建，不许走。
     ArtifactAndVerified { tool: &'static str },
+    /// 产物门控 + "guidance 必须可执行"：三节齐全，且「目标 API 组」里至少有一个具体名字。
+    ///
+    /// 动因（M5.5 实测）：退出邀请 + 只查"有没有新文件"，会让 coverage agent 交一份
+    /// 「待核对：公开方法清单」的骨架就下班——下游 harness 拿不到任何 API，进化链条断掉。
+    GuidanceReady,
 }
 
 /// 会话结局。
@@ -232,6 +349,9 @@ pub struct AgentSession {
     epoch_nudged: bool,
     /// 产物已齐后，模型无视"请 exit"邀请的连续次数。
     ignored_invites: u32,
+    /// GuidanceReady 的基线：会话开始时 coverage_guidance 的快照
+    /// （WSL 上 mtime 可能比 now() 早几毫秒，不能拿 started 比）。
+    guidance_baseline: Option<std::collections::BTreeMap<std::path::PathBuf, (SystemTime, u64)>>,
     /// 挂载的子 agent 运行器（只有 Manager 会挂）。
     runner: Option<Arc<dyn SubAgentRunner>>,
     /// 由运行器注入的额外工具声明（`send_agent_task`）。
@@ -249,6 +369,11 @@ impl AgentSession {
     ) -> Self {
         let gate = Some(env.gate(kind, started));
         let allow_exit = cfg.allow_exit;
+        let guidance_baseline = if matches!(cfg.completion, CompletionRule::GuidanceReady) {
+            Some(snapshot_dir(&env.root().join("coverage_guidance")))
+        } else {
+            None
+        };
         let mut me = Self {
             kind: Some(kind),
             env,
@@ -263,6 +388,7 @@ impl AgentSession {
             token_reminded: false,
             epoch_nudged: false,
             ignored_invites: 0,
+            guidance_baseline,
             runner: None,
             extra_schemas: Vec::new(),
         };
@@ -293,6 +419,7 @@ impl AgentSession {
             token_reminded: false,
             epoch_nudged: false,
             ignored_invites: 0,
+            guidance_baseline: None,
             runner: None,
             extra_schemas: Vec::new(),
         }
@@ -554,6 +681,20 @@ impl AgentSession {
         if let Some(gate) = &self.gate {
             if let Err(reminder) = gate.check() {
                 return Some(reminder);
+            }
+        }
+        if let CompletionRule::GuidanceReady = self.cfg.completion {
+            let dir = self.env.root().join("coverage_guidance");
+            let baseline = self
+                .guidance_baseline
+                .clone()
+                .unwrap_or_else(|| snapshot_dir(&dir));
+            let ok = match guidance_ready(&dir, &baseline) {
+                Ok(v) => v,
+                Err(msg) => return Some(msg),
+            };
+            if !ok.0 {
+                return Some(ok.1);
             }
         }
         if let CompletionRule::ArtifactAndVerified { tool } = self.cfg.completion {
@@ -1092,6 +1233,69 @@ mod tests {
         // 邀请文案必须真的进过 observation
         let history = format!("{:?}", s.history());
         assert!(history.contains("请立刻调用 exit"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn guidance_placeholder_is_rejected_then_concrete_one_passes() {
+        let fx = fixture("guidance-gate");
+        // Coverage agent 的写盘工具是 generate_coverage_guidance_report（不是 write_file）
+        let llm = Scripted::new(vec![
+            response(
+                vec![call(
+                    "generate_coverage_guidance_report",
+                    json!({"harness_id": "0001", "slot": 1,
+                           "content": "## 目标 API 组\n- 待核对：公开方法清单\n\n## 必需 helper\n- 待补\n\n## 期望参数值或序列\n- 待补\n"}),
+                )],
+                (1, 1),
+            ),
+            response(vec![call("exit", json!({"reason": "done"}))], (1, 1)),
+            response(
+                vec![call(
+                    "generate_coverage_guidance_report",
+                    json!({"harness_id": "0001", "slot": 1,
+                           "content": "## 目标 API 组\n- `try_insert`\n- `pop`\n\n## 必需 helper\n- push 到满\n\n## 期望参数值或序列\n- index = len+1\n"}),
+                )],
+                (1, 1),
+            ),
+            response(vec![call("exit", json!({"reason": "done"}))], (1, 1)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Coverage);
+        let mut s = AgentSession::new(
+            AgentKind::Coverage,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                completion: CompletionRule::GuidanceReady,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        let history = format!("{:?}", s.history());
+        let dir = fx.env.root().join("coverage_guidance");
+        let listing: Vec<String> = std::fs::read_dir(&dir)
+            .map(|it| {
+                it.flatten()
+                    .map(|e| {
+                        format!(
+                            "{} len={:?}",
+                            e.file_name().to_string_lossy(),
+                            e.metadata().ok().map(|m| m.len())
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rejects: Vec<String> = history
+            .split("退出被拒绝")
+            .skip(1)
+            .map(|s| s.chars().take(80).collect::<String>())
+            .collect();
+        assert!(
+            outcome.is_exited(),
+            "写了具体 API 后应放行: {outcome:?}\nlisting={listing:?}\nrejects={rejects:?}"
+        );
+        assert!(!rejects.is_empty(), "骨架必须被拒: {history}");
     }
 
     #[tokio::test]
