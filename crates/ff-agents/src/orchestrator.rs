@@ -605,10 +605,17 @@ impl RoundDispatcher {
         // K 钳制必须显式：请求 K / 实际 K / 原因 进轮报告（此前注释承诺不降、代码静默降）
         if let Ok(mut g) = self.k_plan.lock() {
             let reason = if k < self.cfg.k {
-                format!(
-                    "预算钳制（remaining={remaining}, per_slot={PER_SLOT}, 请求 {}）",
-                    self.cfg.k
-                )
+                if matches!(self.stage(), Stage::RepairPending) {
+                    format!(
+                        "RepairPending 收敛到单槽补丁（请求 {}，实际 1；与预算无关）",
+                        self.cfg.k
+                    )
+                } else {
+                    format!(
+                        "预算钳制（remaining={remaining}, per_slot={PER_SLOT}, 请求 {}）",
+                        self.cfg.k
+                    )
+                }
             } else {
                 "无钳制".to_string()
             };

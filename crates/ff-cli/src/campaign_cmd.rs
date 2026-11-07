@@ -141,8 +141,28 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         match runner.run(&probe_spec).await {
             Ok(o) if o.status == 0 => admitted.push(spec),
             Ok(o) => {
-                tracing::warn!(harness = %spec.id, status = o.status, "准入被拒：空输入即崩");
-                rejected.push((spec.id.clone(), o.status));
+                // D3：空输入崩不一定是 harness 的错——先看 panic 落在哪。
+                // 落在 harness/fuzz_targets 里 -> harness 违约，拒绝；
+                // 落在 crate 源码里 -> 可能是真缺陷，**放行进 campaign**并留档。
+                let text = format!("{}{}", o.stdout, o.stderr);
+                let in_harness = text
+                    .lines()
+                    .filter_map(|l| l.split("panicked at ").nth(1))
+                    .any(|loc| loc.contains("fuzz_targets") || loc.contains("harness_"));
+                let in_crate = text
+                    .lines()
+                    .filter_map(|l| l.split("panicked at ").nth(1))
+                    .any(|loc| !loc.contains("fuzz_targets") && !loc.contains("harness_"));
+                if in_crate && !in_harness {
+                    tracing::warn!(
+                        harness = %spec.id,
+                        "准入：空输入崩在 crate 源码里——放行（可能是真缺陷），进 campaign"
+                    );
+                    admitted.push(spec);
+                } else {
+                    tracing::warn!(harness = %spec.id, status = o.status, "准入被拒：空输入即崩（harness 侧）");
+                    rejected.push((spec.id.clone(), o.status));
+                }
             }
             Err(e) => {
                 tracing::warn!(harness = %spec.id, error = %e, "准入探测失败，按未准入处理");
