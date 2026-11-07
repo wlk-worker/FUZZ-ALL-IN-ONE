@@ -19,6 +19,7 @@
 
 pub mod api_surface;
 pub mod environment;
+pub mod evolve;
 pub mod findings;
 pub mod campaign;
 pub mod dispatch;
