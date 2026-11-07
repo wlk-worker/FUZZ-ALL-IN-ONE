@@ -176,6 +176,11 @@ pub fn record(out: &Path, finding: Finding, raw_artifact: Option<&Path>) -> Ledg
         let path = dir.join(format!("{id}.json"));
         if let Ok(text) = serde_json::to_string_pretty(&finding) {
             let _ = std::fs::write(&path, text);
+            // 同 id 之前可能在 near_misses 里（例如 replays 归一化修好之前），接受时清掉
+            let stale = out.join("near_misses").join(&id);
+            if stale.is_dir() {
+                let _ = std::fs::remove_dir_all(&stale);
+            }
             res.accepted.push(id);
         }
     } else {

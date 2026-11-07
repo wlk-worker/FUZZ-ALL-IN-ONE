@@ -79,7 +79,27 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         let base = args.base_corpus.clone().unwrap_or_else(|| env.root().join("corpus_base"));
         let copied = snapshot_corpus(&base, &corpus)?;
         tracing::info!(harness = %id, seeded = copied, "campaign 槽位就绪");
-        let binary = binary_path(&args.src, id);
+        // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，/target 里的会被下一轮覆盖，
+        // 所以 campaign 一编译完就把产物复制到 fuzzer 目录并记 sha（finding 的必需字段）。
+        let built = binary_path(&args.src, id);
+        std::fs::create_dir_all(&work).map_err(|e| FuzzForgeError::io(&work, e))?;
+        let snapshot = work.join(format!("harness_{id}"));
+        let binary = if std::fs::copy(&built, &snapshot).is_ok() {
+            if let Ok(bytes) = std::fs::read(&snapshot) {
+                let meta = serde_json::json!({
+                    "harness_id": id,
+                    "sha256": sha256_bytes(&bytes),
+                    "bytes": bytes.len(),
+                });
+                let _ = std::fs::write(
+                    work.join("binary.json"),
+                    serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+                );
+            }
+            snapshot
+        } else {
+            built
+        };
         let mut spec = CampaignSpec::new(
             id.clone(),
             binary,
@@ -199,6 +219,17 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     println!("明细：{}", json.display());
     println!("合并 corpus：{} 个新文件", merged_files);
     Ok(())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    let mut out = String::with_capacity(64);
+    for b in h.finalize() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {

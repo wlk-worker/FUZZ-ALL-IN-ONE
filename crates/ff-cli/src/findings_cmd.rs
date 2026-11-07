@@ -177,11 +177,10 @@ fn parse_replays(text: &str) -> Vec<FindingReplay> {
             .nth(1)
             .and_then(|s| s.split_whitespace().next())
             .and_then(|s| s.trim_end_matches(',').parse::<i32>().ok());
-        let top = c
-            .split("top=")
-            .nth(1)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        // 栈顶必须归一化（线程 id/地址每次都变），否则会误判成非确定性
+        let top = ff_agents::triage::normalize_top(
+            c.split("top=").nth(1).map(|s| s.trim()),
+        );
         if let Some(exit) = exit {
             out.push(FindingReplay {
                 exit_code: exit,
