@@ -4,6 +4,7 @@
 //! 进程/corpus/超时全部落在 ff-exec。
 
 use async_trait::async_trait;
+use ff_agents::tool::CommandRunner;
 use ff_agents::campaign::{CampaignPlan, CampaignResult, CampaignRunner, CampaignState};
 use ff_exec::campaign_set::{run_campaign_set, CampaignSpec, CampaignStatus};
 use std::time::Duration;
@@ -23,6 +24,36 @@ fn state_of(status: CampaignStatus) -> CampaignState {
 #[async_trait]
 impl CampaignRunner for CliCampaignRunner {
     async fn run_set(&self, plans: Vec<CampaignPlan>) -> Result<Vec<CampaignResult>, String> {
+        // G1：产品路径也走准入（此前只有 campaign-set 有门，agent-round 没有）。
+        let mut admitted = Vec::new();
+        let mut rejected = Vec::new();
+        for plan in plans {
+            let spec = ff_agents::tool::ShellSpec {
+                command: format!("'{}' /proc/self/cmdline 2>&1", plan.binary.display()),
+                cwd: plan
+                    .binary
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf(),
+                timeout: std::time::Duration::from_secs(20),
+            };
+            let probe = crate::runner::TokioRunner.run(&spec);
+            match probe.await {
+                Ok(o) if o.status == 0 => admitted.push(plan),
+                Ok(o) => rejected.push((plan.id.clone(), o.status)),
+                Err(e) => {
+                    tracing::warn!(harness = %plan.id, error = %e, "准入探测失败");
+                    rejected.push((plan.id.clone(), -1));
+                }
+            }
+        }
+        for (id, code) in &rejected {
+            tracing::warn!(harness = %id, status = code, "准入被拒：空输入即崩");
+        }
+        let plans = admitted;
+        if plans.is_empty() {
+            return Err("所有 harness 都没通过准入（空输入即崩）".to_string());
+        }
         let specs: Vec<CampaignSpec> = plans
             .into_iter()
             .map(|p| {

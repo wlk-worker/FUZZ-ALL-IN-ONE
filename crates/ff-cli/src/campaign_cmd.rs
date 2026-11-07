@@ -115,26 +115,54 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     }
 
     // 3) 并发跑
-    // 准入硬门（验收要求）：空输入试跑，自己就崩的 harness 不进 campaign。
-    // 实测 30 槽里 8 槽在 execs=1/4/9 就在自己代码里崩，每次糟蹋一个 350k 槽位预算。
+    // G1 准入硬门：用**真实空文件**探测（`/dev/null` 会被 libFuzzer 当成目录，
+    // 导致连 3.78M execs 的健康 harness 也被拒——验收实测的回归）。
+    // 被拒槽位写进 admission.md，不只打日志（否则审计上直接消失）。
     let runner = crate::runner::TokioRunner;
+    let empty = env.root().join("admission_empty_input");
+    std::fs::write(&empty, b"").map_err(|e| FuzzForgeError::io(&empty, e))?;
     let mut admitted = Vec::new();
+    let mut rejected: Vec<(String, i32)> = Vec::new();
     for spec in specs {
         use ff_agents::tool::{CommandRunner, ShellSpec};
-        let bin = env.root().join("fuzzers").join(format!("fuzzer_{}", spec.id)).join(format!("harness_{}", spec.id));
+        let bin = env
+            .root()
+            .join("fuzzers")
+            .join(format!("fuzzer_{}", spec.id))
+            .join(format!("harness_{}", spec.id));
         let probe_spec = ShellSpec {
-            command: format!("'{}' /dev/null 2>&1", bin.display()),
-            cwd: bin.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+            command: format!("'{}' '{}' 2>&1", bin.display(), empty.display()),
+            cwd: bin
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_path_buf(),
             timeout: std::time::Duration::from_secs(20),
         };
         match runner.run(&probe_spec).await {
             Ok(o) if o.status == 0 => admitted.push(spec),
-            Ok(o) => tracing::warn!(harness = %spec.id, status = o.status, "准入被拒：空输入就崩"),
-            Err(e) => tracing::warn!(harness = %spec.id, error = %e, "准入探测失败"),
+            Ok(o) => {
+                tracing::warn!(harness = %spec.id, status = o.status, "准入被拒：空输入即崩");
+                rejected.push((spec.id.clone(), o.status));
+            }
+            Err(e) => {
+                tracing::warn!(harness = %spec.id, error = %e, "准入探测失败，按未准入处理");
+                rejected.push((spec.id.clone(), -1));
+            }
         }
     }
+    if !rejected.is_empty() {
+        let mut md = String::from("# 准入被拒的 harness\n\n> 空输入即崩：可能是 harness 自身断言，也可能是 crate 真缺陷；\n> 一律不进 campaign，但必须留档（不许静默消失）。\n\n");
+        for (id, code) in &rejected {
+            md.push_str(&format!("- `{id}`：空输入 exit={code}\n"));
+        }
+        let path = env.root().join("admission.md");
+        let _ = std::fs::write(&path, &md);
+        println!("{md}");
+    }
     if admitted.is_empty() {
-        return Err(FuzzForgeError::State("所有 harness 都没通过准入（空输入即崩）".to_string()));
+        return Err(FuzzForgeError::State(
+            "所有 harness 都没通过准入（空输入即崩），详见 admission.md".to_string(),
+        ));
     }
     let outcomes = run_campaign_set(admitted).await?;
 
