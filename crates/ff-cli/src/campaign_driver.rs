@@ -111,21 +111,21 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("target_commit").and_then(|x| x.as_str()).map(|x| x.to_string()));
-        if marker.is_file() && marker_sha.as_deref() == Some(current_sha.as_str()) {
-            println!("[campaign] R{n} 已完成且源树未变（sha 一致），跳过");
-            if marker.is_file() {
-                println!("[campaign] R{n} 标记存在但源树 sha 已变：重跑该轮");
-                let _ = std::fs::remove_file(&marker);
-            }
-            if frozen_denominator.is_none() {
-                let d = out.join("coverage/denominator.json");
-                if d.is_file() {
-                    frozen_denominator = Some(d);
+        // 续跑判定：sha 一致才跳过；不一致（或标记损坏）才删标记重跑。
+        // 这两件事必须互斥——上一版把两段叠在一起，出现了"先打印跳过、再删标记"。
+        if marker.is_file() {
+            if marker_sha.as_deref() == Some(current_sha.as_str()) {
+                println!("[campaign] R{n} 已完成且源树未变（sha 一致），跳过");
+                if frozen_denominator.is_none() {
+                    let d = out.join("coverage/denominator.json");
+                    if d.is_file() {
+                        frozen_denominator = Some(d);
+                    }
                 }
-            }
-            if marker.is_file() {
                 continue;
             }
+            println!("[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮");
+            let _ = std::fs::remove_file(&marker);
         }
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
