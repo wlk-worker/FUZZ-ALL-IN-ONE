@@ -134,6 +134,36 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
         println!("[campaign] 已 bootstrap fuzz bundle（工作副本内）");
     }
+    // D1：尽力生成 rustdoc JSON（真实签名），失败不影响主流程（回退行扫描）。
+    let rustdoc_json = work_src.join("target/doc.json");
+    if !rustdoc_json.is_file() {
+        let out = tokio::process::Command::new("cargo")
+            .arg("+nightly")
+            .arg("rustdoc")
+            .arg("--lib")
+            .arg("--")
+            .arg("-Z")
+            .arg("unstable-options")
+            .arg("--output-format")
+            .arg("json")
+            .current_dir(&work_src)
+            .output()
+            .await;
+        if let Ok(o) = out {
+            if o.status.success() {
+                // rustdoc 输出在 target/doc/<crate>.json
+                if let Ok(it) = std::fs::read_dir(work_src.join("target/doc")) {
+                    for e in it.flatten() {
+                        let p = e.path();
+                        if p.extension().map(|x| x == "json").unwrap_or(false) {
+                            let _ = std::fs::copy(&p, &rustdoc_json);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut frozen_denominator: Option<PathBuf> = None;
 
     for n in 1..=args.rounds {
@@ -202,6 +232,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 }
             }
         }
+        let rustdoc_env: Vec<(&str, String)> = if rustdoc_json.is_file() {
+            vec![("FF_RUSTDOC_JSON", rustdoc_json.display().to_string())]
+        } else {
+            vec![]
+        };
         let frozen_env: Vec<(&str, String)> = frozen_denominator
             .iter()
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
@@ -226,7 +261,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             args.manager_epochs.to_string(),
             "--max-round-tokens".to_string(),
             args.max_round_tokens.to_string(),
-        ], &[frozen_env, elite_env.clone()].concat())
+        ], &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat())
         .await?;
         if !ok {
             let _ = write_report(&args);

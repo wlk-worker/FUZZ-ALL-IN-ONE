@@ -9,8 +9,73 @@
 
 use std::path::Path;
 
-/// 从 crate 源码树抽取 API 面（纯文本扫描，容忍不完整）。
+/// 从 crate 源码树抽取 API 面。
+///
+/// 优先读 `FF_RUSTDOC_JSON` 指向的 rustdoc JSON（真实签名，含泛型/宏展开后的公开项）；
+/// 没有或解析失败时回退到行扫描（会漏泛型/宏/const fn）。
 pub fn extract(src_root: &Path) -> String {
+    if let Ok(path) = std::env::var("FF_RUSTDOC_JSON") {
+        if !path.is_empty() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let from_json = extract_rustdoc(&text);
+                if !from_json.trim().is_empty() {
+                    return from_json;
+                }
+            }
+        }
+    }
+    extract_by_scan(src_root)
+}
+
+/// 从 rustdoc JSON 里抽公开函数：`index` 里带 `name` + `docs` + `inner.function` 的条目。
+/// 只做 best-effort（rustdoc JSON 的 schema 随 nightly 变动），失败返回空 -> 调用方回退。
+pub fn extract_rustdoc(json: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return String::new();
+    };
+    let Some(index) = v.get("index").and_then(|i| i.as_object()) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for item in index.values() {
+        let Some(name) = item.get("name").and_then(|n| n.as_str()) else { continue };
+        let Some(inner) = item.get("inner") else { continue };
+        let Some(func) = inner.get("function") else { continue };
+        // 只保留有签名的函数
+        if func.get("sig").is_none() && func.get("decl").is_none() {
+            continue;
+        }
+        let doc = item
+            .get("docs")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .trim()
+            .split(['.', '。'])
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let owner = item
+            .get("parent")
+            .and_then(|p| index.get(p.as_str()?))
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("crate");
+        lines.push(format!("- `{owner}::{name}()` — {doc}"));
+    }
+    lines.sort();
+    lines.dedup();
+    lines.truncate(200);
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// 行扫描回退实现（原逻辑）。
+fn extract_by_scan(src_root: &Path) -> String {
     let mut files = Vec::new();
     collect_rs(&src_root.join("src"), &mut files);
     files.sort();
