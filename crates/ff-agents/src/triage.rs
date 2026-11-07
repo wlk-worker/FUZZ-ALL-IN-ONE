@@ -55,6 +55,8 @@ pub enum Verdict {
     LibraryBug,
     Flaky,
     Candidate,
+    /// 没有 panic 原文（可能只是信号/ASan），**禁止推断病因**。
+    Unclassified,
 }
 
 impl Verdict {
@@ -64,6 +66,7 @@ impl Verdict {
             Verdict::LibraryBug => "library-bug",
             Verdict::Flaky => "flaky",
             Verdict::Candidate => "candidate",
+            Verdict::Unclassified => "unclassified",
         }
     }
 }
@@ -113,7 +116,13 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
         .iter()
         .find_map(|r| r.message.clone())
         .unwrap_or_default();
-    let hint = hint_for(&message);
+    // 没有 panic 原文时**禁止**给病因提示：可能是信号/ASan，而不是 Rust panic，
+    // 给"容量前置条件"这种提示会把人带错方向（audit 实测踩过）。
+    let hint = if message.trim().is_empty() {
+        "未定性：没有 panic 原文（可能只是信号/ASan），先做最小化与 gdb 栈，禁止推断病因".to_string()
+    } else {
+        hint_for(&message)
+    };
     let replay_summary = format_replays(&ev.replays);
 
     let crashed = ev.replays.iter().filter(|r| r.crashed()).count();
@@ -192,11 +201,11 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             hint,
         }),
         CrashClass::Unknown => Ok(Triage {
-            verdict: Verdict::Candidate,
+            verdict: Verdict::Unclassified,
             anchor: format!("无 panic 行；exit={:?}", ev.replays[0].exit_code),
             repro_command: Some(repro_command),
             replay_summary: Some(replay_summary),
-            rationale: "没有 panic 位置，无法锚定契约；按候选处理".to_string(),
+            rationale: "没有 panic 位置，无法锚定契约；**未定性**，不得当成真缺陷也不得吞掉".to_string(),
             hint,
         }),
     }
@@ -368,6 +377,13 @@ pub fn render_repair(t: &Triage, harness_id: &str, crash_artifact: &str) -> Stri
                  2. 不要用 guard 掩盖；优先找未初始化读 / UB。\n",
             );
         }
+        Verdict::Unclassified => {
+            s.push_str(
+                "1. **未定性**：没有 panic 原文，可能是信号/ASan 而不是 Rust panic。\n\
+                 2. 先做最小化 + `gdb --args` 取栈；**不许**给出病因判断（容量/越界/UB 都不许猜）。\n\
+                 3. 在定性之前，harness 只能加 catch_unwind 让 campaign 继续，并保留复现命令。\n",
+            );
+        }
     }
     s.push_str(
         "\n## 改动摘要（必须填写）\n\n\
@@ -503,6 +519,26 @@ mod tests {
         let t = triage(&e, &table()).expect("triage");
         assert_eq!(t.verdict, Verdict::Candidate);
         assert!(t.repro_command.as_deref().unwrap_or("").contains("harness_0001"));
+    }
+
+    #[test]
+    fn no_panic_line_is_unclassified_and_forbids_causal_hints() {
+        let e = CrashEvidence {
+            harness_id: "0001".to_string(),
+            artifact: PathBuf::from("/tmp/crash"),
+            binary: PathBuf::from("/tmp/harness_0001"),
+            panic_at: None,
+            replays: vec![
+                Replay { exit_code: 77, stack_top: None, message: None },
+                Replay { exit_code: 77, stack_top: None, message: None },
+                Replay { exit_code: 77, stack_top: None, message: None },
+            ],
+            table_sha: "deadbeef".to_string(),
+        };
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Unclassified, "{t:?}");
+        assert!(t.hint.contains("未定性"), "{}", t.hint);
+        assert!(!t.hint.contains("remaining_capacity"), "没有原文时不许推断容量: {}", t.hint);
     }
 
     #[test]

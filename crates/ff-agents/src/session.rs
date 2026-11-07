@@ -189,6 +189,11 @@ pub trait SubAgentRunner: Send + Sync {
     fn round_budget_exhausted(&self) -> bool {
         false
     }
+    /// 本轮是否已经"注定失败"（例如 executor 跑完 0 measured）。
+    /// 为真时立即止损，不让 Manager 在 RepairPending 里继续烧预算。
+    fn round_failed(&self) -> bool {
+        false
+    }
     /// 当前阶段名（写进 observation，让 Manager 看到自己在哪）。
     fn stage_label(&self) -> String {
         "Unknown".to_string()
@@ -597,6 +602,12 @@ impl AgentSession {
                 if call.name == "send_agent_task" {
                     self.handle_dispatch(&call).await;
                     if let Some(runner) = &self.runner {
+                        if runner.round_failed() {
+                            return Ok(SessionOutcome::Stopped {
+                                reason: "本轮 0 measured，按硬门止损（继续重生成只会烧预算）".to_string(),
+                                epochs: self.stats.epochs,
+                            });
+                        }
                         if runner.round_budget_exhausted() {
                             return Ok(SessionOutcome::Stopped {
                                 reason: "本轮 token 预算用尽，按上限停止（不是完成）".to_string(),

@@ -32,6 +32,8 @@ pub struct CoverageArgs {
     pub out: PathBuf,
     /// 只分析某一个 harness；None 表示全部有 corpus 的。
     pub harness: Option<String>,
+    /// 复用已冻结的 crate 级分母（跨轮不变）；None 表示本轮现算。
+    pub denominator: Option<PathBuf>,
 }
 
 /// 扫描源码里的 public API 名（`pub fn` / `pub const fn`）。
@@ -224,7 +226,23 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     let refs: Vec<&ff_cov::profile::CoverageProfile> =
         collected.iter().map(|(_, _, p)| p).collect();
     let ids: Vec<String> = collected.iter().map(|(id, _, _)| id.clone()).collect();
-    let denominator = ff_cov::profile::Denominator::freeze(&ids, &refs);
+    // 规则 4：分母是 **crate 级**、只在第一次冻结；后续轮次必须复用，
+    // 否则"函数分母 538→382"这种变化会被误读成退化。
+    let denominator = match &args.denominator {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| FuzzForgeError::io(path, e))?;
+            let d: ff_cov::profile::Denominator = serde_json::from_str(&text)
+                .map_err(|e| FuzzForgeError::Serde(format!("分母 {} 解析失败: {e}", path.display())))?;
+            println!(
+                "复用冻结分母：{} 条分支（{}），本轮不重冻",
+                d.branch_total(),
+                path.display()
+            );
+            d
+        }
+        None => ff_cov::profile::Denominator::freeze(&ids, &refs),
+    };
     let denom_dir = args.out.join("coverage");
     std::fs::create_dir_all(&denom_dir).map_err(|e| FuzzForgeError::io(&denom_dir, e))?;
     let denom_json = denom_dir.join("denominator.json");

@@ -283,6 +283,8 @@ pub struct RoundDispatcher {
     triaged: Mutex<std::collections::BTreeMap<String, Triage>>,
     /// 每个槽位修复失败的次数（跨轮累计；>=2 禁止再 repair，>=3 丢弃）。
     repair_failures: Mutex<std::collections::BTreeMap<String, u32>>,
+    /// executor 跑完 0 measured 时置真（硬门：立即止损）。
+    measured_zero: std::sync::atomic::AtomicBool,
     baseline: Baseline,
 }
 
@@ -327,6 +329,7 @@ impl RoundDispatcher {
             slot_outcomes: Mutex::new(std::collections::BTreeMap::new()),
             triaged: Mutex::new(std::collections::BTreeMap::new()),
             repair_failures: Mutex::new(std::collections::BTreeMap::new()),
+            measured_zero: std::sync::atomic::AtomicBool::new(false),
             baseline,
         })
     }
@@ -491,7 +494,13 @@ impl RoundDispatcher {
                 "本轮剩余预算不足一路 harness 生成（剩余 {remaining} < {PER_SLOT}）。                 请提高 --max-round-tokens 或降低 --k。"
             ));
         }
-        let k = self.cfg.k.clamp(1, 12).min(affordable.max(1));
+        let mut k = self.cfg.k.clamp(1, 12).min(affordable.max(1));
+        // 规则 2：RepairPending 阶段只走补丁路径（单槽），不再 K 路全量重生成。
+        // 实测（M5.5 R2）：3 个 harness 会话烧掉 135 万 tokens 仍 0 measured。
+        if matches!(self.stage(), Stage::RepairPending) && k > 1 {
+            tracing::warn!(from = k, to = 1, "RepairPending：收敛到单槽补丁路径");
+            k = 1;
+        }
         let base = self
             .next_harness_id()
             .parse::<u32>()
@@ -746,6 +755,27 @@ impl RoundDispatcher {
                 continue;
             }
             let work = root.join("fuzzers").join(format!("fuzzer_{id}"));
+            // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，r2 重编译会覆盖 r1 的产物，
+            // 导致历史 crash 不可复核（实测：r1 的 crash 用现在的二进制跑 exit=0）。
+            let snapshot = work.join(format!("harness_{id}"));
+            std::fs::create_dir_all(&work).ok();
+            let binary = if std::fs::copy(&binary, &snapshot).is_ok() {
+                if let Ok(bytes) = std::fs::read(&snapshot) {
+                    let meta = serde_json::json!({
+                        "harness_id": id,
+                        "sha256": sha256(&bytes),
+                        "bytes": bytes.len(),
+                    });
+                    std::fs::write(
+                        work.join("binary.json"),
+                        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+                    )
+                    .ok();
+                }
+                snapshot
+            } else {
+                binary
+            };
             let corpus = work.join("corpus");
             let merged = root.join("corpus_merged");
             if merged.is_dir() {
@@ -881,6 +911,12 @@ impl RoundDispatcher {
                 *m.entry(r.id.clone()).or_insert(0) += 1;
             }
         }
+        // 硬门：一次 measured 都没有 -> 立刻止损（规则 1）
+        if measured == 0 {
+            self.measured_zero
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!("本轮 0 measured：标记止损，不再让 Manager 继续重生成");
+        }
         let mut attribution = render_attribution(&results);
         if !failed.is_empty() {
             attribution.push_str(&format!("\n## 编译淘汰（{} 个）\n\n", failed.len()));
@@ -1009,6 +1045,10 @@ impl SubAgentRunner for RoundDispatcher {
     fn round_budget_exhausted(&self) -> bool {
         self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed)
             >= self.cfg.max_round_tokens
+    }
+
+    fn round_failed(&self) -> bool {
+        self.measured_zero.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn stage_label(&self) -> String {

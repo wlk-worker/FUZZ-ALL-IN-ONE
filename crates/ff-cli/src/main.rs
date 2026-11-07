@@ -244,6 +244,9 @@ struct CoverageCliArgs {
     /// 只分析某个 harness 编号；省略表示全部
     #[arg(long, value_name = "ID")]
     harness: Option<String>,
+    /// 复用已冻结的 crate 级分母（跨轮不变）
+    #[arg(long, value_name = "PATH")]
+    denominator: Option<PathBuf>,
 }
 
 /// `ff campaign-set` 的参数。
@@ -316,6 +319,7 @@ async fn main() -> ExitCode {
                     src: args.src,
                     out: args.out,
                     harness: args.harness,
+                    denominator: args.denominator,
                 },
                 &runner,
             )
