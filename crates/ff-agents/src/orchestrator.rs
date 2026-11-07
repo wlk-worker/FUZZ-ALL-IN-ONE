@@ -1226,6 +1226,24 @@ impl RoundDispatcher {
             if merged.is_dir() {
                 let _ = copy_corpus(&merged, &corpus);
             }
+            // Seed 组件：corpus 为空时才灌（不覆盖 libFuzzer 已经攒下的语料）。
+            let corpus_empty = std::fs::read_dir(&corpus)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true);
+            if corpus_empty {
+                if let Ok(seeds) = std::fs::read_dir(root.join("seeds")) {
+                    let _ = std::fs::create_dir_all(&corpus);
+                    for e in seeds.flatten() {
+                        let p = e.path();
+                        if p.is_file() {
+                            if let Some(name) = p.file_name() {
+                                let _ = std::fs::copy(&p, corpus.join(name));
+                            }
+                        }
+                    }
+                }
+            }
+            let dict = root.join("dictionary/tokens.dict");
             plans.push(CampaignPlan {
                 id,
                 binary,
@@ -1235,7 +1253,7 @@ impl RoundDispatcher {
                 log_dir: work.join("logs"),
                 duration_secs: self.cfg.campaign_budget_s,
                 slices: self.cfg.slices,
-                dictionary: None,
+                dictionary: dict.is_file().then_some(dict),
             });
         }
         plans
@@ -1445,6 +1463,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 )
             }
         };
+        // 确定性 Seed/Dictionary 组件：源码字面量 -> dictionary/tokens.dict，
+        // 通用边界输入 -> seeds/。全程无 LLM。
+        let seed_root = self.ctx.env.root();
+        crate::seed::ensure(&self.ctx.src, &seed_root);
         let (ready, failed) = self.compile_sweep().await;
         if ready.is_empty() {
             return Err(format!(
@@ -1452,8 +1474,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 failed.len()
             ));
         }
-        let plans = self.build_plans();
-        if plans.is_empty() {
+        let plans = self.build_plans();        if plans.is_empty() {
             return Err("编译清扫后仍没有可跑的 harness".to_string());
         }
         let k = plans.len();
