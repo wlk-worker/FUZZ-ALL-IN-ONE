@@ -97,6 +97,37 @@ pub fn canonical_agent(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// 一次补丁式 repair 的请求。
+#[derive(Debug, Clone)]
+pub struct RepairRequest {
+    pub harness_id: String,
+    pub crash_input: Option<PathBuf>,
+}
+
+/// 补丁式 repair 的结果（**包含它自己的确定性验收**）。
+#[derive(Debug, Clone)]
+pub struct RepairResult {
+    pub harness_id: String,
+    pub compiled: bool,
+    /// 该 crash 输入是否已不崩。
+    pub crash_resolved: bool,
+    pub measured: bool,
+    pub execs: u64,
+    pub tokens: u64,
+    pub patch_sha: String,
+    pub notes: String,
+}
+
+/// "0 measured 之后先做一次有界 repair" 的能力。
+///
+/// 为什么需要这条缝：规则 1（0 measured 立即止损）和"每轮必须产出 guidance"互相拉扯——
+/// 一旦止损就永远没有下一轮 guidance。正确顺序是：0 measured → 单槽 repair（有界）
+/// → 仍 0 才止损。
+#[async_trait]
+pub trait RepairRunner: Send + Sync {
+    async fn repair(&self, req: RepairRequest) -> Result<RepairResult, String>;
+}
+
 /// 执行 K 路 campaign 的能力。真实实现见 ff-cli（调 ff_exec::campaign_set）。
 #[async_trait]
 pub trait CampaignRunner: Send + Sync {

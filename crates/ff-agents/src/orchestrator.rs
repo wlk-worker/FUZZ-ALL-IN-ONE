@@ -11,7 +11,7 @@
 
 use crate::campaign::{
     render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner,
-    CampaignState,
+    CampaignState, RepairRequest, RepairRunner,
 };
 use crate::panic_table::PanicTable;
 use crate::tool::ShellSpec;
@@ -274,6 +274,8 @@ pub struct RoundDispatcher {
     cfg: RoundConfig,
     ctx: Ctx,
     campaign: Option<Arc<dyn CampaignRunner>>,
+    /// 0 measured 时先做一次有界 repair（有才用）。
+    repairer: Option<Arc<dyn RepairRunner>>,
     runs: Mutex<Vec<AgentRun>>,
     attribution: Mutex<Vec<CampaignResult>>,
     spent_tokens: std::sync::atomic::AtomicU64,
@@ -323,6 +325,7 @@ impl RoundDispatcher {
             cfg,
             ctx,
             campaign,
+            repairer: None,
             runs: Mutex::new(Vec::new()),
             attribution: Mutex::new(Vec::new()),
             spent_tokens: std::sync::atomic::AtomicU64::new(0),
@@ -796,6 +799,12 @@ impl RoundDispatcher {
         plans
     }
 
+    /// 注入补丁式 repair 能力（0 measured 时优先尝试一次，而不是直接止损）。
+    pub fn with_repairer(mut self, repairer: Arc<dyn RepairRunner>) -> Self {
+        self.repairer = Some(repairer);
+        self
+    }
+
     /// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
     ///
     /// **绝不能从 `coverage_guidance/` 读**——那是本轮输出。混用会让"复制上一轮文件"
@@ -911,11 +920,56 @@ impl RoundDispatcher {
                 *m.entry(r.id.clone()).or_insert(0) += 1;
             }
         }
-        // 硬门：一次 measured 都没有 -> 立刻止损（规则 1）
+        // 0 measured 时先做一次有界 repair（只修一个槽），修回 measured 就不止损。
         if measured == 0 {
+            let target = results
+                .iter()
+                .find(|r| r.state != CampaignState::Measured)
+                .map(|r| (r.id.clone(), r.crashes.first().cloned()));
+            if let (Some(repairer), Some((id, crash))) = (self.repairer.clone(), target) {
+                let req = RepairRequest {
+                    harness_id: id.clone(),
+                    crash_input: crash,
+                };
+                match repairer.repair(req).await {
+                    Ok(rep) => {
+                        tracing::info!(
+                            harness = %rep.harness_id,
+                            measured = rep.measured,
+                            execs = rep.execs,
+                            "repair 结果"
+                        );
+                        if rep.measured && rep.execs >= 10_000 {
+                            results.push(CampaignResult {
+                                id: rep.harness_id.clone(),
+                                state: CampaignState::Measured,
+                                execs: rep.execs,
+                                coverage: None,
+                                features: None,
+                                corpus_files: 0,
+                                crashes: Vec::new(),
+                                panic_at: None,
+                                class: None,
+                                plateau: None,
+                            });
+                            let attr = render_attribution(&results);
+                            std::fs::write(root.join("attribution.md"), attr.as_bytes()).ok();
+                            self.measured_zero
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "repair 失败，按规则 1 止损"),
+                }
+            }
+        }
+        let measured_after_repair = results
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+            .count();
+        if measured_after_repair == 0 {
             self.measured_zero
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!("本轮 0 measured：标记止损，不再让 Manager 继续重生成");
+            tracing::warn!("本轮 0 measured（repair 后仍为 0）：标记止损，不再让 Manager 继续重生成");
         }
         let mut attribution = render_attribution(&results);
         if !failed.is_empty() {
@@ -1600,6 +1654,106 @@ mod tests {
         let disp = RoundDispatcher::new(fx.cfg.clone(), llm, cmd, None).expect("dispatcher");
         let err = disp.dispatch("builder", "给我盖楼").await.expect_err("应拒绝");
         assert!(err.contains("未知 agent"), "{err}");
+    }
+
+    /// 假 RepairRunner：把"修好了一个槽"这件事直接告诉派发器。
+    struct FakeRepairer {
+        recovered: bool,
+    }
+
+    #[async_trait]
+    impl crate::campaign::RepairRunner for FakeRepairer {
+        async fn repair(
+            &self,
+            req: crate::campaign::RepairRequest,
+        ) -> Result<crate::campaign::RepairResult, String> {
+            Ok(crate::campaign::RepairResult {
+                harness_id: req.harness_id,
+                compiled: true,
+                crash_resolved: self.recovered,
+                measured: self.recovered,
+                execs: if self.recovered { 496_857 } else { 0 },
+                tokens: 1234,
+                patch_sha: "deadbeef".to_string(),
+                notes: "fake".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_measured_triggers_repair_before_stopping() {
+        let fx = fixture("repair-rescue", 1);
+        // campaign 全部 Aborted；repair 把它救回来 -> 本轮不该止损
+        let llm = Arc::new(
+            RoleLlm::new()
+                .with(
+                    "manager",
+                    vec![
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "harness", "task_description": "生成 harness"}),
+                        )]),
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "executor", "task_description": "跑 campaign"}),
+                        )]),
+                    ],
+                )
+                .with("harness_0001", harness_scripts("0001")),
+        );
+        let cmd = Arc::new(FakeCmd {
+            seen: Mutex::new(Vec::new()),
+        });
+        let campaign = Arc::new(FakeCampaign::all_abort("/src/lib.rs:6:5"));
+        let disp = Arc::new(
+            RoundDispatcher::new(fx.cfg.clone(), llm, cmd, Some(campaign))
+                .expect("d")
+                .with_repairer(Arc::new(FakeRepairer { recovered: true })),
+        );
+        let report = disp.run_round().await.expect("round");
+        assert_eq!(report.measured, 1, "{}", report.render());
+        assert!(
+            report.manager_outcome != "轮次耗尽" || report.measured == 1,
+            "{}",
+            report.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_that_fails_still_stops_the_round() {
+        let fx = fixture("repair-fail", 1);
+        let llm = Arc::new(
+            RoleLlm::new().with(
+                "manager",
+                vec![
+                    resp(vec![tc(
+                        "send_agent_task",
+                        json!({"agent_name": "harness", "task_description": "生成 harness"}),
+                    )]),
+                    resp(vec![tc(
+                        "send_agent_task",
+                        json!({"agent_name": "executor", "task_description": "跑 campaign"}),
+                    )]),
+                    resp(vec![tc(
+                        "send_agent_task",
+                        json!({"agent_name": "harness", "task_description": "再生成"}),
+                    )]),
+                ],
+            )
+            .with("harness_0001", harness_scripts("0001")),
+        );
+        let cmd = Arc::new(FakeCmd {
+            seen: Mutex::new(Vec::new()),
+        });
+        let campaign = Arc::new(FakeCampaign::all_abort("/src/lib.rs:6:5"));
+        let disp = Arc::new(
+            RoundDispatcher::new(fx.cfg.clone(), llm, cmd, Some(campaign))
+                .expect("d")
+                .with_repairer(Arc::new(FakeRepairer { recovered: false })),
+        );
+        let report = disp.run_round().await.expect("round");
+        assert_eq!(report.measured, 0);
+        assert_eq!(report.manager_outcome, "预算停止：本轮 0 measured，按硬门止损（继续重生成只会烧预算）", "{}", report.render());
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ mod coverage_cmd;
 mod guidance_cmd;
 mod panic_cmd;
 mod repair_cmd;
+mod repair_runner;
 mod triage_cmd;
 mod guidance_prompt;
 mod generator;
@@ -531,12 +532,23 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         std::sync::Arc::new(runner::TokioRunner);
     let campaign_runner: std::sync::Arc<dyn ff_agents::campaign::CampaignRunner> =
         std::sync::Arc::new(campaign_runner::CliCampaignRunner);
-    let dispatcher = std::sync::Arc::new(ff_agents::orchestrator::RoundDispatcher::new(
-        round_cfg,
-        llm,
-        command_runner,
-        Some(campaign_runner),
-    )?);
+    let repairer = std::sync::Arc::new(repair_runner::CliRepairer {
+        llm: std::sync::Arc::clone(&llm),
+        out: args.out.clone(),
+        src: args.src.clone(),
+        agent_epochs: args.agent_epochs,
+        max_tokens: 260_000,
+        campaign_secs: 10,
+    });
+    let dispatcher = std::sync::Arc::new(
+        ff_agents::orchestrator::RoundDispatcher::new(
+            round_cfg,
+            llm,
+            command_runner,
+            Some(campaign_runner),
+        )?
+        .with_repairer(repairer),
+    );
     let report = dispatcher.run_round().await?;
     println!("{}", report.render());
 
