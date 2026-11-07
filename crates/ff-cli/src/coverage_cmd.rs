@@ -15,6 +15,18 @@ use ff_cov::profile::{parse_export, short_name, CoverageProfile};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 pub struct CoverageArgs {
     pub src: PathBuf,
     pub out: PathBuf,
@@ -211,7 +223,8 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     // 不固定分母的话，一个"链接更少"的 harness 会拿到更高的百分比（100% 只是分母缩水）。
     let refs: Vec<&ff_cov::profile::CoverageProfile> =
         collected.iter().map(|(_, _, p)| p).collect();
-    let denominator = ff_cov::profile::Denominator::freeze(&refs);
+    let ids: Vec<String> = collected.iter().map(|(id, _, _)| id.clone()).collect();
+    let denominator = ff_cov::profile::Denominator::freeze(&ids, &refs);
     let denom_dir = args.out.join("coverage");
     std::fs::create_dir_all(&denom_dir).map_err(|e| FuzzForgeError::io(&denom_dir, e))?;
     let denom_json = denom_dir.join("denominator.json");
@@ -220,8 +233,9 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         serde_json::to_vec_pretty(&denominator).unwrap_or_default(),
     )
     .map_err(|e| FuzzForgeError::io(&denom_json, e))?;
+    let denom_sha = sha256_bytes(&serde_json::to_vec_pretty(&denominator).unwrap_or_default());
     let denom_md = denom_dir.join("denominator.md");
-    std::fs::write(&denom_md, denominator.render_md().as_bytes())
+    std::fs::write(&denom_md, denominator.render_md(&denom_sha).as_bytes())
         .map_err(|e| FuzzForgeError::io(&denom_md, e))?;
     println!(
         "固定 crate 级分母：{} 条分支站点（{}）",

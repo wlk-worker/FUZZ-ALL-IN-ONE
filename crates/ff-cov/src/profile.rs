@@ -270,6 +270,8 @@ pub struct Denominator {
     /// (文件, 行, 列) 三元组是分支的稳定身份。
     pub branches: Vec<(String, u32, u32)>,
     pub functions: Vec<String>,
+    /// 参与并集的 harness 编号（可审计：分母从哪来）。
+    pub sources: Vec<String>,
 }
 
 impl CoverageProfile {
@@ -286,7 +288,7 @@ impl CoverageProfile {
 }
 
 impl Denominator {
-    pub fn freeze(profiles: &[&CoverageProfile]) -> Self {
+    pub fn freeze(sources: &[String], profiles: &[&CoverageProfile]) -> Self {
         let mut branches = std::collections::BTreeSet::new();
         let mut functions = std::collections::BTreeSet::new();
         for p in profiles {
@@ -296,6 +298,7 @@ impl Denominator {
         Self {
             branches: branches.into_iter().collect(),
             functions: functions.into_iter().collect(),
+            sources: sources.to_vec(),
         }
     }
 
@@ -319,14 +322,22 @@ impl Denominator {
             .count() as u32
     }
 
-    pub fn render_md(&self) -> String {
+    pub fn render_md(&self, sha: &str) -> String {
         let mut s = String::from("# 固定的 crate 级分母\n\n");
+        s.push_str("## 单位\n");
+        s.push_str(
+            "- **分支站点** = 源码级 `(file, line, column)` 三元组（llvm-cov branch 记录）。\n             - 它**不等于** llvm-cov 的 region 计数：region 会把泛型实例与布尔子式拆开，\
+             所以同一个 harness 可能出现 `31/52`（region）与 `20/35`（分支站点）两套归一化。\n",
+        );
+        s.push_str("\n## 数值\n");
+        s.push_str(&format!("- 分支站点：{}\n", self.branches.len()));
+        s.push_str(&format!("- 函数：{}（并集；单个 harness 只能覆盖它自己链接进来的子集）\n", self.functions.len()));
         s.push_str(&format!(
-            "- 分支站点：{}（来自 {} 个 harness 的并集，已冻结）\n",
-            self.branches.len(),
-            "全部已测"
+            "\n## 参与并集的 harness（{} 个）\n- {}\n",
+            self.sources.len(),
+            self.sources.join(", ")
         ));
-        s.push_str(&format!("- 函数：{}\n", self.functions.len()));
+        s.push_str(&format!("\n## 冻结\n- denominator.json sha256：`{sha}`\n"));
         s
     }
 }

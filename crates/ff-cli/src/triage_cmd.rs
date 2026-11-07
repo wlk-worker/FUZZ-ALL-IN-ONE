@@ -1,0 +1,103 @@
+//! `ff triage`：对一个 crash artifact 做**确定性重放 + 机械三分类**。
+//!
+//! 判定规则写死在 `ff_agents::triage` 里，本命令只负责：
+//! 1. 同二进制、同输入重放 **3 次**；
+//! 2. 从输出里抽栈顶（第一行 `panicked at` / `ERROR:` / `SUMMARY:`）；
+//! 3. 交给 triage，落盘 `crash_reports/harness_<id>_triage.md`（含锚点/复现命令/三次对比/
+//!    改动摘要栏）；
+//! 4. 记录读取的 panic 表 sha256。
+
+use ff_agents::panic_table::PanicTable;
+use ff_agents::tool::{CommandRunner, ShellSpec};
+use ff_agents::triage::{render_repair, triage, CrashEvidence, Replay};
+use ff_core::FuzzForgeError;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub struct TriageArgs {
+    pub out: PathBuf,
+    pub src: PathBuf,
+    pub harness: String,
+    pub artifact: PathBuf,
+    pub binary: PathBuf,
+    /// panic 位置（`file:line:col`）；从 attribution / 日志里抄，不要手编。
+    pub panic_at: Option<String>,
+}
+
+pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), FuzzForgeError> {
+    if !args.binary.is_file() {
+        return Err(FuzzForgeError::config(format!(
+            "二进制不存在：{}",
+            args.binary.display()
+        )));
+    }
+    if !args.artifact.is_file() {
+        return Err(FuzzForgeError::config(format!(
+            "artifact 不存在：{}",
+            args.artifact.display()
+        )));
+    }
+
+    // 读 panic 表 + 它的 sha（meta 文件由 `ff panic-table` 写）
+    let table = PanicTable::scan(&args.src);
+    let meta = std::fs::read_to_string(args.out.join("panic_sites.meta.md")).unwrap_or_default();
+    let table_sha = meta
+        .lines()
+        .find_map(|l| l.strip_prefix("- sha256："))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "<未记录>".to_string());
+
+    let mut replays = Vec::new();
+    for _ in 0..3 {
+        let out = runner
+            .run(&ShellSpec {
+                command: format!(
+                    "'{}' '{}' 2>&1",
+                    args.binary.display(),
+                    args.artifact.display()
+                ),
+                cwd: args.binary.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                timeout: Duration::from_secs(60),
+            })
+            .await
+            .map_err(FuzzForgeError::Process)?;
+        replays.push(Replay {
+            exit_code: out.status,
+            stack_top: extract_stack_top(&format!("{}\n{}", out.stdout, out.stderr)),
+        });
+    }
+
+    let evidence = CrashEvidence {
+        harness_id: args.harness.clone(),
+        artifact: args.artifact.clone(),
+        binary: args.binary.clone(),
+        panic_at: args.panic_at.clone(),
+        replays,
+        table_sha: table_sha.clone(),
+    };
+    let verdict = triage(&evidence, &table)
+        .map_err(|e| FuzzForgeError::State(format!("triage 拒绝：{e}")))?;
+
+    let dir = args.out.join("crash_reports");
+    std::fs::create_dir_all(&dir).map_err(|e| FuzzForgeError::io(&dir, e))?;
+    let path = dir.join(format!("harness_{}_triage.md", args.harness));
+    let body = format!(
+        "{}\n\n## 证据\n\n- panic 表 sha256：`{table_sha}`\n- 二进制：`{}`\n- 输入：`{}`\n",
+        render_repair(&verdict, &args.harness, &args.artifact.display().to_string()),
+        args.binary.display(),
+        args.artifact.display()
+    );
+    std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+    println!("判定：{}（锚点 {}）→ {}", verdict.verdict.label(), verdict.anchor, path.display());
+    Ok(())
+}
+
+fn extract_stack_top(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.contains("panicked at ") || t.starts_with("== ERROR:") || t.starts_with("SUMMARY:") {
+            return Some(t.chars().take(180).collect());
+        }
+    }
+    None
+}

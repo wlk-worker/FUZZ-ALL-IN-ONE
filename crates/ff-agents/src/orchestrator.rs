@@ -121,6 +121,8 @@ pub struct RoundReport {
     pub attribution: Vec<CampaignResult>,
     pub guidances: Vec<PathBuf>,
     pub tokens: u64,
+    /// 本轮 triage 会用到的 panic 表 sha256（落盘在产物目录，可审计）。
+    pub panic_table_sha: String,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -146,6 +148,14 @@ impl RoundReport {
             self.manager_epochs,
             self.manager_outcome
         );
+        out.push_str(&format!(
+            "panic_table_sha={}\n",
+            if self.panic_table_sha.is_empty() {
+                "<未生成>"
+            } else {
+                &self.panic_table_sha
+            }
+        ));
         out.push_str(&format!(
             "harnesses={} campaigns={} measured={} guidances={} tokens={}\n",
             self.harness_files.len(),
@@ -333,6 +343,14 @@ impl RoundDispatcher {
     /// 跑一轮：Manager 决定派谁，派活同步阻塞。
     pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FuzzForgeError> {
         let started_at = SystemTime::now();
+        // 每轮开始就把 panic 表落盘（M5 triage 只读带 sha 的这份；旧表会把契约 panic 判成 Candidate）
+        let table = PanicTable::scan(&self.ctx.src);
+        let md = table.render_md();
+        let root = self.ctx.env.root();
+        std::fs::write(root.join("panic_sites.md"), md.as_bytes()).ok();
+        let meta = format!("# panic 表元信息\n\n- 站点数：{}\n- sha256：{}\n", table.len(), sha256(md.as_bytes()));
+        std::fs::write(root.join("panic_sites.meta.md"), meta.as_bytes()).ok();
+        let panic_table_sha = sha256(md.as_bytes());
         let reg = self.ctx.toolbox.build_manager();
         let cfg = SessionConfig {
             max_epochs: self.cfg.manager_epochs,
@@ -382,6 +400,7 @@ impl RoundDispatcher {
             attribution,
             guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
             tokens,
+            panic_table_sha,
             started_at: Some(started_at),
             finished_at: Some(SystemTime::now()),
         })
@@ -773,6 +792,18 @@ impl SubAgentRunner for RoundDispatcher {
     fn round_complete(&self) -> bool {
         self.stage() == Stage::RoundComplete
     }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 fn describe(outcome: &SessionOutcome) -> String {

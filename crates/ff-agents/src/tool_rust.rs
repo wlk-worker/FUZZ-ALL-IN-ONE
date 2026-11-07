@@ -601,6 +601,18 @@ impl ObserveStatesTool {
             campaigns.push_str("\n  （还没有任何 campaign）");
         }
 
+        // campaign-set 只写 attribution.md、不写每槽 run.json。
+        // 不读它的话，观察者会以为"本轮没跑过 campaign"（实测踩过：agent 自己纠正了陈旧状态）。
+        let attribution = root.join("attribution.md");
+        if attribution.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&attribution) {
+                let head: String = text.lines().take(14).collect::<Vec<_>>().join("\n");
+                campaigns.push_str(&format!(
+                    "\n  （来自 attribution.md，实时读取）\n{head}"
+                ));
+            }
+        }
+
         format!(
             "\n[结构化状态]\n\
              build/: {build_files} 个文件{}；harnesses/: {:?}；guidance/: {:?}；repair 指令：{}\n\

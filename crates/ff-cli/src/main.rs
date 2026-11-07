@@ -27,6 +27,8 @@ mod campaign_cmd;
 mod campaign_runner;
 mod coverage_cmd;
 mod guidance_cmd;
+mod panic_cmd;
+mod triage_cmd;
 mod guidance_prompt;
 mod generator;
 mod llm_generator;
@@ -78,6 +80,10 @@ enum Command {
     Coverage(CoverageCliArgs),
     /// 从六级摘要产出 K 条互不相同的 guidance，并做确定性验收
     Guidances(GuidancesCliArgs),
+    /// 重新生成 panic 站点表并落盘（M5 triage 只读带 sha 的那份）
+    PanicTable(PanicTableCliArgs),
+    /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
+    Triage(TriageCliArgs),
 }
 
 /// `ff run` 的参数。
@@ -130,6 +136,40 @@ struct AgentRoundArgs {
     /// 一轮的 token 硬上限（到线显式停止，不静默降 K）
     #[arg(long = "max-round-tokens", value_name = "N", default_value_t = 1_500_000)]
     max_round_tokens: u64,
+}
+
+/// `ff triage` 的参数。
+#[derive(Debug, Args)]
+struct TriageCliArgs {
+    /// 产物目录（读 panic_sites.meta.md，写 crash_reports/）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// crate 源码树（重建 panic 表）
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// harness 编号
+    #[arg(long, value_name = "ID")]
+    harness: String,
+    /// crash artifact 路径
+    #[arg(long, value_name = "PATH")]
+    artifact: PathBuf,
+    /// 产生该 artifact 的二进制
+    #[arg(long, value_name = "PATH")]
+    binary: PathBuf,
+    /// panic 位置（file:line:col），从 attribution/日志抄
+    #[arg(long = "panic-at", value_name = "F:L:C")]
+    panic_at: Option<String>,
+}
+
+/// `ff panic-table` 的参数。
+#[derive(Debug, Args)]
+struct PanicTableCliArgs {
+    /// crate 源码树
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// 产物目录（写 panic_sites.md）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
 }
 
 /// `ff guidances` 的参数。
@@ -223,6 +263,21 @@ async fn main() -> ExitCode {
         }
         Command::AgentRound(args) => agent_round_command(args).await,
         Command::Guidances(args) => guidances_command(args).await,
+        Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
+        Command::Triage(args) => {
+            triage_cmd::run(
+                triage_cmd::TriageArgs {
+                    out: args.out,
+                    src: args.src,
+                    harness: args.harness,
+                    artifact: args.artifact,
+                    binary: args.binary,
+                    panic_at: args.panic_at,
+                },
+                &runner::TokioRunner,
+            )
+            .await
+        }
         Command::Coverage(args) => {
             let runner = runner::TokioRunner;
             coverage_cmd::run(

@@ -493,3 +493,43 @@ slot 1 try_insert（2）  slot 2 pop（1）  slot 3 pop_at（1）  slot 4 swap_p
 ### 顺带
 - `runs/m35-gate2/round_report.md` 已注明：写错路径的 `harness_0001_guidance.md` 是遗留文件，
   **不参与结论**。
+
+## M5 完成：崩溃三分类 + 机械锚定 + panic 回灌（2026-11-07T13:52+08:00）
+
+### 先补审计指出的产物缺口
+- `ff panic-table` 新增：重新生成并落盘 `panic_sites.md` + `panic_sites.meta.md`（含 sha256）。
+  实测 m35-gate2 与 m3-campaign-set 都重写为 **14 条**，`arrayvec.rs:311` 与
+  `array_string.rs:374` 文档承诺=**是**，sha `570128e2…`。旧 22 条那份被覆盖。
+- `run_round` 现在**每轮开始**就写 panic 表并记 sha，`RoundReport` 里带 `panic_table_sha=…`，
+  triage 只读带 sha 的这份。
+- `observe_current_states` 在没有 `run.json` 时读 `attribution.md`（campaign-set 只写后者），
+  不再让 agent 看到陈旧的 "stats=not-run"。
+- `denominator.md` 补三行：单位定义（源码级 file:line:col ≠ llvm-cov region 计数）、
+  参与并集的 harness 清单、`denominator.json` 的 sha256。
+- coverage 提示词从"不要读"改成"定点读"：按 blocker 的 `file:line` `goto` ±30 行，
+  单次 40–80 行，一次分析 1–3 个窗口。
+
+### triage 的四条硬规则（写死在 `ff-agents/src/triage.rs`，不交给 LLM）
+1. **机械锚定**：`HarnessError` 必须给 `文件:行`（契约站点或 harness 源码行）；
+   `LibraryBug` 必须有可执行复现命令；`Flaky` 必须有三次重放的退出码/栈顶对比。
+2. **重放必须 3 次**（少于 3 次直接拒绝）。
+3. **`Candidate` 的 repair 不许加 guard 吞掉崩溃**（文本层面强制写入）。
+4. **修复后自证**：`verify_fixed(measured, execs)` = `Measured && execs >= 1e4`。
+
+判定顺序：重放里有一次不崩 → `Flaky`；三次都崩但**归一化后**栈顶不同 → `Flaky`；
+否则按 panic 表分类：契约站点/harness 源码 → `HarnessError`；表外 → `Candidate`。
+栈顶比较前会归一化线程 id `(700)` 与 `0x…` 地址——不归一化会把确定性崩溃误判成 flaky（实测踩过）。
+
+### 实测（`ff triage`，3 次同二进制同输入重放）
+```
+harness_0007 → harness-error  锚点 /home/wlk/targets/arrayvec/src/arrayvec.rs:311（ContractPanic）
+harness_0008 → harness-error  锚点 fuzz_targets/harness_0008.rs:6（harness 自身源文件）
+```
+两份 `crash_reports/harness_*_triage.md` 都带：判定 / 机械锚点 / 复现命令 / 三次重放 /
+panic 表 sha / 改动摘要栏。
+
+### 诚实缺口
+- 还没有一次真实的 **repair→修复→下一轮自证** 闭环：`verify_fixed` 只有单测，
+  `repair` 的"改动摘要"栏目前是模板，等下一轮 agent 真去填。
+- 还没有真实的 `library-bug` 案例（表外确定性崩溃）跑过；只有单测覆盖该分支。
+- `triage` 目前是**独立命令**，还没接进 `agent-round` 的自动流水线（下一轮接）。
