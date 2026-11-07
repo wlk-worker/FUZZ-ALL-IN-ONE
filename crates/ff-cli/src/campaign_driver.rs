@@ -240,7 +240,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     for (n, m, t, e, d, tr, f) in &rows {
         md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {tr} | {f} |\n"));
     }
-    md.push_str("\n> 断点续跑：再次运行同一命令时，已有 `round_report.md` 的轮次会被跳过。\n");
+    md.push_str("\n> 断点续跑：再次运行同一命令时，只有写了 `campaign_round_complete.json` 的轮次会被跳过（该标记在 agent-round + coverage + findings 全部成功后写入）。\n");
     let path: PathBuf = args.base.join("report.md");
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
     println!("[campaign] 报告：{}", path.display());
