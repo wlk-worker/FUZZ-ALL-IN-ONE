@@ -403,6 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn real_rustdoc_output_if_provided() {
+        // 手动验证钩子（CI 不跑）：FF_REAL_RUSTDOC_JSON=<tinyvec.json> cargo test ... 时，
+        // 用真实 rustdoc 输出确认 owner/签名都抽得出来。tinyvec 的 JSON 不进仓库
+        // （schema 随 nightly 变，且 400KB）。
+        let Some(path) = std::env::var_os("FF_REAL_RUSTDOC_JSON") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).expect("read json");
+        let out = extract_rustdoc(&text);
+        assert!(!out.is_empty(), "真实 rustdoc 应能抽出条目");
+        assert!(out.contains("::push("), "应含带 owner 的方法签名: {out}");
+        assert!(!out.contains("crate::push()"), "不应退化成无 owner 清单: {out}");
+        eprintln!("{out}");
+    }
+
+    #[test]
     fn extracts_pub_fn_with_doc_and_impl_type() {
         let d = std::env::temp_dir().join(format!("ff-api-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

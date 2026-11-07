@@ -100,18 +100,21 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
     );
     std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
 
-    // D10：从重放里抓第一个 crate 源码帧（排除 rustc/core/std/fuzz_targets）
+    // D10：从重放里抓第一个 crate 源码帧（排除 rustc/core/std/fuzz_targets，
+    // 以及 cargo registry——libfuzzer-sys/src/lib.rs 也含 "/src/"）。
+    let src_prefix = args.src.display().to_string();
     let crate_frame: Option<String> = replay_texts
         .iter()
         .flat_map(|t| t.split(" at ").skip(1))
         .filter_map(|loc| loc.split_whitespace().next())
         .map(|loc| loc.trim_end_matches(',').to_string())
         .find(|loc| {
-            loc.contains("/src/")
+            loc.starts_with(&src_prefix)
+                && !loc.contains("fuzz_targets")
+                && !loc.contains("/fuzz/")
                 && !loc.contains("/rustc/")
                 && !loc.contains("/library/core/")
                 && !loc.contains("/library/std/")
-                && !loc.contains("fuzz_targets")
         });
     // D9：结构化落盘（账本撤销读 JSON，而不是 grep md 文本）
     let json_path = dir.join(format!("harness_{}_triage.json", args.harness));

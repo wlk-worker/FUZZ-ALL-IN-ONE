@@ -549,6 +549,16 @@ impl RoundDispatcher {
             .count();
         let tokens = session.stats().total_tokens()
             + runs.iter().map(|r| r.stats.total_tokens()).sum::<u64>();
+        // 账要平：归属到 agent 的 tokens 不可能超过总数；超过说明统计口径有 bug，
+        // 不能像 saturating_sub 那样把差额吞成 0 而看不出来。
+        let attributed: u64 = runs.iter().map(|r| r.stats.total_tokens()).sum();
+        let unattributed = match tokens.checked_sub(attributed) {
+            Some(v) => v,
+            None => {
+                tracing::warn!(tokens, attributed, "tokens 账不平：agent 归属超过总数");
+                0
+            }
+        };
 
         // guidance 新鲜度凭证：本轮生成的每个 guidance 文件都记 sha256。
         // 下游（下一轮 harness）消费时必须对照这份 provenance，否则分不清"新生"和"复制"。
@@ -565,10 +575,8 @@ impl RoundDispatcher {
             crate_name: self.cfg.crate_name.clone(),
             manager_epochs: session.stats().epochs,
             manager_outcome: describe(&outcome),
-            tokens_attributed: runs.iter().map(|r| r.stats.total_tokens()).sum(),
-            tokens_unattributed: tokens.saturating_sub(
-                runs.iter().map(|r| r.stats.total_tokens()).sum::<u64>(),
-            ),
+            tokens_attributed: attributed,
+            tokens_unattributed: unattributed,
             runs,
             harness_files: list_ext(&self.ctx.env.root().join("harnesses"), "rs"),
             campaigns: attribution.len(),
@@ -1058,18 +1066,21 @@ impl RoundDispatcher {
                 Ok(o) => {
                     let text = format!("{}\n{}", o.stdout, o.stderr);
                     if crate_frame.is_none() {
+                        // 必须是**本 crate 源码树**里的帧：cargo registry 的
+                        // libfuzzer-sys/src/lib.rs 也含 "/src/"，上一版会把依赖帧当 crate 帧。
+                        let src_prefix = self.ctx.src.display().to_string();
                         crate_frame = text
                             .split(" at ")
                             .skip(1)
                             .filter_map(|loc| loc.split_whitespace().next())
                             .map(|loc| loc.trim_end_matches(',').to_string())
                             .find(|loc| {
-                                loc.contains("/src/")
+                                loc.starts_with(&src_prefix)
+                                    && !loc.contains("fuzz_targets")
+                                    && !loc.contains("/fuzz/")
                                     && !loc.contains("/rustc/")
                                     && !loc.contains("/library/core/")
                                     && !loc.contains("/library/std/")
-                                    && !loc.contains("fuzz_targets")
-                                    && !loc.contains("/harnesses/")
                             });
                     }
                     // 存**原始 panic 行**：预先抽成位置会让 triage 再解析时丢掉 message
@@ -1093,6 +1104,75 @@ impl RoundDispatcher {
             }
         }
         (out, crate_frame)
+    }
+
+    /// 对单个失败槽：3 次重放 + 机械三分类，写 `harness_<id>_triage.md/.json`。
+    ///
+    /// 抽成方法是因为 **repair 需要 triage 报告**，而 repair 发生在 triage 之前
+    /// （上一版顺序反了：repair 去读一个还没写的文件，直接失败止损）。
+    async fn triage_slot(
+        &self,
+        harness_id: &str,
+        panic_at: Option<&str>,
+        binary: &Path,
+        artifact: &Path,
+        table: &PanicTable,
+        table_sha: &str,
+        repair_dir: &Path,
+    ) -> Result<crate::triage::Triage, String> {
+        let (replays, crate_frame) = self.replay(binary, artifact).await;
+        let evidence = CrashEvidence {
+            harness_id: harness_id.to_string(),
+            artifact: artifact.to_path_buf(),
+            binary: binary.to_path_buf(),
+            panic_at: panic_at.map(|s| s.to_string()),
+            replays,
+            table_sha: table_sha.to_string(),
+            crate_src: Some(self.cfg.src.clone()),
+            harness_src: Some(
+                self.ctx
+                    .env
+                    .root()
+                    .join("harnesses")
+                    .join(format!("harness_{harness_id}.rs")),
+            ),
+        };
+        if let Some(recorded) = panic_at {
+            let replayed = evidence
+                .replays
+                .iter()
+                .find_map(|x| crate::triage::location_from_top(x.stack_top.as_deref()));
+            if let Some(replayed) = replayed {
+                if !recorded.contains(&replayed) && !replayed.contains(recorded) {
+                    tracing::warn!(
+                        harness = %harness_id,
+                        recorded = %recorded,
+                        replayed = %replayed,
+                        "campaign 记录的 panic 位置与重放不一致，裁定以重放为准"
+                    );
+                }
+            }
+        }
+        let t = triage(&evidence, table).map_err(|e| format!("triage 拒绝: {e}"))?;
+        if let Ok(mut m) = self.triaged.lock() {
+            m.insert(harness_id.to_string(), t.clone());
+        }
+        let body = crate::triage::render_repair(&t, harness_id, &artifact.display().to_string());
+        let p = repair_dir.join(format!("harness_{harness_id}_triage.md"));
+        std::fs::write(&p, body.as_bytes())
+            .map_err(|e| format!("写 triage 报告失败: {e}"))?;
+        let jp = repair_dir.join(format!("harness_{harness_id}_triage.json"));
+        let jb = serde_json::json!({
+            "harness_id": harness_id,
+            "verdict": t.verdict.label(),
+            "anchor": t.anchor,
+            "repro_command": t.repro_command,
+            "doc_mismatch": t.doc_mismatch,
+            "table_sha": table_sha,
+            "crate_frame": crate_frame,
+        });
+        let _ = std::fs::write(&jp, serde_json::to_vec_pretty(&jb).unwrap_or_default());
+        Ok(t)
     }
 
     /// 组装 K 路 campaign 计划（只挑已编译且新鲜的 harness）。
@@ -1399,13 +1479,33 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 *m.entry(r.id.clone()).or_insert(0) += 1;
             }
         }
+        // triage / repair 的共用上下文（repair 依赖 triage 报告，必须先建好）。
+        let repair_dir = root.join("crash_reports");
+        std::fs::create_dir_all(&repair_dir).map_err(|e| format!("建 crash_reports 失败: {e}"))?;
+        let table_sha = sha256(table.render_md().as_bytes());
+        let binaries: std::collections::BTreeMap<String, PathBuf> = plans
+            .iter()
+            .map(|p| (p.id.clone(), p.binary.clone()))
+            .collect();
+
         // 0 measured 时先做一次有界 repair（只修一个槽），修回 measured 就不止损。
+        // repair 需要 triage 报告：先对目标槽做 3 次重放 + 机械三分类。
         if measured == 0 {
             let target = results
                 .iter()
                 .find(|r| r.state != CampaignState::Measured)
-                .map(|r| (r.id.clone(), r.crashes.first().cloned()));
-            if let (Some(repairer), Some((id, crash))) = (self.repairer.clone(), target) {
+                .map(|r| (r.id.clone(), r.crashes.first().cloned(), r.panic_at.clone()));
+            if let Some((id, crash, panic_at)) = &target {
+                if let (Some(binary), Some(artifact)) = (binaries.get(id), crash.as_ref()) {
+                    if let Err(e) = self
+                        .triage_slot(id, panic_at.as_deref(), binary, artifact, &table, &table_sha, &repair_dir)
+                        .await
+                    {
+                        tracing::warn!(harness = %id, error = %e, "repair 前的 triage 失败，退回通用 repair");
+                    }
+                }
+            }
+            if let (Some(repairer), Some((id, crash, _))) = (self.repairer.clone(), target) {
                 let req = RepairRequest {
                     harness_id: id.clone(),
                     crash_input: crash,
@@ -1461,82 +1561,24 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         std::fs::write(&path, attribution.as_bytes())
             .map_err(|e| format!("写归因表失败: {e}"))?;
 
-        let repair_dir = root.join("crash_reports");
-        std::fs::create_dir_all(&repair_dir).map_err(|e| format!("建 crash_reports 失败: {e}"))?;
-        let table_sha = sha256(table.render_md().as_bytes());
-        let binaries: std::collections::BTreeMap<String, PathBuf> = plans
-            .iter()
-            .map(|p| (p.id.clone(), p.binary.clone()))
-            .collect();
-
         let mut repairs = 0;
         for r in results.iter().filter(|r| r.state != CampaignState::Measured) {
             // 有 artifact 就做 3 次确定性重放 + 机械三分类；没有 artifact 就只写通用 repair
             if let Some(artifact) = r.crashes.first() {
                 if let Some(binary) = binaries.get(&r.id) {
-                    let (replays, crate_frame) = self.replay(binary, artifact).await;
-                    // 裁定只看"这个 artifact 自己重放出来的位置"：
-                    // campaign 的 panic_at 是从日志尾部抽的，可能对应另一个 crash 文件（实测出现过
-                    // 记录 311、重放 375 的不一致）。两者不同时记一条 warn，但以重放为准。
-                    let evidence = CrashEvidence {
-                        harness_id: r.id.clone(),
-                        artifact: artifact.clone(),
-                        binary: binary.clone(),
-                        panic_at: None,
-                        replays,
-                        table_sha: table_sha.clone(),
-                        crate_src: Some(self.cfg.src.clone()),
-                        harness_src: Some(
-                            root.join("harnesses")
-                                .join(format!("harness_{}.rs", r.id)),
-                        ),
-                    };
-                    if let Some(recorded) = &r.panic_at {
-                        let replayed = evidence
-                            .replays
-                            .iter()
-                            .find_map(|x| crate::triage::location_from_top(x.stack_top.as_deref()));
-                        if let Some(replayed) = replayed {
-                            if !recorded.contains(&replayed) && !replayed.contains(recorded) {
-                                tracing::warn!(
-                                    harness = %r.id,
-                                    recorded = %recorded,
-                                    replayed = %replayed,
-                                    "campaign 记录的 panic 位置与重放不一致，裁定以重放为准"
-                                );
-                            }
-                        }
-                    }
-                    match triage(&evidence, &table) {
-                        Ok(t) => {
-                            if let Ok(mut m) = self.triaged.lock() {
-                                m.insert(r.id.clone(), t.clone());
-                            }
-                            let body = crate::triage::render_repair(
-                                &t,
-                                &r.id,
-                                &artifact.display().to_string(),
-                            );
-                            let p = repair_dir.join(format!("harness_{}_triage.md", r.id));
-                            std::fs::write(&p, body.as_bytes())
-                                .map_err(|e| format!("写 triage 报告失败: {e}"))?;
-                            // D9：产品链路也必须落结构化 triage JSON。
-                            // 上一版只有 `ff triage` 子命令会写，campaign 只写 md，
-                            // 于是 findings 的 D10 crate_frame 永远读不到（恒 None）。
-                            let jp = repair_dir.join(format!("harness_{}_triage.json", r.id));
-                            let jb = serde_json::json!({
-                                "harness_id": r.id,
-                                "verdict": t.verdict.label(),
-                                "anchor": t.anchor,
-                                "repro_command": t.repro_command,
-                                "doc_mismatch": t.doc_mismatch,
-                                "table_sha": table_sha,
-                                "crate_frame": crate_frame,
-                            });
-                            let _ = std::fs::write(
-                                &jp,
-                                serde_json::to_vec_pretty(&jb).unwrap_or_default(),
-                            );
+                    match self
+                        .triage_slot(
+                            &r.id,
+                            r.panic_at.as_deref(),
+                            binary,
+                            artifact,
+                            &table,
+                            &table_sha,
+                            &repair_dir,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
                             repairs += 1;
                             continue;
                         }

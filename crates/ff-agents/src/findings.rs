@@ -459,4 +459,24 @@ mod tests {
         assert!(text.contains("unclassified=1"), "{text}");
         assert!(text.contains("missing: binary_sha256×1"), "{text}");
     }
+
+    #[test]
+    fn record_is_idempotent_when_an_accepted_record_exists() {
+        // 历史 bug：同一 harness 的旧合格记录留在 findings/，重跑这次字段不全的
+        // 重建又写进 near_misses/，于是同一条 finding 既被 headline 数了一次、
+        // 又在 near_misses 里单列一次（accepted=0 / rejected=1 同时出现）。
+        let d = std::env::temp_dir().join(format!("ff-find-idem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let a = artifact(&d.join("raw"));
+        let f = complete(&d, &a);
+        assert_eq!(record(&d, f, None).accepted.len(), 1);
+
+        let mut bad = complete(&d, &a);
+        bad.crate_name = String::new(); // 同一 id（r1-0001）的重建缺字段
+        let res = record(&d, bad, None);
+        assert!(res.accepted.is_empty());
+        assert!(res.rejected.is_empty(), "已有合格记录时不应再记 near_miss: {res:?}");
+        assert!(!d.join("near_misses/r1-0001").exists());
+        assert!(d.join("findings/r1-0001.json").is_file(), "旧记录不许被降级");
+    }
 }

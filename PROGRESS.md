@@ -715,3 +715,42 @@ r1: measured=1 tokens=682,150 llm_error=0 分母=31 triage 0001=harness-error
 r2: measured=1 tokens=891,838 llm_error=0 分母=31 triage 0002=harness-error
 再次运行同一命令 -> R1/R2 均"已完成，跳过"（断点续跑生效）
 ```
+
+## 验收返修与 HEAD 证据（2026-11-07T23:40+08:00）
+
+专家复审（验收测试工程师）判"不可签收"：证据早于全部 D 提交、D5/D1 是净回归、
+llm_error 从 render 删除导致静默归零、看门狗不杀子进程、`--injected` 直通晋升、
+D9/D10 未接产品链路、empty_mutation 被覆盖、K 归因不落盘、准入喂 `/proc/self/cmdline`。
+
+本轮修复（`fix(acceptance)` 及其后续）：
+
+- B2/D5：`denominator.branches` 是 `[file,line,col]` 数组，按对象读会塌成 `::0:0`；
+  改数组解析，命中 0 时回退文本，补单测
+- B3/D1：rustdoc 用 `impl.items` 定位 owner、`sig` 渲染参数/返回；解析失败返回空回退行扫描；
+  测试改成真实 JSON 形状
+- B4：`render()` 恢复 `llm_error` / `k_requested` / `slot_status`（消费端在读）
+- B5/D19：`spawn` + `kill_on_drop` + `start_kill` + `wait`；`FF_ROUND_TIMEOUT_SECS` 可压测
+- B6：confirmed* 必须锚点在 crate 源内、输入非空、3 次重放一致；历史假记录重跑时撤销
+- M1/M2/M3：产品链路写 triage JSON（含 crate_frame）、empty_mutation 不再被覆盖、K 原因落盘
+- M4：准入用真空文件；空输入崩在 crate 源内放行、崩在 harness 拒绝
+- M6：report 覆盖列取本轮最好（不再按 readdir 顺序）
+- M7：同 id 已在 `findings/` 时不再重复写 `near_misses/`（单测）
+- triage/repair 顺序：repair 需要 triage 报告，先 triage 再 repair
+- 失败轮（`round_status=failed`）不写完成标记；manifest 续跑不重置 `rounds_completed`
+
+HEAD 实测（`~/runs/accept-head4`，tinyvec 1.13.3，K=2，fuzz 60s，1.2M 预算）：
+
+```
+r1: measured=1 tokens=704,651 llm_error=1 分母=15 覆盖=12/15 findings=0
+r2（kill -9 打断后 resume）: measured=4 tokens=353,164 llm_error=0 覆盖仍 12/15
+manifest.rounds_completed=2；两轮都有 campaign_round_complete.json
+transcripts/index.jsonl 有 r1/r2 全量轨迹；.ff_src_sha 与源树 sha 一致
+elite.json covered_branches=12 与覆盖报告 12/15 对齐（D5 用真实数据验证）
+```
+
+D19 实测：`FF_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 ff-cli 进程、report.md 落盘、
+不写完成标记（`~/runs/accept-timeout3`）。
+
+仍未实测：>=2h 无人值守长跑；真实 K 钳制事件（本轮 `k_actual=2` 无钳制）；
+真实协议 400 补槽（本轮 `llm_error=1` 但没有 transcript 可归因）。
+

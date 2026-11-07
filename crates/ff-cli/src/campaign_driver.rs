@@ -46,7 +46,17 @@ async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, F
 }
 
 /// 每轮子进程硬超时：harness 生成 + campaign + coverage 的最坏情况给足，但绝不无限等。
+///
+/// `FF_ROUND_TIMEOUT_SECS` 可显式覆盖——运维需要按机器调，验收也需要用短超时验证
+/// "超时真的杀进程"（90 分钟没法在测试里等）。
 fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
+    if let Ok(s) = std::env::var("FF_ROUND_TIMEOUT_SECS") {
+        if let Ok(n) = s.parse::<u64>() {
+            if n > 0 {
+                return std::time::Duration::from_secs(n);
+            }
+        }
+    }
     let fuzz = args.fuzz_secs.saturating_mul(args.k as u64 * 2 + 2);
     // 下限 90 分钟；fuzz 时长调大时按实际规模放大，避免误杀长轮。
     std::time::Duration::from_secs(fuzz.saturating_add(45 * 60).max(90 * 60))
@@ -87,20 +97,48 @@ async fn run_ff_env(
     }
 }
 
-pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
-    std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+/// `<base>/manifest.json`：每轮结束后重写一次，记录**已完成轮次**。
+/// 只写一次的话，"跑到 r2 崩了"和"根本没开始"在盘上分不出来。
+/// 启动时不能把已完成轮次重置成 0 —— 续跑会把历史抹掉。
+fn write_manifest(args: &CampaignArgs, completed: u32) {
+    let prev = std::fs::read_to_string(args.base.join("manifest.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let last = if completed > 0 {
+        prev.as_ref()
+            .and_then(|v| v.get("last_round_completed_at").and_then(|x| x.as_str()))
+            .map(|s| s.to_string())
+            .or_else(|| Some(chrono_now()))
+    } else {
+        None
+    };
     let manifest = serde_json::json!({
         "crate": args.crate_name,
         "src": args.src.display().to_string(),
         "rounds": args.rounds,
+        "rounds_completed": completed,
         "k": args.k,
         "fuzz_secs": args.fuzz_secs,
         "max_round_tokens": args.max_round_tokens,
-        "started_at": chrono_now(),
+        "total_budget": args.total_budget,
+        "updated_at": chrono_now(),
+        "last_round_completed_at": last,
     });
-    let manifest_path = args.base.join("manifest.json");
-    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default())
-        .map_err(|e| FuzzForgeError::io(&manifest_path, e))?;
+    let path = args.base.join("manifest.json");
+    let _ = std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap_or_default());
+}
+
+pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
+    std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+    let already = (1..=args.rounds)
+        .filter(|n| {
+            args.base
+                .join(format!("r{n}"))
+                .join("campaign_round_complete.json")
+                .is_file()
+        })
+        .count() as u32;
+    write_manifest(&args, already);
     // P1-2：工作副本。所有 fuzz 写入（fuzz/、fuzz_targets/、target/）都落在 <base>/src，
     // 用户给的 --src 全程只读；同一 crate 并发跑多个 campaign 也不会互踩 [[bin]]。
     let work_src = args.base.join("src");
@@ -254,7 +292,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
             .collect();
         let round_deadline = round_timeout(&args);
-        let ok = run_ff_env(&[
+        let ok = match run_ff_env(&[
             "agent-round".to_string(),
             "--crate".to_string(),
             args.crate_name.clone(),
@@ -275,11 +313,28 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "--max-round-tokens".to_string(),
             args.max_round_tokens.to_string(),
         ], &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat(), round_deadline)
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // 看门狗/启动失败也要落 report（缺测记 null），否则"超时了"在盘上不可见。
+                let _ = write_report(&args);
+                return Err(e);
+            }
+        };
         if !ok {
             let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
                 "R{n} 的 agent-round 失败；已写 report.md（缺测记 null）；已完成的轮次保留，可重跑本命令续跑"
+            )));
+        }
+        // 失败轮（round_status=failed，典型是 0 measured）不许写完成标记：
+        // 否则续跑会把它当成功跳过，永远没有修复机会。
+        let rr = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
+        if rr.contains("round_status=failed") {
+            let _ = write_report(&args);
+            return Err(FuzzForgeError::State(format!(
+                "R{n} 的 round_status=failed（0 measured）：已写 report.md，不写完成标记，重跑即重试本轮"
             )));
         }
 
@@ -359,6 +414,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         });
         std::fs::write(&marker, serde_json::to_vec_pretty(&marker_body).unwrap_or_default())
             .map_err(|e| FuzzForgeError::io(&marker, e))?;
+        write_manifest(&args, n);
 
         println!("[campaign] ==== R{n}/{} end ====", args.rounds);
     }
