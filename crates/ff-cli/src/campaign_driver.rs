@@ -85,10 +85,23 @@ async fn run_ff_env(
         .map_err(|e| FuzzForgeError::State(format!("子命令启动失败: {e}")))?;
     match tokio::time::timeout(timeout, child.wait()).await {
         Err(_) => {
+            // 只杀直接子进程不够：fuzz 进程由 ff-exec 放进独立进程组，
+            // 父进程死掉后它们会变成孤儿继续写 --base。先按 PPid 链把后代全杀掉。
+            if let Some(pid) = child.id() {
+                let kids = descendants_of(pid);
+                for p in &kids {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &p.to_string()])
+                        .status();
+                }
+                if !kids.is_empty() {
+                    tracing::warn!(pid, descendants = kids.len(), "超时：已 kill 后代进程");
+                }
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
             Err(FuzzForgeError::State(format!(
-                "子命令超时（{}s）：已 kill 子进程，本轮判失败",
+                "子命令超时（{}s）：已 kill 子进程及其后代，本轮判失败",
                 timeout.as_secs()
             )))
         }
@@ -97,22 +110,111 @@ async fn run_ff_env(
     }
 }
 
+/// 进程树里所有后代（按 /proc 的 PPid 链）。
+///
+/// 只看直接子进程不够：fuzz 进程被 ff-exec 放进独立进程组，父进程被 kill 后
+/// 它们会变成孤儿继续写同一个 --base。Linux 上用 /proc 机械遍历。
+#[cfg(target_os = "linux")]
+fn descendants_of(root: u32) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    if let Ok(it) = std::fs::read_dir("/proc") {
+        for e in it.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let ppid = status
+                .lines()
+                .find(|l| l.starts_with("PPid:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(ppid) = ppid {
+                parent.insert(pid, ppid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        for (&pid, &ppid) in &parent {
+            if ppid == p && pid != root && seen.insert(pid) {
+                out.push(pid);
+                stack.push(pid);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn descendants_of(_root: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    let mut s = String::with_capacity(64);
+    for b in h.finalize() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// 证据用：当前二进制是哪个、什么时候构建的、仓库 HEAD 是什么。
+/// 验收时要能回答"这份产物是哪个 commit 的二进制跑出来的"。
+fn provenance_fields() -> serde_json::Value {
+    let exe = std::env::current_exe().ok();
+    let (binary, sha, built) = match &exe {
+        Some(p) => (
+            p.display().to_string(),
+            std::fs::read(p).map(|b| sha256_hex(&b)).unwrap_or_default(),
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        ),
+        None => (String::new(), String::new(), 0),
+    };
+    let git_head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(std::env::current_dir().unwrap_or_default())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    serde_json::json!({
+        "binary": binary,
+        "binary_sha256": sha,
+        "binary_mtime": built,
+        "git_head": git_head,
+    })
+}
+
+/// 已完成轮次里最晚的完成时间（从 marker 里读，不靠内存状态）。
+fn last_marker_time(base: &Path, rounds: u32) -> Option<String> {
+    (1..=rounds)
+        .filter_map(|n| {
+            std::fs::read_to_string(base.join(format!("r{n}/campaign_round_complete.json")))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("completed_at").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        })
+        .max()
+}
+
 /// `<base>/manifest.json`：每轮结束后重写一次，记录**已完成轮次**。
 /// 只写一次的话，"跑到 r2 崩了"和"根本没开始"在盘上分不出来。
 /// 启动时不能把已完成轮次重置成 0 —— 续跑会把历史抹掉。
 fn write_manifest(args: &CampaignArgs, completed: u32) {
-    let prev = std::fs::read_to_string(args.base.join("manifest.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let last = if completed > 0 {
-        prev.as_ref()
-            .and_then(|v| v.get("last_round_completed_at").and_then(|x| x.as_str()))
-            .map(|s| s.to_string())
-            .or_else(|| Some(chrono_now()))
-    } else {
-        None
-    };
-    let manifest = serde_json::json!({
+    let last = last_marker_time(&args.base, args.rounds);
+    let mut manifest = serde_json::json!({
         "crate": args.crate_name,
         "src": args.src.display().to_string(),
         "rounds": args.rounds,
@@ -124,6 +226,13 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
         "updated_at": chrono_now(),
         "last_round_completed_at": last,
     });
+    if let Some(obj) = manifest.as_object_mut() {
+        if let Some(prov) = provenance_fields().as_object() {
+            for (k, v) in prov {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
     let path = args.base.join("manifest.json");
     let _ = std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap_or_default());
 }
@@ -833,5 +942,25 @@ mod tests {
         .expect("w");
         // 命中 2 条（第 2、3 条）；第 4 条不在分母里，第 1 条 count=0。
         assert_eq!(covered_from_structured(&denom, &prof), Some(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descendants_walks_the_process_tree() {
+        // 直接子进程下面还有 sleep 孙进程；只看直接子进程会漏掉它们。
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .spawn()
+            .expect("spawn sh");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let kids = descendants_of(child.id());
+        assert!(!kids.is_empty(), "应能抓到 sleep 后代");
+        for p in &kids {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &p.to_string()])
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

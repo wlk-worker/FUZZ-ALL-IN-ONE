@@ -75,6 +75,18 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         let verdict = parse_field(&text, "- 判定：`").unwrap_or_default();
         match verdict.as_str() {
             "candidate" | "library-bug" => {
+                // 锚点不在 crate 源码树里（崩在 harness / fuzz_targets）：
+                // 这不是 crate 的 finding，连 candidate 都不算。
+                let anchor = parse_field(&text, "- 机械锚点：").unwrap_or_default();
+                if args
+                    .src
+                    .as_deref()
+                    .map(|s| !anchor.is_empty() && !anchor_path_in_src(&anchor, s))
+                    .unwrap_or(false)
+                {
+                    skipped += 1;
+                    continue;
+                }
                 let crate_frame = std::fs::read_to_string(
                     dir.join(format!("harness_{harness_id}_triage.json")),
                 )
