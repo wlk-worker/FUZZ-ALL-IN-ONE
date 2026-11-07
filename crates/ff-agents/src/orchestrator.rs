@@ -444,7 +444,7 @@ impl RoundDispatcher {
 
         // guidance 新鲜度凭证：本轮生成的每个 guidance 文件都记 sha256。
         // 下游（下一轮 harness）消费时必须对照这份 provenance，否则分不清"新生"和"复制"。
-        let guidance_provenance = collect_guidance_provenance(&self.ctx.env.root());
+        let guidance_provenance = collect_guidance_provenance(self.ctx.env.root());
         if let Ok(md) = serde_json::to_string_pretty(&guidance_provenance) {
             std::fs::write(
                 self.ctx.env.root().join("coverage_guidance/provenance.json"),
