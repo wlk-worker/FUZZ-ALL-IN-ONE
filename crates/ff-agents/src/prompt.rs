@@ -90,6 +90,10 @@ pub fn harness_prompt(
 4. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
 5. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
    它会自动把源码搬进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
+6. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
+   换 API 面、或重写整个文件。失败信息会原样回灌给你；改完立刻重新调用
+   `compile_and_check_harness`。连续 2 次编译失败必须**缩小** harness（砍掉一半操作种类）。
+7. 只能用「API 面清单」里出现的方法名；清单外的名字一律视为不存在。
 
 {constraint}
 

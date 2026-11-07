@@ -135,7 +135,8 @@ impl Tool for CompileHarnessTool {
         let manifest = fuzz_dir.join("Cargo.toml");
         if !manifest.is_file() {
             return Err(ToolError::new(format!(
-                "源码树里没有 fuzz bundle（缺 `{}`）。先让 BuilderAgent 把 `cargo fuzz init` 的产物建出来。",
+                "源码树里没有 fuzz bundle（缺 `{}`）。若走 ff campaign，工具会自动 bootstrap；\
+                 若直接调试，请先在源码树执行 `cargo +nightly fuzz init`。",
                 manifest.display()
             )));
         }
