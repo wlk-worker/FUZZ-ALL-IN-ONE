@@ -17,6 +17,7 @@
 use ff_core::FuzzForgeError;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
 pub struct CampaignArgs {
     pub crate_name: String,
@@ -37,7 +38,17 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
 
 /// 跑一条子命令并把输出接出去；返回是否成功。
 async fn run_ff(args: &[String]) -> Result<bool, FuzzForgeError> {
+    run_ff_env(args, &[]).await
+}
+
+async fn run_ff_env(
+    args: &[String],
+    envs: &[(&str, String)],
+) -> Result<bool, FuzzForgeError> {
     let mut cmd = tokio::process::Command::new(exe()?);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     cmd.args(args)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -55,11 +66,12 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
     for n in 1..=args.rounds {
         let out = args.base.join(format!("r{n}"));
-        let report = out.join("round_report.md");
+        // D4：只有**完整成功**的轮次才写 campaign_round_complete.json；
+        // 续跑只认这个标记，不再只看 round_report.md（后者在 0 measured 时也会被写）。
+        let marker = out.join("campaign_round_complete.json");
 
-        // 断点续跑：该轮已完成就跳过
-        if report.is_file() {
-            println!("[campaign] R{n} 已完成（发现 round_report.md），跳过");
+        if marker.is_file() {
+            println!("[campaign] R{n} 已完成（发现完成标记），跳过");
             if frozen_denominator.is_none() {
                 let d = out.join("coverage/denominator.json");
                 if d.is_file() {
@@ -87,7 +99,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         println!("[campaign] ==== R{n}/{} start ====", args.rounds);
-        let ok = run_ff(&[
+        let frozen_env: Vec<(&str, String)> = frozen_denominator
+            .iter()
+            .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
+            .collect();
+        let ok = run_ff_env(&[
             "agent-round".to_string(),
             "--crate".to_string(),
             args.crate_name.clone(),
@@ -107,7 +123,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             args.manager_epochs.to_string(),
             "--max-round-tokens".to_string(),
             args.max_round_tokens.to_string(),
-        ])
+        ], &frozen_env)
         .await?;
         if !ok {
             return Err(FuzzForgeError::State(format!(
@@ -127,7 +143,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             cov.push("--denominator".to_string());
             cov.push(den.display().to_string());
         }
-        let _ = run_ff(&cov).await?;
+        if !run_ff(&cov).await? {
+            return Err(FuzzForgeError::State(format!(
+                "R{n} 的 ff coverage 失败；不写完成标记，下一次运行会重跑该轮"
+            )));
+        }
         if frozen_denominator.is_none() {
             let d = out.join("coverage/denominator.json");
             if d.is_file() {
@@ -136,7 +156,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         // 每轮落账本
-        let _ = run_ff(&[
+        let target_commit = read_target_commit(&args.src).unwrap_or_else(|| "unknown".to_string());
+        if !run_ff(&[
             "findings".to_string(),
             "--out".to_string(),
             out.display().to_string(),
@@ -147,9 +168,24 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "--crate-version".to_string(),
             args.crate_version.clone().unwrap_or_else(|| "unknown".to_string()),
             "--commit".to_string(),
-            env!("CARGO_PKG_VERSION").to_string(),
+            target_commit.clone(),
         ])
-        .await?;
+        .await?
+        {
+            return Err(FuzzForgeError::State(format!(
+                "R{n} 的 ff findings 失败；不写完成标记"
+            )));
+        }
+
+        // 全部成功才写完成标记
+        let marker_body = serde_json::json!({
+            "round": n,
+            "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
+            "target_commit": target_commit,
+            "completed_at": chrono_now(),
+        });
+        std::fs::write(&marker, serde_json::to_vec_pretty(&marker_body).unwrap_or_default())
+            .map_err(|e| FuzzForgeError::io(&marker, e))?;
 
         println!("[campaign] ==== R{n}/{} end ====", args.rounds);
     }
@@ -210,6 +246,33 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     println!("[campaign] 报告：{}", path.display());
     println!("{md}");
     Ok(())
+}
+
+fn chrono_now() -> String {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default()
+}
+
+/// 目标 crate 的 git HEAD（从 src 往上找 .git/HEAD）。产品入口的 provenance 必须来自目标，不是 ff-cli 版本号。
+fn read_target_commit(src: &Path) -> Option<String> {
+    let mut cur = src.to_path_buf();
+    loop {
+        let head = cur.join(".git/HEAD");
+        if let Ok(text) = std::fs::read_to_string(&head) {
+            let t = text.trim().to_string();
+            if let Some(rest) = t.strip_prefix("ref: ") {
+                if let Ok(sha) = std::fs::read_to_string(cur.join(".git").join(rest)) {
+                    return Some(sha.trim().to_string());
+                }
+            }
+            return Some(t);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
 }
 
 /// 分档默认参数：冒烟 vs 真跑（产品文档里要区分这两档）。

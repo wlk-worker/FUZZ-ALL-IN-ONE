@@ -127,8 +127,24 @@ impl Finding {
         if blank(&self.oracle_type) {
             missing.push("oracle_type");
         }
-        if blank(&self.commit) {
+        if blank(&self.commit) || self.commit == "unknown" {
             missing.push("commit");
+        }
+        if self.cost_tokens == 0 {
+            missing.push("cost_tokens");
+        }
+        // D6：真 crate 的 confirmed 不能拿 harness 内部路径当 API
+        if self.triage == FindingTriage::Confirmed
+            && (self.api_impl.contains("fuzz_targets")
+                || self.api_impl.contains("harness_")
+                || self.api_impl.is_empty())
+        {
+            missing.push("api_impl(crate-api)");
+        }
+        if self.triage == FindingTriage::Confirmed
+            && (self.crate_version == "unknown" || self.crate_version.is_empty())
+        {
+            missing.push("crate_version");
         }
         if blank(&self.harness_sha256) {
             missing.push("harness_sha256");

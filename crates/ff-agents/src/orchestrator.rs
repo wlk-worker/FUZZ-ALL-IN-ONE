@@ -887,12 +887,20 @@ impl RoundDispatcher {
             tracing::warn!("非 ff-cli 进程：跳过 coverage digest 前置（测试/嵌入）");
             return Ok(());
         }
-        let output = tokio::process::Command::new(exe)
-            .arg("coverage")
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.arg("coverage")
             .arg("--src")
             .arg(&self.cfg.src)
             .arg("--out")
-            .arg(&out)
+            .arg(&out);
+        // D1：campaign 通过 FF_FROZEN_DENOMINATOR 传入第 1 轮冻结的分母，
+        // coverage agent 必须基于同一份分诊断，否则跨轮不可比（验收实测 32/280 vs 31/335）。
+        if let Ok(frozen) = std::env::var("FF_FROZEN_DENOMINATOR") {
+            if !frozen.is_empty() && Path::new(&frozen).is_file() {
+                cmd.arg("--denominator").arg(frozen);
+            }
+        }
+        let output = cmd
             .output()
             .await
             .map_err(|e| format!("跑 coverage 失败: {e}"))?;
