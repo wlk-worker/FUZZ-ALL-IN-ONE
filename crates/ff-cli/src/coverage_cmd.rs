@@ -290,7 +290,13 @@ fn write_report(
             covered_fixed as f32 * 100.0 / total_fixed as f32
         }
     );
-    digest.push_str(&profile.digest_md(pub_apis, 12));
+    // D25：digest_md 自带「# 六级覆盖摘要」标题，这里再拼一次会出现重复标题
+    let body = profile.digest_md(pub_apis, 12);
+    let body = body
+        .strip_prefix("# 六级覆盖摘要\n")
+        .map(|s| s.to_string())
+        .unwrap_or(body);
+    digest.push_str(&body);
     let digest_path = cov_root.join("digest.md");
     std::fs::write(&digest_path, digest.as_bytes())
         .map_err(|e| FuzzForgeError::io(&digest_path, e))?;
