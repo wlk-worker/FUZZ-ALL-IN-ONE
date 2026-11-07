@@ -105,3 +105,137 @@ target   /tmp/target-<builder>
 
 Lead 在集成时统一扫一遍 `\%TEMP\%\ff-staging` 和 `\%TEMP\%\ffb*`，发现残留即清理。
 另：从 Windows 拷入的文件会带 0755 权限，`git add` 前必须 `chmod 644`。
+
+## 环境核对 2026-11-07T10:36:28+08:00
+
+- 内核: Linux 6.6.87.2-microsoft-standard-WSL2 / Ubuntu 22.04.5 LTS
+- 逻辑核: 32；内存: 15884MB；swap: 4096MB
+- workspace 成员: 8 个（ff-core/store/exec/cov/llm/agents/cli/testkit）；另有 crates/ff-agent/ 孤儿目录未纳入成员
+- 靶子: 2 个 (smallvec, arrayvec)
+- 工具链: 1.101.0-nightly / cargo-fuzz 0.13.2
+- crates 镜像: sparse+https://rsproxy.cn/index/
+- LLM 凭据: **缺失**（OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL 均未设置）
+- M0 状态: ff-core traits + ff-llm openai/replay 已改（未提交），测试 163 通过 / 0 失败
+
+
+### LLM 凭据（2026-11-07T10:39:47+08:00）
+- 方案 A：scripts/llm-env.sh 从 ~/FuzzAgent/.env 读取 OPENAI_API_KEY/BASE_URL/MODEL，不复制、不打印；GITHUB_TOKEN 不导出。
+- 实测：max_tokens=1 的 ping 返回 HTTP 200，模型 qwen3.8-flash。
+- 注意：completion_tokens=114（其中 reasoning 110），说明该模型按推理 token 计费，cost 下限远高于 max_tokens 的直觉值。
+
+## M1 完成（2026-11-07T10:43:34+08:00）
+
+- 新增 `crates/ff-agents/src/environment.rs`：目录布局、越界写拒绝（含 `..` 逃逸）、退出产物门控。
+- 门控是纯词法路径规范化 + 本轮新增文件计数，不依赖外部状态。
+- 测试 7 条：布局创建 / 合法写 / 越界写 / 路径逃逸 / 空手退出被拒 / 有产物放行 / 假 LLM 四步流程。
+- 假 LLM 流程验证：越界写→observation 含「越界写入被拒绝」；空手 exit→含「退出被拒绝」；写对后再 exit→接受。
+- 全工作区测试：(见上方实测)
+
+## M2 完成：Manager + 3 个 agent 跑通一轮（2026-11-07T11:41:40+08:00）
+
+### 新增代码（只加不改，未重写任何已有 crate）
+- `crates/ff-agents/src/session.rs`（1051 行）：`AgentSession` = FuzzAgent `BaseAgent` 等价物。
+  独立历史、`MAX_AGENT_EPOCHS`、原生 function calling、**可被拒绝的 exit**、
+  token 两级处理（80% 注入收尾提醒 / 100% 强制终止）、工具白名单拒绝、错误回灌。
+  完成判据两种：`Artifact`（目录有新产物）与 `ArtifactAndVerified{tool}`
+  （最后一次写之后必须成功跑过该工具——改完不重建不许走）。
+- `crates/ff-agents/src/tool.rs`（1087 行）：`Tool` trait + 白名单注册表 + 文件沙箱
+  （写走 Environment 门控，读限源码树与产物目录）+ 文件导航（open/goto/scroll，
+  WINDOW=100 OVERLAP=2）+ find_file/search_file + bash（120s 超时，225 行截断）。
+- `crates/ff-agents/src/tool_rust.rs`（884 行）：`compile_and_check_harness`
+  （搬源码进 fuzz/fuzz_targets、注册 [[bin]]、`cargo +nightly fuzz build --sanitizer=address`）、
+  `run_fuzz_target`（语料/artifact 目录、超时、统计解析、`run.json` 落盘）、
+  `observe_current_states`（含"本轮缺口"结论）、`generate_coverage_guidance_report`。
+- `crates/ff-agents/src/orchestrator.rs`（707 行）：`RoundDispatcher` = Manager 的
+  `send_agent_task` 执行者（同步阻塞）；Manager 无 exit/无 bash；本轮目标 = harness+compile+
+  campaign+guidance，达成即 `GoalReached`。
+- `crates/ff-agents/src/prompt.rs`（170 行）：Manager / Harness / Executor / Coverage 四套提示词。
+- `crates/ff-cli/src/runner.rs`（73 行）+ `ff agent-round` 子命令：tokio 子进程、并发读管道、
+  超时 `start_kill`、独立进程组。**缺 LLM 凭据直接报错，不回退确定性路径。**
+
+### 测试
+- `cargo test --workspace`：**200 passed / 0 failed / 3 ignored**（M1 结束时 170）。
+- ff-agents 单测 73 条，包含：白名单越界、gate 拒绝退出、token 两级、
+  "改完必须重新验证"、编排级"假 LLM 四角色 + 假 runner 跑完整一轮"、轮次耗尽不臆造完成。
+
+### 真实 LLM 跑轮记录（arrayvec 0.7.8，qwen3.8-flash）
+
+| 轮 | 预算 | 结果 | tokens | 关键观察 |
+|---|---|---|---|---|
+| R1 | 60s/30/16 | 轮次耗尽，guidance=0 | 1,734,480 | **exit 没进工具表**，三个 agent 全部刷到上限；Manager 用 bash 自己读代码 |
+| R2 | 60s/16/10 | 轮次耗尽，guidance=0 | 395,083 | harness 编译通过；executor 正常 exit（4,169,130 execs / cov 498 / ft 2634）；Manager 10 轮没派 coverage |
+| R3 | 60s/20/8 | 轮次耗尽 | 304,394 | harness 正常 exit（16 轮，13KB 状态机）；Manager 8 轮被 harness 重派吃光 |
+| R4 | 60s/16/12 | **本轮目标达成** | 955,814 | harness→编译→campaign→guidance 全链路；guidance 10018 字节 |
+
+R4 产物（真实落盘，可复核）：
+`/home/wlk/runs/arrayvec-agent-round4/`
+- `harnesses/harness_0001.rs`（418 行，ArrayVec/ArrayString 状态机，libfuzzer_sys）
+- `fuzzers/fuzzer_0001/run.json`：`execs=0 cov=0 crashes=1 exit=77`
+- `coverage_guidance/harness_0001_guidance.md`：目标 API 组（带 `arrayvec.rs:行号`）+
+  必需 helper + 期望参数/调用序列 + seeds + dictionary
+- `round_report.md`
+
+### 这一轮暴露并已修掉的真问题
+1. **`exit` 从没进过模型的工具表** → 三个 agent 全部撞满轮次。修：session 在
+   `allow_exit` 时注入 exit schema（会话拦截，不走注册表）。R1→R2 直接可见差异。
+2. **门控用 `mtime >= started` 判断"本轮新文件"在 WSL2 上失效**（ext4 mtime 比
+   `SystemTime::now()` 早几毫秒，实测 `newer_than_started=false`）。修：改成
+   **目录快照差异**（路径→(mtime,len)），新增"重写已存在文件也算进度"用例。
+3. **Manager 用 bash 做探查**：R1 里 10 轮烧 85k tokens 没推进派活。修：Manager
+   白名单去掉 bash（对 FuzzAgent 的**刻意偏差**，理由写在 `MANAGER_TOOLS` 注释里）。
+4. **harness_id 由模型自己发明**：R1 出现 `arraystring_001` 野靶 + 手工编译。修：
+   派活时注入 canonical id；`run_fuzz_target` 要求 `harnesses/harness_<id>.rs` 存在，
+   不允许跑 bash 手搓出来的二进制。
+5. **模型不知道自己已经完成**：修：产物就绪时在 observation 末尾追加
+   "（门控状态：本轮产物已就绪，现在调用 exit 是合法的。）"——告知门控状态，不替模型决策。
+
+### 已知缺口（下一里程碑要处理，不许当"已知限制"糊过去）
+- R4 的 campaign 在**第 2 个 exec** 就 `exit=77`：harness 调 `ArrayString::remove(idx)`
+  未 clamp，命中 arrayvec 文档承诺的 panic（`array_string.rs:374`）。所以 `cov=0`。
+  这正是 **M5 的 harness-error 分类**案例：需要 triage 出"契约内 panic"并回灌 Repair 指令，
+  否则覆盖率永远是 0。M2 的验收是"一轮跑通"，不是"覆盖率好看"，但这条必须接着修。
+- 单个 harness agent 一轮 200k–270k tokens：探索期太长（bash 反复读源码）。
+  M4 的 guidance 落地后应把"探索"变成"按 guidance 写"。
+- 覆盖率解析仍是 `run.json` 里的 libFuzzer `cov:`，六级覆盖（M4）未接。
+
+### 费用
+本轮 4 次真实跑轮累计 **3,389,771 tokens**（实测，来自各轮 `round_report.md`/日志）。
+单价未验证（token-plan 计费口径未知），因此**人民币金额记为未验证**；
+按常见 qwen-flash 价位估算在个位数到十几元之间，接近 ¥20 阈值前会先报。
+
+## M2 收尾（2026-11-07T12:20+08:00，审计后的三件修补）
+
+审计裁决指出了三个必须补的洞，已全部落成代码 + 断言：
+
+1. **run.json 三态**：崩溃/超时早退时 libFuzzer 不打印汇总，此时
+   `stats:"missing"` 且 `execs/coverage/features` 写 `null`，不再写 0。
+   `0` 是"测到零"，`null` 是"没测到"。断言：`crashed_campaign_records_null_not_zero`。
+2. **guidance 证据门**：正文里声称"某个具体输入会崩/不会崩"时，写入前用该 harness
+   的二进制实际跑这个输入；对不上就拒绝整份 guidance。
+   断言：`evidence_gate_rejects_false_crash_claim` /
+   `evidence_gate_rejects_false_no_crash_claim` / `evidence_gate_accepts_true_crash_claim`。
+3. **工具表结构测试**：每个专家 agent 广播的 schema 必须 ⊆ 白名单且含 `exit`；
+   Manager 不得广播 write/bash/exit/编译/跑 fuzz；Coverage 不得有写工具。
+   断言：`every_expert_agent_broadcasts_exit_and_only_whitelisted_tools` 等三条。
+
+顺带修掉两个证据完整性问题（审计点出的"两个小洞"之外，自查发现的）：
+- **stale build**：`compile_and_check_harness` 先删旧二进制再编译，编译返回 0 后
+  仍校验产物比源码新；`run_fuzz_target` 拒绝二进制比源码旧的 campaign。
+  实测依据：R4 的 fuzz_targets 在 11:29:50 更新，但二进制还是 11:26:31（R3 的），
+  而 R4 的 run.json 把旧二进制的结果记到了新 harness 头上。
+- **疑似旧二进制**：证据门/run.json 都记录 `binary_sha256`，campaign 与产物可对账。
+
+`docs/deviations.md` 新增：D1 Manager 无 bash（含可证伪的代价）、D2 exit 由会话注入、
+D3 run.json 三态、D4 证据门、D5 二进制新鲜度。
+
+### 已知坑（给它一个名字：**自信伪证 / Confident False Evidence, CFE**）
+
+第 4 轮 coverage agent 用一套看似严谨的推理（`0x0a` 被 lossy() 当长度吃掉、
+arm 20 需要 0x14）得出"`0a` 到不了 remove、最短复现是 `00 14`"，并写进了 guidance
+和 seeds。审计用二进制实测推翻：`0a` **恰好**崩在 `array_string.rs:374`，`00 14` **不崩**
+（我在 2026-11-07T12:09 又独立复跑了一遍，结论一致）。
+
+这是本项目最危险的失败模式：**一个 agent 自信地给出可被一条命令推翻的结论，
+而流水线里没有任何东西去推翻它**。论文的核心主张是"每个决策扎根于运行时证据"。
+对策是 D4 的证据门；**残余风险**：只写"结构结论"、不落到具体字节的句子绕得过这道门，
+所以 M4 的六级覆盖数据必须来自插桩而不是 agent 转述。
