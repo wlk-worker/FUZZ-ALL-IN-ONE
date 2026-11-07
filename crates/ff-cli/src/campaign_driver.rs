@@ -71,6 +71,30 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         copy_tree(&args.src, &work_src)?;
         println!("[campaign] 工作副本：{}（源树只读）", work_src.display());
     }
+    // G4：干净 crate 没有 fuzz bundle——自动 bootstrap（此前要人手工 cargo fuzz init，
+    // 且报错文案指向永远不会被派出的 BuilderAgent）。
+    if !work_src.join("fuzz/Cargo.toml").is_file() {
+        let out = tokio::process::Command::new("cargo")
+            .arg("+nightly")
+            .arg("fuzz")
+            .arg("init")
+            .current_dir(&work_src)
+            .output()
+            .await
+            .map_err(|e| FuzzForgeError::State(format!("cargo fuzz init 启动失败: {e}")))?;
+        if !out.status.success() {
+            return Err(FuzzForgeError::State(format!(
+                "cargo fuzz init 失败：{}",
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            )));
+        }
+        println!("[campaign] 已 bootstrap fuzz bundle（工作副本内）");
+    }
     let mut frozen_denominator: Option<PathBuf> = None;
 
     for n in 1..=args.rounds {
@@ -79,15 +103,29 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 续跑只认这个标记，不再只看 round_report.md（后者在 0 measured 时也会被写）。
         let marker = out.join("campaign_round_complete.json");
 
-        if marker.is_file() {
-            println!("[campaign] R{n} 已完成（发现完成标记），跳过");
+        let current_sha = args
+            .commit
+            .clone()
+            .unwrap_or_else(|| source_tree_sha(&args.src));
+        let marker_sha = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("target_commit").and_then(|x| x.as_str()).map(|x| x.to_string()));
+        if marker.is_file() && marker_sha.as_deref() == Some(current_sha.as_str()) {
+            println!("[campaign] R{n} 已完成且源树未变（sha 一致），跳过");
+            if marker.is_file() {
+                println!("[campaign] R{n} 标记存在但源树 sha 已变：重跑该轮");
+                let _ = std::fs::remove_file(&marker);
+            }
             if frozen_denominator.is_none() {
                 let d = out.join("coverage/denominator.json");
                 if d.is_file() {
                     frozen_denominator = Some(d);
                 }
             }
-            continue;
+            if marker.is_file() {
+                continue;
+            }
         }
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
@@ -295,8 +333,13 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     for (n, m, t, e, d, c, tr, f) in &rows {
         md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {c} | {tr} | {f} |\n"));
     }
+    let tokens_cell = if missing_rounds > 0 {
+        format!("null（{missing_rounds} 轮缺测，未计入）")
+    } else {
+        total_tokens.to_string()
+    };
     md.push_str(&format!(
-        "\n**合计**：measured={total_measured}，tokens={total_tokens}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
+        "\n**合计**：measured={total_measured}，tokens={tokens_cell}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
     ));
     md.push_str(&format!(
         "\n- 源树身份：`{}`\n- crate 版本：`{}`\n",
