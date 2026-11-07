@@ -13,6 +13,7 @@
 //!   不写日志、不落盘，`Debug` 输出脱敏。
 
 use crate::counter::TokenCounter;
+use ff_core::{ChatMessage, ToolChoice, ToolRequest, ToolResponse};
 use ff_core::config::LlmConfig;
 use ff_core::error::FuzzForgeError;
 use ff_core::traits::{LlmClient, LlmRequest, LlmResponse};
@@ -187,6 +188,86 @@ impl OpenAiLlmClient {
             .map_err(|e| FuzzForgeError::Llm(format!("LLM 响应不是合法 JSON: {e}")))
     }
 
+    /// 构造带工具的请求体（JSON Schema 原样透传）。
+    fn build_tools_body(&self, req: &ToolRequest) -> Result<Value, FuzzForgeError> {
+        if req.messages.is_empty() {
+            return Err(FuzzForgeError::Llm("messages 不能为空".to_string()));
+        }
+        let max_tokens = if req.max_tokens == 0 {
+            self.config.max_tokens
+        } else {
+            req.max_tokens
+        };
+        if max_tokens == 0 {
+            return Err(FuzzForgeError::Llm("max_tokens 不能为 0".to_string()));
+        }
+        let temperature = if req.temperature.is_finite() && req.temperature >= 0.0 {
+            req.temperature
+        } else {
+            self.config.temperature
+        };
+        let messages: Vec<Value> = req.messages.iter().map(render_message).collect();
+        let mut body = json!({
+            "model": self.config.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        });
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!(match req.tool_choice {
+                ToolChoice::Auto => "auto",
+                ToolChoice::None => "none",
+                ToolChoice::Required => "required",
+            });
+        }
+        Ok(body)
+    }
+
+    /// 带工具的完整调用：同样的预算闸、重试一次、token 计数。
+    async fn complete_tools_inner(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+        let limit = self.config.max_tokens_per_round;
+        if limit > 0 && self.tokens.get() >= limit {
+            return Err(FuzzForgeError::Llm(format!(
+                "本轮 token 预算已用完（已用 {}，上限 {limit}）",
+                self.tokens.get()
+            )));
+        }
+
+        let body = self.build_tools_body(&req)?;
+        tracing::debug!(model = %self.config.model, "发送带工具的 LLM 请求");
+
+        let value = match self.send_once(&body).await {
+            Ok(value) => value,
+            Err(first) => {
+                tracing::warn!(error = %first, "LLM 请求失败，等待后重试一次");
+                tokio::time::sleep(self.retry_delay).await;
+                self.send_once(&body).await.map_err(|second| {
+                    FuzzForgeError::Llm(format!("重试后仍失败（首次: {first}；重试: {second}）"))
+                })?
+            }
+        };
+
+        let response = parse_tool_response(&value)?;
+        self.tokens
+            .add(response.prompt_tokens, response.completion_tokens);
+        Ok(response)
+    }
+
     /// 完整调用流程：预算闸 → 构造请求 → 失败重试一次 → 解析并计数。
     async fn complete_inner(&self, req: LlmRequest) -> Result<LlmResponse, FuzzForgeError> {
         let limit = self.config.max_tokens_per_round;
@@ -227,6 +308,107 @@ impl LlmClient for OpenAiLlmClient {
     ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send {
         async move { self.complete_inner(req).await }
     }
+
+    fn complete_tools(
+        &self,
+        req: ToolRequest,
+    ) -> impl std::future::Future<Output = Result<ToolResponse, FuzzForgeError>> + Send {
+        async move { self.complete_tools_inner(req).await }
+    }
+}
+
+/// 把 `ChatMessage` 渲染成 OpenAI 线格式。
+fn render_message(m: &ChatMessage) -> Value {
+    match m {
+        ChatMessage::System { content } => json!({ "role": "system", "content": content }),
+        ChatMessage::User { content } => json!({ "role": "user", "content": content }),
+        ChatMessage::Assistant {
+            content,
+            tool_calls,
+        } => {
+            if tool_calls.is_empty() {
+                json!({ "role": "assistant", "content": content })
+            } else {
+                let calls: Vec<Value> = tool_calls
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "type": "function",
+                            "function": { "name": c.name, "arguments": c.arguments }
+                        })
+                    })
+                    .collect();
+                json!({ "role": "assistant", "content": content, "tool_calls": calls })
+            }
+        }
+        ChatMessage::Tool {
+            tool_call_id,
+            content,
+        } => json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content }),
+    }
+}
+
+/// 解析带工具的响应：文本、`tool_calls`、usage。
+fn parse_tool_response(value: &Value) -> Result<ToolResponse, FuzzForgeError> {
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        return Err(FuzzForgeError::Llm(format!("LLM 返回错误: {message}")));
+    }
+
+    let message = value
+        .pointer("/choices/0/message")
+        .ok_or_else(|| FuzzForgeError::Llm("LLM 响应缺少 choices[0].message".to_string()))?;
+
+    let text = message
+        .get("content")
+        .and_then(extract_content)
+        .unwrap_or_default();
+
+    let mut tool_calls = Vec::new();
+    if let Some(items) = message.get("tool_calls").and_then(|v| v.as_array()) {
+        for (i, item) in items.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{i}"));
+            let name = item
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = item
+                .pointer("/function/arguments")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            tool_calls.push(ff_core::ToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
+
+    let prompt_tokens = value
+        .pointer("/usage/prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let completion_tokens = value
+        .pointer("/usage/completion_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    Ok(ToolResponse {
+        text,
+        tool_calls,
+        prompt_tokens,
+        completion_tokens,
+    })
 }
 
 /// 从 `/chat/completions` 响应 JSON 里提取文本与 usage。
@@ -563,5 +745,271 @@ mod tests {
             .build()
             .expect("构造测试 runtime");
         runtime.block_on(future)
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    use ff_core::{LlmClient, LlmRequest, ToolCall, ToolSchema};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn schema() -> ToolSchema {
+        ToolSchema {
+            name: "echo".to_string(),
+            description: "回显".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }),
+        }
+    }
+
+    fn request(messages: Vec<ChatMessage>) -> ToolRequest {
+        ToolRequest {
+            messages,
+            tools: vec![schema()],
+            max_tokens: 256,
+            temperature: 0.0,
+            tool_choice: ToolChoice::Auto,
+        }
+    }
+
+    #[test]
+    fn renders_tool_schema_and_tool_message() {
+        let built = OpenAiLlmClient::new(
+            ff_core::LlmConfig {
+                base_url: "http://127.0.0.1:1".to_string(),
+                model: "m".to_string(),
+                ..ff_core::LlmConfig::default()
+            },
+            "k".to_string(),
+        );
+        assert!(built.is_ok(), "client 构造失败");
+        let client = match built {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let req = request(vec![
+            ChatMessage::User {
+                content: "跑一下".to_string(),
+            },
+            ChatMessage::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "echo".to_string(),
+                    arguments: "{\"text\":\"hi\"}".to_string(),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: "echo:hi".to_string(),
+            },
+        ]);
+        let body = client.build_tools_body(&req).expect("body");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "echo");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn parses_tool_calls_from_response() {
+        let value = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_9",
+                        "type": "function",
+                        "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 7 }
+        });
+        let r = parse_tool_response(&value).expect("parse");
+        assert_eq!(r.text, "");
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].id, "call_9");
+        assert_eq!(r.tool_calls[0].name, "bash");
+        assert_eq!(r.prompt_tokens, 11);
+        assert_eq!(r.completion_tokens, 7);
+    }
+
+    /// 默认实现必须直接报错，否则旧 client 会静默走错路径。
+    struct NoTools;
+    impl LlmClient for NoTools {
+        fn complete(
+            &self,
+            _req: LlmRequest,
+        ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send
+        {
+            async { Err(FuzzForgeError::Llm("未实现".to_string())) }
+        }
+    }
+
+    struct Scripted {
+        replies: Vec<ToolResponse>,
+        next: AtomicUsize,
+    }
+
+    impl LlmClient for Scripted {
+        fn complete(
+            &self,
+            _req: LlmRequest,
+        ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send
+        {
+            async { Err(FuzzForgeError::Llm("未实现".to_string())) }
+        }
+
+        fn complete_tools(
+            &self,
+            _req: ToolRequest,
+        ) -> impl std::future::Future<Output = Result<ToolResponse, FuzzForgeError>> + Send
+        {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let reply = self.replies.get(i).cloned();
+            async move {
+                match reply {
+                    Some(r) => Ok(r),
+                    None => Err(FuzzForgeError::Llm("脚本用完".to_string())),
+                }
+            }
+        }
+    }
+
+    /// 验收：tool_call → 执行 → tool_call_id 配对 → 第二轮拿文本。
+    #[tokio::test]
+    async fn pairs_tool_call_id_across_turns() {
+        let client = Scripted {
+            replies: vec![
+                ToolResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "echo".to_string(),
+                        arguments: "hi".to_string(),
+                    }],
+                    prompt_tokens: 3,
+                    completion_tokens: 2,
+                },
+                ToolResponse {
+                    text: "done".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                },
+            ],
+            next: AtomicUsize::new(0),
+        };
+
+        let mut messages = vec![ChatMessage::User {
+            content: "跑 echo".to_string(),
+        }];
+
+        let first = client
+            .complete_tools(request(messages.clone()))
+            .await
+            .expect("第一轮");
+        assert_eq!(first.tool_calls.len(), 1);
+        assert_eq!(first.tool_calls[0].id, "call_1");
+
+        let observation = format!("echo:{}", first.tool_calls[0].arguments);
+        messages.push(ChatMessage::Assistant {
+            content: first.text.clone(),
+            tool_calls: first.tool_calls.clone(),
+        });
+        messages.push(ChatMessage::Tool {
+            tool_call_id: first.tool_calls[0].id.clone(),
+            content: observation,
+        });
+
+        let second = client.complete_tools(request(messages.clone())).await.expect("第二轮");
+        assert_eq!(second.text, "done");
+        assert!(second.tool_calls.is_empty());
+
+        // 配对检查：工具消息的 id 必须等于第一轮 tool_call 的 id
+        let mut paired = false;
+        for m in &messages {
+            if let ChatMessage::Tool { tool_call_id, .. } = m {
+                assert_eq!(tool_call_id, "call_1");
+                paired = true;
+            }
+        }
+        assert!(paired, "缺 tool 消息");
+    }
+
+    /// 真实端点验收（默认忽略）：证明模型接受 `tools` 字段并回 `tool_calls`。
+    /// 跑法：`source scripts/llm-env.sh && cargo test -p ff-llm -- --ignored live_tool_call`
+    #[test]
+    #[ignore = "需要真实 LLM 端点"]
+    fn live_tool_call_roundtrip() {
+        let base = std::env::var("OPENAI_BASE_URL").unwrap_or_default();
+        let model = std::env::var("OPENAI_MODEL").unwrap_or_default();
+        if base.trim().is_empty() || model.trim().is_empty() {
+            println!("SKIP: 缺 OPENAI_BASE_URL 或 OPENAI_MODEL");
+            return;
+        }
+        let config = ff_core::LlmConfig {
+            base_url: base,
+            model,
+            ..ff_core::LlmConfig::default()
+        };
+        let client = match OpenAiLlmClient::from_env(config) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("SKIP: 无法从环境构造客户端: {e}");
+                return;
+            }
+        };
+        let req = ToolRequest {
+            messages: vec![ChatMessage::User {
+                content: "请调用 echo 工具，参数 text 设为 \"hi\"。只调用工具，不要解释。".to_string(),
+            }],
+            tools: vec![schema()],
+            max_tokens: 512,
+            temperature: 0.0,
+            tool_choice: ToolChoice::Auto,
+        };
+        let built = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        assert!(built.is_ok(), "runtime 构造失败");
+        let rt = match built {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let result = rt.block_on(client.complete_tools(req));
+        match result {
+            Ok(r) => {
+                println!(
+                    "LIVE text={:?} tool_calls={:?} tokens={}/{}",
+                    r.text, r.tool_calls, r.prompt_tokens, r.completion_tokens
+                );
+                assert!(
+                    !r.tool_calls.is_empty(),
+                    "模型没有返回 tool_calls（可能不接受 tools 字段）"
+                );
+                assert_eq!(r.tool_calls[0].name, "echo");
+                assert!(!r.tool_calls[0].id.is_empty(), "tool_call 缺少 id");
+            }
+            Err(e) => {
+                println!("LIVE FAILED: {e}");
+                assert!(false, "真实调用失败");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn default_impl_rejects_tool_calls() {
+        let err = NoTools.complete_tools(request(Vec::new())).await;
+        assert!(err.is_err());
     }
 }

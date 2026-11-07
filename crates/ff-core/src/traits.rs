@@ -1,5 +1,6 @@
 use crate::coverage::{CoverageRaw, CoverageSnapshot, Gap};
 use crate::error::FuzzForgeError;
+use serde::{Deserialize, Serialize};
 use crate::exec::{BuildContext, CommandSpec, CoverageContext, FuzzRunContext, FuzzRunReport, InstanceContext};
 use crate::harness::{HarnessContext, HarnessProposal};
 use crate::outcome::{FuzzStats, ProcessOutcome};
@@ -60,12 +61,92 @@ pub struct LlmResponse {
     pub completion_tokens: u64,
 }
 
+
+/// 模型发起的一次工具调用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// 原始 JSON 字符串，交给工具自己解释。
+    pub arguments: String,
+}
+
+/// 给模型看的工具声明（参数是 JSON Schema）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSchema {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// 多轮对话消息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum ChatMessage {
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
+    Assistant {
+        #[serde(default)]
+        content: String,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        tool_call_id: String,
+        content: String,
+    },
+}
+
+/// `tool_choice` 取值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+}
+
+/// 带工具的多轮请求。
+#[derive(Debug, Clone)]
+pub struct ToolRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSchema>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub tool_choice: ToolChoice,
+}
+
+/// 带工具的响应。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
 /// LLM 客户端。实现里必须带 Replay/Record，以便离线测试。
 pub trait LlmClient: Send + Sync {
     fn complete(
         &self,
         req: LlmRequest,
     ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send;
+
+    /// 带工具的多轮调用。默认实现直接报错，旧 client 不用改。
+    fn complete_tools(
+        &self,
+        _req: ToolRequest,
+    ) -> impl std::future::Future<Output = Result<ToolResponse, FuzzForgeError>> + Send {
+        async {
+            Err(FuzzForgeError::Llm(
+                "该 LLM 客户端不支持 function calling".to_string(),
+            ))
+        }
+    }
 }
 
 /// 编译与 fuzz 的执行器。**唯一允许 Command::new 的地方。**

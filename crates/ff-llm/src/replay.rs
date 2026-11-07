@@ -32,6 +32,9 @@ pub struct RecordedResponse {
     /// completion token 数；缺省按 0 处理。
     #[serde(default)]
     pub completion_tokens: u64,
+    /// 模型发起的工具调用；缺省为空。
+    #[serde(default)]
+    pub tool_calls: Vec<ff_core::ToolCall>,
 }
 
 impl RecordedResponse {
@@ -41,6 +44,7 @@ impl RecordedResponse {
             text: response.text.clone(),
             prompt_tokens: response.prompt_tokens,
             completion_tokens: response.completion_tokens,
+            tool_calls: Vec::new(),
         }
     }
 
@@ -48,6 +52,26 @@ impl RecordedResponse {
     pub fn to_response(&self) -> LlmResponse {
         LlmResponse {
             text: self.text.clone(),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+        }
+    }
+
+    /// 从一次带工具的响应构造录制条目。
+    pub fn from_tool_response(response: &ff_core::ToolResponse) -> Self {
+        Self {
+            text: response.text.clone(),
+            prompt_tokens: response.prompt_tokens,
+            completion_tokens: response.completion_tokens,
+            tool_calls: response.tool_calls.clone(),
+        }
+    }
+
+    /// 还原成 [`ff_core::ToolResponse`]。
+    pub fn to_tool_response(&self) -> ff_core::ToolResponse {
+        ff_core::ToolResponse {
+            text: self.text.clone(),
+            tool_calls: self.tool_calls.clone(),
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
         }
@@ -168,6 +192,18 @@ impl LlmClient for ReplayLlmClient {
             Ok(recorded.to_response())
         }
     }
+
+    fn complete_tools(
+        &self,
+        _req: ff_core::ToolRequest,
+    ) -> impl Future<Output = Result<ff_core::ToolResponse, FuzzForgeError>> + Send {
+        async move {
+            let recorded = self.take_next()?;
+            self.tokens
+                .add(recorded.prompt_tokens, recorded.completion_tokens);
+            Ok(recorded.to_tool_response())
+        }
+    }
 }
 
 /// 包装任意客户端，把每次成功响应追加录制到本地 JSON 文件。
@@ -262,6 +298,26 @@ impl<C: LlmClient> LlmClient for RecordLlmClient<C> {
             Ok(response)
         }
     }
+
+    fn complete_tools(
+        &self,
+        req: ff_core::ToolRequest,
+    ) -> impl Future<Output = Result<ff_core::ToolResponse, FuzzForgeError>> + Send {
+        async move {
+            let response = self.inner.complete_tools(req).await?;
+            let recorded = RecordedResponse::from_tool_response(&response);
+            let snapshot = {
+                let mut guard = self
+                    .responses
+                    .lock()
+                    .map_err(|_| FuzzForgeError::Llm("录制缓冲锁已中毒".to_string()))?;
+                guard.push(recorded);
+                guard.clone()
+            };
+            self.persist(&snapshot)?;
+            Ok(response)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +357,7 @@ mod tests {
             text: format!("reply-{index}"),
             prompt_tokens: 3,
             completion_tokens: 5,
+            tool_calls: Vec::new(),
         }
     }
 
@@ -456,5 +513,47 @@ mod tests {
         let replay = ReplayLlmClient::from_path(&path).expect("空回放文件");
         assert!(replay.is_empty());
         let _ = fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod tool_cassette_tests {
+    use super::*;
+    use ff_core::ToolCall;
+
+    /// cassette 必须能承载 tool_calls，否则重放时 agent 循环就断了。
+    #[test]
+    fn cassette_carries_tool_calls() {
+        let json = r#"{
+            "schema_version": 1,
+            "responses": [
+                {
+                    "text": "",
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "tool_calls": [
+                        { "id": "call_1", "name": "bash", "arguments": "{\"command\":\"ls\"}" }
+                    ]
+                }
+            ]
+        }"#;
+        let recording: serde_json::Value = serde_json::from_str(json).expect("json");
+        let entries = recording["responses"].as_array().expect("array");
+        let recorded: RecordedResponse =
+            serde_json::from_value(entries[0].clone()).expect("entry");
+        assert_eq!(recorded.tool_calls.len(), 1);
+        let back = recorded.to_tool_response();
+        assert_eq!(back.tool_calls[0].id, "call_1");
+        assert_eq!(back.tool_calls[0].name, "bash");
+        assert_eq!(back.prompt_tokens, 5);
+        // 普通响应仍然兼容旧 cassette
+        let plain: RecordedResponse = serde_json::from_str(r#"{"text":"hi"}"#).expect("plain");
+        assert!(plain.tool_calls.is_empty());
+        assert_eq!(plain.to_response().text, "hi");
+        let _ = ToolCall {
+            id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+        };
     }
 }
