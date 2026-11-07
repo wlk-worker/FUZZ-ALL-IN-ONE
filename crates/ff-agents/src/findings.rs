@@ -65,8 +65,10 @@ pub struct Finding {
     pub crate_version: String,
     /// 崩在哪（实现位置所属函数，如 `ArrayVecImpl::truncate`）。
     pub api_impl: String,
-    /// 用户调什么（公开 API，如 `ArrayVec::truncate`）。上游报告用这个。
-    pub api_public: String,
+    /// 用户调什么（公开 API，如 `ArrayVec::truncate`）。
+    /// **解析不出来就是 null**——不许填一个形状正确的假值（`truncate::truncate` 那种）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub api_public: Option<String>,
     pub trigger_input: TriggerInput,
     pub expected_vs_actual: String,
     pub repro_command: String,
@@ -95,9 +97,8 @@ impl Finding {
         if blank(&self.api_impl) {
             missing.push("api_impl");
         }
-        if blank(&self.api_public) {
-            missing.push("api_public");
-        }
+        // api_public 允许为 None（解析失败写 null），不因此拒收 finding
+
         if !self.trigger_input.path.is_file() {
             missing.push("trigger_input.path");
         }
@@ -325,7 +326,7 @@ mod tests {
             crate_name: "arrayvec".to_string(),
             crate_version: "0.7.8".to_string(),
             api_impl: "ArrayStringImpl::remove".to_string(),
-            api_public: "ArrayString::remove".to_string(),
+            api_public: Some("ArrayString::remove".to_string()),
             trigger_input: TriggerInput {
                 path: artifact.to_path_buf(),
                 sha256: sha256_file(artifact).unwrap_or_default(),

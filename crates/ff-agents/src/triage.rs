@@ -87,6 +87,9 @@ pub struct Triage {
     pub rationale: String,
     /// 针对 panic 原文的修复提示（容量/越界/UB 等）。
     pub hint: String,
+    /// 文档承诺了 Panics，但**类别与本次 panic 不符** —— 这是"文档没覆盖的 panic"，
+    /// 仍然保留为 candidate（假阴性比假阳性贵）。
+    pub doc_mismatch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +149,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("3 次重放只有 {crashed} 次崩：不是确定性崩溃"),
             hint: "非确定性：先固定输入重放 10 次看栈顶分布".to_string(),
+            doc_mismatch: false,
         });
     }
     if tops.len() > 1 {
@@ -156,6 +160,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("3 次都崩但栈顶有 {} 种（很可能是 UB）", tops.len()),
             hint: "栈顶不一致：优先找未初始化读 / UB，不要用 guard 掩盖".to_string(),
+            doc_mismatch: false,
         });
     }
 
@@ -179,6 +184,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                 truncate(&message)
             ),
             hint,
+            doc_mismatch: false,
         }),
         CrashClass::HarnessCode { file, line } => Ok(Triage {
             verdict: Verdict::HarnessError,
@@ -187,13 +193,17 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("panic 落在 harness 自己的源文件里。原文：{}", truncate(&message)),
             hint,
+            doc_mismatch: false,
         }),
         CrashClass::Candidate { file, line } => {
             // 第三判据（与 Unknown 分支同一判据）：表外 panic 如果落在
             // "文档承诺会 panic" 的函数上，那仍是有文档的契约 —— 按 harness 违约处理。
             // 这一类正是 14 条表扫不到的 core 传播 panic（切片索引/`unwrap`/溢出）。
             if let Some(src) = &ev.crate_src {
-                if documented_panic_at(&src.display().to_string(), &file, *line) {
+                let conds = documented_panic_at(&src.display().to_string(), &file, *line);
+                let cat = panic_category(&message);
+                let matched = cat.map(|c| conds.contains(&c)).unwrap_or(false);
+                if matched {
                     return Ok(Triage {
                         verdict: Verdict::HarnessError,
                         anchor: format!("{file}:{line}（文档承诺会 panic 的 API）"),
@@ -204,22 +214,32 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                             truncate(&message)
                         ),
                         hint,
+                        doc_mismatch: false,
                     });
                 }
             }
+            // 文档承诺了 Panics 但类别不匹配 -> 仍保留 candidate，并标记 doc_mismatch
+            let doc_mismatch = match (&ev.crate_src, &message) {
+                (Some(src), msg) => {
+                    let conds = documented_panic_at(&src.display().to_string(), &file, *line);
+                    !conds.is_empty() && panic_category(msg).map(|c| !conds.contains(&c)).unwrap_or(true)
+                }
+                _ => false,
+            };
             Ok(Triage {
                 verdict: Verdict::Candidate,
                 anchor: format!("{file}:{line}"),
                 repro_command: Some(repro_command),
                 replay_summary: Some(replay_summary),
                 rationale: format!(
-                    "确定性崩溃，但 {}:{} 不在已知契约站点表里（表 sha {}），且文档未承诺 panic：可能是真缺陷。原文：{}",
+                    "确定性崩溃，但 {}:{} 不在已知契约站点表里（表 sha {}），且文档承诺的类别与本次 panic 不匹配：可能是真缺陷。原文：{}",
                     file,
                     line,
                     ev.table_sha,
                     truncate(&message)
                 ),
                 hint,
+                doc_mismatch,
             })
         }
         // 第三判据：表外 panic 若落在"文档承诺会 panic"的函数上，仍是契约（harness-error）。
@@ -231,12 +251,13 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                 .find_map(|r| location_from_top(r.stack_top.as_deref()));
             if let (Some(src), Some(loc)) = (&ev.crate_src, loc.clone()) {
                 if let Some((looked, line)) = split_location(&loc) {
+                    let conds = crate::panic_table::documented_panic_at(
+                        &src.display().to_string(),
+                        &looked,
+                        line,
+                    );
                     if !looked.contains("fuzz_targets")
-                        && crate::panic_table::documented_panic_at(
-                            &src.display().to_string(),
-                            &looked,
-                            line,
-                        )
+                        && panic_category(&message).map(|c| conds.contains(&c)).unwrap_or(false)
                     {
                         return Ok(Triage {
                             verdict: Verdict::HarnessError,
@@ -249,6 +270,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                                 truncate(&message)
                             ),
                             hint,
+                            doc_mismatch: false,
                         });
                     }
                 }
@@ -261,6 +283,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                 rationale: "没有 panic 位置，无法锚定契约；**未定性**，不得当成真缺陷也不得吞掉"
                     .to_string(),
                 hint,
+                doc_mismatch: false,
             })
         }
     }
@@ -315,6 +338,25 @@ pub fn location_from_top(top: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+/// panic message -> 类别（用于与文档承诺比对）。
+pub fn panic_category(message: &str) -> Option<crate::panic_table::DocCondition> {
+    use crate::panic_table::DocCondition;
+    let m = message.to_lowercase();
+    if m.contains("index") || m.contains("out of bounds") || m.contains("range") || m.contains("slice") {
+        return Some(DocCondition::Index);
+    }
+    if m.contains("capacity") || m.contains("insufficient") || m.contains("full") {
+        return Some(DocCondition::Capacity);
+    }
+    if m.contains("char boundary") || m.contains("utf-8") || m.contains("utf8") {
+        return Some(DocCondition::Utf8);
+    }
+    if m.contains("overflow") || m.contains("underflow") || m.contains("attempt to") {
+        return Some(DocCondition::Arithmetic);
+    }
+    None
 }
 
 /// `file:line[:col]` -> `(file, line)`。
@@ -602,7 +644,7 @@ mod tests {
         std::fs::create_dir_all(d.join("src")).expect("dir");
         std::fs::write(
             d.join("src/lib.rs"),
-            "/// Truncate.\n/// ***Panics*** if `new_len` exceeds the length.\npub fn truncate(&mut self, new_len: usize) {\n    let _ = &self.as_slice()[new_len..];\n}\n",
+            "/// Truncate.\n/// ***Panics*** if the index is out of bounds.\npub fn truncate(&mut self, new_len: usize) {\n    let _ = &self.as_slice()[new_len..];\n}\n",
         )
         .expect("write");
 
@@ -642,6 +684,39 @@ mod tests {
     }
 
     #[test]
+    fn doc_condition_mismatch_keeps_candidate_and_marks_mismatch() {
+        // 文档只说"容量超了会 panic"，实际崩的是"减法溢出" —— 文档没承诺这一类，
+        // 必须保留 candidate（假阴性比假阳性贵），并标记 doc_mismatch。
+        let d = std::env::temp_dir().join(format!("ff-doc-mm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).expect("dir");
+        std::fs::write(
+            d.join("src/lib.rs"),
+            "/// Push.\n/// ***Panics*** if the capacity is exceeded.\npub fn push(&mut self, x: u8) {\n    self.len = self.len - 3;\n}\n",
+        )
+        .expect("write");
+        let replays: Vec<Replay> = (0..3)
+            .map(|_| Replay {
+                exit_code: 77,
+                stack_top: Some(format!("{}:4:5", d.join("src/lib.rs").display())),
+                message: Some("attempt to subtract with overflow".to_string()),
+            })
+            .collect();
+        let e = CrashEvidence {
+            harness_id: "0001".to_string(),
+            artifact: PathBuf::from("/tmp/crash"),
+            binary: PathBuf::from("/tmp/harness_0001"),
+            panic_at: None,
+            replays,
+            table_sha: "sha".to_string(),
+            crate_src: Some(d.clone()),
+        };
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Candidate, "{t:?}");
+        assert!(t.doc_mismatch, "类别不符必须标记 doc_mismatch: {t:?}");
+    }
+
+    #[test]
     fn no_panic_line_is_unclassified_and_forbids_causal_hints() {
         let e = CrashEvidence {
             harness_id: "0001".to_string(),
@@ -677,6 +752,7 @@ mod tests {
             replay_summary: Some("#1 exit=77".to_string()),
             rationale: "非契约站点".to_string(),
             hint: hint_for("CapacityError: insufficient capacity"),
+            doc_mismatch: false,
         };
         let text = render_repair(&t, "0001", "/tmp/crash");
         assert!(text.contains("不许加 guard"), "{text}");
@@ -708,6 +784,7 @@ mod tests {
             replay_summary: Some("#1".to_string()),
             rationale: "harness 自身".to_string(),
             hint: "容量".to_string(),
+            doc_mismatch: false,
         };
         let text = render_repair(&t, "0008", "/tmp/c");
         assert!(text.contains("exit=0 不再崩"), "harness-error 的验收是「不再崩」: {text}");

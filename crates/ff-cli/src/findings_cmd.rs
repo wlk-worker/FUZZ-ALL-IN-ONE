@@ -181,14 +181,15 @@ fn build_finding(
 }
 
 /// 把 `file:line` 反查成 `Impl::fn`，再尽力走一跳委派得到公开 API。
-fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, String) {
+fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, Option<String>) {
+    let fallback = (anchor.to_string(), None);
     let Some(src) = src else {
-        return (anchor.to_string(), anchor.to_string());
+        return fallback;
     };
     let Some((file, line)) = anchor.rsplit_once(':').and_then(|(f, l)| {
         l.trim().parse::<usize>().ok().map(|n| (f.to_string(), n))
     }) else {
-        return (anchor.to_string(), anchor.to_string());
+        return fallback;
     };
     // 锚点可能是绝对路径；也允许相对 crate 根
     let path = if Path::new(&file).is_absolute() {
@@ -198,11 +199,11 @@ fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, String) {
     };
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(_) => return (anchor.to_string(), anchor.to_string()),
+        Err(_) => return fallback,
     };
     let lines: Vec<&str> = text.lines().collect();
     if line == 0 || line > lines.len() {
-        return (anchor.to_string(), anchor.to_string());
+        return fallback;
     }
     // 向上找最近的 fn
     let mut fn_name = None;
@@ -221,7 +222,7 @@ fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, String) {
         }
     }
     let Some(fn_name) = fn_name else {
-        return (anchor.to_string(), anchor.to_string());
+        return fallback;
     };
     // 向上找最近的 impl 类型
     let mut ty = None;
@@ -245,12 +246,12 @@ fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, String) {
         None => fn_name.clone(),
     };
     // 公开 API：同一个 fn 名在 ArrayVec/ArrayString 这类对外类型上的委派
-    let public_ty = ty
+    // 只有真解析到 impl 类型时才给 api_public；否则 null（不许造 `truncate::truncate`）
+    let api_public = ty
         .as_deref()
         .map(|t| t.trim_end_matches("Impl").to_string())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| api_impl.clone());
-    let api_public = format!("{public_ty}::{fn_name}");
+        .map(|t| format!("{t}::{fn_name}"));
     (api_impl, api_public)
 }
 
