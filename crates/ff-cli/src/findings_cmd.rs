@@ -75,6 +75,12 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         let verdict = parse_field(&text, "- 判定：`").unwrap_or_default();
         match verdict.as_str() {
             "candidate" | "library-bug" => {
+                let crate_frame = std::fs::read_to_string(
+                    dir.join(format!("harness_{harness_id}_triage.json")),
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("crate_frame").and_then(|x| x.as_str()).map(|x| x.to_string()));
                 let finding = build_finding(
                     out,
                     &round_id,
@@ -86,6 +92,7 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                     &text,
                     args.src.as_deref(),
                     args.injected,
+                    crate_frame.as_deref(),
                 );
                 let artifact = finding.trigger_input.path.clone();
                 let res = record(out, finding, Some(&artifact));
@@ -104,10 +111,18 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
             if path.extension().map(|x| x == "json").unwrap_or(false) {
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if let Ok(f) = serde_json::from_str::<ff_agents::findings::Finding>(&text) {
-                        let triage_path = dir.join(format!("harness_{}_triage.md", f.harness_id));
-                        let ok = std::fs::read_to_string(&triage_path)
-                            .map(|t| t.contains("candidate") || t.contains("library-bug"))
-                            .unwrap_or(false);
+                        let json_path = dir.join(format!("harness_{}_triage.json", f.harness_id));
+                        let ok = std::fs::read_to_string(&json_path)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                            .and_then(|v| v.get("verdict").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                            .map(|v| v == "candidate" || v == "library-bug")
+                            .unwrap_or_else(|| {
+                                let md = dir.join(format!("harness_{}_triage.md", f.harness_id));
+                                std::fs::read_to_string(&md)
+                                    .map(|t| t.contains("candidate") || t.contains("library-bug"))
+                                    .unwrap_or(false)
+                            });
                         if !ok {
                             let revoked = path.with_extension("json.revoked");
                             let _ = std::fs::rename(&path, revoked);
@@ -165,6 +180,7 @@ fn build_finding(
     triage_text: &str,
     src: Option<&Path>,
     injected: bool,
+    crate_frame: Option<&str>,
 ) -> Finding {
     let anchor = parse_field(triage_text, "- 机械锚点：").unwrap_or_default();
     let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
@@ -193,7 +209,14 @@ fn build_finding(
     };
 
     // api：锚点是 file:line，要反查所属函数；公开 API 再沿委派走一跳（尽力而为）
-    let (api_impl, api_public) = resolve_api(&anchor, src);
+    // D10：若 panic 锚点在 core/std 里，用 backtrace 抓到的 crate 帧来解析 API
+    let api_anchor = match crate_frame {
+        Some(f) if anchor.contains("/library/core/") || anchor.contains("/rustc/") => {
+            f.to_string()
+        }
+        _ => anchor.clone(),
+    };
+    let (api_impl, api_public) = resolve_api(&api_anchor, src);
 
     Finding {
         crate_name: crate_name.to_string(),
