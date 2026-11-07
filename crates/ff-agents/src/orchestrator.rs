@@ -137,6 +137,8 @@ pub struct RoundReport {
     pub guidance_prompt: Vec<(String, String)>,
     /// (请求 K, 实际 K, 原因)
     pub k_plan: (u32, u32, String),
+    /// D12：上一轮 guidance 的消费情况（文件 → hit/total），证明"指导被真的调到"
+    pub guidance_consumed: Vec<(String, String)>,
     /// complete / failed（失败轮不许长得像完成）
     pub round_status: String,
     /// 按 agent 汇总的 tokens 与未归属差额（账要平）
@@ -183,6 +185,9 @@ impl RoundReport {
             self.guidances.len(),
             self.tokens
         ));
+        for (f, v) in &self.guidance_consumed {
+            out.push_str(&format!("guidance_consumed: {f}={v}\n"));
+        }
         out.push_str(&format!("round_status={}\n", self.round_status));
         out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
         out.push_str(&format!("tokens_unattributed={}\n", self.tokens_unattributed));
@@ -558,6 +563,7 @@ impl RoundDispatcher {
             measured,
             attribution,
             guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
+            guidance_consumed: Self::check_guidance_consumption(self.ctx.env.root()),
             round_status: if matches!(self.stage(), Stage::RoundComplete) {
                 "complete".to_string()
             } else {
@@ -1174,7 +1180,74 @@ impl RoundDispatcher {
     }
 
 
-    /// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
+    /// D12：检查上一轮 guidance 里点名的 API 是否真的被调用过。
+/// 判据是插桩数据（profile.json 的函数 count>0），不是"文件进了 prompt"。
+fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let dir = root.join("inputs/prev_guidance");
+    let Ok(it) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    // 收集所有 profile 里的函数名与调用计数
+    let mut called: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Ok(fz) = std::fs::read_dir(root.join("fuzzers")) {
+        for e in fz.flatten() {
+            let prof = e.path().join("coverage/profile.json");
+            if let Ok(text) = std::fs::read_to_string(&prof) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
+                        for f in funcs {
+                            let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                            let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                            if count > 0 && !name.is_empty() {
+                                // 只保留最后一段函数名，便于和 guidance 里的短名匹配
+                                let short = name.rsplit("::").next().unwrap_or(name).to_string();
+                                called.insert(short);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut files: Vec<std::path::PathBuf> = it.flatten().map(|e| e.path()).collect();
+    files.sort();
+    for f in files {
+        if f.extension().map(|x| x != "md").unwrap_or(true) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        let mut names: Vec<String> = Vec::new();
+        for part in text.split('`').skip(1).step_by(2) {
+            let t = part.trim();
+            if !t.is_empty()
+                && t.len() <= 80
+                && t.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+            {
+                let short = t.rsplit("::").next().unwrap_or(t).to_string();
+                if !names.contains(&short) {
+                    names.push(short);
+                }
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let hit = names.iter().filter(|n| called.contains(*n)).count();
+        out.push((
+            f.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            format!("{hit}/{}", names.len()),
+        ));
+    }
+    out
+}
+
+/// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
     ///
     /// **绝不能从 `coverage_guidance/` 读**——那是本轮输出。混用会让"复制上一轮文件"
     /// 和"本轮生成"无法区分（M5.5 实测：三轮 guidance md5 完全相同，实验直接作废）。
