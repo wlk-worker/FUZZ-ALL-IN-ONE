@@ -127,6 +127,8 @@ pub struct RoundReport {
     pub panic_table_sha: String,
     /// 本轮崩溃槽位的机械判定（id, verdict）。
     pub triage: Vec<(String, String)>,
+    /// 本轮 guidance 的 (文件名, sha256) —— 新鲜度凭证。
+    pub guidance_shas: Vec<(String, String)>,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -168,6 +170,9 @@ impl RoundReport {
             self.guidances.len(),
             self.tokens
         ));
+        for (name, sha) in &self.guidance_shas {
+            out.push_str(&format!("guidance_sha: {name} {sha}\n"));
+        }
         if !self.triage.is_empty() {
             out.push_str(&format!("triage: {}\n", self.triage.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(", ")));
         }
@@ -357,6 +362,34 @@ impl RoundDispatcher {
     /// 跑一轮：Manager 决定派谁，派活同步阻塞。
     pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FuzzForgeError> {
         let started_at = SystemTime::now();
+        // 输入/输出分离：本轮输出目录必须从空开始。
+        // 若里面已经有上一轮的文件（例如复用同一 out 目录），显式搬到 inputs/prev_guidance，
+        // 绝不留在输出目录里冒充"本轮生成"（M5.5 就是这么作废的）。
+        {
+            let out_dir = self.ctx.env.root().join("coverage_guidance");
+            let stale = std::fs::read_dir(&out_dir)
+                .map(|it| {
+                    it.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().map(|x| x == "md").unwrap_or(false))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !stale.is_empty() {
+                let keep = self.ctx.env.root().join("inputs/prev_guidance");
+                std::fs::create_dir_all(&keep).ok();
+                for p in &stale {
+                    if let Some(name) = p.file_name() {
+                        std::fs::copy(p, keep.join(name)).ok();
+                        std::fs::remove_file(p).ok();
+                    }
+                }
+                tracing::warn!(
+                    moved = stale.len(),
+                    "输出目录里的旧 guidance 已搬到 inputs/prev_guidance，本轮输出从空开始"
+                );
+            }
+        }
         // 每轮开始就把 panic 表落盘（M5 triage 只读带 sha 的这份；旧表会把契约 panic 判成 Candidate）
         let table = PanicTable::scan(&self.ctx.src);
         let md = table.render_md();
@@ -403,6 +436,17 @@ impl RoundDispatcher {
         let tokens = session.stats().total_tokens()
             + runs.iter().map(|r| r.stats.total_tokens()).sum::<u64>();
 
+        // guidance 新鲜度凭证：本轮生成的每个 guidance 文件都记 sha256。
+        // 下游（下一轮 harness）消费时必须对照这份 provenance，否则分不清"新生"和"复制"。
+        let guidance_provenance = collect_guidance_provenance(&self.ctx.env.root());
+        if let Ok(md) = serde_json::to_string_pretty(&guidance_provenance) {
+            std::fs::write(
+                self.ctx.env.root().join("coverage_guidance/provenance.json"),
+                md,
+            )
+            .ok();
+        }
+
         Ok(RoundReport {
             crate_name: self.cfg.crate_name.clone(),
             manager_epochs: session.stats().epochs,
@@ -415,6 +459,10 @@ impl RoundDispatcher {
             guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
             tokens,
             panic_table_sha,
+            guidance_shas: guidance_provenance
+                .iter()
+                .map(|(n, s)| (n.clone(), s.clone()))
+                .collect(),
             triage: self
                 .triaged
                 .lock()
@@ -481,29 +529,9 @@ impl RoundDispatcher {
                     .join("\n")
             })
             .unwrap_or_default();
-        // 进化的关键一环：每个槽位拿一份上一轮的 guidance（没有就空着，不伪造）
-        let guidances: Vec<(String, String)> = {
-            let dir = self.ctx.env.root().join("coverage_guidance");
-            let mut v = Vec::new();
-            if let Ok(it) = std::fs::read_dir(&dir) {
-                let mut paths: Vec<PathBuf> = it
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().map(|x| x == "md").unwrap_or(false))
-                    .collect();
-                paths.sort();
-                for p in paths {
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        let name = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        v.push((name, text.chars().take(3000).collect()));
-                    }
-                }
-            }
-            v
-        };
+        // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
+        // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
+        let guidances: Vec<(String, String)> = self.load_prev_guidance();
         let mut set = tokio::task::JoinSet::new();
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
@@ -736,6 +764,33 @@ impl RoundDispatcher {
             });
         }
         plans
+    }
+
+    /// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
+    ///
+    /// **绝不能从 `coverage_guidance/` 读**——那是本轮输出。混用会让"复制上一轮文件"
+    /// 和"本轮生成"无法区分（M5.5 实测：三轮 guidance md5 完全相同，实验直接作废）。
+    pub fn load_prev_guidance(&self) -> Vec<(String, String)> {
+        let dir = self.ctx.env.root().join("inputs/prev_guidance");
+        let mut out = Vec::new();
+        if let Ok(it) = std::fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = it
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|x| x == "md").unwrap_or(false))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    out.push((name, text.chars().take(3000).collect()));
+                }
+            }
+        }
+        out
     }
 
     /// 当前阶段。**这是 Manager 合法动作的唯一来源。**
@@ -998,6 +1053,30 @@ impl SubAgentRunner for RoundDispatcher {
     fn round_complete(&self) -> bool {
         self.stage() == Stage::RoundComplete
     }
+}
+
+/// 本轮 guidance 的 (文件名, sha256)，按文件名排序。
+fn collect_guidance_provenance(root: &Path) -> Vec<(String, String)> {
+    let dir = root.join("coverage_guidance");
+    let mut out = Vec::new();
+    if let Ok(it) = std::fs::read_dir(&dir) {
+        let mut paths: Vec<PathBuf> = it
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "md").unwrap_or(false))
+            .collect();
+        paths.sort();
+        for p in paths {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                out.push((name, sha256(&bytes)));
+            }
+        }
+    }
+    out
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -1423,6 +1502,40 @@ mod tests {
             text.contains("array_string.rs:374") || text.contains("judge") || text.contains("判定"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn prev_guidance_is_read_only_from_inputs_dir() {
+        let fx = fixture("prev-guidance", 1);
+        let root = fx.cfg.out.clone();
+        std::fs::create_dir_all(root.join("inputs/prev_guidance")).expect("dir");
+        std::fs::write(root.join("inputs/prev_guidance/g1.md"), "## 目标 API 组\n- `pop`\n").expect("w");
+        // 输出目录里也放一份旧文件：它绝不该被当成"上一轮输入"
+        std::fs::create_dir_all(root.join("coverage_guidance")).expect("dir2");
+        std::fs::write(root.join("coverage_guidance/old.md"), "## 目标 API 组\n- 待核对\n").expect("w2");
+
+        let llm = Arc::new(RoleLlm::new());
+        let cmd = Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) });
+        let disp = RoundDispatcher::new(fx.cfg.clone(), llm, cmd, None).expect("d");
+        let got = disp.load_prev_guidance();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].0.contains("g1.md"), "{got:?}");
+        assert!(got[0].1.contains("`pop`"), "{got:?}");
+        assert!(!got.iter().any(|(n, _)| n.contains("old.md")), "输出目录不能当输入");
+    }
+
+    #[test]
+    fn guidance_provenance_hashes_are_stable_and_distinct() {
+        let d = std::env::temp_dir().join(format!("ff-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("coverage_guidance")).expect("dir");
+        std::fs::write(d.join("coverage_guidance/a.md"), "AAA").expect("a");
+        let first = collect_guidance_provenance(&d);
+        let second = collect_guidance_provenance(&d);
+        assert_eq!(first, second, "同一内容必须得到同一 sha");
+        std::fs::write(d.join("coverage_guidance/a.md"), "BBB").expect("b");
+        let third = collect_guidance_provenance(&d);
+        assert_ne!(first, third, "内容变了 sha 必须变");
     }
 
     #[tokio::test]
