@@ -279,12 +279,54 @@ impl Ctx {
             .await
             .map_err(|e| format!("{kind:?} 会话失败: {e}"))?;
         let stats = session.stats();
+        // 全量轨迹日志：不截断、不抽样。一天也就几百 MB，省这个没意义；
+        // 截断恰恰会让编译错误/误判无法复核（验收缺陷 H3）。
+        write_transcript(&self.out, kind, id, &describe(&outcome), &stats, session.history());
         Ok(AgentRun {
             agent: format!("{kind:?}").to_lowercase(),
             epochs: stats.epochs,
             outcome: describe(&outcome),
             stats,
         })
+    }
+}
+
+/// 每个 agent 会话落一份完整轨迹：`<out>/transcripts/<kind>_<id>_<pid>_<ms>.json`。
+/// 内容 = 全部消息（system/user/assistant tool_calls/tool 结果）+ 结局 + token 统计。
+fn write_transcript(
+    out: &std::path::Path,
+    kind: AgentKind,
+    id: &str,
+    outcome: &str,
+    stats: &crate::session::SessionStats,
+    history: &[ff_core::ChatMessage],
+) {
+    let dir = out.join("transcripts");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!(
+        "{:?}_{id}_{}_{ms}.json",
+        kind,
+        std::process::id()
+    ));
+    let body = serde_json::json!({
+        "agent": format!("{:?}", kind),
+        "harness_id": id,
+        "outcome": outcome,
+        "epochs": stats.epochs,
+        "tokens_in": stats.prompt_tokens,
+        "tokens_out": stats.completion_tokens,
+        "tool_errors": stats.tool_errors,
+        "messages": history,
+        "message_count": history.len(),
+    });
+    if let Ok(text) = serde_json::to_vec_pretty(&body) {
+        let _ = std::fs::write(&path, text);
     }
 }
 
