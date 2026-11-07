@@ -115,7 +115,28 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     }
 
     // 3) 并发跑
-    let outcomes = run_campaign_set(specs).await?;
+    // 准入硬门（验收要求）：空输入试跑，自己就崩的 harness 不进 campaign。
+    // 实测 30 槽里 8 槽在 execs=1/4/9 就在自己代码里崩，每次糟蹋一个 350k 槽位预算。
+    let runner = crate::runner::TokioRunner;
+    let mut admitted = Vec::new();
+    for spec in specs {
+        use ff_agents::tool::{CommandRunner, ShellSpec};
+        let bin = env.root().join("fuzzers").join(format!("fuzzer_{}", spec.id)).join(format!("harness_{}", spec.id));
+        let probe_spec = ShellSpec {
+            command: format!("'{}' /dev/null 2>&1", bin.display()),
+            cwd: bin.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+            timeout: std::time::Duration::from_secs(20),
+        };
+        match runner.run(&probe_spec).await {
+            Ok(o) if o.status == 0 => admitted.push(spec),
+            Ok(o) => tracing::warn!(harness = %spec.id, status = o.status, "准入被拒：空输入就崩"),
+            Err(e) => tracing::warn!(harness = %spec.id, error = %e, "准入探测失败"),
+        }
+    }
+    if admitted.is_empty() {
+        return Err(FuzzForgeError::State("所有 harness 都没通过准入（空输入即崩）".to_string()));
+    }
+    let outcomes = run_campaign_set(admitted).await?;
 
     // 4) 轮末合并 corpus + 归因表
     let merged = env.root().join("corpus_merged");
