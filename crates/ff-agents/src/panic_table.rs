@@ -244,7 +244,7 @@ fn panic_kind(line: &str) -> Option<PanicKind> {
     }
 }
 
-/// 行级屏蔽表：宏定义体、`#[cfg(test)]` 模块体。
+/// 行级屏蔽表：宏定义体、`/// #[cfg(test)]` 模块体。
 ///
 /// 用花括号计数（不解析字符串/注释里的花括号）——这是启发式，宁可漏屏蔽也
 /// 不要错屏蔽；错屏蔽会让契约站点凭空消失。
@@ -420,6 +420,61 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+/// 给定源码位置，判断它**所属函数**的文档是否承诺 panic。
+///
+/// 用途（triage 的第三判据）：core 传播的 panic（切片索引/`unwrap`/溢出）**不在 14 条表里**，
+/// 只靠"表外 -> candidate"会把"harness 传越界参数、库按文档 panic"也判成真缺陷。
+/// 可执行判据是：**该函数文档里写了 Panics -> 这是契约，归 harness-error**。
+pub fn documented_panic_at(src_root: &str, file: &str, line: usize) -> bool {
+    let path = if std::path::Path::new(file).is_absolute() {
+        std::path::PathBuf::from(file)
+    } else {
+        std::path::Path::new(src_root).join(file)
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    enclosing_fn_doc(&text, line)
+}
+
+/// 向上找最近 `fn`，再向上找它的文档块，检查是否有 Panics 标记。
+fn enclosing_fn_doc(text: &str, line: usize) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    if line == 0 || line > lines.len() {
+        return false;
+    }
+    let mut fn_idx = None;
+    for i in (0..line).rev() {
+        let l = lines[i].trim();
+        if l.contains("fn ") && (l.starts_with("fn ") || l.starts_with("pub ") || l.contains(" fn ")) {
+            fn_idx = Some(i);
+            break;
+        }
+    }
+    let Some(fn_idx) = fn_idx else {
+        return false;
+    };
+    let mut i = fn_idx;
+    while i > 0 {
+        let prev = lines[i - 1].trim();
+        let is_doc = prev.starts_with("///")
+            || prev.starts_with("//!")
+            // 允许 doc 与 fn 之间夹属性
+            || prev.starts_with("#[")
+            || prev.is_empty();
+        if !is_doc {
+            break;
+        }
+        if prev.contains("Panics") || prev.contains("***Panics***") || prev.contains("\u{1F4A5}") {
+            return true;
+        }
+        i -= 1;
+    }
+    false
+}
+
+
 
 #[cfg(test)]
 mod tests {

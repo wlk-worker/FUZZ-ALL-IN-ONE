@@ -13,7 +13,7 @@
 //! 另有一条硬纪律（audit 裁决 2）：`Candidate` 的 repair **不许加 guard 吞掉崩溃**，
 //! 必须保留触发路径。
 
-use crate::panic_table::{CrashClass, PanicTable};
+use crate::panic_table::{documented_panic_at, CrashClass, PanicTable};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -46,6 +46,8 @@ pub struct CrashEvidence {
     pub replays: Vec<Replay>,
     /// triage 读的那份 panic 表的 sha256（可审计）。
     pub table_sha: String,
+    /// crate 源码根（用来查"panic 位置所属函数是否文档承诺 panic"）；None 则跳过第三判据。
+    pub crate_src: Option<std::path::PathBuf>,
 }
 
 /// 判定结果。
@@ -186,28 +188,81 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             rationale: format!("panic 落在 harness 自己的源文件里。原文：{}", truncate(&message)),
             hint,
         }),
-        CrashClass::Candidate { file, line } => Ok(Triage {
-            verdict: Verdict::Candidate,
-            anchor: format!("{file}:{line}"),
-            repro_command: Some(repro_command),
-            replay_summary: Some(replay_summary),
-            rationale: format!(
-                "确定性崩溃，但 {}:{} 不在已知契约站点表里（表 sha {}）：可能是真缺陷。原文：{}",
-                file,
-                line,
-                ev.table_sha,
-                truncate(&message)
-            ),
-            hint,
-        }),
-        CrashClass::Unknown => Ok(Triage {
-            verdict: Verdict::Unclassified,
-            anchor: format!("无 panic 行；exit={:?}", ev.replays[0].exit_code),
-            repro_command: Some(repro_command),
-            replay_summary: Some(replay_summary),
-            rationale: "没有 panic 位置，无法锚定契约；**未定性**，不得当成真缺陷也不得吞掉".to_string(),
-            hint,
-        }),
+        CrashClass::Candidate { file, line } => {
+            // 第三判据（与 Unknown 分支同一判据）：表外 panic 如果落在
+            // "文档承诺会 panic" 的函数上，那仍是有文档的契约 —— 按 harness 违约处理。
+            // 这一类正是 14 条表扫不到的 core 传播 panic（切片索引/`unwrap`/溢出）。
+            if let Some(src) = &ev.crate_src {
+                if documented_panic_at(&src.display().to_string(), &file, *line) {
+                    return Ok(Triage {
+                        verdict: Verdict::HarnessError,
+                        anchor: format!("{file}:{line}（文档承诺会 panic 的 API）"),
+                        repro_command: Some(repro_command),
+                        replay_summary: Some(replay_summary),
+                        rationale: format!(
+                            "表外 panic，但 {file}:{line} 所在函数的文档承诺会 panic（***Panics***）：契约违约按 harness 处理。原文：{}",
+                            truncate(&message)
+                        ),
+                        hint,
+                    });
+                }
+            }
+            Ok(Triage {
+                verdict: Verdict::Candidate,
+                anchor: format!("{file}:{line}"),
+                repro_command: Some(repro_command),
+                replay_summary: Some(replay_summary),
+                rationale: format!(
+                    "确定性崩溃，但 {}:{} 不在已知契约站点表里（表 sha {}），且文档未承诺 panic：可能是真缺陷。原文：{}",
+                    file,
+                    line,
+                    ev.table_sha,
+                    truncate(&message)
+                ),
+                hint,
+            })
+        }
+        // 第三判据：表外 panic 若落在"文档承诺会 panic"的函数上，仍是契约（harness-error）。
+        // 只对 crate 源码内的位置生效；找不到源码就保持原判。
+        CrashClass::Unknown => {
+            let loc = ev
+                .replays
+                .iter()
+                .find_map(|r| location_from_top(r.stack_top.as_deref()));
+            if let (Some(src), Some(loc)) = (&ev.crate_src, loc.clone()) {
+                if let Some((looked, line)) = split_location(&loc) {
+                    if !looked.contains("fuzz_targets")
+                        && crate::panic_table::documented_panic_at(
+                            &src.display().to_string(),
+                            &looked,
+                            line,
+                        )
+                    {
+                        return Ok(Triage {
+                            verdict: Verdict::HarnessError,
+                            anchor: format!("{loc}（文档承诺会 panic 的 API）"),
+                            repro_command: Some(repro_command),
+                            replay_summary: Some(replay_summary),
+                            rationale: format!(
+                                "panic 落在 {} 的文档承诺范围内（***Panics***）：契约违约按 harness 处理。原文：{}",
+                                looked,
+                                truncate(&message)
+                            ),
+                            hint,
+                        });
+                    }
+                }
+            }
+            Ok(Triage {
+                verdict: Verdict::Unclassified,
+                anchor: format!("无 panic 行；exit={:?}", ev.replays[0].exit_code),
+                repro_command: Some(repro_command),
+                replay_summary: Some(replay_summary),
+                rationale: "没有 panic 位置，无法锚定契约；**未定性**，不得当成真缺陷也不得吞掉"
+                    .to_string(),
+                hint,
+            })
+        }
     }
 }
 
@@ -260,6 +315,19 @@ pub fn location_from_top(top: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+/// `file:line[:col]` -> `(file, line)`。
+fn split_location(anchor: &str) -> Option<(String, usize)> {
+    let (file, rest) = anchor.rsplit_once(':')?;
+    let (file, line) = match rest.parse::<usize>() {
+        Ok(n) => (file, n),
+        Err(_) => {
+            let (f, l) = file.rsplit_once(':')?;
+            (f, l.parse::<usize>().ok()?)
+        }
+    };
+    Some((file.to_string(), line))
 }
 
 /// 从重放输出里抽 panic 原文：`panicked at ...:` 之后的第一个非空行。
@@ -439,6 +507,7 @@ mod tests {
                 })
                 .collect(),
             table_sha: "deadbeef".to_string(),
+            crate_src: None,
         }
     }
 
@@ -526,6 +595,53 @@ mod tests {
     }
 
     #[test]
+    fn documented_panic_site_downgrades_candidate_to_harness_error() {
+        // 第三判据：core 传播的 panic（表外）若落在"文档承诺会 panic"的函数上，仍是契约。
+        let d = std::env::temp_dir().join(format!("ff-doc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).expect("dir");
+        std::fs::write(
+            d.join("src/lib.rs"),
+            "/// Truncate.\n/// ***Panics*** if `new_len` exceeds the length.\npub fn truncate(&mut self, new_len: usize) {\n    let _ = &self.as_slice()[new_len..];\n}\n",
+        )
+        .expect("write");
+
+        let mk = |line: usize| CrashEvidence {
+            harness_id: "0001".to_string(),
+            artifact: PathBuf::from("/tmp/crash"),
+            binary: PathBuf::from("/tmp/harness_0001"),
+            panic_at: None,
+            replays: vec![
+                Replay {
+                    exit_code: 77,
+                    stack_top: Some(format!("{}:{}:5", d.join("src/lib.rs").display(), line)),
+                    message: Some("range start index 44 out of range for slice of length 2".to_string()),
+                },
+                Replay {
+                    exit_code: 77,
+                    stack_top: Some(format!("{}:{}:5", d.join("src/lib.rs").display(), line)),
+                    message: Some("range start index 44 out of range for slice of length 2".to_string()),
+                },
+                Replay {
+                    exit_code: 77,
+                    stack_top: Some(format!("{}:{}:5", d.join("src/lib.rs").display(), line)),
+                    message: Some("range start index 44 out of range for slice of length 2".to_string()),
+                },
+            ],
+            table_sha: "sha".to_string(),
+            crate_src: Some(d.clone()),
+        };
+
+        // 行 4 在 documented truncate 里 -> harness-error
+        let t = triage(&mk(4), &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::HarnessError, "{t:?}");
+
+        // 行 1 在文档注释里（不属于函数体之前）-> 仍按未定性/候选处理
+        let t2 = triage(&mk(1), &table()).expect("triage");
+        assert_ne!(t2.verdict, Verdict::HarnessError, "{t2:?}");
+    }
+
+    #[test]
     fn no_panic_line_is_unclassified_and_forbids_causal_hints() {
         let e = CrashEvidence {
             harness_id: "0001".to_string(),
@@ -538,6 +654,7 @@ mod tests {
                 Replay { exit_code: 77, stack_top: None, message: None },
             ],
             table_sha: "deadbeef".to_string(),
+            crate_src: None,
         };
         let t = triage(&e, &table()).expect("triage");
         assert_eq!(t.verdict, Verdict::Unclassified, "{t:?}");

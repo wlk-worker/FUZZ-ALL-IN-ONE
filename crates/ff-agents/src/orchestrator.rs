@@ -1003,6 +1003,7 @@ impl RoundDispatcher {
                         panic_at: None,
                         replays,
                         table_sha: table_sha.clone(),
+                        crate_src: Some(self.cfg.src.clone()),
                     };
                     if let Some(recorded) = &r.panic_at {
                         let replayed = evidence
