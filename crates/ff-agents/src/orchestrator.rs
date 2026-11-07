@@ -15,7 +15,7 @@ use crate::campaign::{
 };
 use crate::panic_table::PanicTable;
 use crate::tool::ShellSpec;
-use crate::triage::{triage, CrashEvidence, Replay, Triage, Verdict};
+use crate::triage::{triage, CrashEvidence, Replay, Triage};
 use crate::environment::{AgentKind, Environment};
 use crate::prompt;
 use crate::session::{
@@ -275,6 +275,8 @@ pub struct RoundDispatcher {
     slot_outcomes: Mutex<std::collections::BTreeMap<String, String>>,
     /// 本轮各崩溃槽位的机械判定（id → verdict）。
     triaged: Mutex<std::collections::BTreeMap<String, Triage>>,
+    /// 每个槽位修复失败的次数（跨轮累计；>=2 禁止再 repair，>=3 丢弃）。
+    repair_failures: Mutex<std::collections::BTreeMap<String, u32>>,
     baseline: Baseline,
 }
 
@@ -318,6 +320,7 @@ impl RoundDispatcher {
             spent_tokens: std::sync::atomic::AtomicU64::new(0),
             slot_outcomes: Mutex::new(std::collections::BTreeMap::new()),
             triaged: Mutex::new(std::collections::BTreeMap::new()),
+            repair_failures: Mutex::new(std::collections::BTreeMap::new()),
             baseline,
         })
     }
@@ -446,32 +449,76 @@ impl RoundDispatcher {
             .map_err(|e| format!("编号解析失败: {e}"))?;
 
         // 把上一轮的机械判定带进派活文本：让 Harness agent 先读 triage 报告再改
+        let failures = self
+            .repair_failures
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         let hints: String = self
             .triaged
             .lock()
             .map(|m| {
                 m.iter()
                     .map(|(id, t)| {
-                        format!(
-                            "harness_{id} 上一轮判定 `{}`（锚点 {}）；先读 crash_reports/harness_{id}_triage.md",
-                            t.verdict.label(),
-                            t.anchor
-                        )
+                        let tries = failures.get(id).copied().unwrap_or(0);
+                        if tries >= 2 {
+                            format!(
+                                "harness_{id} 已 repair 失败 {tries} 次：**禁止再打补丁**，必须从头生成；\
+                                 并把 triage 结论（{}，锚点 {}）当成硬约束写进新 harness。",
+                                t.verdict.label(),
+                                t.anchor
+                            )
+                        } else {
+                            format!(
+                                "harness_{id} 上一轮判定 `{}`（锚点 {}）；先读 crash_reports/harness_{id}_triage.md",
+                                t.verdict.label(),
+                                t.anchor
+                            )
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
             })
             .unwrap_or_default();
+        // 进化的关键一环：每个槽位拿一份上一轮的 guidance（没有就空着，不伪造）
+        let guidances: Vec<(String, String)> = {
+            let dir = self.ctx.env.root().join("coverage_guidance");
+            let mut v = Vec::new();
+            if let Ok(it) = std::fs::read_dir(&dir) {
+                let mut paths: Vec<PathBuf> = it
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "md").unwrap_or(false))
+                    .collect();
+                paths.sort();
+                for p in paths {
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        v.push((name, text.chars().take(3000).collect()));
+                    }
+                }
+            }
+            v
+        };
         let mut set = tokio::task::JoinSet::new();
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
             let ctx = self.ctx.clone();
+            let guidance_note = match guidances.get(slot as usize) {
+                Some((name, text)) => format!(
+                    "\n\n[上一轮 guidance：{name}]（照着它选 API 与参数，不要另起一套）\n{text}"
+                ),
+                None => String::new(),
+            };
             let task = format!(
                 "{task}\n\n[本路] 你是本轮 {k} 路并行生成中的第 {}/{k} 路，harness_id 固定为 `{id}`。\
                  只负责这一路：独立读源码、独立写 `harnesses/harness_{id}.rs`、独立编译。\
                  尽量选一组与其他路不重叠的 API（不知道别人选了什么，就选你判断最能展开状态的）。\
                  在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。\n\
-                 {hints}",
+                 {hints}{guidance_note}",
                 slot + 1
             );
             let slot_id = id.clone();
@@ -537,7 +584,17 @@ impl RoundDispatcher {
         let root = self.ctx.env.root();
         let mut ready = Vec::new();
         let mut failed = Vec::new();
+        let failures = self
+            .repair_failures
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         for id in list_harness_ids(&root.join("harnesses")) {
+            // 同槽修复失败 3 次 -> Dropped：释放预算给别的槽（audit 规则）
+            if failures.get(&id).copied().unwrap_or(0) >= 3 {
+                tracing::warn!(harness = %id, "repair 失败 3 次，本槽 Dropped，不再占用预算");
+                continue;
+            }
             let source = root.join("harnesses").join(format!("harness_{id}.rs"));
             let binary = self
                 .ctx
@@ -763,6 +820,11 @@ impl RoundDispatcher {
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
             .count();
+        if let Ok(mut m) = self.repair_failures.lock() {
+            for r in results.iter().filter(|r| r.state != CampaignState::Measured) {
+                *m.entry(r.id.clone()).or_insert(0) += 1;
+            }
+        }
         let mut attribution = render_attribution(&results);
         if !failed.is_empty() {
             attribution.push_str(&format!("\n## 编译淘汰（{} 个）\n\n", failed.len()));
@@ -962,6 +1024,7 @@ fn describe(outcome: &SessionOutcome) -> String {
         SessionOutcome::EpochsExhausted { .. } => "轮次耗尽".to_string(),
         SessionOutcome::GoalReached { .. } => "本轮目标达成".to_string(),
         SessionOutcome::Stopped { reason, .. } => format!("预算停止：{reason}"),
+        SessionOutcome::CompletedForced { .. } => "产物已齐，强制收工（模型无视 3 次 exit 邀请）".to_string(),
     }
 }
 

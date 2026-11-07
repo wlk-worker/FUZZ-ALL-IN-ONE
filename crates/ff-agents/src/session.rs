@@ -147,6 +147,9 @@ pub enum SessionOutcome {
     GoalReached { epochs: u32 },
     /// 本轮 token 预算用尽，被显式停止（**不是**目标达成，也不是静默降级）。
     Stopped { reason: String, epochs: u32 },
+    /// 产物已齐、连续 N 次无视"请 exit"的邀请 -> 强制收工。
+    /// 这与"失败"不同：产物是齐全的，只是模型不肯下班。
+    CompletedForced { epochs: u32 },
     /// token 上限打断。
     TokenExceeded { epochs: u32, tokens: u64 },
     /// 轮次耗尽（模型一直在动作但没收尾）。
@@ -163,6 +166,7 @@ impl SessionOutcome {
             SessionOutcome::Exited { epochs, .. }
             | SessionOutcome::GoalReached { epochs }
             | SessionOutcome::Stopped { epochs, .. }
+            | SessionOutcome::CompletedForced { epochs }
             | SessionOutcome::TokenExceeded { epochs, .. }
             | SessionOutcome::EpochsExhausted { epochs } => *epochs,
         }
@@ -226,6 +230,8 @@ pub struct AgentSession {
     token_reminded: bool,
     /// 轮次预算 nudge 是否已经注入过。
     epoch_nudged: bool,
+    /// 产物已齐后，模型无视"请 exit"邀请的连续次数。
+    ignored_invites: u32,
     /// 挂载的子 agent 运行器（只有 Manager 会挂）。
     runner: Option<Arc<dyn SubAgentRunner>>,
     /// 由运行器注入的额外工具声明（`send_agent_task`）。
@@ -256,6 +262,7 @@ impl AgentSession {
             last_verified_epoch: None,
             token_reminded: false,
             epoch_nudged: false,
+            ignored_invites: 0,
             runner: None,
             extra_schemas: Vec::new(),
         };
@@ -285,6 +292,7 @@ impl AgentSession {
             last_verified_epoch: None,
             token_reminded: false,
             epoch_nudged: false,
+            ignored_invites: 0,
             runner: None,
             extra_schemas: Vec::new(),
         }
@@ -435,6 +443,21 @@ impl AgentSession {
                 tokens = total,
                 "agent epoch"
             );
+
+            // 退出邀请的计数：产物已齐但本回合没有调用 exit -> 记一次无视
+            if self.cfg.allow_exit {
+                let called_exit = resp.tool_calls.iter().any(|c| c.name == "exit");
+                if self.rejection_reason().is_none() && !called_exit {
+                    self.ignored_invites += 1;
+                    if self.ignored_invites >= 3 {
+                        return Ok(SessionOutcome::CompletedForced {
+                            epochs: self.stats.epochs,
+                        });
+                    }
+                } else if called_exit {
+                    self.ignored_invites = 0;
+                }
+            }
 
             if resp.tool_calls.is_empty() {
                 self.history.push(ChatMessage::User {
@@ -695,7 +718,8 @@ impl AgentSession {
         if ok && self.cfg.allow_exit && self.rejection_reason().is_none() {
             if let Some(ChatMessage::Tool { content, .. }) = self.history.last_mut() {
                 content.push_str(
-                    "\n（门控状态：本轮产物已就绪，现在调用 exit 是合法的。）",
+                    "\n（门控状态：本轮产物已就绪，现在调用 exit 是合法的。\n \
+                     **请立刻调用 exit 并给出摘要**；继续其它操作会消耗预算且不会被采纳。）",
                 );
             }
         }
@@ -1031,6 +1055,43 @@ mod tests {
         assert_eq!(s.stats().rejected_exits, 1);
         let history = format!("{:?}", s.history());
         assert!(history.contains("改完必须重新验证"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn artifacts_ready_invites_exit_and_forces_after_three_ignores() {
+        let fx = fixture("invite");
+        // 1) 写产物（门控就绪）  2/3/4) 连续三次做别的事，无视邀请
+        let llm = Scripted::new(vec![
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/hand_000.rs", "content": "fn main(){}"}),
+                )],
+                (1, 1),
+            ),
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            response(vec![call("find_file", json!({"pattern": "lib"}))], (1, 1)),
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            // 第五个脚本用不到；如果真跑到这里说明强制收工没生效
+            response(vec![call("find_file", json!({"pattern": "x"}))], (1, 1)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig::default(),
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(
+            outcome,
+            SessionOutcome::CompletedForced { epochs: 4 },
+            "产物齐后连续 3 次无视邀请应强制收工"
+        );
+        // 邀请文案必须真的进过 observation
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("请立刻调用 exit"), "{history}");
     }
 
     #[tokio::test]

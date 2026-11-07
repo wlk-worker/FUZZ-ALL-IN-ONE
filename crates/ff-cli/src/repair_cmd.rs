@@ -135,7 +135,26 @@ pub async fn run(args: RepairArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzForg
         });
     }
 
-    let mut md = format!("# repair 验收：harness_{}\n\n- 会话：{session_note}\n\n", args.harness);
+    let final_source = std::fs::read_to_string(&source_path).unwrap_or_default();
+    let patch_sha = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(final_source.as_bytes());
+        let out = h.finalize();
+        let mut t = String::with_capacity(64);
+        for b in out {
+            t.push_str(&format!("{b:02x}"));
+        }
+        t
+    };
+    let mut md = format!(
+        "# repair 验收：harness_{}\n\n\
+         - 会话：{session_note}\n\
+         - 修补后源码 sha256：`{patch_sha}`\n\
+         - 验收方式：{}（`verify-only` = 未调用 LLM）\n\n",
+        args.harness,
+        if args.verify_only { "verify-only" } else { "repair 会话 + 工具兜底" }
+    );
     md.push_str("| 检查 | 结果 | 证据 |\n|---|---|---|\n");
     for c in &checks {
         md.push_str(&format!(
