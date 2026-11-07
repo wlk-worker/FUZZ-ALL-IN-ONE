@@ -38,3 +38,43 @@ target 目录请指向 /tmp（见 PROGRESS.md 的坑位说明）。
 ## 状态
 
 见 `PROGRESS.md`。
+
+## 快速开始（产品入口：`ff campaign`）
+
+前置：nightly + `cargo-fuzz` + `llvm-cov/llvm-profdata`；`source scripts/llm-env.sh` 配好模型。
+目标 crate 放在 `~/targets/<crate>/`（带 `src/` 与 `Cargo.toml`）。
+
+```bash
+# 冒烟档（验管道，几分钟）
+ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
+  --base ~/runs/demo --rounds 2 --preset smoke
+
+# 真跑档（每轮 10 分钟起）
+ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
+  --base ~/runs/demo --rounds 8 --preset campaign
+```
+
+`ff campaign` 每轮自动做这些事，不需要手工敲：
+
+1. 建 `<base>/rN`，把上一轮 `coverage_guidance/` 复制到 `rN/inputs/prev_guidance/`（只读输入）；
+2. 跑 `agent-round`（Manager + harness/executor/coverage，K 路并行）；
+3. **必跑** `ff coverage`（六级覆盖，写 `coverage/denominator.json`）；
+4. 第 1 轮冻结 crate 级分母，之后每轮复用 → 跨轮可比；
+5. 每轮生成 `findings.md`（账本）；
+6. **断点续跑**：已有 `round_report.md` 的轮次直接跳过，从下一个未完成轮继续。
+
+产物：
+
+```
+<base>/rN/round_report.md     本轮 tokens / measured / llm_error / 槽位状态 / triage
+<base>/rN/attribution.md      K 路归因（execs / cov / crashes / plateau）
+<base>/rN/coverage/           六级覆盖 + 固定分母
+<base>/rN/findings.md         账本（findings_real / confirmed_injected / candidate / near_misses / unclassified / llm_error）
+<base>/report.md              跨轮汇总
+```
+
+单轮参数：`--k`（并行路数，8 路≈2.8M 预算）、`--fuzz-secs`（campaign 时长）、`--max-round-tokens`
+（**预算唯一事实源**，同时给编排器与 LLM 客户端）。超预算会显式停，不静默降 K。
+
+已知限制：Web Search 接口未实现（Dictionary/Seed 无信息来源）；Crash/Coverage 只有半套 agent 工具；
+真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。

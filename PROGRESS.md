@@ -703,3 +703,15 @@ findings_real=0  candidate=0  unclassified=0
 - `campaign --rounds N` 多轮驱动器（guidance 前递 + 分母复用 + 每轮提交）
 - 断点续跑（ff-store 的 COMMIT/resume 已存在，agent-round 没接）
 - smoke / campaign 两档 preset
+
+## 产品入口 `ff campaign`（2026-11-07T19:43:08+08:00）
+
+一条命令跑多轮：guidance 前递（只进 inputs/prev_guidance）、分母第 1 轮冻结后续复用、
+每轮必跑 coverage、每轮落账本、**断点续跑**（有 round_report.md 即跳过）、汇总 report.md。
+
+冒烟实测（~/runs/prod-smoke，2 轮，K=2，fuzz 10s）：
+```
+r1: measured=1 tokens=682,150 llm_error=0 分母=31 triage 0001=harness-error
+r2: measured=1 tokens=891,838 llm_error=0 分母=31 triage 0002=harness-error
+再次运行同一命令 -> R1/R2 均"已完成，跳过"（断点续跑生效）
+```

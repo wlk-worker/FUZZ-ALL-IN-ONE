@@ -24,6 +24,7 @@
 mod adapter;
 mod autoprofile;
 mod campaign_cmd;
+mod campaign_driver;
 mod campaign_runner;
 mod coverage_cmd;
 mod findings_cmd;
@@ -90,6 +91,8 @@ enum Command {
     Findings(FindingsCliArgs),
     /// 用 cargo fuzz tmin 最小化 crash 输入，并要求最小化后三次重放一致
     Minimize(MinimizeCliArgs),
+    /// 多轮驱动器：guidance 前递 + 分母冻结 + 每轮覆盖 + 断点续跑 + report.md
+    Campaign(CampaignCliArgs),
     /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
     Triage(TriageCliArgs),
     /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
@@ -196,6 +199,39 @@ struct FindingsCliArgs {
     /// 源码 commit（缺省尝试从 out 往上读 .git）
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
+}
+
+/// `ff campaign` 的参数（产品主入口）。
+#[derive(Debug, Args)]
+struct CampaignCliArgs {
+    /// 目标 crate 名称
+    #[arg(long = "crate", value_name = "NAME")]
+    crate_name: String,
+    /// crate 源码树（只读）
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// 运行根目录（每轮 r1..rN 建在下面；重复运行即断点续跑）
+    #[arg(long, value_name = "PATH")]
+    base: PathBuf,
+    /// 轮数（>= 1）
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    rounds: u32,
+    /// 预设：smoke（验管道）或 campaign（真跑）
+    #[arg(long, value_name = "NAME")]
+    preset: Option<String>,
+    #[arg(long, value_name = "N")]
+    k: Option<u32>,
+    #[arg(long = "fuzz-secs", value_name = "N")]
+    fuzz_secs: Option<u64>,
+    #[arg(long = "agent-epochs", value_name = "N")]
+    agent_epochs: Option<u32>,
+    #[arg(long = "manager-epochs", value_name = "N")]
+    manager_epochs: Option<u32>,
+    #[arg(long = "max-round-tokens", value_name = "N")]
+    max_round_tokens: Option<u64>,
+    /// crate 版本（写进 findings 账本）
+    #[arg(long = "crate-version", value_name = "SEMVER")]
+    crate_version: Option<String>,
 }
 
 /// `ff minimize` 的参数。
@@ -344,6 +380,7 @@ async fn main() -> ExitCode {
         Command::AgentRound(args) => agent_round_command(args).await,
         Command::Guidances(args) => guidances_command(args).await,
         Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
+        Command::Campaign(args) => campaign_command(args).await,
         Command::Minimize(args) => minimize_cmd::run(minimize_cmd::MinimizeArgs {
             out: args.out,
             src: args.src,
@@ -407,6 +444,37 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+
+/// `ff campaign`：多轮驱动器（产品主入口）。
+async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
+    let preset = match args.preset.as_deref() {
+        Some(name) => campaign_driver::preset(name).ok_or_else(|| {
+            FuzzForgeError::config(format!("未知 preset: {name}（可选 smoke / campaign）"))
+        })?,
+        None => (8, 60, 16, 14, 3_000_000),
+    };
+    if !args.src.is_dir() {
+        return Err(FuzzForgeError::config(format!(
+            "源码树不存在：{}",
+            args.src.display()
+        )));
+    }
+    let (pk, pfs, pae, pme, pbudget) = preset;
+    campaign_driver::run(campaign_driver::CampaignArgs {
+        crate_name: args.crate_name,
+        src: args.src,
+        base: args.base,
+        rounds: args.rounds,
+        k: args.k.unwrap_or(pk),
+        fuzz_secs: args.fuzz_secs.unwrap_or(pfs),
+        agent_epochs: args.agent_epochs.unwrap_or(pae),
+        manager_epochs: args.manager_epochs.unwrap_or(pme),
+        max_round_tokens: args.max_round_tokens.unwrap_or(pbudget),
+        crate_version: args.crate_version,
+    })
+    .await
 }
 
 /// 日志初始化：默认 info，可用 `RUST_LOG` 覆盖；输出到 stderr 以免污染 status。
