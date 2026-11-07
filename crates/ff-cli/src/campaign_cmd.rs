@@ -116,13 +116,65 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     let mut repairs = 0usize;
     for o in outcomes.iter().filter(|o| !o.status.is_measured()) {
         let path = repair_dir.join(format!("repair_{}.md", o.id));
-        let body = render_repair(o);
+        let shared = ff_agents::campaign::CampaignResult {
+            id: o.id.clone(),
+            state: if o.status.is_measured() {
+                ff_agents::campaign::CampaignState::Measured
+            } else {
+                ff_agents::campaign::CampaignState::Aborted
+            },
+            execs: o.execs,
+            coverage: o.coverage,
+            features: o.features,
+            corpus_files: o.corpus_files,
+            crashes: o.crashes.clone(),
+            panic_at: o.panic_at.clone(),
+            plateau: None,
+        };
+        let body = ff_agents::campaign::render_repair(&shared);
         std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
         repairs += 1;
     }
     tracing::info!(repairs, "崩溃槽位已生成 Repair 指令");
 
-    let table = render_table(&outcomes, &compile_failed);
+    let shared: Vec<ff_agents::campaign::CampaignResult> = outcomes
+        .iter()
+        .map(|o| ff_agents::campaign::CampaignResult {
+            id: o.id.clone(),
+            state: match o.status {
+                ff_exec::campaign_set::CampaignStatus::Measured => {
+                    ff_agents::campaign::CampaignState::Measured
+                }
+                ff_exec::campaign_set::CampaignStatus::Aborted => {
+                    ff_agents::campaign::CampaignState::Aborted
+                }
+                ff_exec::campaign_set::CampaignStatus::TimedOut => {
+                    ff_agents::campaign::CampaignState::TimedOut
+                }
+                ff_exec::campaign_set::CampaignStatus::SpawnFailed => {
+                    ff_agents::campaign::CampaignState::SpawnFailed
+                }
+            },
+            execs: o.execs,
+            coverage: o.coverage,
+            features: o.features,
+            corpus_files: o.corpus_files,
+            crashes: o.crashes.clone(),
+            panic_at: o.panic_at.clone(),
+            plateau: if o.plateau.reached {
+                Some(format!("plateau@{}片", o.plateau.slices))
+            } else {
+                None
+            },
+        })
+        .collect();
+    let mut table = ff_agents::campaign::render_attribution(&shared);
+    if !compile_failed.is_empty() {
+        table.push_str("\n## 编译淘汰\n\n");
+        for (id, err) in &compile_failed {
+            table.push_str(&format!("- `{id}`：{err}\n"));
+        }
+    }
     let md = env.root().join("attribution.md");
     std::fs::write(&md, table.as_bytes()).map_err(|e| FuzzForgeError::io(&md, e))?;
     let json = env.root().join("attribution.json");
@@ -215,56 +267,6 @@ fn render_repair(o: &CampaignOutcome) -> String {
          \x20  该 panic 是契约行为并用 catch_unwind 让 campaign 继续跑。\n\
          4. 下一轮必须让这个 harness 至少跑满 1e4 execs 并有正常汇总统计，否则视为未修复。\n",
     );
-    s
-}
-
-fn render_table(outcomes: &[CampaignOutcome], compile_failed: &[(String, String)]) -> String {
-    let measured: Vec<&CampaignOutcome> = outcomes.iter().filter(|o| o.status.is_measured()).collect();
-    let aborted: Vec<&CampaignOutcome> = outcomes.iter().filter(|o| !o.status.is_measured()).collect();
-
-    let mut s = String::new();
-    s.push_str("# K 路 campaign 归因表\n\n");
-    s.push_str(&format!(
-        "- 槽位：{} 个（成功 {} / 失败 {} / 编译淘汰 {}）\n",
-        outcomes.len() + compile_failed.len(),
-        measured.len(),
-        aborted.len(),
-        compile_failed.len()
-    ));
-    s.push_str(&format!(
-        "- 成功槽位合计：execs={} 新增语料={}\n",
-        measured.iter().map(|o| o.execs).sum::<u64>(),
-        measured.iter().map(|o| o.new_units).sum::<u64>()
-    ));
-    s.push_str(
-        "\n| harness | 状态 | 片 | execs | cov | ft | corpus | crashes | plateau |\n|---|---|---|---|---|---|---|---|---|\n",
-    );
-    for o in outcomes {
-        s.push_str(&o.render_row());
-        s.push('\n');
-    }
-    if !aborted.is_empty() {
-        s.push_str("\n## 失败槽位（不参与归因）\n\n");
-        for o in &aborted {
-            s.push_str(&format!(
-                "- `{}`：{:?} exit={:?} panic={} artifact={}（槽位已释放）\n",
-                o.id,
-                o.status,
-                o.exit_code,
-                o.panic_at.as_deref().unwrap_or("-"),
-                o.crashes
-                    .first()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "无".to_string())
-            ));
-        }
-    }
-    if !compile_failed.is_empty() {
-        s.push_str("\n## 编译淘汰\n\n");
-        for (id, err) in compile_failed {
-            s.push_str(&format!("- `{id}`：{err}\n"));
-        }
-    }
     s
 }
 

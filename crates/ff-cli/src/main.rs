@@ -24,6 +24,7 @@
 mod adapter;
 mod autoprofile;
 mod campaign_cmd;
+mod campaign_runner;
 mod generator;
 mod llm_generator;
 mod runner;
@@ -104,15 +105,24 @@ struct AgentRoundArgs {
     /// 产物目录（agent 的 $OUTPUT）
     #[arg(long, value_name = "PATH")]
     out: PathBuf,
-    /// 每个 campaign 的秒数
-    #[arg(long = "fuzz-secs", value_name = "N", default_value_t = 120)]
+    /// 每个 campaign 每片的秒数
+    #[arg(long = "fuzz-secs", value_name = "N", default_value_t = 20)]
     fuzz_secs: u64,
+    /// 每路跑几片（片间共享该路自己的 corpus）
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    slices: u32,
+    /// 本轮并行几路（硬上限 12）
+    #[arg(long = "k", value_name = "N", default_value_t = 8)]
+    k: u32,
     /// 单个专家 agent 的最大轮次
     #[arg(long = "agent-epochs", value_name = "N", default_value_t = 40)]
     agent_epochs: u32,
     /// Manager 的最大轮次
-    #[arg(long = "manager-epochs", value_name = "N", default_value_t = 24)]
+    #[arg(long = "manager-epochs", value_name = "N", default_value_t = 12)]
     manager_epochs: u32,
+    /// 一轮的 token 硬上限（到线显式停止，不静默降 K）
+    #[arg(long = "max-round-tokens", value_name = "N", default_value_t = 1_500_000)]
+    max_round_tokens: u64,
 }
 
 /// `ff campaign-set` 的参数。
@@ -264,15 +274,23 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         src: args.src.clone(),
         out: args.out.clone(),
         campaign_budget_s: args.fuzz_secs,
+        slices: args.slices,
+        k: args.k,
         agent_epochs: args.agent_epochs,
         manager_epochs: args.manager_epochs,
+        max_round_tokens: args.max_round_tokens,
     };
     let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
     let command_runner: std::sync::Arc<dyn ff_agents::tool::CommandRunner> =
         std::sync::Arc::new(runner::TokioRunner);
-    let dispatcher = std::sync::Arc::new(
-        ff_agents::orchestrator::RoundDispatcher::new(round_cfg, llm, command_runner)?,
-    );
+    let campaign_runner: std::sync::Arc<dyn ff_agents::campaign::CampaignRunner> =
+        std::sync::Arc::new(campaign_runner::CliCampaignRunner);
+    let dispatcher = std::sync::Arc::new(ff_agents::orchestrator::RoundDispatcher::new(
+        round_cfg,
+        llm,
+        command_runner,
+        Some(campaign_runner),
+    )?);
     let report = dispatcher.run_round().await?;
     println!("{}", report.render());
 

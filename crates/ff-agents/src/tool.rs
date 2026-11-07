@@ -169,15 +169,11 @@ impl ToolRegistry {
 /// Manager 的工具：只观察和派活，**没有 exit，也没有任何写/编译/跑 fuzz 能力**。
 pub const MANAGER_TOOLS: &[&str] = &[
     "observe_current_states",
-    "open",
-    "goto",
-    "scroll_up",
-    "scroll_down",
-    "find_file",
-    "search_file",
-    // 【偏差】FuzzAgent 的 Manager 有 bash。实测（2026-11-07，arrayvec 第一/二轮）
-    // Manager 用 bash 自己读代码、找文件，10 轮里烧掉 85k tokens 且没有推进派活。
-    // Manager 的职责是观察 + 派活；"不做实事"这条铁律用白名单落实，比写在 prompt 里可靠。
+    // 【偏差 1】FuzzAgent 的 Manager 有 bash。实测（arrayvec R1）Manager 用 bash 自己
+    // 读代码、找文件，10 轮烧掉 85k tokens 且没有推进派活。
+    // 【偏差 2】实测（arrayvec K=2）Manager 又用 open/search_file 读了 5 轮源码，
+    // 把 manager_epochs 吃光，导致 coverage 没被派出去。
+    // 职责决定白名单：Manager 只能"看状态"和"派活"，看源码是 Harness agent 的活。
     "send_agent_task",
 ];
 

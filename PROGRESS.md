@@ -291,3 +291,48 @@ arm 20 需要 0x14）得出"`0a` 到不了 remove、最短复现是 `00 14`"，�
   这不是并发引擎的问题，是 harness 太弱。
 - **还没做的**：LLM 轮内 K 路生成（Manager 一轮产出 K 个 harness 并行生成 → 编译 →
   campaign-set → guidance）。当前 `agent-round` 仍是 1 个 harness；并发引擎已经能独立驱动。
+
+## M3 接线：K 路扇出进 LLM 轮 + 预算闸门（2026-11-07T12:37:12+08:00）
+
+### 做了什么
+- **`harness` 一次派活扇出 K 路并行会话**：每路独立历史、独立 id、独立编译，
+  互不共享上下文；任务里固定写明"你是第 i/K 路、harness_id=`XXXX`、exit 里声明 API 组"。
+- **`executor` 派活 = K 路 campaign**（经 `CampaignRunner` 缝，ff-agents 不依赖 ff-exec）：
+  - 先做**编译清扫**：缺二进制或二进制比源码旧的 harness 重新编译，失败记"编译淘汰"；
+  - 再并发跑 campaign-set；归因表 + 每个失败槽的 Repair 指令落盘。
+- **预算闸门**：`RoundConfig.max_round_tokens`（默认 1.5M）。到线时 Manager 收到
+  "预算已用尽"的派活错误，会话以 `Stopped` 结束并在报告里写明——**不是静默降 K，也不是谎报完成**。
+- Manager 白名单再收窄到 **只有 `observe_current_states` + `send_agent_task`**
+  （实测 Manager 会拿 open/search_file 读源码，把 manager_epochs 吃光）。
+
+### 两次真实 K=2 跑轮（都从空产物目录开始）
+
+| 轮 | tokens | 结果 | 关键观察 |
+|---|---|---|---|
+| k2 | 335,107 | 轮次耗尽，guidance=0 | 两路 harness 真并行（epoch 交错）；0002 编译后又被改导致二进制过期，被清扫逻辑拦下 → 只有 1 路进 campaign |
+| k2b | **1,064,401** | 轮次耗尽，measured=0，guidance=1 | 0001 正常 exit 并编译；campaign 在 `arrayvec.rs:311:13` 崩（Aborted）；0002 撞 token 上限未编译，被"编译淘汰"；**Manager 重复派了两次 coverage**（各 ~290k tokens） |
+
+k2b 归因表（真实落盘）：
+```
+| 0001 | Aborted | 201 | 未测量 | 未测量 | 59 | 2 | 未收敛 |
+## 失败槽位
+- 0001: Aborted panic=/home/wlk/targets/arrayvec/src/arrayvec.rs:311:13
+## 编译淘汰（1 个）
+- 0002: 编译失败（exit=1，timed_out=false）
+```
+→ `crash_reports/repair_0001.md`、`attribution.md` 都已生成。
+
+### 这一轮暴露的问题（按严重度）
+1. **单轮 token 花超了预期**：K=2 一轮 1.06M（其中两次 coverage 各 29 万）。已加预算闸门，
+   但仍需在 M4 把 coverage 的上下文组织（只开 2 个文件却烧 29 万）修掉。
+2. **Manager 会重复派同一个活**（k2b 派了两次 coverage）：`observe_current_states` 已经显示
+   guidance=1，但管理器仍重派。M4 要在观察里直接给"下一步唯一推荐动作"。
+3. **两次跑轮都没有拿到 measured campaign**：0001 的 harness 在 `arrayvec.rs:311` 崩。
+   这可能是**真的库缺陷**（M5 才做三分类），也可能是契约 panic；现在只有事实、没有结论。
+4. `harness_0002` 撞 300k token 上限仍未写完可编译的 harness —— 单路预算偏紧。
+
+### 结论
+- **并发引擎与归因是可用的**（M3 的硬指标已在 `~/runs/m3-campaign-set` 验证：8 进程 / 3935 MB / 槽位隔离）。
+- **LLM 侧的 K 路扇出能跑**，但"一轮跑完并产出 measured campaign"还没稳定复现：
+  卡在 harness 质量与 Manager 重复派活，这两条是 M4 的输入。
+- 累计 LLM 消耗：3,389,771 + 335,107 + 1,064,401 = **4,789,279 tokens**（金额仍未验证）。

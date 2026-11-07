@@ -1,0 +1,241 @@
+//! 并发 campaign 的**缝**：ff-agents 不依赖 ff-exec，实际执行由集成层注入。
+//!
+//! 这样编排层（Manager / 归因 / Repair 指令）与执行层（进程、corpus、超时）各管一摊：
+//! - `CampaignRunner` 的实现者在 ff-cli 里，内部调 `ff_exec::campaign_set`；
+//! - ff-agents 只认下面这些纯数据类型，测试里可以用假 runner 精确构造故障。
+
+use async_trait::async_trait;
+use std::path::PathBuf;
+
+/// 一路 campaign 的执行计划。
+#[derive(Debug, Clone)]
+pub struct CampaignPlan {
+    pub id: String,
+    pub binary: PathBuf,
+    pub cwd: PathBuf,
+    /// 该路独占的 corpus 目录（轮内隔离，轮末合并）。
+    pub corpus: PathBuf,
+    pub artifacts: PathBuf,
+    pub log_dir: PathBuf,
+    pub duration_secs: u64,
+    pub slices: u32,
+    pub dictionary: Option<PathBuf>,
+}
+
+/// 一路的结局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CampaignState {
+    /// 拿到汇总统计。
+    Measured,
+    /// 进程在汇总前退出（崩溃/deadly signal）。**槽位释放，不参与归因。**
+    Aborted,
+    TimedOut,
+    SpawnFailed,
+}
+
+impl CampaignState {
+    pub fn is_measured(self) -> bool {
+        matches!(self, CampaignState::Measured)
+    }
+}
+
+/// 一路的结果。归因表的一行。
+#[derive(Debug, Clone)]
+pub struct CampaignResult {
+    pub id: String,
+    pub state: CampaignState,
+    pub execs: u64,
+    /// 未测量必须是 `None`，不能是 0。
+    pub coverage: Option<u64>,
+    pub features: Option<u64>,
+    pub corpus_files: u64,
+    pub crashes: Vec<PathBuf>,
+    /// panic 位置原文（`file:line:col`）。
+    pub panic_at: Option<String>,
+    /// 是否已经平台期（原文，例如 `plateau@3片`）。
+    pub plateau: Option<String>,
+}
+
+impl CampaignResult {
+    pub fn render_row(&self) -> String {
+        fn n(v: Option<u64>) -> String {
+            match v {
+                Some(x) => x.to_string(),
+                None => "未测量".to_string(),
+            }
+        }
+        format!(
+            "| {} | {:?} | {} | {} | {} | {} | {} | {} |",
+            self.id,
+            self.state,
+            self.execs,
+            n(self.coverage),
+            n(self.features),
+            self.corpus_files,
+            self.crashes.len(),
+            self.plateau.clone().unwrap_or_else(|| "未收敛".to_string())
+        )
+    }
+}
+
+/// 执行 K 路 campaign 的能力。真实实现见 ff-cli（调 ff_exec::campaign_set）。
+#[async_trait]
+pub trait CampaignRunner: Send + Sync {
+    async fn run_set(&self, plans: Vec<CampaignPlan>) -> Result<Vec<CampaignResult>, String>;
+}
+
+/// 崩溃槽位 → 给 Harness Generator 的 Repair 指令。
+///
+/// **不做因果裁决**：只给事实（panic 位置、artifact、日志、覆盖缺失）。
+/// 第 4 轮的教训是 agent 会自信地给出可被一条命令推翻的归因（CFE，见 PROGRESS）。
+/// 判断留给下一轮 Harness Generator，并要求它用一次真实 campaign 自证。
+pub fn render_repair(r: &CampaignResult) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("# Repair 指令：harness_{}\n\n", r.id));
+    s.push_str(&format!("- 状态：{:?}\n", r.state));
+    s.push_str(&format!(
+        "- panic 位置：{}\n",
+        r.panic_at.as_deref().unwrap_or("未捕获到 panic 行")
+    ));
+    s.push_str(&format!(
+        "- crash artifact：{}\n",
+        r.crashes
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "无".to_string())
+    ));
+    s.push_str(&format!(
+        "- 覆盖统计：{}\n",
+        if r.coverage.is_none() {
+            "缺失（进程在汇总前退出，未测量）"
+        } else {
+            "有"
+        }
+    ));
+    s.push_str(
+        "\n## 给 Harness Generator 的要求\n\n\
+         1. 上一轮的 harness 在很早期就终止了，没有产出任何覆盖数字。\n\
+         2. 先读 panic 位置对应的源码（用 open/goto），确认这个 panic 是：\n\
+         \x20  - 落在 harness 自己的源文件里 → harness 的索引/长度/边界检查缺失；\n\
+         \x20  - 落在 crate 源码里 → 先读该 API 的文档，看它是否**明文承诺**会 panic；\n\
+         \x20  - 两者都不确定 → 在 harness 里加 guard 或 catch_unwind，并写清判据。\n\
+         3. 不要只删掉触发 panic 的那个操作——那是把问题藏起来；要么加边界检查，\n\
+         \x20  要么明确记录该 panic 是契约行为并用 catch_unwind 让 campaign 继续跑。\n\
+         4. 下一轮必须让该 harness 至少跑满 1e4 execs 并有正常汇总统计，否则视为未修复。\n",
+    );
+    s
+}
+
+/// 归因表：每路一行，**不是并集**。
+pub fn render_attribution(results: &[CampaignResult]) -> String {
+    let measured: Vec<&CampaignResult> = results.iter().filter(|r| r.state.is_measured()).collect();
+    let aborted: Vec<&CampaignResult> = results.iter().filter(|r| !r.state.is_measured()).collect();
+    let mut s = String::from("# K 路 campaign 归因表\n\n");
+    s.push_str(&format!(
+        "- 槽位 {} 个：成功 {} / 失败 {}\n",
+        results.len(),
+        measured.len(),
+        aborted.len()
+    ));
+    s.push_str(&format!(
+        "- 成功槽位合计：execs={} 新增语料={}\n",
+        measured.iter().map(|r| r.execs).sum::<u64>(),
+        measured.iter().map(|r| r.corpus_files).sum::<u64>()
+    ));
+    s.push_str(
+        "\n| harness | 状态 | execs | cov | ft | corpus | crashes | plateau |\n\
+         |---|---|---|---|---|---|---|---|\n",
+    );
+    for r in results {
+        s.push_str(&r.render_row());
+        s.push('\n');
+    }
+    if !aborted.is_empty() {
+        s.push_str("\n## 失败槽位（不参与归因）\n\n");
+        for r in &aborted {
+            s.push_str(&format!(
+                "- `{}`：{:?} panic={} artifact={}\n",
+                r.id,
+                r.state,
+                r.panic_at.as_deref().unwrap_or("-"),
+                r.crashes
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "无".to_string())
+            ));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measured(id: &str, cov: u64) -> CampaignResult {
+        CampaignResult {
+            id: id.to_string(),
+            state: CampaignState::Measured,
+            execs: 1000,
+            coverage: Some(cov),
+            features: Some(10),
+            corpus_files: 5,
+            crashes: Vec::new(),
+            panic_at: None,
+            plateau: None,
+        }
+    }
+
+    fn aborted(id: &str) -> CampaignResult {
+        CampaignResult {
+            id: id.to_string(),
+            state: CampaignState::Aborted,
+            execs: 2,
+            coverage: None,
+            features: None,
+            corpus_files: 0,
+            crashes: vec![PathBuf::from("/tmp/crash-0a")],
+            panic_at: Some("/src/array_string.rs:374:21".to_string()),
+            plateau: None,
+        }
+    }
+
+    #[test]
+    fn attribution_is_per_slot_not_union() {
+        let rows = vec![measured("0001", 498), aborted("0002"), measured("0003", 471)];
+        let text = render_attribution(&rows);
+        assert!(text.contains("槽位 3 个：成功 2 / 失败 1"), "{text}");
+        // 每行各自的 cov，不会出现并集
+        assert!(text.contains("| 0001 | Measured | 1000 | 498 |"), "{text}");
+        assert!(text.contains("| 0003 | Measured | 1000 | 471 |"), "{text}");
+        // 失败槽位单列，且不参与合计
+        assert!(text.contains("失败槽位（不参与归因）"), "{text}");
+        assert!(text.contains("array_string.rs:374:21"), "{text}");
+        assert!(text.contains("成功槽位合计：execs=2000"), "{text}");
+    }
+
+    #[test]
+    fn repair_directive_states_facts_not_verdicts() {
+        let text = render_repair(&aborted("0008"));
+        assert!(text.contains("harness_0008"), "{text}");
+        assert!(text.contains("array_string.rs:374:21"), "{text}");
+        // 不许替模型下结论
+        for forbidden in ["这是库的 bug", "这是 harness 的 bug", "确定是"] {
+            assert!(!text.contains(forbidden), "Repair 不该下因果结论: {forbidden}");
+        }
+        // 必须要求下一轮自证
+        assert!(text.contains("1e4 execs"), "{text}");
+    }
+
+    #[test]
+    fn measured_flag_is_honest() {
+        assert!(CampaignState::Measured.is_measured());
+        for s in [
+            CampaignState::Aborted,
+            CampaignState::TimedOut,
+            CampaignState::SpawnFailed,
+        ] {
+            assert!(!s.is_measured());
+        }
+    }
+}

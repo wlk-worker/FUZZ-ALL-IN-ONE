@@ -73,6 +73,10 @@ pub trait SubAgentRunner: Send + Sync {
     async fn dispatch(&self, agent: &str, task: &str) -> Result<String, String>;
     /// 本轮目标是否已经达成。达成后 Manager 不再需要派活。
     fn round_complete(&self) -> bool;
+    /// 本轮预算是否已经用尽。用尽后 Manager 必须停下（不再派活）。
+    fn round_budget_exhausted(&self) -> bool {
+        false
+    }
 }
 
 /// 会话参数（默认值照抄 FuzzAgent 的 config）。
@@ -128,6 +132,8 @@ pub enum SessionOutcome {
     },
     /// Manager 的本轮目标已达成（子 agent 派完后由 runner 自动判定）。
     GoalReached { epochs: u32 },
+    /// 本轮 token 预算用尽，被显式停止（**不是**目标达成，也不是静默降级）。
+    Stopped { reason: String, epochs: u32 },
     /// token 上限打断。
     TokenExceeded { epochs: u32, tokens: u64 },
     /// 轮次耗尽（模型一直在动作但没收尾）。
@@ -143,6 +149,7 @@ impl SessionOutcome {
         match self {
             SessionOutcome::Exited { epochs, .. }
             | SessionOutcome::GoalReached { epochs }
+            | SessionOutcome::Stopped { epochs, .. }
             | SessionOutcome::TokenExceeded { epochs, .. }
             | SessionOutcome::EpochsExhausted { epochs } => *epochs,
         }
@@ -426,15 +433,18 @@ impl AgentSession {
             for call in resp.tool_calls.clone() {
                 if call.name == "send_agent_task" {
                     self.handle_dispatch(&call).await;
-                    let done = self
-                        .runner
-                        .as_ref()
-                        .map(|r| r.round_complete())
-                        .unwrap_or(false);
-                    if done {
-                        return Ok(SessionOutcome::GoalReached {
-                            epochs: self.stats.epochs,
-                        });
+                    if let Some(runner) = &self.runner {
+                        if runner.round_budget_exhausted() {
+                            return Ok(SessionOutcome::Stopped {
+                                reason: "本轮 token 预算用尽，按上限停止（不是完成）".to_string(),
+                                epochs: self.stats.epochs,
+                            });
+                        }
+                        if runner.round_complete() {
+                            return Ok(SessionOutcome::GoalReached {
+                                epochs: self.stats.epochs,
+                            });
+                        }
                     }
                     continue;
                 }

@@ -18,6 +18,7 @@
 )]
 
 pub mod environment;
+pub mod campaign;
 pub mod dispatch;
 pub mod entry;
 pub mod manager;
@@ -33,6 +34,7 @@ pub mod report;
 pub use dispatch::{decide, Action, WorkspaceState};
 pub use manager::{drive, Deps, NullSink, ProgressSink, RunSummary};
 pub use session::{AgentSession, CompletionRule, SessionConfig, SessionOutcome, SessionStats, SubAgentRunner, ToolLlm};
+pub use campaign::{render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner, CampaignState};
 pub use orchestrator::{AgentRun, RoundConfig, RoundDispatcher, RoundReport};
 pub use tool::{CommandRunner, FileSandbox, ShellOutput, ShellSpec, Tool, ToolError, ToolRegistry, Toolbox};
 pub use tool_rust::{CampaignReport, CompileHarnessTool, GuidanceReportTool, ObserveStatesTool, RunFuzzTargetTool};

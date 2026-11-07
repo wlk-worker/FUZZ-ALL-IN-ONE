@@ -26,9 +26,8 @@ pub fn manager_prompt(round_goal: &str) -> String {
 
 ## 你没有的能力（很重要）
 你没有 exit、没有 write_file、没有编译、没有跑 fuzz 的能力。你只能：
-`observe_current_states` / `open` / `goto` / `scroll_up` / `scroll_down` /
-`find_file` / `search_file` / `send_agent_task`。
-**你没有 bash**，不能执行命令、不能编译、不能跑 fuzz。
+`observe_current_states` / `send_agent_task` —— **只有这两个**。
+你没有 bash、没有 open/search（读源码是 Harness agent 的活）、没有写盘、不能编译、不能跑 fuzz。
 试图自己做实事是错的；你派活，专家干活。
 
 ## 可派的 agent（agent_name 必须完全一致）
@@ -43,6 +42,7 @@ pub fn manager_prompt(round_goal: &str) -> String {
 1. 先 `observe_current_states` 看现状（哪些目录已经有产物、最近一次 campaign 的统计）。
 2. 按缺口派活：没有 harness → `harness`；有 harness 没跑 → `executor`；
    跑完没 guidance → `coverage`。每次派活前先用 observation 确认上一步真的产出了。
+   **不要读源码**：`observe_current_states` 已经给出「本轮缺口」，够你决策了。
 3. 派完活立刻再 `observe_current_states`，用新状态决定下一步。
 4. 不要重复派同一个活。不要自己写文件。
 5. 派活的顺序是固定的：harness → executor → coverage。每派完一个，只看一眼 observation
@@ -90,7 +90,8 @@ pub fn harness_prompt(
 5. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
    它会自动把源码搬进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
 
-## 流程（照做，别跳）
+## 流程（照做，别跳；你只有 12 轮左右）
+0. 读源码最多用 4 个动作（find_file → open → search_file → goto），之后必须开始写。
 1. `find_file` / `open` 读源码，确认真实 API。
 2. `write_file` 写 `harnesses/harness_{harness_id}.rs`。
 3. `compile_and_check_harness`。失败就按诊断改，再编译。**改完必须重新编译**。
