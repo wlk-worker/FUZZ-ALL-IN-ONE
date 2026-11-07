@@ -226,7 +226,7 @@ pub fn record(out: &Path, finding: Finding, raw_artifact: Option<&Path>) -> Ledg
 }
 
 /// findings.md：headline 只数 confirmed；unclassified / near_misses 单列。
-pub fn render_index(out: &Path, unclassified: usize) -> String {
+pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String {
     let findings = list_json(&out.join("findings"));
     let near = list_dirs(&out.join("near_misses"));
     let mut missing_total: std::collections::BTreeMap<String, usize> =
@@ -260,14 +260,15 @@ pub fn render_index(out: &Path, unclassified: usize) -> String {
         }
     }
     let mut s = format!(
-        "findings_real={real}  findings_injected={injected}  candidate={candidate}  near_misses={}{}  unclassified={}\n",
+        "findings_real={real}  findings_injected={injected}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
         near.len(),
         if missing_note.is_empty() {
             String::new()
         } else {
             format!(" (missing: {})", missing_note.join(", "))
         },
-        unclassified
+        unclassified,
+        llm_error
     );
     s.push_str(
         "\n> headline 只数 confirmed（真 crate）与 confirmed-injected（注入靶子，单列）；\n\
@@ -397,7 +398,7 @@ mod tests {
         f.triage = FindingTriage::Candidate;
         let res = record(&d, f, Some(&a));
         assert_eq!(res.accepted.len(), 1, "可复现的 candidate 仍落盘");
-        let text = render_index(&d, 0);
+        let text = render_index(&d, 0, 0);
         assert!(text.contains("findings_real=0"), "{text}");
         assert!(text.contains("findings_injected=0"), "{text}");
         assert!(text.contains("candidate=1"), "{text}");
@@ -411,7 +412,7 @@ mod tests {
         let mut bad = complete(&d, &a);
         bad.binary_sha256 = String::new();
         let _ = record(&d, bad, Some(&a));
-        let text = render_index(&d, 1);
+        let text = render_index(&d, 1, 0);
         assert!(text.starts_with("findings_real=0  findings_injected=0"), "{text}");
         assert!(text.contains("near_misses=1"), "{text}");
         assert!(text.contains("unclassified=1"), "{text}");

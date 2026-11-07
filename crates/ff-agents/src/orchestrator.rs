@@ -129,6 +129,12 @@ pub struct RoundReport {
     pub triage: Vec<(String, String)>,
     /// 本轮 guidance 的 (文件名, sha256) —— 新鲜度凭证。
     pub guidance_shas: Vec<(String, String)>,
+    /// 每个槽位的状态（ok / llm_error / budget_exhausted / compile_fail）。
+    pub slot_status: Vec<(String, String)>,
+    /// LLM 调用失败数（静默降级的反面）。
+    pub llm_error: usize,
+    /// 每个槽位实际注入的 guidance（name#sha8 / none）——证明 guidance 进过 prompt。
+    pub guidance_prompt: Vec<(String, String)>,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -170,6 +176,13 @@ impl RoundReport {
             self.guidances.len(),
             self.tokens
         ));
+        out.push_str(&format!("llm_error={}\n", self.llm_error));
+        for (id, st) in &self.slot_status {
+            out.push_str(&format!("slot_status: {id}={st}\n"));
+        }
+        for (id, g) in &self.guidance_prompt {
+            out.push_str(&format!("guidance_prompt: {id}={g}\n"));
+        }
         for (name, sha) in &self.guidance_shas {
             out.push_str(&format!("guidance_sha: {name} {sha}\n"));
         }
@@ -285,6 +298,12 @@ pub struct RoundDispatcher {
     triaged: Mutex<std::collections::BTreeMap<String, Triage>>,
     /// 每个槽位修复失败的次数（跨轮累计；>=2 禁止再 repair，>=3 丢弃）。
     repair_failures: Mutex<std::collections::BTreeMap<String, u32>>,
+    /// 槽位状态四态：ok / llm_error / budget_exhausted / compile_fail（禁止静默降级）。
+    slot_status: Mutex<std::collections::BTreeMap<String, String>>,
+    /// LLM 调用失败计数（要进 findings.md 的计数器）。
+    llm_error: std::sync::atomic::AtomicUsize,
+    /// 每个槽位实际注入的 guidance（name#sha8 / none）——证明 guidance 真的进了 prompt。
+    guidance_prompt: Mutex<std::collections::BTreeMap<String, String>>,
     /// executor 跑完 0 measured 时置真（硬门：立即止损）。
     measured_zero: std::sync::atomic::AtomicBool,
     baseline: Baseline,
@@ -332,6 +351,9 @@ impl RoundDispatcher {
             slot_outcomes: Mutex::new(std::collections::BTreeMap::new()),
             triaged: Mutex::new(std::collections::BTreeMap::new()),
             repair_failures: Mutex::new(std::collections::BTreeMap::new()),
+            slot_status: Mutex::new(std::collections::BTreeMap::new()),
+            llm_error: std::sync::atomic::AtomicUsize::new(0),
+            guidance_prompt: Mutex::new(std::collections::BTreeMap::new()),
             measured_zero: std::sync::atomic::AtomicBool::new(false),
             baseline,
         })
@@ -465,6 +487,17 @@ impl RoundDispatcher {
             guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
             tokens,
             panic_table_sha,
+            slot_status: self
+                .slot_status
+                .lock()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            llm_error: self.llm_error.load(std::sync::atomic::Ordering::Relaxed),
+            guidance_prompt: self
+                .guidance_prompt
+                .lock()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
             guidance_shas: guidance_provenance
                 .iter()
                 .map(|(n, s)| (n.clone(), s.clone()))
@@ -486,7 +519,7 @@ impl RoundDispatcher {
     /// 扇出 K 路 harness 会话。每路独立上下文、独立 id、独立编译。
     async fn harness_fanout(&self, task: &str) -> Result<String, String> {
         // 预算感知：本次扇出最多能负担几路。**显式拒绝，不静默降 K。**
-        const PER_SLOT: u64 = 450_000;
+        const PER_SLOT: u64 = 350_000;
         let spent = self
             .spent_tokens
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -549,10 +582,23 @@ impl RoundDispatcher {
             let id = format!("{:04}", base + slot);
             let ctx = self.ctx.clone();
             let guidance_note = match guidances.get(slot as usize) {
-                Some((name, text)) => format!(
-                    "\n\n[上一轮 guidance：{name}]（照着它选 API 与参数，不要另起一套）\n{text}"
-                ),
-                None => String::new(),
+                Some((name, text)) => {
+                    if let Ok(mut m) = self.guidance_prompt.lock() {
+                        m.insert(
+                            id.clone(),
+                            format!("{name}#{}", &sha256(text.as_bytes())[..8]),
+                        );
+                    }
+                    format!(
+                        "\n\n[上一轮 guidance：{name}]（照着它选 API 与参数，不要另起一套）\n{text}"
+                    )
+                }
+                None => {
+                    if let Ok(mut m) = self.guidance_prompt.lock() {
+                        m.insert(id.clone(), "none".to_string());
+                    }
+                    String::new()
+                }
             };
             let task = format!(
                 "{task}\n\n[本路] 你是本轮 {k} 路并行生成中的第 {}/{k} 路，harness_id 固定为 `{id}`。\
@@ -575,7 +621,19 @@ impl RoundDispatcher {
             match joined {
                 Ok((id, Ok(run))) => {
                     if let Ok(mut m) = self.slot_outcomes.lock() {
-                        m.insert(id, run.outcome.clone());
+                        m.insert(id.clone(), run.outcome.clone());
+                    }
+                    let st = if run.outcome.starts_with("exited") {
+                        "ok"
+                    } else if run.outcome.contains("token 上限") || run.outcome.contains("轮次耗尽") {
+                        "budget_exhausted"
+                    } else if run.outcome.contains("编译") {
+                        "compile_fail"
+                    } else {
+                        "ok"
+                    };
+                    if let Ok(mut m) = self.slot_status.lock() {
+                        m.insert(id, st.to_string());
                     }
                     let exited = run.outcome.starts_with("exited");
                     self.record(run.clone());
@@ -587,7 +645,15 @@ impl RoundDispatcher {
                 }
                 Ok((id, Err(e))) => {
                     if let Ok(mut m) = self.slot_outcomes.lock() {
-                        m.insert(id, format!("派活失败: {e}"));
+                        m.insert(id.clone(), format!("派活失败: {e}"));
+                    }
+                    let llm = e.contains("llm error") || e.contains("HTTP 400") || e.contains("LLM");
+                    if llm {
+                        self.llm_error
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let Ok(mut m) = self.slot_status.lock() {
+                        m.insert(id, if llm { "llm_error" } else { "compile_fail" }.to_string());
                     }
                     let run = AgentRun {
                         agent: "harness".to_string(),

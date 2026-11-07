@@ -97,7 +97,8 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         }
     }
 
-    let index = render_index(out, unclassified);
+    let llm_error = read_round_llm_error(out);
+    let index = render_index(out, unclassified, llm_error);
     let md = out.join("findings.md");
     std::fs::write(&md, index.as_bytes()).map_err(|e| FuzzForgeError::io(&md, e))?;
 
@@ -332,6 +333,17 @@ fn read_binary_sha(out: &Path, harness_id: &str) -> String {
         .and_then(|s| s.as_str())
         .unwrap_or_default()
         .to_string()
+}
+
+fn read_round_llm_error(out: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(out.join("round_report.md")) else {
+        return 0;
+    };
+    text.split("llm_error=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 fn read_round_tokens(out: &Path) -> u64 {
