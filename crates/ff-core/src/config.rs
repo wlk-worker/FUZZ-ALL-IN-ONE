@@ -37,7 +37,9 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
     pub max_tokens: u32,
     pub temperature: f32,
-    /// 单轮 token 硬上限，超过立刻中止（防止 FuzzAgent 那种空转烧钱）
+    /// 单轮 token 硬上限。**默认不设限（u64::MAX）**：
+    /// 预算的唯一事实源是 CLI 的 `--max-round-tokens`，由 agent-round 赋值到这里。
+    /// （此前默认 2_000_000 + CLI 只传给 orchestrator，导致"传 3M 实际 2M"的静默钳制。）
     pub max_tokens_per_round: u64,
 }
 
@@ -49,7 +51,7 @@ impl Default for LlmConfig {
             api_key: None,
             max_tokens: 8192,
             temperature: 0.2,
-            max_tokens_per_round: 2_000_000,
+            max_tokens_per_round: u64::MAX,
         }
     }
 }
@@ -89,5 +91,15 @@ impl RunConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod token_budget_tests {
+    use super::*;
+
+    #[test]
+    fn default_round_budget_is_unlimited_single_source() {
+        assert_eq!(LlmConfig::default().max_tokens_per_round, u64::MAX);
     }
 }

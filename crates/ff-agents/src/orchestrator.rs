@@ -868,6 +868,48 @@ impl RoundDispatcher {
         self
     }
 
+    /// CoveragePending 的前置：必须先有 `coverage/denominator.json`。
+    ///
+    /// 否则 coverage agent 是在"没有六级摘要"的情况下写 guidance（实测退化成
+    /// 零源码读取版），下游 harness 也就拿不到基于覆盖的指导。
+    async fn ensure_coverage_digest(&self) -> Result<(), String> {
+        let out = self.ctx.env.root().to_path_buf();
+        if out.join("coverage/denominator.json").is_file() {
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("取当前可执行文件失败: {e}"))?;
+        // 自调用只在 ff-cli 里成立；单元测试/嵌入场景（测试二进制）不能跑这条路径。
+        let is_cli = exe
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("ff-cli"))
+            .unwrap_or(false);
+        if !is_cli {
+            tracing::warn!("非 ff-cli 进程：跳过 coverage digest 前置（测试/嵌入）");
+            return Ok(());
+        }
+        let output = tokio::process::Command::new(exe)
+            .arg("coverage")
+            .arg("--src")
+            .arg(&self.cfg.src)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .await
+            .map_err(|e| format!("跑 coverage 失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "coverage 失败（{}）：{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+            ));
+        }
+        Ok(())
+    }
+
+
     /// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
     ///
     /// **绝不能从 `coverage_guidance/` 读**——那是本轮输出。混用会让"复制上一轮文件"
@@ -1149,6 +1191,8 @@ impl SubAgentRunner for RoundDispatcher {
                 self.run_campaign_set().await
             }
             "coverage" | "coverage_analyzer" | "coverageanalyzeragent" | "coverageagent" => {
+                // 先算六级覆盖（会写 coverage/denominator.json 与 digest.md），再派 agent
+                self.ensure_coverage_digest().await?;
                 let id = self.current_harness_id();
                 let run = self
                     .ctx

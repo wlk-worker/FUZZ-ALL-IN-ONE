@@ -680,3 +680,26 @@ findings_real=0  candidate=0  unclassified=0
 - oracle（逻辑类注入）：未实现，设计已定（harness 里 `// ORACLE:` 标记 + triage 判别），
   需要第二个"值错但不崩"的注入靶子来验。
 - M6 的 2 小时无人干预：只跑了单轮 7.5 分钟。
+
+## 两个"限制"其实是 bug（2026-11-07T19:1x）
+
+### 1. 预算双源钳制（已修）
+`LlmConfig.max_tokens_per_round` 默认 2,000,000 是 LLM 客户端的硬闸，
+而 CLI `--max-round-tokens` 只传给了 orchestrator —— 真实预算 = min(CLI, 2M)。
+这解释了"传 3M 实际 2M"、K=8 后半程静默失败、M6 R2 半路死。
+修法：默认改 `u64::MAX`（不再有隐藏闸），agent-round 把 CLI 值同时写入 LLM 客户端；
+回归测试 `default_round_budget_is_unlimited_single_source`。
+
+### 2. CoveragePending 空转（已修）
+阶段机会派 coverage agent，但没人先算六级覆盖 —— guidance 因此是"零源码读取版"。
+修法：派 coverage 之前先自调用 `ff coverage`，必须有 `coverage/denominator.json`
+才继续（测试/嵌入场景跳过，避免自调用炸测试进程）。
+
+### 3. 结论撤回
+"guidance 是负证据（+2 vs +7）"**撤回为"未验证"**：那两次测量的输入不完整
+（无六级摘要），且分母与 K 是否一致未记录。待修复后重测，不能把无效测量固化成结论。
+
+### 仍未做（产品化）
+- `campaign --rounds N` 多轮驱动器（guidance 前递 + 分母复用 + 每轮提交）
+- 断点续跑（ff-store 的 COMMIT/resume 已存在，agent-round 没接）
+- smoke / campaign 两档 preset

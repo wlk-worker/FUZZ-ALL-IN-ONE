@@ -575,6 +575,9 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
     };
     config.max_tokens = 4096;
     config.temperature = 0.6;
+    // 预算单一事实源：CLI 的 --max-round-tokens 同时给 LLM 客户端与编排器，
+    // 避免"编排器以为有 3M、客户端在 2M 静默拒绝"的双源钳制。
+    config.max_tokens_per_round = args.max_round_tokens;
     let client = ff_llm::OpenAiLlmClient::from_env(config)?;
 
     let round_cfg = ff_agents::orchestrator::RoundConfig {
