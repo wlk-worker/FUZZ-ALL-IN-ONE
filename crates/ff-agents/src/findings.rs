@@ -30,20 +30,32 @@ pub struct FindingReplay {
     pub stack_top: String,
 }
 
-/// findings 只接受这两种定性；`unclassified` 单独计数，绝不进 findings。
+/// findings 的**词表**。headline 只数 confirmed*；candidate 单列，不计入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FindingTriage {
-    LibraryBug,
+    /// 真 crate：可复现 + 非文档化 panic。
+    Confirmed,
+    /// 注入靶子：地面真值已知，**必须和真 crate 分开计**。
+    ConfirmedInjected,
+    /// 可复现但无法定性（例如无 panic 行）。不计入 headline。
     Candidate,
 }
 
 impl FindingTriage {
     pub fn label(self) -> &'static str {
         match self {
-            FindingTriage::LibraryBug => "library-bug",
+            FindingTriage::Confirmed => "confirmed",
+            FindingTriage::ConfirmedInjected => "confirmed-injected",
             FindingTriage::Candidate => "candidate",
         }
+    }
+
+    pub fn counted(self) -> bool {
+        matches!(
+            self,
+            FindingTriage::Confirmed | FindingTriage::ConfirmedInjected
+        )
     }
 }
 
@@ -51,7 +63,10 @@ impl FindingTriage {
 pub struct Finding {
     pub crate_name: String,
     pub crate_version: String,
-    pub api: String,
+    /// 崩在哪（实现位置所属函数，如 `ArrayVecImpl::truncate`）。
+    pub api_impl: String,
+    /// 用户调什么（公开 API，如 `ArrayVec::truncate`）。上游报告用这个。
+    pub api_public: String,
     pub trigger_input: TriggerInput,
     pub expected_vs_actual: String,
     pub repro_command: String,
@@ -77,8 +92,11 @@ impl Finding {
         if blank(&self.crate_version) {
             missing.push("crate_version");
         }
-        if blank(&self.api) {
-            missing.push("api");
+        if blank(&self.api_impl) {
+            missing.push("api_impl");
+        }
+        if blank(&self.api_public) {
+            missing.push("api_public");
         }
         if !self.trigger_input.path.is_file() {
             missing.push("trigger_input.path");
@@ -226,9 +244,22 @@ pub fn render_index(out: &Path, unclassified: usize) -> String {
         .map(|(k, v)| format!("{k}×{v}"))
         .collect();
 
+    let mut real = 0usize;
+    let mut injected = 0usize;
+    let mut candidate = 0usize;
+    for p in &findings {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            if let Ok(f) = serde_json::from_str::<Finding>(&text) {
+                match f.triage {
+                    FindingTriage::Confirmed => real += 1,
+                    FindingTriage::ConfirmedInjected => injected += 1,
+                    FindingTriage::Candidate => candidate += 1,
+                }
+            }
+        }
+    }
     let mut s = format!(
-        "findings={}  near_misses={}{}  unclassified={}\n",
-        findings.len(),
+        "findings_real={real}  findings_injected={injected}  candidate={candidate}  near_misses={}{}  unclassified={}\n",
         near.len(),
         if missing_note.is_empty() {
             String::new()
@@ -237,7 +268,10 @@ pub fn render_index(out: &Path, unclassified: usize) -> String {
         },
         unclassified
     );
-    s.push_str("\n> headline 只数 confirmed findings；`unclassified` 与 `near_misses` 单列，不计入。\n\n");
+    s.push_str(
+        "\n> headline 只数 confirmed（真 crate）与 confirmed-injected（注入靶子，单列）；\n\
+         > candidate / unclassified / near_misses 都不计入。\n\n",
+    );
     if findings.is_empty() {
         s.push_str("- （没有 confirmed finding）\n");
     } else {
@@ -290,7 +324,8 @@ mod tests {
         Finding {
             crate_name: "arrayvec".to_string(),
             crate_version: "0.7.8".to_string(),
-            api: "ArrayString::remove".to_string(),
+            api_impl: "ArrayStringImpl::remove".to_string(),
+            api_public: "ArrayString::remove".to_string(),
             trigger_input: TriggerInput {
                 path: artifact.to_path_buf(),
                 sha256: sha256_file(artifact).unwrap_or_default(),
@@ -303,7 +338,7 @@ mod tests {
                 FindingReplay { exit_code: 77, stack_top: "array_string.rs:374".to_string() },
                 FindingReplay { exit_code: 77, stack_top: "array_string.rs:374".to_string() },
             ],
-            triage: FindingTriage::Candidate,
+            triage: FindingTriage::ConfirmedInjected,
             oracle_type: "panic/asan".to_string(),
             cost_tokens: 1234,
             commit: "abc123".to_string(),
@@ -353,6 +388,21 @@ mod tests {
     }
 
     #[test]
+    fn candidate_is_not_counted_in_headline() {
+        let d = std::env::temp_dir().join(format!("ff-find-cand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let a = artifact(&d.join("raw"));
+        let mut f = complete(&d, &a);
+        f.triage = FindingTriage::Candidate;
+        let res = record(&d, f, Some(&a));
+        assert_eq!(res.accepted.len(), 1, "可复现的 candidate 仍落盘");
+        let text = render_index(&d, 0);
+        assert!(text.contains("findings_real=0"), "{text}");
+        assert!(text.contains("findings_injected=0"), "{text}");
+        assert!(text.contains("candidate=1"), "{text}");
+    }
+
+    #[test]
     fn headline_counts_only_confirmed() {
         let d = std::env::temp_dir().join(format!("ff-find-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -361,7 +411,7 @@ mod tests {
         bad.binary_sha256 = String::new();
         let _ = record(&d, bad, Some(&a));
         let text = render_index(&d, 1);
-        assert!(text.starts_with("findings=0"), "{text}");
+        assert!(text.starts_with("findings_real=0  findings_injected=0"), "{text}");
         assert!(text.contains("near_misses=1"), "{text}");
         assert!(text.contains("unclassified=1"), "{text}");
         assert!(text.contains("missing: binary_sha256×1"), "{text}");

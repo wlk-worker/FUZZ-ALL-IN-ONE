@@ -19,9 +19,13 @@ use std::path::{Path, PathBuf};
 
 pub struct FindingsArgs {
     pub out: PathBuf,
+    /// crate 源码树（用于把锚点 file:line 反查成函数名）；没有就填锚点原文
+    pub src: Option<PathBuf>,
     pub crate_name: Option<String>,
     pub crate_version: Option<String>,
     pub commit: Option<String>,
+    /// 注入靶子 => confirmed-injected；真 crate => confirmed
+    pub injected: bool,
 }
 
 pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
@@ -80,6 +84,8 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                     &commit,
                     cost_tokens,
                     &text,
+                    args.src.as_deref(),
+                    args.injected,
                 );
                 let artifact = finding.trigger_input.path.clone();
                 let res = record(out, finding, Some(&artifact));
@@ -118,6 +124,8 @@ fn build_finding(
     commit: &str,
     cost_tokens: u64,
     triage_text: &str,
+    src: Option<&Path>,
+    injected: bool,
 ) -> Finding {
     let anchor = parse_field(triage_text, "- 机械锚点：").unwrap_or_default();
     let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
@@ -135,16 +143,24 @@ fn build_finding(
 
     let replays = parse_replays(triage_text);
     let verdict = parse_field(triage_text, "- 判定：`").unwrap_or_default();
-    let finding_triage = if verdict == "library-bug" {
-        FindingTriage::LibraryBug
+    // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug -> confirmed；
+    // 其余（candidate）也可复现，但**不计入 headline**。
+    let finding_triage = if injected {
+        FindingTriage::ConfirmedInjected
+    } else if verdict == "library-bug" {
+        FindingTriage::Confirmed
     } else {
         FindingTriage::Candidate
     };
 
+    // api：锚点是 file:line，要反查所属函数；公开 API 再沿委派走一跳（尽力而为）
+    let (api_impl, api_public) = resolve_api(&anchor, src);
+
     Finding {
         crate_name: crate_name.to_string(),
         crate_version: crate_version.to_string(),
-        api: anchor.clone(),
+        api_impl,
+        api_public,
         trigger_input: TriggerInput {
             path: artifact_path,
             sha256: trigger_sha,
@@ -162,6 +178,80 @@ fn build_finding(
         round_id: round_id.to_string(),
         harness_id: harness_id.to_string(),
     }
+}
+
+/// 把 `file:line` 反查成 `Impl::fn`，再尽力走一跳委派得到公开 API。
+fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, String) {
+    let Some(src) = src else {
+        return (anchor.to_string(), anchor.to_string());
+    };
+    let Some((file, line)) = anchor.rsplit_once(':').and_then(|(f, l)| {
+        l.trim().parse::<usize>().ok().map(|n| (f.to_string(), n))
+    }) else {
+        return (anchor.to_string(), anchor.to_string());
+    };
+    // 锚点可能是绝对路径；也允许相对 crate 根
+    let path = if Path::new(&file).is_absolute() {
+        PathBuf::from(&file)
+    } else {
+        src.join(&file)
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return (anchor.to_string(), anchor.to_string()),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    if line == 0 || line > lines.len() {
+        return (anchor.to_string(), anchor.to_string());
+    }
+    // 向上找最近的 fn
+    let mut fn_name = None;
+    for i in (0..line.min(lines.len())).rev() {
+        let l = lines[i].trim();
+        if l.starts_with("fn ") || l.contains(" fn ") || l.starts_with("pub fn ") || l.starts_with("pub(crate) fn ") {
+            let name = l
+                .split("fn ")
+                .nth(1)
+                .and_then(|s| s.split(['(', '<', ' ']).next())
+                .unwrap_or("");
+            if !name.is_empty() {
+                fn_name = Some(name.to_string());
+                break;
+            }
+        }
+    }
+    let Some(fn_name) = fn_name else {
+        return (anchor.to_string(), anchor.to_string());
+    };
+    // 向上找最近的 impl 类型
+    let mut ty = None;
+    for i in (0..line.min(lines.len())).rev() {
+        let l = lines[i].trim();
+        if l.starts_with("impl") && l.contains('{') {
+            let head = l.trim_start_matches("impl").trim();
+            let head = head.strip_prefix('<').map(|h| h.split('>').nth(1).unwrap_or(h)).unwrap_or(head);
+            let name = head
+                .split(|c: char| c == '{' || c.is_whitespace())
+                .find(|s| !s.is_empty() && *s != "for")
+                .unwrap_or("");
+            if !name.is_empty() {
+                ty = Some(name.trim().to_string());
+            }
+            break;
+        }
+    }
+    let api_impl = match &ty {
+        Some(t) => format!("{t}::{fn_name}"),
+        None => fn_name.clone(),
+    };
+    // 公开 API：同一个 fn 名在 ArrayVec/ArrayString 这类对外类型上的委派
+    let public_ty = ty
+        .as_deref()
+        .map(|t| t.trim_end_matches("Impl").to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| api_impl.clone());
+    let api_public = format!("{public_ty}::{fn_name}");
+    (api_impl, api_public)
 }
 
 /// triad 报告里的 `- 三次重放：#1 exit=77 top=... | #2 ... | #3 ...`

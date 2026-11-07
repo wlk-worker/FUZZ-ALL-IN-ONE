@@ -243,8 +243,12 @@ fn truncate(s: &str) -> String {
 /// 从栈顶行里抽 `file:line:col`（`panicked at <file>:<line>:<col>:`）。
 pub fn location_from_top(top: Option<&str>) -> Option<String> {
     let raw = top?;
-    let idx = raw.find("panicked at ")?;
-    let rest = &raw[idx + "panicked at ".len()..];
+    // 接受两种形态：完整 panic 行（`... panicked at file:line:col:`）或裸位置（`file:line:col`）。
+    // 后者是编排器重放时存下来的形态；早先只认前者，导致自己的重放结果反而解析不出位置。
+    let rest = match raw.find("panicked at ") {
+        Some(idx) => &raw[idx + "panicked at ".len()..],
+        None => raw.trim(),
+    };
     let token = rest.split_whitespace().next()?.trim_end_matches(':');
     // 必须像 file:line:col，避免把整句当成位置
     let mut parts = token.rsplitn(3, ':');

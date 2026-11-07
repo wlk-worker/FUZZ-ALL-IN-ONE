@@ -178,6 +178,12 @@ struct FindingsCliArgs {
     /// 产物目录（读 crash_reports/、harnesses/、fuzzers/*/binary.json）
     #[arg(long, value_name = "PATH")]
     out: PathBuf,
+    /// crate 源码树（把锚点 file:line 反查成函数名）
+    #[arg(long, value_name = "PATH")]
+    src: Option<PathBuf>,
+    /// 注入靶子：账本记为 confirmed-injected（与真 crate 分开计数）
+    #[arg(long, default_value_t = false)]
+    injected: bool,
     /// crate 名
     #[arg(long = "crate", value_name = "NAME")]
     crate_name: Option<String>,
@@ -320,6 +326,8 @@ async fn main() -> ExitCode {
         Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
         Command::Findings(args) => findings_cmd::run(findings_cmd::FindingsArgs {
             out: args.out,
+            src: args.src,
+            injected: args.injected,
             crate_name: args.crate_name,
             crate_version: args.crate_version,
             commit: args.commit,

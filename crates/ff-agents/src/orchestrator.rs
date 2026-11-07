@@ -707,16 +707,13 @@ impl RoundDispatcher {
             match res {
                 Ok(o) => {
                     let text = format!("{}\n{}", o.stdout, o.stderr);
+                    // 存**原始 panic 行**：预先抽成位置会让 triage 再解析时丢掉 message
                     out.push(Replay {
                         exit_code: o.status,
-                        stack_top: crate::triage::location_from_top(
-                            text.lines().find(|l| l.contains("panicked at ")).map(|s| s.trim()),
-                        )
-                        .or_else(|| {
-                            text.lines()
-                                .find(|l| l.contains("panicked at ") || l.starts_with("== ERROR:"))
-                                .map(|s| s.trim().to_string())
-                        }),
+                        stack_top: text
+                            .lines()
+                            .find(|l| l.contains("panicked at ") || l.starts_with("== ERROR:"))
+                            .map(|s| s.trim().to_string()),
                         message: crate::triage::message_from_text(&text),
                     });
                 }
