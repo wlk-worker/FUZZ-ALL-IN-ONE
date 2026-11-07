@@ -48,11 +48,13 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         .unwrap_or_else(|| "<未记录>".to_string());
 
     let mut replays = Vec::new();
+    let mut replay_texts: Vec<String> = Vec::new();
     for _ in 0..3 {
         let out = runner
             .run(&ShellSpec {
+                // D10：开 backtrace，便于从 core 传播的 panic 回溯到 crate 帧
                 command: format!(
-                    "'{}' '{}' 2>&1",
+                    "RUST_BACKTRACE=1 '{}' '{}' 2>&1",
                     args.binary.display(),
                     args.artifact.display()
                 ),
@@ -62,6 +64,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
             .await
             .map_err(FuzzForgeError::Process)?;
         let text = format!("{}\n{}", out.stdout, out.stderr);
+        replay_texts.push(text.clone());
         replays.push(Replay {
             exit_code: out.status,
             stack_top: extract_stack_top(&text),
@@ -96,6 +99,35 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         args.artifact.display()
     );
     std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+
+    // D10：从重放里抓第一个 crate 源码帧（排除 rustc/core/std/fuzz_targets）
+    let crate_frame: Option<String> = replay_texts
+        .iter()
+        .flat_map(|t| t.split(" at ").skip(1))
+        .filter_map(|loc| loc.split_whitespace().next())
+        .map(|loc| loc.trim_end_matches(',').to_string())
+        .find(|loc| {
+            loc.contains("/src/")
+                && !loc.contains("/rustc/")
+                && !loc.contains("/library/core/")
+                && !loc.contains("/library/std/")
+                && !loc.contains("fuzz_targets")
+        });
+    // D9：结构化落盘（账本撤销读 JSON，而不是 grep md 文本）
+    let json_path = dir.join(format!("harness_{}_triage.json", args.harness));
+    let json_body = serde_json::json!({
+        "harness_id": args.harness,
+        "verdict": verdict.verdict.label(),
+        "anchor": verdict.anchor,
+        "repro_command": verdict.repro_command,
+        "doc_mismatch": verdict.doc_mismatch,
+        "table_sha": table_sha,
+        "crate_frame": crate_frame,
+    });
+    let _ = std::fs::write(
+        &json_path,
+        serde_json::to_vec_pretty(&json_body).unwrap_or_default(),
+    );
     println!("判定：{}（锚点 {}）→ {}", verdict.verdict.label(), verdict.anchor, path.display());
     Ok(())
 }
