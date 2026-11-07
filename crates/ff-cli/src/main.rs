@@ -232,7 +232,7 @@ struct CampaignCliArgs {
     /// crate 版本（写进 findings 账本）
     #[arg(long = "crate-version", value_name = "SEMVER")]
     crate_version: Option<String>,
-    /// 显式 commit（缺省读目标 crate 的 git HEAD；两者都没有时账本会拒收）
+    /// 显式 provenance（缺省用目标源码树的 sha256；git HEAD 只作补充）
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// 跨轮总预算（tokens）；用尽后显式停止并写 report

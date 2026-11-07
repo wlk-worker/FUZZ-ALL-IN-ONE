@@ -30,7 +30,7 @@ pub struct CampaignArgs {
     pub manager_epochs: u32,
     pub max_round_tokens: u64,
     pub crate_version: Option<String>,
-    /// 显式 commit；缺省读目标 crate 的 git HEAD
+    /// 显式 provenance；缺省用 --src 的源码树 sha256
     pub commit: Option<String>,
     /// 跨轮总预算（tokens）；None = 不限
     pub total_budget: Option<u64>,
