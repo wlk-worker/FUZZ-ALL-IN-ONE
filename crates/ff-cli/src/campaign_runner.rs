@@ -46,6 +46,7 @@ impl CampaignRunner for CliCampaignRunner {
                 corpus_files: o.corpus_files,
                 crashes: o.crashes,
                 panic_at: o.panic_at,
+                class: None,
                 plateau: if o.plateau.reached {
                     Some(format!("plateau@{}片", o.plateau.slices))
                 } else {

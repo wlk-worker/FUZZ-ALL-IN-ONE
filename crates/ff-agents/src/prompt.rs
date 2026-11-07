@@ -63,6 +63,7 @@ pub fn harness_prompt(
     out_root: &str,
     harness_id: &str,
     campaign_budget_s: u64,
+    constraint: &str,
 ) -> String {
     format!(
         "\
@@ -90,8 +91,12 @@ pub fn harness_prompt(
 5. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
    它会自动把源码搬进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
 
+{constraint}
+
 ## 流程（照做，别跳；你只有 12 轮左右）
-0. 读源码最多用 4 个动作（find_file → open → search_file → goto），之后必须开始写。
+0. **读源码最多 6 个动作**（find_file / open / search_file / goto），之后必须开始写文件。
+   **bash 只用来编译或跑命令；不要用 bash 读代码、grep 源码、cat 文件**——
+   实测这样会烧掉 20 万 tokens 还没写出第一行 harness。
 1. `find_file` / `open` 读源码，确认真实 API。
 2. `write_file` 写 `harnesses/harness_{harness_id}.rs`。
 3. `compile_and_check_harness`。失败就按诊断改，再编译。**改完必须重新编译**。

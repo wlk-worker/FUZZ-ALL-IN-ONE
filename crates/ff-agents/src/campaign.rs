@@ -4,6 +4,7 @@
 //! - `CampaignRunner` 的实现者在 ff-cli 里，内部调 `ff_exec::campaign_set`；
 //! - ff-agents 只认下面这些纯数据类型，测试里可以用假 runner 精确构造故障。
 
+use crate::panic_table::CrashClass;
 use async_trait::async_trait;
 use std::path::PathBuf;
 
@@ -52,6 +53,8 @@ pub struct CampaignResult {
     pub crashes: Vec<PathBuf>,
     /// panic 位置原文（`file:line:col`）。
     pub panic_at: Option<String>,
+    /// 按 panic 站点表的分类：ContractPanic / HarnessCode / Candidate / Unknown。
+    pub class: Option<CrashClass>,
     /// 是否已经平台期（原文，例如 `plateau@3片`）。
     pub plateau: Option<String>,
 }
@@ -75,6 +78,22 @@ impl CampaignResult {
             self.crashes.len(),
             self.plateau.clone().unwrap_or_else(|| "未收敛".to_string())
         )
+    }
+}
+
+/// 把各种称呼归一到三个规范名（Manager 可能写 `CoverageAnalyzerAgent`）。
+pub fn canonical_agent(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match key.as_str() {
+        "harness" | "harnessgeneratoragent" | "harness_generator" | "harnessagent" => {
+            Some("harness")
+        }
+        "executor" | "fuzzer_executor" | "fuzzerexecutoragent" | "fuzzer" | "fuzzer_executor_agent" => {
+            Some("executor")
+        }
+        "coverage" | "coverage_analyzer" | "coverageanalyzeragent" | "coverageagent"
+        | "coverage_analyzer_agent" => Some("coverage"),
+        _ => None,
     }
 }
 
@@ -103,6 +122,13 @@ pub fn render_repair(r: &CampaignResult) -> String {
             .first()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "无".to_string())
+    ));
+    s.push_str(&format!(
+        "- 崩溃分类（按 panic 站点表）：{}\n",
+        r.class
+            .as_ref()
+            .map(|c| c.label())
+            .unwrap_or_else(|| "Unknown".to_string())
     ));
     s.push_str(&format!(
         "- 覆盖统计：{}\n",
@@ -154,9 +180,13 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
         s.push_str("\n## 失败槽位（不参与归因）\n\n");
         for r in &aborted {
             s.push_str(&format!(
-                "- `{}`：{:?} panic={} artifact={}\n",
+                "- `{}`：{:?} 分类={} panic={} artifact={}\n",
                 r.id,
                 r.state,
+                r.class
+                    .as_ref()
+                    .map(|c| c.label())
+                    .unwrap_or_else(|| "Unknown".to_string()),
                 r.panic_at.as_deref().unwrap_or("-"),
                 r.crashes
                     .first()
@@ -182,6 +212,7 @@ mod tests {
             corpus_files: 5,
             crashes: Vec::new(),
             panic_at: None,
+            class: None,
             plateau: None,
         }
     }
@@ -196,6 +227,11 @@ mod tests {
             corpus_files: 0,
             crashes: vec![PathBuf::from("/tmp/crash-0a")],
             panic_at: Some("/src/array_string.rs:374:21".to_string()),
+            class: Some(CrashClass::ContractPanic {
+                file: "array_string.rs".to_string(),
+                line: 374,
+                kind: crate::panic_table::PanicKind::PanicOob,
+            }),
             plateau: None,
         }
     }

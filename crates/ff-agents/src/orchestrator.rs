@@ -10,8 +10,10 @@
 //! 轮间那条链永远是串行的：分析 → 生成(K 并行) → 编译(随生成) → 执行(K 并行) → 归因 → 下一轮。
 
 use crate::campaign::{
-    render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner, CampaignState,
+    canonical_agent, render_attribution, render_repair, CampaignPlan, CampaignResult,
+    CampaignRunner, CampaignState,
 };
+use crate::panic_table::PanicTable;
 use crate::environment::{AgentKind, Environment};
 use crate::prompt;
 use crate::session::{
@@ -24,6 +26,44 @@ use ff_core::FuzzForgeError;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+
+/// 本轮处于哪个阶段。Manager 的合法动作由它决定——重复派活在结构上不可能。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// 还没有可跑的 harness。
+    HarnessPending,
+    /// 有 harness 但还没跑过任何 campaign。
+    CampaignPending,
+    /// 跑过 campaign 但一次都没测成功（全崩/编译淘汰）→ 允许修复或重跑。
+    RepairPending,
+    /// 有 measured campaign 但还没有本轮 guidance。
+    CoveragePending,
+    /// 三件都齐了。
+    RoundComplete,
+}
+
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::HarnessPending => "HarnessPending",
+            Stage::CampaignPending => "CampaignPending",
+            Stage::RepairPending => "RepairPending",
+            Stage::CoveragePending => "CoveragePending",
+            Stage::RoundComplete => "RoundComplete",
+        }
+    }
+
+    /// 该阶段允许派给哪些 agent。
+    pub fn legal_actions(self) -> Vec<&'static str> {
+        match self {
+            Stage::HarnessPending => vec!["harness"],
+            Stage::CampaignPending => vec!["executor"],
+            Stage::RepairPending => vec!["harness", "executor"],
+            Stage::CoveragePending => vec!["coverage"],
+            Stage::RoundComplete => Vec::new(),
+        }
+    }
+}
 
 /// 一轮的配置。
 #[derive(Debug, Clone)]
@@ -88,8 +128,23 @@ pub struct RoundReport {
 impl RoundReport {
     pub fn render(&self) -> String {
         let mut out = format!(
-            "round: crate={} manager_epochs={} outcome={}\n",
-            self.crate_name, self.manager_epochs, self.manager_outcome
+            "round: crate={} stage={:?} manager_epochs={} outcome={}\n",
+            self.crate_name,
+            if self.measured > 0 && !self.guidances.is_empty() {
+                Stage::RoundComplete
+            } else if self.measured > 0 {
+                Stage::CoveragePending
+            } else if !self.harness_files.is_empty() {
+                if self.campaigns > 0 {
+                    Stage::RepairPending
+                } else {
+                    Stage::CampaignPending
+                }
+            } else {
+                Stage::HarnessPending
+            },
+            self.manager_epochs,
+            self.manager_outcome
         );
         out.push_str(&format!(
             "harnesses={} campaigns={} measured={} guidances={} tokens={}\n",
@@ -123,6 +178,8 @@ struct Ctx {
     crate_name: String,
     campaign_budget_s: u64,
     agent_epochs: u32,
+    /// 本 crate 的 panic 契约（静态扫描一次性生成，**不是每轮 repair**）。
+    constraint: Arc<String>,
 }
 
 impl Ctx {
@@ -142,10 +199,11 @@ impl Ctx {
                     &out,
                     id,
                     self.campaign_budget_s,
+                    &self.constraint,
                 ),
                 SessionConfig {
                     max_epochs: self.agent_epochs,
-                    max_token_len: 300_000,
+                    max_token_len: 450_000,
                     completion: CompletionRule::ArtifactAndVerified {
                         tool: "compile_and_check_harness",
                     },
@@ -164,7 +222,7 @@ impl Ctx {
                 prompt::coverage_prompt(&self.crate_name, &src, &out, id),
                 SessionConfig {
                     max_epochs: self.agent_epochs,
-                    max_token_len: 250_000,
+                    max_token_len: 80_000,
                     ..SessionConfig::default()
                 },
             ),
@@ -196,6 +254,8 @@ pub struct RoundDispatcher {
     runs: Mutex<Vec<AgentRun>>,
     attribution: Mutex<Vec<CampaignResult>>,
     spent_tokens: std::sync::atomic::AtomicU64,
+    /// 每一路 harness 会话的结局（id → outcome），用来区分"编译失败"和"预算被打断"。
+    slot_outcomes: Mutex<std::collections::BTreeMap<String, String>>,
     baseline: Baseline,
 }
 
@@ -228,6 +288,7 @@ impl RoundDispatcher {
             crate_name: cfg.crate_name.clone(),
             campaign_budget_s: cfg.campaign_budget_s,
             agent_epochs: cfg.agent_epochs,
+            constraint: Arc::new(PanicTable::scan(&cfg.src).render_constraint()),
         };
         Ok(Self {
             cfg,
@@ -236,6 +297,7 @@ impl RoundDispatcher {
             runs: Mutex::new(Vec::new()),
             attribution: Mutex::new(Vec::new()),
             spent_tokens: std::sync::atomic::AtomicU64::new(0),
+            slot_outcomes: Mutex::new(std::collections::BTreeMap::new()),
             baseline,
         })
     }
@@ -327,7 +389,19 @@ impl RoundDispatcher {
 
     /// 扇出 K 路 harness 会话。每路独立上下文、独立 id、独立编译。
     async fn harness_fanout(&self, task: &str) -> Result<String, String> {
-        let k = self.cfg.k.clamp(1, 12);
+        // 预算感知：本次扇出最多能负担几路。**显式拒绝，不静默降 K。**
+        const PER_SLOT: u64 = 450_000;
+        let spent = self
+            .spent_tokens
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
+        let affordable = (remaining / PER_SLOT) as u32;
+        if affordable == 0 {
+            return Err(format!(
+                "本轮剩余预算不足一路 harness 生成（剩余 {remaining} < {PER_SLOT}）。                 请提高 --max-round-tokens 或降低 --k。"
+            ));
+        }
+        let k = self.cfg.k.clamp(1, 12).min(affordable.max(1));
         let base = self
             .next_harness_id()
             .parse::<u32>()
@@ -344,14 +418,21 @@ impl RoundDispatcher {
                  在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。",
                 slot + 1
             );
-            set.spawn(async move { ctx.run_agent(AgentKind::Harness, &task, &id).await });
+            let slot_id = id.clone();
+            set.spawn(async move {
+                let out = ctx.run_agent(AgentKind::Harness, &task, &id).await;
+                (slot_id, out)
+            });
         }
 
         let mut ok = Vec::new();
         let mut bad = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok(Ok(run)) => {
+                Ok((id, Ok(run))) => {
+                    if let Ok(mut m) = self.slot_outcomes.lock() {
+                        m.insert(id, run.outcome.clone());
+                    }
                     let exited = run.outcome.starts_with("exited");
                     self.record(run.clone());
                     if exited {
@@ -360,7 +441,10 @@ impl RoundDispatcher {
                         bad.push(run);
                     }
                 }
-                Ok(Err(e)) => {
+                Ok((id, Err(e))) => {
+                    if let Ok(mut m) = self.slot_outcomes.lock() {
+                        m.insert(id, format!("派活失败: {e}"));
+                    }
                     let run = AgentRun {
                         agent: "harness".to_string(),
                         epochs: 0,
@@ -429,7 +513,19 @@ impl RoundDispatcher {
                 Ok(_) => ready.push(id),
                 Err(e) => {
                     let detail: Vec<&str> = e.0.lines().take(3).collect();
-                    failed.push((id, detail.join(" / ")));
+                    let cause = self
+                        .slot_outcomes
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&id).cloned())
+                        .unwrap_or_default();
+                    // 两种完全不同的失败：把"预算不够"当成"模型不行"会导致下一轮继续同样的预算
+                    let label = if cause.contains("token 上限") || cause.contains("预算") {
+                        "BudgetExhausted（该槽被预算打断，应提高预算而不是重生成）"
+                    } else {
+                        "CompileFailed（代码编译不过，应重生成）"
+                    };
+                    failed.push((id, format!("{label}：{}", detail.join(" / "))));
                 }
             }
         }
@@ -481,6 +577,49 @@ impl RoundDispatcher {
         plans
     }
 
+    /// 当前阶段。**这是 Manager 合法动作的唯一来源。**
+    fn stage(&self) -> Stage {
+        let root = self.ctx.env.root();
+        let harnesses_new = count_ext(&root.join("harnesses"), "rs") > self.baseline.harnesses;
+        let measured = self
+            .attribution
+            .lock()
+            .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
+            .unwrap_or(0);
+        let guidances_new =
+            count_ext(&root.join("coverage_guidance"), "md") > self.baseline.guidances;
+        if !harnesses_new {
+            Stage::HarnessPending
+        } else if measured == 0 {
+            let ran_campaign = self
+                .attribution
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            if ran_campaign {
+                Stage::RepairPending
+            } else {
+                Stage::CampaignPending
+            }
+        } else if !guidances_new {
+            Stage::CoveragePending
+        } else {
+            Stage::RoundComplete
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let root = self.ctx.env.root();
+        let harnesses = count_ext(&root.join("harnesses"), "rs");
+        let measured = self
+            .attribution
+            .lock()
+            .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
+            .unwrap_or(0);
+        let guidances = count_ext(&root.join("coverage_guidance"), "md");
+        (harnesses, measured, guidances)
+    }
+
     /// 跑一轮 campaign：并发执行 + 写归因表 + 写 Repair 指令。
     async fn run_campaign_set(&self) -> Result<String, String> {
         let runner = match &self.campaign {
@@ -504,13 +643,23 @@ impl RoundDispatcher {
             return Err("编译清扫后仍没有可跑的 harness".to_string());
         }
         let k = plans.len();
-        let results = runner.run_set(plans).await?;
+        let mut results = runner.run_set(plans).await?;
+
+        // panic 站点表：静态扫描一次并落盘；崩溃按表分类，不再让 LLM 每轮猜契约。
+        let root = self.ctx.env.root();
+        let table = PanicTable::scan(&self.ctx.src);
+        if let Err(e) = std::fs::write(root.join("panic_sites.md"), table.render_md().as_bytes()) {
+            tracing::warn!(error = %e, "写 panic_sites.md 失败（不阻塞本轮）");
+        }
+        for r in results.iter_mut() {
+            if r.state != CampaignState::Measured {
+                r.class = Some(table.classify(r.panic_at.as_deref()));
+            }
+        }
         let measured = results
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
             .count();
-
-        let root = self.ctx.env.root();
         let mut attribution = render_attribution(&results);
         if !failed.is_empty() {
             attribution.push_str(&format!("\n## 编译淘汰（{} 个）\n\n", failed.len()));
@@ -582,15 +731,47 @@ impl SubAgentRunner for RoundDispatcher {
             >= self.cfg.max_round_tokens
     }
 
-    fn round_complete(&self) -> bool {
-        let measured = self
+    fn stage_label(&self) -> String {
+        self.stage().label().to_string()
+    }
+
+    fn legal_actions(&self) -> Vec<&'static str> {
+        self.stage().legal_actions()
+    }
+
+    fn status_block(&self) -> String {
+        let stage = self.stage();
+        let (harnesses, measured, guidances) = self.counts();
+        let failed: Vec<String> = self
             .attribution
             .lock()
-            .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
-            .unwrap_or(0);
-        count_ext(&self.ctx.env.root().join("harnesses"), "rs") > self.baseline.harnesses
-            && measured > 0
-            && count_ext(&self.ctx.env.root().join("coverage_guidance"), "md") > self.baseline.guidances
+            .map(|g| {
+                g.iter()
+                    .filter(|r| r.state != CampaignState::Measured)
+                    .map(|r| {
+                        format!(
+                            "harness_{} {:?} {}",
+                            r.id,
+                            r.state,
+                            r.class
+                                .as_ref()
+                                .map(|c| c.label())
+                                .unwrap_or_else(|| "Unknown".to_string())
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        format!(
+            "[本轮状态]\nStage: {}\nLegalActions: {:?}\nAlreadyDone: {{ harnesses: {harnesses}, measured_campaigns: {measured}, guidance_reports: {guidances} }}\nBlockers: {:?}",
+            stage.label(),
+            stage.legal_actions(),
+            failed
+        )
+    }
+
+    fn round_complete(&self) -> bool {
+        self.stage() == Stage::RoundComplete
     }
 }
 
@@ -810,6 +991,26 @@ mod tests {
     /// 假 campaign runner：0002 号必定崩，其余测到覆盖。
     struct FakeCampaign {
         calls: Mutex<Vec<usize>>,
+        panic_at: String,
+        abort_all: bool,
+    }
+
+    impl FakeCampaign {
+        fn new(panic_at: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                panic_at: panic_at.to_string(),
+                abort_all: false,
+            }
+        }
+
+        fn all_abort(panic_at: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                panic_at: panic_at.to_string(),
+                abort_all: true,
+            }
+        }
     }
 
     #[async_trait]
@@ -819,7 +1020,7 @@ mod tests {
             Ok(plans
                 .iter()
                 .map(|p| {
-                    if p.id == "0002" {
+                    if p.id == "0002" || self.abort_all {
                         CampaignResult {
                             id: p.id.clone(),
                             state: CampaignState::Aborted,
@@ -828,7 +1029,12 @@ mod tests {
                             features: None,
                             corpus_files: 0,
                             crashes: vec![PathBuf::from("/tmp/crash-0a")],
-                            panic_at: Some("/src/array_string.rs:374:21".to_string()),
+                            panic_at: Some(self.panic_at.clone()),
+                            class: Some(crate::panic_table::CrashClass::ContractPanic {
+                                file: "array_string.rs".to_string(),
+                                line: 374,
+                                kind: crate::panic_table::PanicKind::PanicOob,
+                            }),
                             plateau: None,
                         }
                     } else {
@@ -841,6 +1047,7 @@ mod tests {
                             corpus_files: 581,
                             crashes: Vec::new(),
                             panic_at: None,
+                            class: None,
                             plateau: None,
                         }
                     }
@@ -863,7 +1070,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let src = base.join("arrayvec");
         std::fs::create_dir_all(src.join("src")).expect("src");
-        std::fs::write(src.join("src/lib.rs"), "pub struct ArrayVec<const N: usize>;\n").expect("lib");
+        std::fs::write(
+            src.join("src/lib.rs"),
+            "pub struct ArrayVec<const N: usize>;\n/// Push one.\n/// # Panics\n/// Panics if full.\npub fn push(&mut self, x: u8) {\n    panic!(\"full\");\n}\n",
+        )
+        .expect("lib");
         std::fs::create_dir_all(src.join("fuzz/fuzz_targets")).expect("fuzz");
         std::fs::write(
             src.join("fuzz/Cargo.toml"),
@@ -874,6 +1085,16 @@ mod tests {
         cfg.k = k;
         cfg.slices = 1;
         Fx { cfg, base }
+    }
+
+    /// 每轮烧 300k tokens 的假会话：用来把预算闸门顶到线。
+    fn big_token_scripts(id: &str) -> Vec<ToolResponse> {
+        let mut steps = harness_scripts(id);
+        for s in steps.iter_mut() {
+            s.prompt_tokens = 300_000;
+            s.completion_tokens = 5_000;
+        }
+        steps
     }
 
     fn harness_scripts(id: &str) -> Vec<ToolResponse> {
@@ -926,9 +1147,7 @@ mod tests {
         let cmd = Arc::new(FakeCmd {
             seen: Mutex::new(Vec::new()),
         });
-        let campaign = Arc::new(FakeCampaign {
-            calls: Mutex::new(Vec::new()),
-        });
+        let campaign = Arc::new(FakeCampaign::new("/src/array_string.rs:374:21"));
         let disp = Arc::new(
             RoundDispatcher::new(
                 fx.cfg.clone(),
@@ -986,8 +1205,8 @@ mod tests {
     async fn budget_exhaustion_stops_the_round_explicitly() {
         let fx = fixture("budget", 1);
         let mut cfg = fx.cfg.clone();
-        // 一轮上限设得很小：harness 跑完就必然超线
-        cfg.max_round_tokens = 30;
+        // 一轮上限只够一路 harness：跑完第一路就必然超线
+        cfg.max_round_tokens = 450_000;
         let llm = Arc::new(
             RoleLlm::new()
                 .with(
@@ -1007,14 +1226,12 @@ mod tests {
                         )]),
                     ],
                 )
-                .with("harness_0001", harness_scripts("0001")),
+                .with("harness_0001", big_token_scripts("0001")),
         );
         let cmd = Arc::new(FakeCmd {
             seen: Mutex::new(Vec::new()),
         });
-        let campaign = Arc::new(FakeCampaign {
-            calls: Mutex::new(Vec::new()),
-        });
+        let campaign = Arc::new(FakeCampaign::new("/src/array_string.rs:374:21"));
         let disp = Arc::new(
             RoundDispatcher::new(cfg, llm, cmd, Some(campaign)).expect("dispatcher"),
         );
@@ -1025,6 +1242,88 @@ mod tests {
             report.render()
         );
         assert_eq!(report.measured, 0, "没跑 campaign 就不该有测量结果");
+    }
+
+    #[tokio::test]
+    async fn stage_gate_rejects_coverage_before_any_campaign() {
+        let fx = fixture("stagegate", 1);
+        let llm = Arc::new(
+            RoleLlm::new()
+                .with(
+                    "manager",
+                    vec![
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "coverage", "task_description": "先做覆盖分析"}),
+                        )]),
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "harness", "task_description": "生成 harness"}),
+                        )]),
+                    ],
+                )
+                .with("harness_0001", harness_scripts("0001")),
+        );
+        let cmd = Arc::new(FakeCmd {
+            seen: Mutex::new(Vec::new()),
+        });
+        let campaign = Arc::new(FakeCampaign::new("/src/lib.rs:6:5"));
+        let disp =
+            Arc::new(RoundDispatcher::new(fx.cfg.clone(), llm, cmd, Some(campaign)).expect("d"));
+        let report = disp.run_round().await.expect("round");
+
+        // coverage 在 HarnessPending 阶段不合法 → 被阶段门拒绝，不会真的跑
+        assert!(
+            !report
+                .runs
+                .iter()
+                .any(|r| r.agent.contains("coverage")),
+            "coverage 不该在本阶段被派出去: {:?}",
+            report.runs
+        );
+        assert_eq!(report.measured, 0);
+        assert_eq!(report.harness_files.len(), 1, "合法动作 harness 应照常执行");
+    }
+
+    #[tokio::test]
+    async fn failed_campaign_is_classified_against_panic_table() {
+        let fx = fixture("classify", 1);
+        let panic_at = format!("{}/src/lib.rs:6:5", fx.cfg.src.display());
+        let llm = Arc::new(
+            RoleLlm::new()
+                .with(
+                    "manager",
+                    vec![
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "harness", "task_description": "生成 harness"}),
+                        )]),
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "executor", "task_description": "跑 campaign"}),
+                        )]),
+                    ],
+                )
+                .with("harness_0001", harness_scripts("0001")),
+        );
+        let cmd = Arc::new(FakeCmd {
+            seen: Mutex::new(Vec::new()),
+        });
+        let campaign = Arc::new(FakeCampaign::all_abort(&panic_at));
+        let disp =
+            Arc::new(RoundDispatcher::new(fx.cfg.clone(), llm, cmd, Some(campaign)).expect("d"));
+        let report = disp.run_round().await.expect("round");
+
+        assert_eq!(report.measured, 0);
+        let one = &report.attribution[0];
+        let class = one.class.as_ref().expect("必须有分类");
+        assert!(
+            class.is_contract_panic(),
+            "panic 落在已登记站点上，应分类为 ContractPanic: {class:?}"
+        );
+        let attr = std::fs::read_to_string(fx.base.join("out/attribution.md")).expect("attr");
+        assert!(attr.contains("ContractPanic"), "{attr}");
+        assert!(fx.base.join("out/panic_sites.md").is_file(), "panic 站点表必须落盘");
     }
 
     #[tokio::test]
@@ -1050,9 +1349,7 @@ mod tests {
         let cmd = Arc::new(FakeCmd {
             seen: Mutex::new(Vec::new()),
         });
-        let campaign = Arc::new(FakeCampaign {
-            calls: Mutex::new(Vec::new()),
-        });
+        let campaign = Arc::new(FakeCampaign::new("/src/array_string.rs:374:21"));
         let disp = Arc::new(
             RoundDispatcher::new(fx.cfg.clone(), llm, cmd, Some(campaign)).expect("dispatcher"),
         );

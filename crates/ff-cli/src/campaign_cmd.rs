@@ -129,6 +129,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             corpus_files: o.corpus_files,
             crashes: o.crashes.clone(),
             panic_at: o.panic_at.clone(),
+            class: None,
             plateau: None,
         };
         let body = ff_agents::campaign::render_repair(&shared);
@@ -161,6 +162,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             corpus_files: o.corpus_files,
             crashes: o.crashes.clone(),
             panic_at: o.panic_at.clone(),
+            class: None,
             plateau: if o.plateau.reached {
                 Some(format!("plateau@{}片", o.plateau.slices))
             } else {

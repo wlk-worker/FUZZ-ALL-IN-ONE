@@ -77,6 +77,19 @@ pub trait SubAgentRunner: Send + Sync {
     fn round_budget_exhausted(&self) -> bool {
         false
     }
+    /// 当前阶段名（写进 observation，让 Manager 看到自己在哪）。
+    fn stage_label(&self) -> String {
+        "Unknown".to_string()
+    }
+    /// 当前阶段允许派给哪些 agent（规范名：harness / executor / coverage）。
+    /// 空表示本轮不允许再派活。
+    fn legal_actions(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+    /// 结构化的状态块（阶段 + 合法动作 + 已完成），注入给 Manager 的观察。
+    fn status_block(&self) -> String {
+        String::new()
+    }
 }
 
 /// 会话参数（默认值照抄 FuzzAgent 的 config）。
@@ -578,6 +591,26 @@ impl AgentSession {
             self.push_tool_result(call, "agent_name 与 task_description 都不能为空。");
             return;
         }
+
+        // 阶段门：不在 LegalActions 里的派活直接被拒绝。
+        // 这是结构性的——Manager 数不清"已经做过几次"，阶段机不会数错。
+        let legal = runner.legal_actions();
+        let canonical = crate::campaign::canonical_agent(&agent);
+        let allowed = match canonical {
+            Some(c) => legal.iter().any(|l| *l == c),
+            None => false,
+        };
+        if !allowed {
+            self.stats.tool_errors += 1;
+            let obs = format!(
+                "派活被拒绝：当前阶段 `{}`，合法动作是 {:?}。\
+                 `{agent}` 现在不允许派（可能已完成，或前置没满足）。请先 observe_current_states 看状态。",
+                runner.stage_label(),
+                legal
+            );
+            self.push_tool_result(call, &obs);
+            return;
+        }
         match runner.dispatch(&agent, &task).await {
             Ok(reason) => {
                 let obs = format!("子 agent `{agent}` 已结束：{reason}");
@@ -643,6 +676,19 @@ impl AgentSession {
             self.stats.tool_errors += 1;
         }
         self.push_tool_result(call, &text);
+
+        // Manager 的观察必须带"阶段 + 合法动作 + 已完成"，否则它会重复派活。
+        if call.name == "observe_current_states" {
+            if let Some(runner) = self.runner.clone() {
+                let block = runner.status_block();
+                if !block.is_empty() {
+                    if let Some(ChatMessage::Tool { content, .. }) = self.history.last_mut() {
+                        content.push_str("\n\n");
+                        content.push_str(&block);
+                    }
+                }
+            }
+        }
 
         // 产物就绪就把"现在可以退出"直接写进 observation。
         // 这不是替模型做决定，而是把门控状态告诉它——否则模型不知道自己已经完成任务。

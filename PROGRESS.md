@@ -336,3 +336,51 @@ k2b 归因表（真实落盘）：
 - **LLM 侧的 K 路扇出能跑**，但"一轮跑完并产出 measured campaign"还没稳定复现：
   卡在 harness 质量与 Manager 重复派活，这两条是 M4 的输入。
 - 累计 LLM 消耗：3,389,771 + 335,107 + 1,064,401 = **4,789,279 tokens**（金额仍未验证）。
+
+## M3.5 完成 + 门通过（2026-11-07T13:09:35+08:00）
+
+### 三件事（审计要求的最小集）
+1. **panic 站点表**（`crates/ff-agents/src/panic_table.rs`）：静态扫描 crate 源码，
+   列出 `panic!` / `panic_oob!` / `assert!` / `assert_eq!` / `unreachable!` 站点，
+   标注所在函数与"文档是否承诺 panic"。每轮落盘 `panic_sites.md`。
+2. **崩溃按表分类**：`ContractPanic`（落在已登记站点）/ `HarnessCode`（落在 harness 源文件）/
+   `Candidate`（表外）/ `Unknown`。归因表与 Repair 指令都带分类。
+3. **生成器常驻约束**：整张表 + "`try_*` 只对容量返回 Err、索引越界照样 panic"
+   写进 Harness Generator 的 system prompt（**每轮都在**，不是每轮 repair 一次）。
+
+### 顺路活（审计指定）
+- **阶段机 + LegalActions**：`HarnessPending → CampaignPending → RepairPending →
+  CoveragePending → RoundComplete`。`send_agent_task` 在入口拒绝不在 LegalActions 里的派活，
+  重复派活在结构上不可能。observation 里带 `Stage / LegalActions / AlreadyDone / Blockers`。
+- **编译淘汰拆标签**：`CompileFailed`（代码本身编不过，应重生成）vs
+  `BudgetExhausted`（预算打断，应提高预算）——两者响应完全不同，不再混成一个。
+- **预算感知扇出**：按剩余预算决定本次最多扇出几路；不够一路就显式拒绝，不静默降 K。
+- **coverage 单次预算 80k**（实测：两路各 98k/92k 撞线后第三路 24k 成功交付），
+  harness 单槽 450k。
+- **删掉 `crates/ff-agent/` 孤儿目录**。
+
+### 门：`--k 2` 一轮（`~/runs/m35-gate2`）
+```
+round: stage=RoundComplete outcome=本轮目标达成
+harnesses=2 campaigns=2 measured=2 guidances=1 tokens=655,217（上限 1,200,000）
+| 0001 | Measured | execs=1,744,307 | cov=659  | ft=3683 | corpus=1294 |
+| 0002 | Measured | execs=2,203,703 | cov=1396 | ft=7213 | corpus=3163 |
+```
+**门条件满足**：至少 1 路 execs ≥ 1e4 且 cov 实测非 null（两路都满足）。
+
+### panic 表的组成（与审计口径的对账）
+- 全表 **22 条** = `panic!` 5 + `panic_oob!` 3 + `assert!` 9 + `assert_eq!` 5。
+- 审计说的"8 个"= 只数 `panic!` + `panic_oob!`（5+3=8）——**与实测一致**；
+  我的表是超集（多收了 assert）。
+- 已知噪声：`char.rs` 的 5 条全在 `test_encode_utf8*` 测试函数里（扫描器不跳过
+  `#[cfg(test)]`），不会影响分类（测试代码不进 fuzz 二进制），但会让表看着比实际大。
+
+### 这一轮暴露的、还没修的
+- coverage agent 会撞 80k 上限（98k/92k 各一次），需要按"先读结构化事实、再定点看源码"
+  重排提示词与工具；第三次 24k 成功，说明方向对、上下文组织还需压。
+- Manager 在 coverage 没产出时会重派 coverage（阶段机判定它仍合法）。这符合设计，
+  但两次 92k 的代价提示：需要"同一阶段同一 agent 连续两次失败 → 升级为 Blockers"。
+
+### 累计 LLM 消耗（实测 tokens）
+3,389,771（M2 四轮）+ 335,107 + 1,064,401（M3 K=2）+ 1,540,373（M3.5 门第一次，预算被打穿）
++ 655,217（M3.5 门第二次）= **6,984,869 tokens**。人民币金额仍未验证。
