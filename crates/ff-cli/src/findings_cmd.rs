@@ -47,7 +47,7 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         .clone()
         .or_else(|| read_git_head(out))
         .unwrap_or_else(|| "unknown".to_string());
-    let cost_tokens = read_round_tokens(out);
+    let cost_tokens = read_round_tokens(out); // Option<u64>
 
     let mut unclassified = 0usize;
     let mut skipped = 0usize;
@@ -161,7 +161,7 @@ fn build_finding(
     crate_name: &str,
     crate_version: &str,
     commit: &str,
-    cost_tokens: u64,
+    cost_tokens: Option<u64>,
     triage_text: &str,
     src: Option<&Path>,
     injected: bool,
@@ -384,15 +384,13 @@ fn read_round_llm_error(out: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn read_round_tokens(out: &Path) -> u64 {
-    let Ok(text) = std::fs::read_to_string(out.join("round_report.md")) else {
-        return 0;
-    };
+fn read_round_tokens(out: &Path) -> Option<u64> {
+    // None = 没有轮报告（未知）；Some(0) = 真 0
+    let text = std::fs::read_to_string(out.join("round_report.md")).ok()?;
     text.split("tokens=")
         .nth(1)
         .and_then(|s| s.split_whitespace().next())
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
 }
 
 fn read_crate_version(out: &Path) -> Option<String> {

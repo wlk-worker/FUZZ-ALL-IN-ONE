@@ -75,7 +75,7 @@ pub struct Finding {
     pub replays: Vec<FindingReplay>,
     pub triage: FindingTriage,
     pub oracle_type: String,
-    pub cost_tokens: u64,
+    pub cost_tokens: Option<u64>,
     pub commit: String,
     pub harness_sha256: String,
     pub binary_sha256: String,
@@ -130,7 +130,8 @@ impl Finding {
         if blank(&self.commit) || self.commit == "unknown" {
             missing.push("commit");
         }
-        if self.cost_tokens == 0 {
+        // D21：None = 未知（没有轮报告），必须进 near_misses；Some(0) = 真无 LLM，合法
+        if self.cost_tokens.is_none() {
             missing.push("cost_tokens");
         }
         // D6：真 crate 的 confirmed 不能拿 harness 内部路径当 API
@@ -371,7 +372,7 @@ mod tests {
             ],
             triage: FindingTriage::ConfirmedInjected,
             oracle_type: "panic/asan".to_string(),
-            cost_tokens: 1234,
+            cost_tokens: Some(1234),
             commit: "abc123".to_string(),
             harness_sha256: "h".to_string(),
             binary_sha256: "b".to_string(),

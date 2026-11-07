@@ -43,6 +43,12 @@ async fn run_ff(args: &[String]) -> Result<bool, FuzzForgeError> {
     run_ff_env(args, &[]).await
 }
 
+/// 每轮子进程硬超时：harness 生成 + campaign + coverage 的最坏情况给足，但绝不无限等。
+fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
+    let fuzz = args.fuzz_secs.saturating_mul(args.k as u64 * 2 + 2);
+    std::time::Duration::from_secs(fuzz + 45 * 60)
+}
+
 async fn run_ff_env(
     args: &[String],
     envs: &[(&str, String)],
@@ -55,11 +61,16 @@ async fn run_ff_env(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .stdin(Stdio::null());
-    let status = cmd
-        .status()
-        .await
-        .map_err(|e| FuzzForgeError::State(format!("子命令启动失败: {e}")))?;
-    Ok(status.success())
+    // D19：看门狗。超时视为本轮失败（会写 report 且不写完成标记）。
+    let timeout = std::time::Duration::from_secs(90 * 60);
+    match tokio::time::timeout(timeout, cmd.status()).await {
+        Err(_) => Err(FuzzForgeError::State(format!(
+            "子命令超时（{}s）：已强制结束，本轮判失败",
+            timeout.as_secs()
+        ))),
+        Ok(Err(e)) => Err(FuzzForgeError::State(format!("子命令启动失败: {e}"))),
+        Ok(Ok(status)) => Ok(status.success()),
+    }
 }
 
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
