@@ -235,6 +235,9 @@ struct CampaignCliArgs {
     /// 显式 commit（缺省读目标 crate 的 git HEAD；两者都没有时账本会拒收）
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
+    /// 跨轮总预算（tokens）；用尽后显式停止并写 report
+    #[arg(long = "total-budget", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    total_budget: Option<u64>,
 }
 
 /// `ff minimize` 的参数。
@@ -477,6 +480,7 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         max_round_tokens: args.max_round_tokens.unwrap_or(pbudget),
         crate_version: args.crate_version,
         commit: args.commit,
+        total_budget: args.total_budget,
     })
     .await
 }

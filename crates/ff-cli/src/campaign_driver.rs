@@ -32,6 +32,8 @@ pub struct CampaignArgs {
     pub crate_version: Option<String>,
     /// 显式 commit；缺省读目标 crate 的 git HEAD
     pub commit: Option<String>,
+    /// 跨轮总预算（tokens）；None = 不限
+    pub total_budget: Option<u64>,
 }
 
 fn exe() -> Result<PathBuf, FuzzForgeError> {
@@ -289,6 +291,17 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 进化选择：读 attribution 与各 harness 的固定分母覆盖，选出本轮最优。
         select_elite(&args, n)?;
 
+        // D18：跨轮总预算。用尽即显式停止（写 report，返回错误码，不静默继续）。
+        let used = sum_round_tokens(&args.base);
+        if let Some(budget) = args.total_budget {
+            if used >= budget {
+                let _ = write_report(&args);
+                return Err(FuzzForgeError::State(format!(
+                    "总预算用尽（已用 {used} / 上限 {budget}）：停在 R{n}，report.md 已写"
+                )));
+            }
+        }
+
         // 全部成功才写完成标记
         let marker_body = serde_json::json!({
             "round": n,
@@ -400,6 +413,13 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             .unwrap_or_else(|| source_tree_sha(&args.src)),
         args.crate_version.clone().unwrap_or_else(|| "unknown".to_string())
     ));
+    if let Some(b) = args.total_budget {
+        md.push_str(&format!(
+            "\n- 总预算：{} tokens（已用 {}）\n",
+            b,
+            sum_round_tokens(&args.base)
+        ));
+    }
     md.push_str("\n> 断点续跑：再次运行同一命令时，只有写了 `campaign_round_complete.json` 的轮次会被跳过（该标记在 agent-round + coverage + findings 全部成功后写入）。\n");
     let path: PathBuf = args.base.join("report.md");
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
@@ -508,6 +528,26 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         .map_err(|e| FuzzForgeError::io(&lineage, e))?;
     println!("[campaign] R{round} 精英：harness_{id}（覆盖 {covered}，execs {execs}）");
     Ok(())
+}
+
+/// 所有已完成轮次的 tokens 合计（用于总预算）。
+fn sum_round_tokens(base: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(it) = std::fs::read_dir(base) {
+        for e in it.flatten() {
+            if let Ok(text) = std::fs::read_to_string(e.path().join("round_report.md")) {
+                if let Some(v) = text
+                    .split("tokens=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    total += v;
+                }
+            }
+        }
+    }
+    total
 }
 
 fn chrono_now() -> String {
