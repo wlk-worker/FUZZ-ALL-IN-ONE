@@ -265,3 +265,12 @@ $OUTPUT/
 结论：Manager 仍然只观察状态、只派活；目录门控、K 路并发、产物判据全部保留。
 7 个位置里 4 个是 LLM 会话、3 个是确定性组件；后者是刻意的产品取舍，不是没实现。
 如果要求 7 个都必须是 LLM 会话，需要把构建/字典/崩溃判定改成 agent 并重新评估可靠性/成本。
+
+### 统一输入协议（不自研）
+
+所有 harness 的输入解码统一用 Rust Fuzzing Authority 的 **`arbitrary::Unstructured`**
+（cargo-fuzz/libFuzzer 生态标准，`cargo-fuzz` 模板本身也依赖 `arbitrary`）。
+`compile_and_check_harness` 自动把 `arbitrary` 依赖注入 `fuzz/Cargo.toml`，并拒绝
+没有使用 `Unstructured` 的 harness。理由：自己发明帧格式会重造轮子，且各 harness
+协议不一致时，种子/语料无法跨 harness 复用；`arbitrary` 提供经过广泛验证的
+长度前缀、边界处理与越界 `Err` 语义。

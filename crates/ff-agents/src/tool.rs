@@ -208,6 +208,7 @@ pub fn whitelist(kind: AgentKind) -> &'static [&'static str] {
             "find_file",
             "search_file",
             "write_file",
+            "write_bin_to_file",
             "open",
             "goto",
             "scroll_up",
@@ -633,6 +634,66 @@ impl Tool for WriteFileTool {
     }
 }
 
+/// 写二进制文件：内容用十六进制字符串表达（`write_file` 只能写 UTF-8 文本，
+/// 二进制种子/字典写不进去）。SeedAgent 用它写原始输入字节。
+pub struct WriteBinTool {
+    sb: FileSandbox,
+}
+
+impl WriteBinTool {
+    pub fn new(sb: FileSandbox) -> Self {
+        Self { sb }
+    }
+}
+
+#[async_trait]
+impl Tool for WriteBinTool {
+    fn name(&self) -> &'static str {
+        "write_bin_to_file"
+    }
+
+    fn description(&self) -> &str {
+        "写二进制文件。`hex` 是十六进制字符串（如 `00ff10`），写入原始字节。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "目标路径（相对产物目录或绝对路径）" },
+                "hex": { "type": "string", "description": "文件内容的十六进制表示（偶数长度）" }
+            },
+            "required": ["path", "hex"]
+        })
+    }
+
+    fn mutates_files(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let path = self.sb.resolve_write(&str_arg(args, "path")?)?;
+        let raw = str_arg(args, "hex")?;
+        let hex = raw.trim().trim_start_matches("0x");
+        if hex.len() % 2 != 0 {
+            return Err(ToolError::new("hex 长度必须是偶数"));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for i in (0..hex.len()).step_by(2) {
+            let b = u8::from_str_radix(&hex[i..i + 2], 16)
+                .map_err(|_| ToolError::new(format!("非法 hex：`{}`", &hex[i..i + 2])))?;
+            bytes.push(b);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::new(format!("创建目录失败 `{}`: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, &bytes)
+            .map_err(|e| ToolError::new(format!("写入失败 `{}`: {e}", path.display())))?;
+        Ok(format!("已写入 `{}`（{} 字节）。", path.display(), bytes.len()))
+    }
+}
+
 pub struct FindFileTool {
     sb: FileSandbox,
 }
@@ -866,6 +927,7 @@ impl Toolbox {
             "scroll_up" => Arc::new(ScrollUpTool::new(Arc::clone(nav), sb.clone())),
             "scroll_down" => Arc::new(ScrollDownTool::new(Arc::clone(nav), sb.clone())),
             "write_file" => Arc::new(WriteFileTool::new(sb.clone())),
+            "write_bin_to_file" => Arc::new(WriteBinTool::new(sb.clone())),
             "find_file" => Arc::new(FindFileTool::new(sb.clone())),
             "search_file" => Arc::new(SearchFileTool::new(sb.clone())),
             "bash" => Arc::new(BashTool::new(sb.clone(), Arc::clone(&self.runner))),

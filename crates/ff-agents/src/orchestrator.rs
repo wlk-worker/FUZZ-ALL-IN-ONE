@@ -1235,11 +1235,28 @@ impl RoundDispatcher {
                 let _ = copy_corpus(&merged, &corpus);
             }
             // Seed 组件：corpus 为空时才灌（不覆盖 libFuzzer 已经攒下的语料）。
+            // 只灌 **本 harness 自己接受** 的种子——不同 harness 协议不同，
+            // 别人的合法种子可能就是自己的崩溃输入（实测 0001/0002 因此开局即崩）。
             let corpus_empty = std::fs::read_dir(&corpus)
                 .map(|mut it| it.next().is_none())
                 .unwrap_or(true);
             if corpus_empty {
-                if let Ok(seeds) = std::fs::read_dir(root.join("seeds")) {
+                let accepted: Option<std::collections::BTreeMap<String, Vec<String>>> =
+                    std::fs::read_to_string(root.join("seeds/accepted.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok());
+                if let Some(map) = accepted {
+                    if let Some(list) = map.get(&id) {
+                        let _ = std::fs::create_dir_all(&corpus);
+                        for name in list {
+                            let p = root.join("seeds").join(name);
+                            if p.is_file() {
+                                let _ = std::fs::copy(&p, corpus.join(name));
+                            }
+                        }
+                    }
+                } else if let Ok(seeds) = std::fs::read_dir(root.join("seeds")) {
+                    // 旧产物没有 accepted.json：退回全量（新流程不会走到这里）
                     let _ = std::fs::create_dir_all(&corpus);
                     for e in seeds.flatten() {
                         let p = e.path();
@@ -1460,27 +1477,22 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         (harnesses, measured, guidances)
     }
 
-    /// 跑一轮 campaign：并发执行 + 写归因表 + 写 Repair 指令。
-    /// SeedAgent：让 LLM 读 harness 的字节解码协议，批量写结构化种子；
-    /// 写完后用真实二进制逐个验证——崩掉的种子删除（否则 campaign 一启动就被种子崩掉）。
+    /// SeedAgent + 逐二进制校验。
+    ///
+    /// 不同 harness 的字节协议不同：一个种子对 0001 合法，对 0002 可能直接 panic。
+    /// 所以校验必须是 **seed × harness** 的矩阵，结果写 `seeds/accepted.json`；
+    /// build_plans 只把某个 harness 自己接受的那部分种子灌进它的 corpus。
     async fn seed_pass(&self) {
         let root = self.ctx.env.root();
         let seeds = root.join("seeds");
         let _ = std::fs::create_dir_all(&seeds);
-        let before: std::collections::BTreeSet<String> = std::fs::read_dir(&seeds)
-            .map(|it| {
-                it.flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let task = "读 harnesses/ 下所有 harness 的输入解码协议，在 seeds/ 写 12-24 个结构化种子；\
-                    每个 ≤256 字节；用 bash 跑对应 harness 验证 exit=0，崩掉的删掉；不要改其它目录。";
+        let task = "读 harnesses/ 下所有 harness 的输入解码协议，在 seeds/ 写 12-24 个结构化种子\
+                    （用 write_bin_to_file，hex 参数）；每个 ≤256 字节；用 bash 跑对应 harness 验证 exit=0，\
+                    崩掉的删掉；不要改其它目录。";
         if let Err(e) = self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
-            tracing::warn!(error = %e, "SeedAgent 失败，继续用确定性种子");
-            return;
+            tracing::warn!(error = %e, "SeedAgent 失败，继续用已有/确定性种子");
         }
-        let bins: Vec<PathBuf> = list_harness_ids(&root.join("harnesses"))
+        let bins: Vec<(String, PathBuf)> = list_harness_ids(&root.join("harnesses"))
             .into_iter()
             .filter_map(|id| {
                 let b = self
@@ -1488,21 +1500,27 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     .src
                     .join("fuzz/target/x86_64-unknown-linux-gnu/release")
                     .join(format!("harness_{id}"));
-                b.is_file().then_some(b)
+                b.is_file().then_some((id, b))
             })
             .collect();
         if bins.is_empty() {
             return;
         }
-        let (mut kept, mut dropped) = (0usize, 0usize);
+        let mut accepted: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let (mut total, mut usable) = (0usize, 0usize);
         if let Ok(it) = std::fs::read_dir(&seeds) {
             for e in it.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if before.contains(&name) || !e.path().is_file() {
+                if !e.path().is_file() {
                     continue;
                 }
-                let mut ok = false;
-                for bin in &bins {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == "accepted.json" {
+                    continue;
+                }
+                total += 1;
+                let mut any = false;
+                for (id, bin) in &bins {
                     let spec = ShellSpec {
                         command: format!("'{}' '{}' 2>&1", bin.display(), e.path().display()),
                         cwd: bin.parent().unwrap_or(Path::new(".")).to_path_buf(),
@@ -1510,24 +1528,24 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     };
                     if let Ok(o) = self.ctx.toolbox.runner.run(&spec).await {
                         if o.status == 0 {
-                            ok = true;
-                            break;
+                            accepted.entry(id.clone()).or_default().push(name.clone());
+                            any = true;
                         }
                     }
                 }
-                if ok {
-                    kept += 1;
-                } else {
-                    let _ = std::fs::remove_file(e.path());
-                    dropped += 1;
+                if any {
+                    usable += 1;
                 }
             }
         }
-        if dropped > 0 {
-            tracing::warn!(kept, dropped, "SeedAgent 种子校验：崩掉的已删除");
-        } else if kept > 0 {
-            tracing::info!(kept, "SeedAgent 种子已通过验证");
-        }
+        let path = seeds.join("accepted.json");
+        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&accepted).unwrap_or_default());
+        tracing::info!(
+            total,
+            usable,
+            path = %path.display(),
+            "种子已按 harness 逐个校验"
+        );
     }
 
     async fn run_campaign_set(&self) -> Result<String, String> {
@@ -2185,7 +2203,7 @@ mod tests {
             resp(vec![tc(
                 "write_file",
                 json!({"path": format!("harnesses/harness_{id}.rs"),
-                       "content": "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|d: &[u8]| { let _ = d; });\n"}),
+                       "content": "#![no_main]\nuse libfuzzer_sys::fuzz_target;\n// 统一输入协议：Unstructured\nfuzz_target!(|d: &[u8]| { let _ = d; });\n"}),
             )]),
             resp(vec![tc("compile_and_check_harness", json!({"harness_id": id}))]),
             resp(vec![tc("exit", json!({"reason": format!("harness_{id} 覆盖 ArrayVec::push/truncate")}))]),

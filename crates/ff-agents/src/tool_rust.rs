@@ -90,6 +90,27 @@ pub fn register_bin(manifest: &str, id: &str) -> String {
     out
 }
 
+/// 保证 `fuzz/Cargo.toml` 里有 `arbitrary` 依赖。
+///
+/// 统一输入协议用 Rust Fuzzing Authority 的 `arbitrary`（cargo-fuzz 生态标准），
+/// 不自己发明帧格式；`libfuzzer-sys` 本身也依赖它。
+pub fn ensure_arbitrary_dep(manifest: &str) -> String {
+    if manifest.contains("arbitrary") {
+        return manifest.to_string();
+    }
+    if let Some(pos) = manifest.find("[dependencies]") {
+        let insert = pos + "[dependencies]".len();
+        let mut out = manifest[..insert].to_string();
+        out.push_str("\narbitrary = { version = \"1\", features = [\"derive\"] }");
+        out.push_str(&manifest[insert..]);
+        out
+    } else {
+        let mut out = manifest.to_string();
+        out.push_str("\n[dependencies]\narbitrary = { version = \"1\", features = [\"derive\"] }\n");
+        out
+    }
+}
+
 #[async_trait]
 impl Tool for CompileHarnessTool {
     fn name(&self) -> &'static str {
@@ -145,12 +166,21 @@ impl Tool for CompileHarnessTool {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ToolError::new(format!("建目录失败: {e}")))?;
         }
+        if !body.contains("Unstructured") {
+            return Err(ToolError::new(
+                "harness 必须使用统一输入协议 `arbitrary::Unstructured`：\
+                 `use arbitrary::Unstructured; let mut u = Unstructured::new(data);`，\
+                 然后用 `u.arbitrary::<u8>()` / `u.arbitrary_len::<u8>()` 逐项读取。\
+                 不要自己按 `data[i]` 解码或写长度前缀——那会导致不同 harness 协议互不兼容。",
+            ));
+        }
         std::fs::write(&target, body.as_bytes())
             .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", target.display())))?;
 
         let manifest_text = std::fs::read_to_string(&manifest)
             .map_err(|e| ToolError::new(format!("读 Cargo.toml 失败: {e}")))?;
-        let patched = register_bin(&manifest_text, &id);
+        let with_arb = ensure_arbitrary_dep(&manifest_text);
+        let patched = register_bin(&with_arb, &id);
         if patched != manifest_text {
             std::fs::write(&manifest, patched.as_bytes())
                 .map_err(|e| ToolError::new(format!("更新 Cargo.toml 失败: {e}")))?;
@@ -1131,7 +1161,7 @@ mod tests {
         let sandbox = sb(&fx, AgentKind::Harness);
         std::fs::write(
             harness_source_path(&sandbox, "0001"),
-            "fn main() { let _ = arrayvec::ArrayVec::<u8, 4>::new(); }\n",
+            "// Unstructured\nfn main() { let _ = arrayvec::ArrayVec::<u8, 4>::new(); }\n",
         )
         .expect("harness");
         let runner = Arc::new(FakeRunner::creating_binary());
@@ -1164,11 +1194,24 @@ mod tests {
         assert_eq!(first.matches("[[bin]]").count(), 1);
     }
 
+    #[test]
+    fn arbitrary_dependency_is_added_once() {
+        let m = "[package]\nname = \"x\"\n\n[dependencies]\nlibfuzzer-sys = \"0.4\"\n";
+        let once = ensure_arbitrary_dep(m);
+        assert!(once.contains("arbitrary = { version = \"1\""), "{once}");
+        assert_eq!(once.matches("arbitrary =").count(), 1);
+        assert_eq!(ensure_arbitrary_dep(&once), once, "幂等");
+        // 已有 [dependencies.tinyvec] 时不能插错位置
+        let m2 = "[dependencies]\nlibfuzzer-sys = \"0.4\"\n\n[dependencies.tinyvec]\npath = \"..\"\n";
+        let out = ensure_arbitrary_dep(m2);
+        assert!(out.find("arbitrary =").unwrap() < out.find("[dependencies.tinyvec]").unwrap());
+    }
+
     #[tokio::test]
     async fn compile_failure_returns_diagnostics() {
         let fx = fixture("fail");
         let sandbox = sb(&fx, AgentKind::Harness);
-        std::fs::write(harness_source_path(&sandbox, "0003"), "fn main() { oops }\n").expect("h");
+        std::fs::write(harness_source_path(&sandbox, "0003"), "// Unstructured\nfn main() { oops }\n").expect("h");
         let runner = Arc::new(FakeRunner::with_replies(vec![(
             101,
             String::new(),
@@ -1187,7 +1230,7 @@ mod tests {
     async fn compile_refuses_when_binary_was_not_really_rebuilt() {
         let fx = fixture("stale");
         let sandbox = sb(&fx, AgentKind::Harness);
-        std::fs::write(harness_source_path(&sandbox, "0004"), "fn main() {}\n").expect("h");
+        std::fs::write(harness_source_path(&sandbox, "0004"), "// Unstructured\nfn main() {}\n").expect("h");
         // runner 返回 0 但不产二进制：cargo 说 Finished，实际什么都没重建
         let runner = Arc::new(FakeRunner::ok());
         let tool = CompileHarnessTool::new(sandbox, runner);
@@ -1232,7 +1275,7 @@ stat::number_of_executed_units: 900000
     async fn run_writes_run_json_with_present_stats() {
         let fx = fixture("run");
         let sandbox = sb(&fx, AgentKind::Executor);
-        std::fs::write(harness_source_path(&sandbox, "0001"), "fn main() {}\n").expect("src");
+        std::fs::write(harness_source_path(&sandbox, "0001"), "// Unstructured\nfn main() {}\n").expect("src");
         tick();
         write_binary(&fx, "0001");
         let artifacts = fx.env.root().join("fuzzers/fuzzer_0001/crashes");
@@ -1268,7 +1311,7 @@ stat::number_of_executed_units: 900000
     async fn crashed_campaign_records_null_not_zero() {
         let fx = fixture("crashed");
         let sandbox = sb(&fx, AgentKind::Executor);
-        std::fs::write(harness_source_path(&sandbox, "0007"), "fn main() {}\n").expect("src");
+        std::fs::write(harness_source_path(&sandbox, "0007"), "// Unstructured\nfn main() {}\n").expect("src");
         tick();
         write_binary(&fx, "0007");
         let artifacts = fx.env.root().join("fuzzers/fuzzer_0007/crashes");
@@ -1304,7 +1347,7 @@ stat::number_of_executed_units: 900000
         let sandbox = sb(&fx, AgentKind::Executor);
         write_binary(&fx, "0008");
         tick();
-        std::fs::write(harness_source_path(&sandbox, "0008"), "fn main() {}\n").expect("src");
+        std::fs::write(harness_source_path(&sandbox, "0008"), "// Unstructured\nfn main() {}\n").expect("src");
         let runner = Arc::new(FakeRunner::ok());
         let tool = RunFuzzTargetTool::new(sandbox, runner);
         let err = tool
@@ -1318,7 +1361,7 @@ stat::number_of_executed_units: 900000
     async fn run_without_binary_fails_with_hint() {
         let fx = fixture("nobin");
         let sandbox = sb(&fx, AgentKind::Executor);
-        std::fs::write(harness_source_path(&sandbox, "0009"), "fn main() {}\n").expect("src");
+        std::fs::write(harness_source_path(&sandbox, "0009"), "// Unstructured\nfn main() {}\n").expect("src");
         let tool = RunFuzzTargetTool::new(sandbox, Arc::new(FakeRunner::ok()));
         let err = tool
             .invoke(&json!({"harness_id": "0009"}))

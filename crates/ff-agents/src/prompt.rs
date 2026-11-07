@@ -85,15 +85,34 @@ pub fn harness_prompt(
    不要写 `fn main`。不要加自己的 panic handler。
 2. **必须真的调用 crate 的 API**，不是空跑。先 `open('SRC/src/lib.rs')` 或
    `find_file('lib.rs')` 确认真实存在的类型与函数签名，再动手。
-3. 用字节流驱动一串操作（状态机）：至少 4 种操作、长度前缀解码、
-   迭代有上限（防止一次输入卡死）。
-4. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
-5. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
+3. **必须使用统一输入协议 `arbitrary::Unstructured`**（Rust Fuzzing Authority 的标准
+   结构化解码，fuzz/Cargo.toml 里已自动加依赖）。不要自己写 `data[i]` 解码或长度前缀：
+   ```rust
+   use arbitrary::Unstructured;
+   use libfuzzer_sys::fuzz_target;
+
+   fuzz_target!(|data: &[u8]| {{
+       let mut u = Unstructured::new(data);
+       let n = u.arbitrary_len::<u8>().unwrap_or(0).min(64);
+       for _ in 0..n {{
+           let code: u8 = match u.arbitrary() {{ Ok(x) => x, Err(_) => break }};
+           let a: u8 = u.arbitrary().unwrap_or(0);
+           let b: u8 = u.arbitrary().unwrap_or(0);
+           // 需要字节序列时：let bytes: Vec<u8> = u.arbitrary().unwrap_or_default();
+           match code % 8 {{ /* 把 a/b 按当前 len/capacity 夹紧后再用 */ }}
+       }}
+   }});
+   ```
+   `Unstructured` 越界时返回 `Err` 而不是 panic；这是所有 harness 共用的输入协议。
+4. 操作种类至少 4 种；总循环次数要有上限（`n.min(64)` 即可）。
+5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
+6. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
    它会自动把源码搬进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
-6. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
+   缺 `Unstructured` 会直接编译失败。
+7. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
    换 API 面、或重写整个文件。失败信息会原样回灌给你；改完立刻重新调用
    `compile_and_check_harness`。连续 2 次编译失败必须**缩小** harness（砍掉一半操作种类）。
-7. 只能用「API 面清单」里出现的方法名；清单外的名字一律视为不存在。
+8. 只能用「API 面清单」里出现的方法名；清单外的名字一律视为不存在。
 
 {constraint}
 
@@ -199,8 +218,15 @@ pub fn seed_prompt(crate_name: &str, src_root: &str, out_root: &str) -> String {
   （每个字节/位如何映射到操作码、长度前缀、索引、终止条件）。
 - `SRC/` 的源码：找出能触发边界分支的 API 与期望参数（空、满、cap±1、UTF-8 边界、迭代器耗尽）。
 
+## 统一输入协议（所有 harness 共用）
+harness 用 `arbitrary::Unstructured` 读你的字节：先读长度，再读若干 `u8` 参数/字节序列。
+所以种子就是**普通原始字节**，不需要自己加帧头。控制长度就看**前缀字节**：
+较小的前缀 = 少量操作（例如 `00` 后跟操作字节会得到 0 条操作），较大的前缀 = 更多操作。
+尽量让种子前缀覆盖 0 / 1 / 3 / 8 / 16 等不同长度，并给操作字节覆盖不同 `code % N` 与参数边界（0/255）。
+
 ## 产物
-在 `seeds/` 写 **12–24 个**文件（文件名 `llm_<两位编号>`，内容就是原始输入字节，不是十六进制文本）：
+在 `seeds/` 写 **12–24 个**文件（文件名 `llm_<两位编号>`）。**用 `write_bin_to_file` 工具**，
+`hex` 参数就是原始输入字节的十六进制（如 `00ff10`）；`write_file` 只能写文本，写不了二进制。
 - 每个 ≤256 字节；
 - 每个种子必须**遵循至少一个 harness 的解码协议**，并指向一个具体分支目标
   （例如：先 push 到 len==CAP，再 insert 触发容量检查；或 len 前缀 = 0 / cap / cap+1）；

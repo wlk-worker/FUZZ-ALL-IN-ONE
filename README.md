@@ -81,6 +81,10 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 - **确定性组件（3）**：Builder（构建与插桩）、Dictionary（字典）、Crash（3 次重放 + 机械三分类）。
   这三步的答案在源码/产物里（构建命令、字典 token、栈顶），交给模型只会引入幻觉和 token 成本。
 
+统一输入协议：所有 harness 用 Rust Fuzzing Authority 的 **`arbitrary::Unstructured`**
+（cargo-fuzz 生态标准，`compile_and_check_harness` 自动注入依赖），不再各自发明字节解码；
+种子按 harness 逐个校验后才灌入 corpus（`seeds/accepted.json`），避免 A 的合法种子把 B 崩掉。
+
 已知限制：Web Search 接口未实现（Dictionary/Seed 无外部信息来源，字典只从 crate 源码常量与 panic 站点生成）；
 API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；
 真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
