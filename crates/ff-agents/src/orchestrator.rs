@@ -268,7 +268,9 @@ impl Ctx {
                 prompt::coverage_prompt(&self.crate_name, &src, &out, id),
                 SessionConfig {
                     max_epochs: self.agent_epochs,
-                    max_token_len: 80_000,
+                    // D13：实测两个 coverage 会话都撞 80k 上限却只产 1 份 guidance；
+                    // 提到 140k，让它在预算内收敛（仍低于单槽 350k 的 harness 预算）。
+                    max_token_len: 140_000,
                     completion: CompletionRule::GuidanceReady,
                     ..SessionConfig::default()
                 },

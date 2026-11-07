@@ -78,3 +78,12 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 
 已知限制：Web Search 接口未实现（Dictionary/Seed 无信息来源）；Crash/Coverage 只有半套 agent 工具；
 真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
+
+## 安全与隔离（读之前必须知道）
+
+- fuzz 目标会**执行不可信 crate 的代码**；当前实现只在文件系统层做写路径限制（只能写各自目录），
+  **没有进程级隔离**。不要在持有敏感数据/凭证的机器上直接跑陌生 crate。
+- 建议：容器内运行、限制 CPU/内存/磁盘（cgroup 或 `ulimit -v/-t`）、使用一次性用户、
+  并把 `--base` 放在可丢弃的目录。
+- LLM 的 bash 工具可在源码副本里执行命令；副本隔离（`<base>/src`）保证原树不被写，
+  但不阻止副本内的任意命令执行。
