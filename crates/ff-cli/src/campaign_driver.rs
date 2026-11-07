@@ -634,3 +634,44 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_tree_sha_ignores_build_artifacts_and_git() {
+        let d = std::env::temp_dir().join(format!("ff-sts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).expect("dir");
+        std::fs::create_dir_all(d.join("target")).expect("dir");
+        std::fs::create_dir_all(d.join(".git")).expect("dir");
+        std::fs::write(d.join("src/lib.rs"), "fn a() {}").expect("w");
+        std::fs::write(d.join("target/junk"), "junk").expect("w");
+        std::fs::write(d.join(".git/HEAD"), "ref: x").expect("w");
+
+        let a = source_tree_sha(&d);
+        // 构建产物/.git 变化不应改变身份
+        std::fs::write(d.join("target/junk"), "changed").expect("w");
+        std::fs::write(d.join(".git/HEAD"), "ref: y").expect("w");
+        let b = source_tree_sha(&d);
+        assert_eq!(a, b, "target/.git 不应计入源树身份");
+        assert!(a.starts_with("src-sha256:"));
+
+        // 源码变化必须改变身份
+        std::fs::write(d.join("src/lib.rs"), "fn b() {}").expect("w");
+        let c = source_tree_sha(&d);
+        assert_ne!(a, c, "源码变化必须改变身份");
+    }
+
+    #[test]
+    fn sum_round_tokens_only_counts_existing_round_reports() {
+        let d = std::env::temp_dir().join(format!("ff-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("r1")).expect("r1");
+        std::fs::create_dir_all(d.join("r2")).expect("r2");
+        std::fs::write(d.join("r1/round_report.md"), "tokens=1000\n").expect("w");
+        std::fs::write(d.join("r2/round_report.md"), "tokens=250\n").expect("w");
+        assert_eq!(sum_round_tokens(&d), 1250);
+    }
+}

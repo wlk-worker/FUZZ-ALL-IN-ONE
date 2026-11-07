@@ -323,7 +323,12 @@ impl Denominator {
     }
 
     pub fn render_md(&self, sha: &str) -> String {
-        let mut s = String::from("# 固定的 crate 级分母\n\n");
+    // D4：分母口径必须写在报告里，避免被读成"crate 全量分支"
+
+        let mut s = String::from("# 固定的 crate 级分母
+
+> 口径说明：本分母是**参与并集的 harness 实际链接进二进制的分支站点并集**，
+> 不是 crate 全量分支（未被任何 harness 链接的代码不计入）。跨轮复用同一份 sha 才可比。\n\n");
         s.push_str("## 单位\n");
         s.push_str(
             "- **分支站点** = 源码级 `(file, line, column)` 三元组（llvm-cov branch 记录）。\n             - 它**不等于** llvm-cov 的 region 计数：region 会把泛型实例与布尔子式拆开，\
