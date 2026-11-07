@@ -262,7 +262,20 @@ impl OpenAiLlmClient {
             Err(first) => {
                 tracing::warn!(error = %first, "LLM 请求失败，等待后重试一次");
                 tokio::time::sleep(self.retry_delay).await;
-                self.send_once(&body).await.map_err(|second| {
+                // D17：协议级错误（arguments 非 JSON）重试时**带错误回显**，
+                // 而不是盲目重发同一个 body——盲重发只会得到同样的 400。
+                let retry_body = if is_protocol_retry(&first.to_string()) {
+                    let mut retry_req = req.clone();
+                    retry_req.messages.push(ff_core::ChatMessage::User {
+                        content: "上一次请求被服务端拒绝：工具调用的 `arguments` 必须是合法 JSON 对象。\
+                                  请重新给出 tool call，`arguments` 为合法 JSON（无注释、无尾逗号、字符串转义正确）。"
+                            .to_string(),
+                    });
+                    self.build_tools_body(&retry_req)?
+                } else {
+                    body.clone()
+                };
+                self.send_once(&retry_body).await.map_err(|second| {
                     FuzzForgeError::Llm(format!("重试后仍失败（首次: {first}；重试: {second}）"))
                 })?
             }
