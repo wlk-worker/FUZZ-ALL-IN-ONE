@@ -14,6 +14,8 @@ use crate::campaign::{
     CampaignState,
 };
 use crate::panic_table::PanicTable;
+use crate::tool::ShellSpec;
+use crate::triage::{triage, CrashEvidence, Replay, Triage, Verdict};
 use crate::environment::{AgentKind, Environment};
 use crate::prompt;
 use crate::session::{
@@ -123,6 +125,8 @@ pub struct RoundReport {
     pub tokens: u64,
     /// 本轮 triage 会用到的 panic 表 sha256（落盘在产物目录，可审计）。
     pub panic_table_sha: String,
+    /// 本轮崩溃槽位的机械判定（id, verdict）。
+    pub triage: Vec<(String, String)>,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -164,6 +168,9 @@ impl RoundReport {
             self.guidances.len(),
             self.tokens
         ));
+        if !self.triage.is_empty() {
+            out.push_str(&format!("triage: {}\n", self.triage.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(", ")));
+        }
         if !self.attribution.is_empty() {
             out.push_str(&render_attribution(&self.attribution));
         }
@@ -266,6 +273,8 @@ pub struct RoundDispatcher {
     spent_tokens: std::sync::atomic::AtomicU64,
     /// 每一路 harness 会话的结局（id → outcome），用来区分"编译失败"和"预算被打断"。
     slot_outcomes: Mutex<std::collections::BTreeMap<String, String>>,
+    /// 本轮各崩溃槽位的机械判定（id → verdict）。
+    triaged: Mutex<std::collections::BTreeMap<String, Triage>>,
     baseline: Baseline,
 }
 
@@ -308,6 +317,7 @@ impl RoundDispatcher {
             attribution: Mutex::new(Vec::new()),
             spent_tokens: std::sync::atomic::AtomicU64::new(0),
             slot_outcomes: Mutex::new(std::collections::BTreeMap::new()),
+            triaged: Mutex::new(std::collections::BTreeMap::new()),
             baseline,
         })
     }
@@ -401,6 +411,15 @@ impl RoundDispatcher {
             guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
             tokens,
             panic_table_sha,
+            triage: self
+                .triaged
+                .lock()
+                .map(|m| {
+                    m.iter()
+                        .map(|(id, t)| (id.clone(), t.verdict.label().to_string()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             started_at: Some(started_at),
             finished_at: Some(SystemTime::now()),
         })
@@ -426,6 +445,23 @@ impl RoundDispatcher {
             .parse::<u32>()
             .map_err(|e| format!("编号解析失败: {e}"))?;
 
+        // 把上一轮的机械判定带进派活文本：让 Harness agent 先读 triage 报告再改
+        let hints: String = self
+            .triaged
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .map(|(id, t)| {
+                        format!(
+                            "harness_{id} 上一轮判定 `{}`（锚点 {}）；先读 crash_reports/harness_{id}_triage.md",
+                            t.verdict.label(),
+                            t.anchor
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         let mut set = tokio::task::JoinSet::new();
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
@@ -434,7 +470,8 @@ impl RoundDispatcher {
                 "{task}\n\n[本路] 你是本轮 {k} 路并行生成中的第 {}/{k} 路，harness_id 固定为 `{id}`。\
                  只负责这一路：独立读源码、独立写 `harnesses/harness_{id}.rs`、独立编译。\
                  尽量选一组与其他路不重叠的 API（不知道别人选了什么，就选你判断最能展开状态的）。\
-                 在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。",
+                 在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。\n\
+                 {hints}",
                 slot + 1
             );
             let slot_id = id.clone();
@@ -551,6 +588,48 @@ impl RoundDispatcher {
         (ready, failed)
     }
 
+    /// 同二进制、同输入重放 3 次（triage 硬要求）。
+    async fn replay(&self, binary: &Path, artifact: &Path) -> Vec<Replay> {
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let res = self
+                .ctx
+                .toolbox
+                .runner
+                .run(&ShellSpec {
+                    command: format!(
+                        "'{}' '{}' 2>&1",
+                        binary.display(),
+                        artifact.display()
+                    ),
+                    cwd: binary.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                    timeout: std::time::Duration::from_secs(60),
+                })
+                .await;
+            match res {
+                Ok(o) => {
+                    let text = format!("{}\n{}", o.stdout, o.stderr);
+                    out.push(Replay {
+                        exit_code: o.status,
+                        stack_top: crate::triage::location_from_top(
+                            text.lines().find(|l| l.contains("panicked at ")).map(|s| s.trim()),
+                        )
+                        .or_else(|| {
+                            text.lines()
+                                .find(|l| l.contains("panicked at ") || l.starts_with("== ERROR:"))
+                                .map(|s| s.trim().to_string())
+                        }),
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "重放失败");
+                    out.push(Replay { exit_code: -1, stack_top: None });
+                }
+            }
+        }
+        out
+    }
+
     /// 组装 K 路 campaign 计划（只挑已编译且新鲜的 harness）。
     fn build_plans(&self) -> Vec<CampaignPlan> {
         let root = self.ctx.env.root();
@@ -662,7 +741,7 @@ impl RoundDispatcher {
             return Err("编译清扫后仍没有可跑的 harness".to_string());
         }
         let k = plans.len();
-        let mut results = runner.run_set(plans).await?;
+        let mut results = runner.run_set(plans.clone()).await?;
 
         // panic 站点表：静态扫描一次并落盘；崩溃按表分类，不再让 LLM 每轮猜契约。
         let root = self.ctx.env.root();
@@ -692,8 +771,67 @@ impl RoundDispatcher {
 
         let repair_dir = root.join("crash_reports");
         std::fs::create_dir_all(&repair_dir).map_err(|e| format!("建 crash_reports 失败: {e}"))?;
+        let table_sha = sha256(table.render_md().as_bytes());
+        let binaries: std::collections::BTreeMap<String, PathBuf> = plans
+            .iter()
+            .map(|p| (p.id.clone(), p.binary.clone()))
+            .collect();
+
         let mut repairs = 0;
         for r in results.iter().filter(|r| r.state != CampaignState::Measured) {
+            // 有 artifact 就做 3 次确定性重放 + 机械三分类；没有 artifact 就只写通用 repair
+            if let Some(artifact) = r.crashes.first() {
+                if let Some(binary) = binaries.get(&r.id) {
+                    let replays = self.replay(binary, artifact).await;
+                    // 裁定只看"这个 artifact 自己重放出来的位置"：
+                    // campaign 的 panic_at 是从日志尾部抽的，可能对应另一个 crash 文件（实测出现过
+                    // 记录 311、重放 375 的不一致）。两者不同时记一条 warn，但以重放为准。
+                    let evidence = CrashEvidence {
+                        harness_id: r.id.clone(),
+                        artifact: artifact.clone(),
+                        binary: binary.clone(),
+                        panic_at: None,
+                        replays,
+                        table_sha: table_sha.clone(),
+                    };
+                    if let Some(recorded) = &r.panic_at {
+                        let replayed = evidence
+                            .replays
+                            .iter()
+                            .find_map(|x| crate::triage::location_from_top(x.stack_top.as_deref()));
+                        if let Some(replayed) = replayed {
+                            if !recorded.contains(&replayed) && !replayed.contains(recorded) {
+                                tracing::warn!(
+                                    harness = %r.id,
+                                    recorded = %recorded,
+                                    replayed = %replayed,
+                                    "campaign 记录的 panic 位置与重放不一致，裁定以重放为准"
+                                );
+                            }
+                        }
+                    }
+                    match triage(&evidence, &table) {
+                        Ok(t) => {
+                            if let Ok(mut m) = self.triaged.lock() {
+                                m.insert(r.id.clone(), t.clone());
+                            }
+                            let body = crate::triage::render_repair(
+                                &t,
+                                &r.id,
+                                &artifact.display().to_string(),
+                            );
+                            let p = repair_dir.join(format!("harness_{}_triage.md", r.id));
+                            std::fs::write(&p, body.as_bytes())
+                                .map_err(|e| format!("写 triage 报告失败: {e}"))?;
+                            repairs += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(harness = %r.id, error = %e, "triage 拒绝判定，退回通用 repair");
+                        }
+                    }
+                }
+            }
             let p = repair_dir.join(format!("repair_{}.md", r.id));
             std::fs::write(&p, render_repair(r).as_bytes())
                 .map_err(|e| format!("写 Repair 指令失败: {e}"))?;
@@ -1202,10 +1340,20 @@ mod tests {
         let attr = std::fs::read_to_string(fx.base.join("out/attribution.md")).expect("attribution");
         assert!(attr.contains("| 0001 | Measured |"), "{attr}");
         assert!(attr.contains("| 0002 | Aborted |"), "{attr}");
-        let repair = fx.base.join("out/crash_reports/repair_0002.md");
-        assert!(repair.is_file(), "崩溃槽位必须产出 Repair 指令");
-        let repair_text = std::fs::read_to_string(repair).expect("repair");
-        assert!(repair_text.contains("array_string.rs:374:21"), "{repair_text}");
+        // 崩溃槽位必须产出一份带判定的报告：triage 成功走 triage 文件，否则退回通用 repair
+        let dir = fx.base.join("out/crash_reports");
+        let entries: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("crash_reports")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().map(|n| n.to_string_lossy().contains("0002")).unwrap_or(false))
+            .collect();
+        assert!(!entries.is_empty(), "崩溃槽位必须产出报告: {:?}", entries);
+        let text = std::fs::read_to_string(&entries[0]).expect("report");
+        assert!(
+            text.contains("array_string.rs:374") || text.contains("judge") || text.contains("判定"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

@@ -533,3 +533,31 @@ panic 表 sha / 改动摘要栏。
   `repair` 的"改动摘要"栏目前是模板，等下一轮 agent 真去填。
 - 还没有真实的 `library-bug` 案例（表外确定性崩溃）跑过；只有单测覆盖该分支。
 - `triage` 目前是**独立命令**，还没接进 `agent-round` 的自动流水线（下一轮接）。
+
+## M5 接线：triage 进流水线 + 一次真实闭环（2026-11-07T13:53:32+08:00）
+
+### 做了什么
+- `run_campaign_set` 里，**Aborted 槽位自动做 3 次同二进制同输入重放 → 机械三分类 →
+  写 `crash_reports/harness_<id>_triage.md`**（判定/锚点/复现命令/三次对比/panic 表 sha/改动摘要栏）。
+- Harness 下一轮派活时自动带上"上一轮判定 + 锚点 + 先读 triage 报告"。
+- **裁定以重放位置为准**：campaign 的 `panic_at` 是从日志尾部抽的，可能对应另一个 crash 文件
+  （本轮实测出现"记录 311 / 重放 375"的不一致），不一致时记 warn 并以重放为准。
+- `RoundReport` 输出 `triage: 0007=harness-error, 0008=harness-error` 与 `panic_table_sha`。
+
+### 实测（`~/runs/m5-loop/`，种一个已知会崩的 harness_0007 后跑一轮 k=2）
+```
+stage=RepairPending  tokens=996,575  panic_table_sha=570128e2…
+harnesses=2 campaigns=2 measured=0 guidances=0
+triage: 0007=harness-error, 0008=harness-error
+| 0007 | Aborted | 137   | 未测量 | ... | 2 crashes | 分类=ContractPanic(arrayvec.rs:311) |
+| 0008 | Aborted | 13559 | 未测量 | ... | 2 crashes | 分类=HarnessCode(harness_0008.rs:284) |
+```
+两份 triage 报告都带三次重放对比（#1/#2/#3 exit=77、栈顶一致）与可执行复现命令。
+
+### 诚实缺口（M5 的核心闭环没跑通）
+- **"repair → 修复 → 下一轮自证"没有成功过一次**：本轮两个槽位最终都崩（0008 是 LLM 自己写的
+  harness 在第 284 行崩），measured=0，`verify_fixed`（Measured && execs≥1e4）仍只有单测。
+- 原因不是 triage 判错（两次判定都对），而是**harness 生成质量**：0008 的 13,559 execs 之后
+  仍崩在自己代码里；Manager 在 RepairPending 里耗掉 12 轮也没拿到一个 measured 槽。
+- 因此 M6（2 crate × ≥2h 无人干预）现在开跑只会产出"全 Aborted"的报告，**建议先解决
+  harness 生成的成功率**（修复提示词/给更多轮次/或让 Repair 走一次专门的"只改崩溃点"的小会话）。
