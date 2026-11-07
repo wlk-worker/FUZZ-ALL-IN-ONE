@@ -879,6 +879,59 @@ impl RoundDispatcher {
                 }
             }
         }
+        // D1-partial：编译失败 / 预算耗尽但没产出的槽，用同一路任务 + 编译重试提示重派一次。
+        // 目标是"在 epoch 内收敛到编译通过"，而不是重写（重写会回到同一个幻觉）。
+        {
+            let statuses = self
+                .slot_status
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let mut retried_compile: Vec<String> = Vec::new();
+            for (id, st) in statuses {
+                if retried_compile.iter().any(|x| x == &id) || retried.contains(&id) {
+                    continue;
+                }
+                if st != "compile_fail" && st != "budget_exhausted" {
+                    continue;
+                }
+                let Some(text) = tasks.lock().ok().and_then(|m| m.get(&id).cloned()) else {
+                    continue;
+                };
+                retried_compile.push(id.clone());
+                let ctx = self.ctx.clone();
+                let new_id = id.clone();
+                let retry_task = format!(
+                    "{text}\n\n[编译重试] 上一次这条路没有编译成功（编译失败或预算耗尽）。\n\
+                     本轮**只做一件事**：打开你已写的 `harnesses/harness_{new_id}.rs`，\n\
+                     把编译错误逐一修掉并调用 `compile_and_check_harness(\"{new_id}\")` 直到通过；\n\
+                     不要扩展功能、不要换 API 面、不要重写整个文件。"
+                );
+                set.spawn(async move {
+                    let out = ctx.run_agent(AgentKind::Harness, &retry_task, &new_id).await;
+                    (new_id, out)
+                });
+            }
+        }
+        // 收第二次扇出的结果（编译重试）
+        while let Some(joined) = set.join_next().await {
+            if let Ok((id, Ok(run))) = joined {
+                if let Ok(mut m) = self.slot_outcomes.lock() {
+                    m.insert(id.clone(), run.outcome.clone());
+                }
+                if run.outcome.starts_with("exited") {
+                    if let Ok(mut m) = self.slot_status.lock() {
+                        m.insert(id, "ok".to_string());
+                    }
+                    self.record(run.clone());
+                    ok.push(run);
+                } else {
+                    self.record(run.clone());
+                    bad.push(run);
+                }
+            }
+        }
+
         Ok(format!(
             "已扇出 {k} 路 harness：正常退出 {} / 未完成 {}。",
             ok.len(),
