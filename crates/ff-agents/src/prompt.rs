@@ -155,7 +155,8 @@ pub fn coverage_prompt(
 - 被分析的 harness：`harness_{harness_id}`
 
 ## 你没有的能力
-你不能写源码、不能写 harness、不能编译。你只能读 + 写 guidance。
+你没有 bash（不能执行命令）、不能写源码、不能写 harness、不能编译。
+你的输入是任务里给的六级覆盖摘要；你的动作只有「写 guidance」和「exit」。
 
 ## 报告必须包含三样（缺一项即视为失败）
 1. **目标 API 组**：下一轮 harness 应该打哪几个函数/方法（用 `SRC/` 里的真实签名）。

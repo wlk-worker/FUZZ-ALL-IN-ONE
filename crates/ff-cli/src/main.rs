@@ -25,6 +25,9 @@ mod adapter;
 mod autoprofile;
 mod campaign_cmd;
 mod campaign_runner;
+mod coverage_cmd;
+mod guidance_cmd;
+mod guidance_prompt;
 mod generator;
 mod llm_generator;
 mod runner;
@@ -71,6 +74,10 @@ enum Command {
     AgentRound(AgentRoundArgs),
     /// K 路 campaign 并发（不花 LLM 钱，用于并发隔离与归因验收）
     CampaignSet(CampaignSetCliArgs),
+    /// 六级覆盖档案：对已有 corpus 跑插桩 → llvm-cov export → profile/digest
+    Coverage(CoverageCliArgs),
+    /// 从六级摘要产出 K 条互不相同的 guidance，并做确定性验收
+    Guidances(GuidancesCliArgs),
 }
 
 /// `ff run` 的参数。
@@ -125,6 +132,47 @@ struct AgentRoundArgs {
     max_round_tokens: u64,
 }
 
+/// `ff guidances` 的参数。
+#[derive(Debug, Args)]
+struct GuidancesCliArgs {
+    /// crate 源码树
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// 产物目录（内含 fuzzers/fuzzer_<id>/coverage/digest.md）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// 基于哪个 harness 的覆盖摘要；省略则取第一个有 coverage 的
+    #[arg(long, value_name = "ID")]
+    harness: Option<String>,
+    /// 产出几份 guidance
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    k: u32,
+    #[arg(long = "agent-epochs", value_name = "N", default_value_t = 20)]
+    agent_epochs: u32,
+    #[arg(long = "max-tokens", value_name = "N", default_value_t = 220_000)]
+    max_tokens: u64,
+    /// 只复验已有 guidance 文件，不调用 LLM
+    #[arg(long = "validate-only", default_value_t = false)]
+    validate_only: bool,
+    /// 只重跑这些 slot（逗号分隔，1 起）
+    #[arg(long = "only-slots", value_name = "1,2")]
+    only_slots: Option<String>,
+}
+
+/// `ff coverage` 的参数。
+#[derive(Debug, Args)]
+struct CoverageCliArgs {
+    /// crate 源码树
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// 产物目录（内含 fuzzers/fuzzer_<id>/corpus）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// 只分析某个 harness 编号；省略表示全部
+    #[arg(long, value_name = "ID")]
+    harness: Option<String>,
+}
+
 /// `ff campaign-set` 的参数。
 #[derive(Debug, Args)]
 struct CampaignSetCliArgs {
@@ -171,6 +219,19 @@ async fn main() -> ExitCode {
             Ok(())
         }
         Command::AgentRound(args) => agent_round_command(args).await,
+        Command::Guidances(args) => guidances_command(args).await,
+        Command::Coverage(args) => {
+            let runner = runner::TokioRunner;
+            coverage_cmd::run(
+                coverage_cmd::CoverageArgs {
+                    src: args.src,
+                    out: args.out,
+                    harness: args.harness,
+                },
+                &runner,
+            )
+            .await
+        }
         Command::CampaignSet(args) => {
             campaign_cmd::run(campaign_cmd::CampaignSetArgs {
                 src: args.src,
@@ -247,6 +308,39 @@ fn require_env(primary: &str, fallback: &str) -> Result<String, FuzzForgeError> 
                 "缺少 {primary}（或 {fallback}）：agent 模式必须接真实模型，不允许回退到确定性路径"
             ))
         })
+}
+
+/// `ff guidances`：需要真实 LLM，缺凭据直接报错。
+async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FuzzForgeError> {
+    let guidance_args = guidance_cmd::GuidanceArgs {
+        src: args.src,
+        out: args.out,
+        harness: args.harness,
+        k: args.k,
+        agent_epochs: args.agent_epochs,
+        max_tokens: args.max_tokens,
+        validate_only: args.validate_only,
+        only_slots: args
+            .only_slots
+            .as_deref()
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default(),
+    };
+    if args.validate_only {
+        return guidance_cmd::validate_only(guidance_args);
+    }
+    let base_url = require_env("RUSTFUZZ_LLM_BASE_URL", "OPENAI_BASE_URL")?;
+    let model = require_env("RUSTFUZZ_LLM_MODEL", "OPENAI_MODEL")?;
+    let mut config = LlmConfig {
+        base_url,
+        model,
+        ..LlmConfig::default()
+    };
+    config.max_tokens = 4096;
+    config.temperature = 0.5;
+    let client = ff_llm::OpenAiLlmClient::from_env(config)?;
+    let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
+    guidance_cmd::run(guidance_args, llm).await
 }
 
 /// `ff agent-round`：Manager + Harness/Executor/Coverage 三个 agent 跑一轮。

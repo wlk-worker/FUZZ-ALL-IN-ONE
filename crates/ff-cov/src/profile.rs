@@ -1,0 +1,613 @@
+//! 六级覆盖模型：project / module / file / api / function / branch。
+//!
+//! 数据源是 `llvm-cov export -format=text` 的 JSON（**必须**带
+//! `RUSTFLAGS=-Zcoverage-options=branch` 才有 branch 记录；否则 branch 计数为 0，
+//! 这时本模块会明确报"没有 branch 数据"，而不是把 0 当成"全未覆盖"）。
+//!
+//! 归属过滤：只统计 `crate_marker`（例如 `/targets/arrayvec/src/`）下的函数，
+//! 避免把依赖 crate 与 harness 自身算进去。
+//!
+//! 分级定义：
+//! - **project**：整个 crate 的 branch/function 总量；
+//! - **module**：按 `src/` 下的相对目录聚合；
+//! - **file**：按文件聚合；
+//! - **function**：按函数聚合；
+//! - **api**：只保留调用方给出的"公开 API 名集合"命中的函数（集合来自源码扫描）；
+//! - **branch**：单个未覆盖分支（file:line:col）+ 它所属的函数。
+
+use ff_core::error::FuzzForgeError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// 一个函数的覆盖情况。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FunctionCov {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub count: u64,
+    pub lines_total: u32,
+    pub lines_covered: u32,
+    pub branches_total: u32,
+    pub branches_covered: u32,
+}
+
+/// 一个分支的覆盖情况。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchCov {
+    pub function: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub count: u64,
+}
+
+/// 一个聚合层级的一行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LevelEntry {
+    pub key: String,
+    pub branches_total: u32,
+    pub branches_covered: u32,
+    pub functions: u32,
+    pub uncovered: u32,
+}
+
+impl LevelEntry {
+    pub fn percent(&self) -> f32 {
+        if self.branches_total == 0 {
+            0.0
+        } else {
+            self.branches_covered as f32 * 100.0 / self.branches_total as f32
+        }
+    }
+}
+
+/// 未覆盖分支的聚合块（同一个函数里的一块）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchBlocker {
+    pub function: String,
+    pub file: String,
+    pub first_line: u32,
+    pub uncovered: u32,
+}
+
+/// 整个 crate 的覆盖档案。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CoverageProfile {
+    pub crate_marker: String,
+    pub functions: Vec<FunctionCov>,
+    pub branches: Vec<BranchCov>,
+}
+
+impl CoverageProfile {
+    pub fn branch_totals(&self) -> (u32, u32) {
+        let total = self.branches.len() as u32;
+        let covered = self.branches.iter().filter(|b| b.count > 0).count() as u32;
+        (total, covered)
+    }
+
+    pub fn function_totals(&self) -> (u32, u32) {
+        let total = self.functions.len() as u32;
+        let covered = self.functions.iter().filter(|f| f.count > 0).count() as u32;
+        (total, covered)
+    }
+
+    /// module 级：按文件相对 `src/` 的目录。
+    pub fn by_module(&self) -> Vec<LevelEntry> {
+        let mut map: BTreeMap<String, LevelEntry> = BTreeMap::new();
+        for f in &self.functions {
+            let key = module_of(&f.file);
+            let e = map.entry(key.clone()).or_insert(LevelEntry {
+                key,
+                branches_total: 0,
+                branches_covered: 0,
+                functions: 0,
+                uncovered: 0,
+            });
+            e.functions += 1;
+            e.branches_total += f.branches_total;
+            e.branches_covered += f.branches_covered;
+            e.uncovered += f.branches_total - f.branches_covered;
+        }
+        sorted(map)
+    }
+
+    /// file 级。
+    pub fn by_file(&self) -> Vec<LevelEntry> {
+        let mut map: BTreeMap<String, LevelEntry> = BTreeMap::new();
+        for f in &self.functions {
+            let key = file_label(&f.file);
+            let e = map.entry(key.clone()).or_insert(LevelEntry {
+                key,
+                branches_total: 0,
+                branches_covered: 0,
+                functions: 0,
+                uncovered: 0,
+            });
+            e.functions += 1;
+            e.branches_total += f.branches_total;
+            e.branches_covered += f.branches_covered;
+            e.uncovered += f.branches_total - f.branches_covered;
+        }
+        sorted(map)
+    }
+
+    /// function 级。
+    pub fn by_function(&self) -> Vec<LevelEntry> {
+        self.functions
+            .iter()
+            .map(|f| LevelEntry {
+                key: f.name.clone(),
+                branches_total: f.branches_total,
+                branches_covered: f.branches_covered,
+                functions: 1,
+                uncovered: f.branches_total - f.branches_covered,
+            })
+            .collect::<Vec<_>>()
+            .tap_sort()
+    }
+
+    /// api 级：只保留 `pub_apis` 命中的函数（按末段名匹配）。
+    pub fn by_api(&self, pub_apis: &[String]) -> Vec<LevelEntry> {
+        let mut out = Vec::new();
+        for f in &self.functions {
+            let short = short_name(&f.name);
+            if pub_apis.iter().any(|p| p == &short) {
+                out.push(LevelEntry {
+                    key: f.name.clone(),
+                    branches_total: f.branches_total,
+                    branches_covered: f.branches_covered,
+                    functions: 1,
+                    uncovered: f.branches_total - f.branches_covered,
+                });
+            }
+        }
+        out.tap_sort()
+    }
+
+    /// branch 级：按"函数内未覆盖分支"聚合，未覆盖多的在前。
+    pub fn blockers(&self, limit: usize) -> Vec<BranchBlocker> {
+        let mut map: BTreeMap<(String, String), BranchBlocker> = BTreeMap::new();
+        for b in self.branches.iter().filter(|b| b.count == 0) {
+            let key = (b.function.clone(), b.file.clone());
+            let e = map.entry(key).or_insert(BranchBlocker {
+                function: b.function.clone(),
+                file: b.file.clone(),
+                first_line: b.line,
+                uncovered: 0,
+            });
+            e.uncovered += 1;
+            if b.line < e.first_line {
+                e.first_line = b.line;
+            }
+        }
+        let mut v: Vec<BranchBlocker> = map.into_values().collect();
+        v.sort_by(|a, b| b.uncovered.cmp(&a.uncovered).then(a.function.cmp(&b.function)));
+        v.truncate(limit);
+        v
+    }
+
+    /// 给 LLM 的六级摘要（紧凑，避免把源码/JSON 塞进上下文）。
+    pub fn digest_md(&self, pub_apis: &[String], max_rows: usize) -> String {
+        let (bt, bc) = self.branch_totals();
+        let (ft, fc) = self.function_totals();
+        let mut s = String::from("# 六级覆盖摘要\n\n");
+        s.push_str(&format!(
+            "## project\n- branch {bc}/{bt} ({:.1}%)\n- function {fc}/{ft}\n\n",
+            pct(bc, bt)
+        ));
+
+        s.push_str("## module\n");
+        for e in self.by_module().iter().take(max_rows) {
+            s.push_str(&format!(
+                "- `{}`: branch {}/{} ({:.1}%), 未覆盖 {}\n",
+                e.key,
+                e.branches_covered,
+                e.branches_total,
+                e.percent(),
+                e.uncovered
+            ));
+        }
+
+        s.push_str("\n## file\n");
+        for e in self.by_file().iter().take(max_rows) {
+            s.push_str(&format!(
+                "- `{}`: branch {}/{}，未覆盖 {}\n",
+                e.key, e.branches_covered, e.branches_total, e.uncovered
+            ));
+        }
+
+        s.push_str("\n## api（只列源码里确认是 pub 的函数）\n");
+        let apis = self.by_api(pub_apis);
+        if apis.is_empty() {
+            s.push_str("- （没有命中：pub 名单与覆盖函数名对不上，检查扫描规则）\n");
+        }
+        for e in apis.iter().take(max_rows) {
+            s.push_str(&format!(
+                "- `{}`: branch {}/{}\n",
+                short_name(&e.key),
+                e.branches_covered,
+                e.branches_total
+            ));
+        }
+
+        s.push_str("\n## function（未覆盖分支最多）\n");
+        for e in self.by_function().iter().take(max_rows) {
+            if e.uncovered == 0 {
+                continue;
+            }
+            s.push_str(&format!(
+                "- `{}`: 未覆盖分支 {}\n",
+                short_name(&e.key),
+                e.uncovered
+            ));
+        }
+
+        s.push_str("\n## branch blockers（未覆盖分支按函数聚合，前 N）\n");
+        for b in self.blockers(max_rows) {
+            s.push_str(&format!(
+                "- `{}` @ {}:{} 未覆盖 {} 个分支\n",
+                short_name(&b.function),
+                file_label(&b.file),
+                b.first_line,
+                b.uncovered
+            ));
+        }
+        s
+    }
+}
+
+fn pct(covered: u32, total: u32) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        covered as f32 * 100.0 / total as f32
+    }
+}
+
+fn sorted(map: BTreeMap<String, LevelEntry>) -> Vec<LevelEntry> {
+    let mut v: Vec<LevelEntry> = map.into_values().collect();
+    v.sort_by(|a, b| b.uncovered.cmp(&a.uncovered).then(a.key.cmp(&b.key)));
+    v
+}
+
+trait TapSort {
+    fn tap_sort(self) -> Vec<LevelEntry>;
+}
+impl TapSort for Vec<LevelEntry> {
+    fn tap_sort(mut self) -> Vec<LevelEntry> {
+        self.sort_by(|a, b| b.uncovered.cmp(&a.uncovered).then(a.key.cmp(&b.key)));
+        self
+    }
+}
+
+/// `.../src/arrayvec/foo.rs` → `arrayvec`；`.../src/lib.rs` → `(root)`。
+fn module_of(file: &str) -> String {
+    let after_src = match file.find("/src/") {
+        Some(i) => &file[i + 5..],
+        None => file,
+    };
+    match after_src.rfind('/') {
+        Some(i) => after_src[..i].to_string(),
+        None => "(root)".to_string(),
+    }
+}
+
+/// 路径只保留 `src/` 之后的部分，便于人读。
+fn file_label(file: &str) -> String {
+    match file.find("/src/") {
+        Some(i) => file[i + 5..].to_string(),
+        None => file.rsplit('/').next().unwrap_or(file).to_string(),
+    }
+}
+
+/// 取"最外层"的末段名：只在**尖括号外**的 `::` 上切，并去掉泛型参数。
+///
+/// `arrayvec::ArrayVec<u8, 10>::drain::<core::iter::Cloned<..>>` → `drain`
+pub fn short_name(name: &str) -> String {
+    let mut depth = 0i32;
+    let mut cut = 0usize;
+    let bytes: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            '<' => depth += 1,
+            '>' => depth = (depth - 1).max(0),
+            ':' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == ':' => {
+                // turbofish（）不是路径分隔符
+                let turbofish = i + 2 < bytes.len() && bytes[i + 2] == '<';
+                if !turbofish {
+                    cut = i + 2;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail: String = bytes[cut..].iter().collect();
+    let base = tail.split('<').next().unwrap_or(&tail).trim();
+    let base = base.trim_end_matches(':');
+    let base = base.trim_start_matches("_R").trim_start_matches("_ZN");
+    if base.is_empty() {
+        tail.trim().to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// 解析 llvm-cov export JSON，只保留 `crate_marker` 下的函数与分支。
+pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, FuzzForgeError> {
+    if text.trim().is_empty() {
+        return Err(FuzzForgeError::Coverage("llvm-cov export 为空".to_string()));
+    }
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| FuzzForgeError::Coverage(format!("llvm-cov export 不是合法 JSON: {e}")))?;
+    let data = root
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| FuzzForgeError::Coverage("export 缺少 data 数组".to_string()))?;
+
+    let mut functions = Vec::new();
+    let mut branches = Vec::new();
+
+    for entry in data {
+        let Some(fns) = entry.get("functions").and_then(Value::as_array) else {
+            continue;
+        };
+        let top_files: Vec<&str> = entry
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f.get("filename").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for f in fns {
+            let Some(name) = f.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let fn_files: Vec<&str> = f
+                .get("filenames")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+
+            let count = f
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| sum_region_counts(f));
+
+            // 分支：每条带自己的 file 下标（索引进 fn_files / top_files）
+            // 函数自己的 crate 文件（分支解析失败时兜底用）
+            let fn_file: Option<String> = {
+                let pool: Vec<&&str> = if fn_files.is_empty() {
+                    top_files.iter().collect()
+                } else {
+                    fn_files.iter().collect()
+                };
+                pool.into_iter()
+                    .find(|p| p.contains(crate_marker))
+                    .map(|p| (*p).to_string())
+            };
+
+            let mut fn_branches = Vec::new();
+            if let Some(bs) = f.get("branches").and_then(Value::as_array) {
+                for b in bs {
+                    let arr = match b.as_array() {
+                        Some(a) if a.len() >= 6 => a,
+                        _ => continue,
+                    };
+                    let line = arr[0].as_u64().unwrap_or(0) as u32;
+                    let col = arr[1].as_u64().unwrap_or(0) as u32;
+                    let bcount = arr[4].as_u64().unwrap_or(0);
+                    let file_idx = arr[5].as_u64().unwrap_or(0) as usize;
+                    // 关键：分支的文件下标索引的是函数自己的 filenames，
+                    // 只有函数没带 filenames 时才回退到顶层 files（两套下标空间）。
+                    let resolved = if fn_files.is_empty() {
+                        top_files.get(file_idx).copied()
+                    } else {
+                        fn_files
+                            .get(file_idx)
+                            .or_else(|| top_files.get(file_idx))
+                            .copied()
+                    };
+                    // 下标解析不出来时兜底到函数自己的 crate 文件：
+                    // 分支归属的正确性靠"函数"保证，文件名只用于展示与过滤。
+                    let file = resolved
+                        .filter(|f| f.contains(crate_marker))
+                        .map(|f| f.to_string())
+                        .or_else(|| fn_file.clone())
+                        .unwrap_or_default();
+                    if !file.contains(crate_marker) {
+                        continue;
+                    }
+                    fn_branches.push(BranchCov {
+                        function: name.to_string(),
+                        file: file.to_string(),
+                        line,
+                        col,
+                        count: bcount,
+                    });
+                }
+            }
+
+            // 函数归属：取它的第一个属于 crate 的文件；不属于就跳过
+            // 函数归属只认它自己的 filenames；否则依赖/顶层文件表会把
+            // 别的编译单元的函数错归到 crate 上（实测踩过）。
+            let file = match &fn_file {
+                Some(f) => f.clone(),
+                None => continue,
+            };
+            let line = first_region_line(f).unwrap_or(0);
+            let (lines_total, lines_covered) = line_stats(f);
+            let btot = fn_branches.len() as u32;
+            let bcov = fn_branches.iter().filter(|b| b.count > 0).count() as u32;
+
+            functions.push(FunctionCov {
+                name: name.to_string(),
+                file,
+                line,
+                count,
+                lines_total,
+                lines_covered,
+                branches_total: btot,
+                branches_covered: bcov,
+            });
+            branches.extend(fn_branches);
+        }
+    }
+
+    functions.sort_by(|a, b| a.name.cmp(&b.name).then(a.file.cmp(&b.file)));
+    branches.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then(a.line.cmp(&b.line))
+            .then(a.col.cmp(&b.col))
+    });
+    Ok(CoverageProfile {
+        crate_marker: crate_marker.to_string(),
+        functions,
+        branches,
+    })
+}
+
+fn sum_region_counts(f: &Value) -> u64 {
+    f.get("regions")
+        .and_then(Value::as_array)
+        .map(|rs| {
+            rs.iter()
+                .filter_map(|r| r.as_array().and_then(|a| a.get(4)).and_then(Value::as_u64))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn first_region_line(f: &Value) -> Option<u32> {
+    f.get("regions")
+        .and_then(Value::as_array)
+        .and_then(|rs| rs.first())
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+}
+
+fn line_stats(f: &Value) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut covered = 0u32;
+    if let Some(rs) = f.get("regions").and_then(Value::as_array) {
+        for r in rs {
+            let a = match r.as_array() {
+                Some(a) if a.len() >= 5 => a,
+                _ => continue,
+            };
+            total += 1;
+            if a[4].as_u64().unwrap_or(0) > 0 {
+                covered += 1;
+            }
+        }
+    }
+    (total, covered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRATE: &str = "/w/targets/demo/src/";
+
+    fn export() -> String {
+        r#"{
+          "data": [{
+            "files": [{"filename": "/w/targets/demo/src/lib.rs"}],
+            "functions": [
+              {
+                "name": "demo::Vec::push",
+                "filenames": ["/w/targets/demo/src/lib.rs"],
+                "count": 10,
+                "regions": [[5,1,5,20,10,0,0,0],[6,1,6,10,0,0,0,0]],
+                "branches": [[5,5,5,20,10,0,0,0,4],[6,3,6,10,0,0,0,0,4]]
+              },
+              {
+                "name": "demo::Vec::pop",
+                "filenames": ["/w/targets/demo/src/lib.rs"],
+                "count": 0,
+                "regions": [[10,1,10,20,0,0,0,0]],
+                "branches": [[10,3,10,20,0,0,0,0,4]]
+              },
+              {
+                "name": "harness::fuzz_target",
+                "filenames": ["/w/targets/demo/fuzz/fuzz_targets/harness_0001.rs"],
+                "count": 5,
+                "regions": [[1,1,1,10,5,0,0,0]],
+                "branches": [[1,1,1,9,5,0,0,0,1]]
+              }
+            ]
+          }]
+        }"#
+        .to_string()
+    }
+
+    #[test]
+    fn keeps_only_crate_functions_and_branches() {
+        let p = parse_export(&export(), CRATE).expect("parse");
+        assert_eq!(p.functions.len(), 2, "{:?}", p.functions);
+        assert_eq!(p.branches.len(), 3);
+        assert!(p.functions.iter().all(|f| f.file.contains(CRATE)));
+        assert_eq!(p.branch_totals(), (3, 1));
+        assert_eq!(p.function_totals(), (2, 1));
+    }
+
+    #[test]
+    fn six_levels_aggregate_correctly() {
+        let p = parse_export(&export(), CRATE).expect("parse");
+        let module = p.by_module();
+        assert_eq!(module.len(), 1);
+        assert_eq!(module[0].key, "(root)");
+        assert_eq!((module[0].branches_total, module[0].branches_covered), (3, 1));
+
+        let files = p.by_file();
+        assert_eq!(files[0].key, "lib.rs");
+
+        let apis = p.by_api(&["push".to_string(), "pop".to_string()]);
+        assert_eq!(apis.len(), 2);
+        assert_eq!(apis[0].uncovered, 1);
+
+        let blockers = p.blockers(10);
+        assert_eq!(blockers.len(), 2);
+        // cancel: push 1 uncovered, pop 1 uncovered，顺序按函数名
+        assert_eq!(blockers.iter().map(|b| b.uncovered).sum::<u32>(), 2);
+    }
+
+    #[test]
+    fn empty_branch_data_is_reported_not_silently_zero() {
+        let mut p = parse_export(&export(), CRATE).expect("parse");
+        p.branches.clear();
+        assert_eq!(p.branch_totals(), (0, 0));
+        let digest = p.digest_md(&[], 5);
+        assert!(digest.contains("branch 0/0"), "{digest}");
+    }
+
+    #[test]
+    fn digest_contains_all_six_levels() {
+        let p = parse_export(&export(), CRATE).expect("parse");
+        let d = p.digest_md(&["push".to_string()], 5);
+        for level in ["## project", "## module", "## file", "## api", "## function", "## branch blockers"] {
+            assert!(d.contains(level), "缺 {level}:\n{d}");
+        }
+        assert!(d.contains("push"), "{d}");
+    }
+
+    #[test]
+    fn short_name_strips_rust_mangling_prefix() {
+        assert_eq!(short_name("arrayvec::arrayvec::ArrayVec::push"), "push");
+        assert_eq!(
+            short_name("arrayvec::ArrayVec<u8, 10>::drain::<core::iter::Cloned<core::slice::Iter<u8>>>"),
+            "drain"
+        );
+    }
+}

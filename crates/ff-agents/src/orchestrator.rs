@@ -10,8 +10,8 @@
 //! 轮间那条链永远是串行的：分析 → 生成(K 并行) → 编译(随生成) → 执行(K 并行) → 归因 → 下一轮。
 
 use crate::campaign::{
-    canonical_agent, render_attribution, render_repair, CampaignPlan, CampaignResult,
-    CampaignRunner, CampaignState,
+    render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner,
+    CampaignState,
 };
 use crate::panic_table::PanicTable;
 use crate::environment::{AgentKind, Environment};
@@ -1138,7 +1138,7 @@ mod tests {
                     vec![
                         resp(vec![tc(
                             "generate_coverage_guidance_report",
-                            json!({"harness_id": "0001", "content": "# 下一轮\n- 目标 API: ArrayVec::retain\n- helper: push 到满\n- 参数: 隔一个 false\n"}),
+                            json!({"harness_id": "0001", "slot": 1, "content": "# 下一轮\n- 目标 API: ArrayVec::retain\n- helper: push 到满\n- 参数: 隔一个 false\n"}),
                         )]),
                         resp(vec![tc("exit", json!({"reason": "guidance 已落盘"}))]),
                     ],

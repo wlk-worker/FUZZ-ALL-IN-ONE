@@ -872,9 +872,10 @@ impl Tool for GuidanceReportTool {
             "type": "object",
             "properties": {
                 "harness_id": { "type": "string", "description": "被分析的 harness 编号" },
-                "content": { "type": "string", "description": "guidance 正文（markdown）" }
+                "slot": { "type": "integer", "description": "第几路（1 起）。多路 guidance 必须一槽一文件" },
+                "content": { "type": "string", "description": "guidance 正文（markdown，必须含 目标 API 组/必需 helper/期望参数值 三节）" }
             },
-            "required": ["harness_id", "content"]
+            "required": ["harness_id", "slot", "content"]
         })
     }
 
@@ -942,7 +943,16 @@ impl Tool for GuidanceReportTool {
             }
         }
 
-        let rel = format!("coverage_guidance/harness_{id}_guidance.md");
+        // slot 必填：多路 guidance 必须一槽一文件，写成同一个文件就没法归因
+        let slot = match args.get("slot").and_then(|v| v.as_u64()) {
+            Some(n) if n >= 1 => n,
+            _ => {
+                return Err(ToolError::new(
+                    "缺少 `slot`（>=1）：多路 guidance 必须一槽一文件",
+                ))
+            }
+        };
+        let rel = format!("coverage_guidance/harness_{id}_s{slot}_guidance.md");
         let path = self.sb.resolve_write(&rel)?;
         std::fs::write(&path, content.as_bytes())
             .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", path.display())))?;
@@ -1318,7 +1328,7 @@ stat::number_of_executed_units: 900000
         let (fx, sandbox) = guidance_fixture("guide", "0001");
         let tool = GuidanceReportTool::new(sandbox, Arc::new(FakeRunner::ok()));
         let out = tool
-            .invoke(&json!({"harness_id": "0001", "content": "# 下一轮\n- ArrayVec::try_push\n"}))
+            .invoke(&json!({"harness_id": "0001", "slot": 1, "content": "# 下一轮\n- ArrayVec::try_push\n"}))
             .await
             .expect("guidance");
         assert!(out.contains("已写入"), "{out}");
@@ -1326,7 +1336,7 @@ stat::number_of_executed_units: 900000
         assert!(fx
             .env
             .root()
-            .join("coverage_guidance/harness_0001_guidance.md")
+            .join("coverage_guidance/harness_0001_s1_guidance.md")
             .is_file());
     }
 
@@ -1336,7 +1346,7 @@ stat::number_of_executed_units: 900000
         let sandbox = sb(&fx, AgentKind::Executor);
         let tool = GuidanceReportTool::new(sandbox, Arc::new(FakeRunner::ok()));
         let err = tool
-            .invoke(&json!({"harness_id": "0001", "content": "x"}))
+            .invoke(&json!({ "harness_id": "0001", "slot": 1, "content": "x"}))
             .await
             .expect_err("应越界");
         assert!(err.0.contains("越界写入被拒绝"), "{err}");
@@ -1367,6 +1377,7 @@ op 字节：0x00 push、0x01 insert
         let err = tool
             .invoke(&json!({
                 "harness_id": "0001",
+                "slot": 1,
                 "content": "最短可复现 remove panic 输入：`00 14`"
             }))
             .await
@@ -1376,7 +1387,7 @@ op 字节：0x00 push、0x01 insert
         assert!(
             !fx.env
                 .root()
-                .join("coverage_guidance/harness_0001_guidance.md")
+                .join("coverage_guidance/harness_0001_s1_guidance.md")
                 .exists(),
             "被拒绝的 guidance 不能落盘"
         );
@@ -1388,8 +1399,7 @@ op 字节：0x00 push、0x01 insert
         let runner = Arc::new(FakeRunner::with_replies(vec![(77, String::new(), String::new())]));
         let tool = GuidanceReportTool::new(sandbox, runner);
         let out = tool
-            .invoke(&json!({
-                "harness_id": "0001",
+            .invoke(&json!({ "harness_id": "0001", "slot": 1,
                 "content": "`0a` 能复现 array_string.rs:374 的 panic"
             }))
             .await
@@ -1404,8 +1414,7 @@ op 字节：0x00 push、0x01 insert
         let runner = Arc::new(FakeRunner::with_replies(vec![(77, String::new(), String::new())]));
         let tool = GuidanceReportTool::new(sandbox, runner);
         let err = tool
-            .invoke(&json!({
-                "harness_id": "0001",
+            .invoke(&json!({ "harness_id": "0001", "slot": 1,
                 "content": "`0a` 到不了 remove"
             }))
             .await

@@ -1,13 +1,15 @@
 //! panic 站点表：把"哪些 panic 是 crate 明文承诺的契约"变成数据，而不是每轮让 LLM 猜。
 //!
 //! 动因（实测，arrayvec 两轮）：
-//! - 第 4 轮 harness 在 `array_string.rs:374` 崩（`remove` 越界，doc 明文承诺 panic）；
-//! - 第 M3 轮 harness 在 `arrayvec.rs:311:13` 崩（`try_insert` 索引越界，doc 明文承诺 panic）。
+//!   第 4 轮 harness 在 `array_string.rs:374` 崩（`remove` 越界，doc 明文承诺 panic）；
+//!   第 M3 轮 harness 在 `arrayvec.rs:311:13` 崩（`try_insert` 索引越界，doc 明文承诺 panic）。
 //! 两次都是**模型读错 API 契约**：以为 `try_*` 会优雅处理越界，其实它只对容量返回 `Err`。
 //!
 //! 这类假阳性不需要 LLM 反复修 harness：`arrayvec` 全库只有 8 个 panic 站点
-//! （`panic_oob!` 3 + `panic!` 5）。把它扫出来做成表，崩溃位置在表内 = `ContractPanic`
-//! （harness 违约），表外才是 `Candidate`（值得深挖）。
+//! （`panic_oob!` 3 + `panic!` 5）。
+//!
+//! 把它扫出来做成表，崩溃位置在表内 = `ContractPanic`（harness 违约），
+//! 表外才是 `Candidate`（值得深挖）。
 //!
 //! 诚实边界：
 //! - `function` 与 `doc_promises` 是**启发式**（向上找最近的 `fn`、再往前找 `# Panics`），
@@ -239,7 +241,7 @@ fn enclosing_fn(lines: &[&str], site_idx: usize) -> (Option<String>, bool) {
     let mut fn_idx = None;
     for i in (0..site_idx).rev() {
         let line = lines[i];
-        if let Some(name) = fn_name(line) {
+        if let Some(_name) = fn_name(line) {
             fn_idx = Some(i);
             break;
         }

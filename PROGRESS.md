@@ -384,3 +384,72 @@ harnesses=2 campaigns=2 measured=2 guidances=1 tokens=655,217（上限 1,200,000
 ### 累计 LLM 消耗（实测 tokens）
 3,389,771（M2 四轮）+ 335,107 + 1,064,401（M3 K=2）+ 1,540,373（M3.5 门第一次，预算被打穿）
 + 655,217（M3.5 门第二次）= **6,984,869 tokens**。人民币金额仍未验证。
+
+## M4 完成：六级覆盖 + K 条具体 guidance（2026-11-07T13:28:34+08:00）
+
+### 六级覆盖（插桩，不是转述）
+- `ff-cov/src/profile.rs`：解析 `llvm-cov export`，只保留 `<src>/src/` 下的函数与分支；
+  **注意**：branch 数据必须带 `RUSTFLAGS=-Zcoverage-options=branch`，否则 `branches` 为空——
+  这时工具明确报"没有 branch 数据"，不把 0 当成"全未覆盖"。
+- 六级：`project / module / file / api / function / branch`，全部落在 `digest.md`。
+- `ff coverage --src --out`：`cargo fuzz coverage`（branch 插桩）→ `llvm-cov export` →
+  **过 `rustfilt` demangle**（实测 `-Xdemangler` 对 export 不生效）→ profile.json + digest.md +
+  coverage_report.md。
+
+实测（arrayvec，m35-gate2 的两份 corpus）：
+```
+harness_0001: branch 31/52 (59.6%)  function 133/300
+harness_0002: branch 17/17 (100%)   function 133/134
+```
+分文件：arrayvec.rs 27/47（未覆盖 20）、arrayvec_impl.rs 4/5、array_string.rs 0/0。
+
+### K 条 guidance（一槽一会话、并行）
+`ff guidances --src --out --harness 0001 --k 8`
+- **分组由代码定**：从 digest 的 `## api` 取未覆盖 API 名，轮转分给 K 个 slot；
+  API 组不相交是**构造出来的**，不是靠模型自觉。
+- 每个 slot 一个独立会话、独立上下文，只写自己那一份。
+- 确定性验收（`guidance_validation.md`）：三节齐全（目标 API 组 / 必需 helper / 期望参数值或序列）+
+  API ⊆ 分配组 + 两两不相交 + API 名必须在摘要里（拒绝编造）。
+
+**验收结果：8/8 通过**
+| slot | API 组 |
+|---|---|
+| 1 | push_unchecked, try_insert |
+| 2 | pop_at, truncate |
+| 3 | pop |
+| 4 | swap_pop |
+| 5 | as_mut_slice |
+| 6 | as_slice |
+| 7 | clear |
+| 8 | push |
+
+**独立核对（不信任 guidance 叙述）**：把每槽 API 拿去源码定位定义行：
+```
+slot1 arrayvec.rs:230  arrayvec_impl.rs:54  arrayvec.rs:309
+slot2 arrayvec.rs:443  array_string.rs:341  arrayvec.rs:249  arrayvec_impl.rs:76
+slot3 array_string.rs:313 arrayvec.rs:349 arrayvec_impl.rs:61
+slot4 arrayvec.rs:396
+slot5 arrayvec.rs:730 arrayvec_impl.rs:25
+slot6 arrayvec.rs:725 arrayvec_impl.rs:17
+slot7 array_string.rs:391 arrayvec.rs:254 arrayvec_impl.rs:72
+slot8 array_string.rs:208 arrayvec.rs:179 arrayvec_impl.rs:39
+```
+八组定义行两两不同 → 8 条确实指向不同代码区域。
+
+### 本轮修掉的真问题
+1. **Coverage agent 用 bash 探查**：第一次跑 13 次 bash、132k tokens、0 份 guidance。
+   已把 bash 从 Coverage 白名单移除（D3 偏差记录再添一条），随后 8 个 slot 全部落盘。
+2. **一槽一会话**：单会话连写 8 份会中途 token 耗尽（实测 16 轮只写出 3 份）。
+3. **guidance 工具 `slot` 改必填**：有一次 slot 1 写成 `harness_0001_guidance.md`（缺 slot），
+   校验直接判"slot 1 没有落盘"。现在缺 slot 会报错让模型重试。
+4. **验收器抽取规则**：一开始把散文里的反引号、泛型实例名都当 API，误判编造；
+   改为只认小节里的名字行/列表项，且必须命中摘要函数表。
+5. **证据门真的在工作**：多个 slot 的第一版因"声称某输入会崩、实测不崩"被拒绝，
+   改写成结构性结论后才放行（slot 3 被拒 2 次、slot 5/slot 1 各 1 次）。
+
+### 诚实缺口
+- `crates/ff-agent/` 已删；`runs/m35-gate2/coverage_guidance/harness_0001_guidance.md` 是
+  缺 slot 时写错路径的遗留文件（内容有效但不参与验收），保留作证据、不参与 M4 结论。
+- **本阶段 guidance 三轮会话的 token 合计没被记录**（guidances 子命令此前不打印合计）。
+  已修：现在会打印 `本轮 guidance 会话合计 tokens`。已知单槽样本：224k（撞 220k 上限）、
+  260k（撞 260k 上限）；其余未验证。

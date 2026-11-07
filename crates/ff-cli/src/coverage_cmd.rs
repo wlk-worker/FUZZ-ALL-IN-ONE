@@ -1,0 +1,249 @@
+//! `ff coverage`：把一次真实 campaign 的 corpus 变成**六级覆盖档案**。
+//!
+//! 管线（每一步都可复现）：
+//! 1. `cargo +nightly fuzz coverage <target> <corpus>`，带
+//!    `RUSTFLAGS=-Zcoverage-options=branch`（否则没有 branch 记录）；
+//! 2. `llvm-cov export -format=text` 导出 JSON；
+//! 3. `ff_cov::profile::parse_export` 只保留 crate 源码树下的函数/分支；
+//! 4. 落盘 `profile.json` + `digest.md`（给 LLM 的六级摘要）+ `coverage_report.md`。
+//!
+//! 归属过滤用 `<src>/src/` 作为 marker：harness 与依赖 crate 都不计入。
+
+use ff_agents::tool::{CommandRunner, ShellSpec};
+use ff_core::FuzzForgeError;
+use ff_cov::profile::{parse_export, short_name, CoverageProfile};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub struct CoverageArgs {
+    pub src: PathBuf,
+    pub out: PathBuf,
+    /// 只分析某一个 harness；None 表示全部有 corpus 的。
+    pub harness: Option<String>,
+}
+
+/// 扫描源码里的 public API 名（`pub fn` / `pub const fn`）。
+pub fn scan_pub_apis(src_root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack = vec![src_root.join("src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(it) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in it.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if p.extension().map(|x| x != "rs").unwrap_or(true) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            for line in text.lines() {
+                let t = line.trim_start();
+                let rest = if let Some(r) = t.strip_prefix("pub fn ") {
+                    r
+                } else if let Some(r) = t.strip_prefix("pub const fn ") {
+                    r
+                } else if let Some(r) = t.strip_prefix("pub unsafe fn ") {
+                    r
+                } else if let Some(r) = t.strip_prefix("pub async fn ") {
+                    r
+                } else {
+                    continue;
+                };
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn llvm_bin_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("LLVM_BIN") {
+        let p = PathBuf::from(dir);
+        if p.join("llvm-cov").is_file() {
+            return Some(p);
+        }
+    }
+    let base = PathBuf::from(std::env::var("HOME").ok()?).join(".rustup/toolchains");
+    let it = std::fs::read_dir(&base).ok()?;
+    for e in it.flatten() {
+        let cand = e
+            .path()
+            .join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+        if cand.join("llvm-cov").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn list_corpora(out: &Path, only: Option<&str>) -> Vec<(String, PathBuf)> {
+    let mut v = Vec::new();
+    let Ok(it) = std::fs::read_dir(out.join("fuzzers")) else {
+        return v;
+    };
+    for e in it.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_prefix("fuzzer_") else {
+            continue;
+        };
+        if let Some(o) = only {
+            if o != id {
+                continue;
+            }
+        }
+        let corpus = e.path().join("corpus");
+        if corpus.is_dir() && std::fs::read_dir(&corpus).map(|d| d.count()).unwrap_or(0) > 0 {
+            v.push((id.to_string(), corpus));
+        }
+    }
+    v.sort();
+    v
+}
+
+pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), FuzzForgeError> {
+    if !args.src.is_dir() {
+        return Err(FuzzForgeError::config(format!(
+            "源码树不存在：{}",
+            args.src.display()
+        )));
+    }
+    let llvm = llvm_bin_dir().ok_or_else(|| {
+        FuzzForgeError::config(
+            "找不到 llvm-cov：需要 rustup 的 llvm-tools 组件（或设置 LLVM_BIN 指向它）".to_string(),
+        )
+    })?;
+    let targets = list_corpora(&args.out, args.harness.as_deref());
+    if targets.is_empty() {
+        return Err(FuzzForgeError::config(format!(
+            "{} 下没有带 corpus 的 fuzzer 目录",
+            args.out.display()
+        )));
+    }
+
+    let pub_apis = scan_pub_apis(&args.src);
+    let marker = format!("{}/", args.src.join("src").display());
+
+    for (id, corpus) in targets {
+        let target = format!("harness_{id}");
+        let cov_root = args.out.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
+        std::fs::create_dir_all(&cov_root).map_err(|e| FuzzForgeError::io(&cov_root, e))?;
+
+        let cmd = format!(
+            "RUSTFLAGS='-Zcoverage-options=branch' PATH='{}':$PATH cargo +nightly fuzz coverage {target} {}",
+            llvm.display(),
+            corpus.display()
+        );
+        let out = runner
+            .run(&ShellSpec {
+                command: cmd,
+                cwd: args.src.join("fuzz"),
+                timeout: Duration::from_secs(1200),
+            })
+            .await
+            .map_err(FuzzForgeError::Process)?;
+        if !out.success() {
+            return Err(FuzzForgeError::Process(format!(
+                "{target} coverage 失败（exit={}）：\n{}",
+                out.status,
+                out.stderr.lines().rev().take(10).collect::<Vec<_>>().join("\n")
+            )));
+        }
+
+        let profdata = args
+            .src
+            .join("fuzz/coverage")
+            .join(&target)
+            .join("coverage.profdata");
+        let covbin = args
+            .src
+            .join("fuzz/target/x86_64-unknown-linux-gnu/coverage/x86_64-unknown-linux-gnu/release")
+            .join(&target);
+        if !profdata.is_file() || !covbin.is_file() {
+            return Err(FuzzForgeError::Process(format!(
+                "{target} 缺 profdata 或插桩二进制：{} / {}",
+                profdata.display(),
+                covbin.display()
+            )));
+        }
+
+        let export = runner
+            .run(&ShellSpec {
+                // llvm-cov export 的 name 字段是 v0 mangled；`-Xdemangler` 对 export 不生效，
+                // 所以整段 JSON 过一遍 rustfilt（它按 _R... 逐符号 demangle）。
+                command: format!(
+                    "'{}' export --instr-profile='{}' '{}' -format=text | rustfilt",
+                    llvm.join("llvm-cov").display(),
+                    profdata.display(),
+                    covbin.display()
+                ),
+                cwd: args.src.join("fuzz"),
+                timeout: Duration::from_secs(600),
+            })
+            .await
+            .map_err(FuzzForgeError::Process)?;
+        if !export.success() {
+            return Err(FuzzForgeError::Process(format!(
+                "llvm-cov export 失败：{}",
+                export.stderr.lines().rev().take(5).collect::<Vec<_>>().join("\n")
+            )));
+        }
+
+        let profile = parse_export(&export.stdout, &marker)?;
+        write_report(&cov_root, &profile, &pub_apis, &id)?;
+    }
+    Ok(())
+}
+
+fn write_report(
+    cov_root: &Path,
+    profile: &CoverageProfile,
+    pub_apis: &[String],
+    id: &str,
+) -> Result<(), FuzzForgeError> {
+    let json_path = cov_root.join("profile.json");
+    let body = serde_json::to_vec_pretty(profile).unwrap_or_default();
+    std::fs::write(&json_path, body).map_err(|e| FuzzForgeError::io(&json_path, e))?;
+
+    let digest = profile.digest_md(pub_apis, 12);
+    let digest_path = cov_root.join("digest.md");
+    std::fs::write(&digest_path, digest.as_bytes())
+        .map_err(|e| FuzzForgeError::io(&digest_path, e))?;
+
+    let (bt, bc) = profile.branch_totals();
+    let (ft, fc) = profile.function_totals();
+    let mut md = format!(
+        "# 六级覆盖报告 harness_{id}\n\n- project: branch {bc}/{bt}，function {fc}/{ft}\n\n{digest}\n"
+    );
+    md.push_str("\n## branch 明细（未覆盖，最多 60 条）\n\n");
+    for b in profile.branches.iter().filter(|b| b.count == 0).take(60) {
+        md.push_str(&format!(
+            "- `{}` {}:{}:{} \n",
+            short_name(&b.function),
+            b.file.rsplit('/').next().unwrap_or(&b.file),
+            b.line,
+            b.col
+        ));
+    }
+    let md_path = cov_root.join("coverage_report.md");
+    std::fs::write(&md_path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&md_path, e))?;
+
+    println!(
+        "harness_{id}: branch {bc}/{bt} function {fc}/{ft} → {}",
+        md_path.display()
+    );
+    Ok(())
+}

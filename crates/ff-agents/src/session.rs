@@ -597,7 +597,7 @@ impl AgentSession {
         let legal = runner.legal_actions();
         let canonical = crate::campaign::canonical_agent(&agent);
         let allowed = match canonical {
-            Some(c) => legal.iter().any(|l| *l == c),
+            Some(c) => legal.contains(&c),
             None => false,
         };
         if !allowed {

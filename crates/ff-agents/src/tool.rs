@@ -266,7 +266,9 @@ pub fn whitelist(kind: AgentKind) -> &'static [&'static str] {
             "show_branch_blocker_code_coverage",
             "call_chain_analysis",
             "generate_coverage_guidance_report",
-            "bash",
+            // 【偏差 3】实测（M4 第一次跑）：Coverage 拿 bash 连打 13 次命令做"探查"，
+            // 烧掉 132k tokens 却没写出一份 guidance。它的输入已经在任务里（六级摘要），
+            // 动作只有"写 guidance + exit"。白名单即职责。
             "exit",
         ],
     }
