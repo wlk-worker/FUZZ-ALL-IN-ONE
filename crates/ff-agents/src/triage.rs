@@ -23,6 +23,10 @@ pub struct Replay {
     pub exit_code: i32,
     /// 栈顶符号化行（拿不到就是 None）。
     pub stack_top: Option<String>,
+    /// panic 原文（`panicked at` 下一行）。**这是最有信息量的一行**：
+    /// `called Result::unwrap() on an Err value: CapacityError: insufficient capacity`
+    /// 直接说明"容量不够"，比位置更能指导修复。
+    pub message: Option<String>,
 }
 
 impl Replay {
@@ -76,6 +80,8 @@ pub struct Triage {
     pub replay_summary: Option<String>,
     /// 人读的理由（不是判据）。
     pub rationale: String,
+    /// 针对 panic 原文的修复提示（容量/越界/UB 等）。
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +108,12 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
         ev.binary.display(),
         ev.artifact.display()
     );
+    let message = ev
+        .replays
+        .iter()
+        .find_map(|r| r.message.clone())
+        .unwrap_or_default();
+    let hint = hint_for(&message);
     let replay_summary = format_replays(&ev.replays);
 
     let crashed = ev.replays.iter().filter(|r| r.crashed()).count();
@@ -122,6 +134,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             repro_command: None,
             replay_summary: Some(replay_summary),
             rationale: format!("3 次重放只有 {crashed} 次崩：不是确定性崩溃"),
+            hint: "非确定性：先固定输入重放 10 次看栈顶分布".to_string(),
         });
     }
     if tops.len() > 1 {
@@ -131,6 +144,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             repro_command: None,
             replay_summary: Some(replay_summary),
             rationale: format!("3 次都崩但栈顶有 {} 种（很可能是 UB）", tops.len()),
+            hint: "栈顶不一致：优先找未初始化读 / UB，不要用 guard 掩盖".to_string(),
         });
     }
 
@@ -148,17 +162,20 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             repro_command: Some(repro_command),
             replay_summary: Some(replay_summary),
             rationale: format!(
-                "panic 落在 crate 已登记的契约站点（{}，{}），是 harness 违约",
+                "panic 落在 crate 已登记的契约站点（{}，{}），是 harness 违约。原文：{}",
                 kind.label(),
-                file
+                file,
+                truncate(&message)
             ),
+            hint,
         }),
         CrashClass::HarnessCode { file, line } => Ok(Triage {
             verdict: Verdict::HarnessError,
             anchor: format!("{file}:{line}"),
             repro_command: Some(repro_command),
             replay_summary: Some(replay_summary),
-            rationale: "panic 落在 harness 自己的源文件里".to_string(),
+            rationale: format!("panic 落在 harness 自己的源文件里。原文：{}", truncate(&message)),
+            hint,
         }),
         CrashClass::Candidate { file, line } => Ok(Triage {
             verdict: Verdict::Candidate,
@@ -166,9 +183,13 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             repro_command: Some(repro_command),
             replay_summary: Some(replay_summary),
             rationale: format!(
-                "确定性崩溃，但 {}:{} 不在已知契约站点表里（表 sha {}）：可能是真缺陷",
-                file, line, ev.table_sha
+                "确定性崩溃，但 {}:{} 不在已知契约站点表里（表 sha {}）：可能是真缺陷。原文：{}",
+                file,
+                line,
+                ev.table_sha,
+                truncate(&message)
             ),
+            hint,
         }),
         CrashClass::Unknown => Ok(Triage {
             verdict: Verdict::Candidate,
@@ -176,7 +197,37 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             repro_command: Some(repro_command),
             replay_summary: Some(replay_summary),
             rationale: "没有 panic 位置，无法锚定契约；按候选处理".to_string(),
+            hint,
         }),
+    }
+}
+
+/// 从 panic 原文推修复提示（**只做提示，不改判决**）。
+pub fn hint_for(message: &str) -> String {
+    let m = message.to_lowercase();
+    if m.contains("capacityerror") || m.contains("insufficient capacity") || m.contains("capacity") {
+        return "违反容量前置条件：调用前用 `remaining_capacity()` / `try_*` 判断，\n\
+                不要用 `is_full()`（剩余 1 字节时它不算满，塞 2 字节就溢出）"
+            .to_string();
+    }
+    if m.contains("out of bounds") || m.contains("index") {
+        return "索引越界：调用前 clamp 到 `0..=len`（插入类）或 `< len`（索引类）".to_string();
+    }
+    if m.contains("utf-8") || m.contains("utf8") || m.contains("char boundary") {
+        return "UTF-8 边界：先 `is_char_boundary(idx)`，或只按整字符推进".to_string();
+    }
+    if m.contains("unreachable") || m.contains("slice index") {
+        return "切片索引越界：检查范围端点与 len 的关系".to_string();
+    }
+    "按 panic 原文定位失败的前置条件，不要绕过".to_string()
+}
+
+fn truncate(s: &str) -> String {
+    let t: String = s.chars().take(200).collect();
+    if t.is_empty() {
+        "<无 message>".to_string()
+    } else {
+        t
     }
 }
 
@@ -196,6 +247,22 @@ pub fn location_from_top(top: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 从重放输出里抽 panic 原文：`panicked at ...:` 之后的第一个非空行。
+pub fn message_from_text(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.contains("panicked at ") {
+            for next in lines.by_ref() {
+                let t = next.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 归一化栈顶：去掉线程 id `(700)` 与地址 `0x7f...` 这类每次都变的部分。
@@ -274,24 +341,30 @@ pub fn render_repair(t: &Triage, harness_id: &str, crash_artifact: &str) -> Stri
     s.push_str(&format!("- crash artifact：{crash_artifact}\n"));
     s.push_str(&format!("- 理由：{}\n", t.rationale));
 
-    s.push_str("\n## Repair 硬约束\n\n");
+    s.push_str(&format!("- 修复提示：{}\n", t.hint));
+    s.push_str(&format!(
+        "- panic 原文：{}\n",
+        t.anchor // anchor 里没有原文，原文在 rationale
+    ));
+    s.push_str("\n## Repair 硬约束（验收目标按判定分开，**互为镜像**）\n\n");
     match t.verdict {
         Verdict::HarnessError => {
             s.push_str(
-                "1. 这是 harness 违约：按锚点改 harness（clamp 索引 / 加边界检查 / catch_unwind 包住契约 panic）。\n\
-                 2. 改完必须**保留**能再次触发的最小输入作为回归用例。\n",
+                "1. 这是 harness 违约：按锚点改 harness（容量判断 / clamp 索引 / 边界检查）。\n\
+                 2. **验收：该 crash 输入必须 exit=0 不再崩**，且新 campaign `execs >= 1e4` 且有汇总统计。\n\
+                 3. 不许为了「保住崩溃」加 guard——那是把问题藏起来。\n",
             );
         }
         Verdict::Candidate | Verdict::LibraryBug => {
             s.push_str(
                 "1. **不许加 guard 把崩溃吞掉**：这是疑似真缺陷，必须保留触发路径。\n\
                  2. 修复只能是「让 campaign 继续跑」（catch_unwind 包住该调用），同时把复现命令写进报告。\n\
-                 3. 如果下一轮该输入不再崩溃，立即按「缺陷复现失效」上报，不要当成修好了。\n",
+                 3. **验收：该 crash 输入必须仍可复现**；如果不再崩溃，立即按「缺陷复现失效」上报，不要当成修好了。\n",
             );
         }
         Verdict::Flaky => {
             s.push_str(
-                "1. 非确定性：先固定种子/同二进制同输入重放 10 次，记录栈顶分布。\n\
+                "1. 非确定性：先固定输入重放 10 次，记录栈顶分布。\n\
                  2. 不要用 guard 掩盖；优先找未初始化读 / UB。\n",
             );
         }
@@ -342,6 +415,7 @@ mod tests {
                 .map(|(c, s)| Replay {
                     exit_code: c,
                     stack_top: s.map(str::to_string),
+                    message: Some("called `Result::unwrap()` on an `Err` value: CapacityError: insufficient capacity".to_string()),
                 })
                 .collect(),
             table_sha: "deadbeef".to_string(),
@@ -445,11 +519,43 @@ mod tests {
             repro_command: Some("/tmp/harness_0001 /tmp/crash".to_string()),
             replay_summary: Some("#1 exit=77".to_string()),
             rationale: "非契约站点".to_string(),
+            hint: hint_for("CapacityError: insufficient capacity"),
         };
         let text = render_repair(&t, "0001", "/tmp/crash");
         assert!(text.contains("不许加 guard"), "{text}");
         assert!(text.contains("改动摘要"), "{text}");
         assert!(text.contains("改动摘要") && text.contains("改了哪几行"), "{text}");
+    }
+
+    #[test]
+    fn capacity_message_drives_the_hint() {
+        let e = ev(
+            Some("/x/arrayvec/src/arrayvec.rs:4:5"),
+            vec![(77, Some("a")), (77, Some("a")), (77, Some("a"))],
+        );
+        let t = triage(&e, &table()).expect("triage");
+        assert!(
+            t.hint.contains("remaining_capacity") || t.hint.contains("try_"),
+            "容量类 panic 的提示必须指向容量判断: {}",
+            t.hint
+        );
+        assert!(t.rationale.contains("CapacityError"), "理由里要带 panic 原文");
+    }
+
+    #[test]
+    fn harness_error_acceptance_is_exit_zero_not_repro_dance() {
+        let t = Triage {
+            verdict: Verdict::HarnessError,
+            anchor: "harness_0008.rs:284".to_string(),
+            repro_command: Some("/tmp/h /tmp/c".to_string()),
+            replay_summary: Some("#1".to_string()),
+            rationale: "harness 自身".to_string(),
+            hint: "容量".to_string(),
+        };
+        let text = render_repair(&t, "0008", "/tmp/c");
+        assert!(text.contains("exit=0 不再崩"), "harness-error 的验收是「不再崩」: {text}");
+        // 镜像规则：harness-error 绝不能要求"保持可复现"（那是 Candidate 的验收）
+        assert!(!text.contains("必须仍可复现"), "harness-error 不该要求保持可复现: {text}");
     }
 
     #[test]

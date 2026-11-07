@@ -28,6 +28,7 @@ mod campaign_runner;
 mod coverage_cmd;
 mod guidance_cmd;
 mod panic_cmd;
+mod repair_cmd;
 mod triage_cmd;
 mod guidance_prompt;
 mod generator;
@@ -84,6 +85,8 @@ enum Command {
     PanicTable(PanicTableCliArgs),
     /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
     Triage(TriageCliArgs),
+    /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
+    Repair(RepairCliArgs),
 }
 
 /// `ff run` 的参数。
@@ -136,6 +139,33 @@ struct AgentRoundArgs {
     /// 一轮的 token 硬上限（到线显式停止，不静默降 K）
     #[arg(long = "max-round-tokens", value_name = "N", default_value_t = 1_500_000)]
     max_round_tokens: u64,
+}
+
+/// `ff repair` 的参数。
+#[derive(Debug, Args)]
+struct RepairCliArgs {
+    /// 产物目录（读 crash_reports/、harnesses/，写验收报告）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// crate 源码树
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// harness 编号
+    #[arg(long, value_name = "ID")]
+    harness: String,
+    /// 崩溃输入（验证修好后不再崩）
+    #[arg(long = "crash-input", value_name = "PATH")]
+    crash_input: Option<PathBuf>,
+    /// 修完后跑一次 campaign 的秒数；0 表示不跑
+    #[arg(long = "campaign-secs", value_name = "N", default_value_t = 10)]
+    campaign_secs: u64,
+    #[arg(long = "agent-epochs", value_name = "N", default_value_t = 18)]
+    agent_epochs: u32,
+    #[arg(long = "max-tokens", value_name = "N", default_value_t = 260_000)]
+    max_tokens: u64,
+    /// 只复验现有产物，不再调 LLM
+    #[arg(long = "verify-only", default_value_t = false)]
+    verify_only: bool,
 }
 
 /// `ff triage` 的参数。
@@ -264,6 +294,7 @@ async fn main() -> ExitCode {
         Command::AgentRound(args) => agent_round_command(args).await,
         Command::Guidances(args) => guidances_command(args).await,
         Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
+        Command::Repair(args) => repair_command(args).await,
         Command::Triage(args) => {
             triage_cmd::run(
                 triage_cmd::TriageArgs {
@@ -366,6 +397,61 @@ fn require_env(primary: &str, fallback: &str) -> Result<String, FuzzForgeError> 
                 "缺少 {primary}（或 {fallback}）：agent 模式必须接真实模型，不允许回退到确定性路径"
             ))
         })
+}
+
+/// `ff repair`：需要真实 LLM。
+async fn repair_command(args: RepairCliArgs) -> Result<(), FuzzForgeError> {
+    if args.verify_only {
+        // 纯复验：不需要凭据，也不会调模型
+        let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> =
+            std::sync::Arc::new(ff_llm::OpenAiLlmClient::new(
+                ff_core::LlmConfig {
+                    base_url: "http://127.0.0.1:9".to_string(),
+                    model: "unused".to_string(),
+                    ..ff_core::LlmConfig::default()
+                },
+                "unused",
+            )?);
+        return repair_cmd::run(
+            repair_cmd::RepairArgs {
+                out: args.out,
+                src: args.src,
+                harness: args.harness,
+                agent_epochs: args.agent_epochs,
+                max_tokens: args.max_tokens,
+                crash_input: args.crash_input,
+                campaign_secs: args.campaign_secs,
+                verify_only: true,
+            },
+            llm,
+        )
+        .await;
+    }
+    let base_url = require_env("RUSTFUZZ_LLM_BASE_URL", "OPENAI_BASE_URL")?;
+    let model = require_env("RUSTFUZZ_LLM_MODEL", "OPENAI_MODEL")?;
+    let mut config = LlmConfig {
+        base_url,
+        model,
+        ..LlmConfig::default()
+    };
+    config.max_tokens = 4096;
+    config.temperature = 0.4;
+    let client = ff_llm::OpenAiLlmClient::from_env(config)?;
+    let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
+    repair_cmd::run(
+        repair_cmd::RepairArgs {
+            out: args.out,
+            src: args.src,
+            harness: args.harness,
+            agent_epochs: args.agent_epochs,
+            max_tokens: args.max_tokens,
+            crash_input: args.crash_input,
+            campaign_secs: args.campaign_secs,
+            verify_only: args.verify_only,
+        },
+        llm,
+    )
+    .await
 }
 
 /// `ff guidances`：需要真实 LLM，缺凭据直接报错。

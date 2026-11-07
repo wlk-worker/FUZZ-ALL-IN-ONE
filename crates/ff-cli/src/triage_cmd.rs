@@ -61,9 +61,11 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
             })
             .await
             .map_err(FuzzForgeError::Process)?;
+        let text = format!("{}\n{}", out.stdout, out.stderr);
         replays.push(Replay {
             exit_code: out.status,
-            stack_top: extract_stack_top(&format!("{}\n{}", out.stdout, out.stderr)),
+            stack_top: extract_stack_top(&text),
+            message: ff_agents::triage::message_from_text(&text),
         });
     }
 

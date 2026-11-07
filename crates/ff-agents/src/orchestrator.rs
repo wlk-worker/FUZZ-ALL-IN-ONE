@@ -619,11 +619,16 @@ impl RoundDispatcher {
                                 .find(|l| l.contains("panicked at ") || l.starts_with("== ERROR:"))
                                 .map(|s| s.trim().to_string())
                         }),
+                        message: crate::triage::message_from_text(&text),
                     });
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "重放失败");
-                    out.push(Replay { exit_code: -1, stack_top: None });
+                    out.push(Replay {
+                        exit_code: -1,
+                        stack_top: None,
+                        message: None,
+                    });
                 }
             }
         }

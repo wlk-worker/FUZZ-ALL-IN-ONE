@@ -561,3 +561,45 @@ triage: 0007=harness-error, 0008=harness-error
   仍崩在自己代码里；Manager 在 RepairPending 里耗掉 12 轮也没拿到一个 measured 槽。
 - 因此 M6（2 crate × ≥2h 无人干预）现在开跑只会产出"全 Aborted"的报告，**建议先解决
   harness 生成的成功率**（修复提示词/给更多轮次/或让 Repair 走一次专门的"只改崩溃点"的小会话）。
+
+## M5 闭环打通：注入缺陷的 repair 门通过（2026-11-07T14:02:10+08:00）
+
+### 审计指出的关键点，全部落进代码
+1. **triage 报告以 panic message 为一等公民**：重放时抓 `panicked at` 下一行
+   （`called Result::unwrap() on an Err value: CapacityError: insufficient capacity`），
+   并据此生成 `hint`（容量类 → `remaining_capacity`/`try_*`；越界 → clamp；UTF-8 → char boundary）。
+   位置只作兜底。
+2. **两类 verdict 的验收互为镜像**（模板分开写）：
+   - `harness-error`：该 crash 输入 **exit=0 不再崩** + `execs >= 1e4`；
+   - `Candidate`：崩溃**必须仍可复现**，不许加 guard 吞掉。
+3. **repair 是"在能跑的版本上打补丁"**：输入 triage 报告 + harness 崩溃行 ±40 行；
+   `--verify-only` 可离线复验。
+4. **编译兜底**：会话可能 token 到线没来得及 compile/exit，repair 自己用
+   `CompileHarnessTool` 再编译一次，否则会拿旧二进制验证"没崩"（实测踩过：第一次门失败就是这个）。
+
+### 注入缺陷门（`~/runs/m5-repair/`）
+注入：m5-loop 的真实 0008 harness（284 行 `if !sb.is_full() { sb.push_str("ab"); }`，
+`is_full()` 只看 len==capacity，剩余 1 字节时不算满但塞 2 字节溢出）。
+崩溃输入：`crash-6d6ac118…`（`CapacityError: insufficient capacity`）。
+
+repair 会话（275,861 tokens，17 轮，**未主动 exit**）改出的关键 diff：
+```
+- if !sb.is_full() {
++ // 前置条件：push_str("ab") 需要 2 字节余量
++ if sb.remaining_capacity() >= 2 {
+```
+验收（`crash_reports/harness_0008_repair.md`）：
+```
+| 编译通过（工具兜底） | 通过 | sha256=83d082d6…（926ms） |
+| 崩溃行附近出现容量/边界判断 | 通过 | 窗口 244–324 |
+| 该 crash 输入不再崩（exit=0） | 通过 | exit=0 |
+| campaign Measured 且 execs >= 1e4 | 通过 | status=Measured execs=496,857 cov=Some(842) |
+```
+→ **第一次真实闭环：repair → 编译 → 崩溃消失 → Measured（execs 49.7 万，是门槛的 49 倍）**。
+
+### 还没做的（M6 解冻条件）
+- [x] 注入缺陷的 repair 门通过（上表四条）
+- [x] 一次 campaign `Measured` 且 `execs >= 1e4`
+- [ ] 连续 2 轮不出现"Manager 卡在 RepairPending"（要再跑轮次验证）
+- [x] 单轮 tokens ≤ 1.5M（本门 275,861 + campaign 10s，远低于）
+- [ ] Manager 的"同槽 repair 失败 2 次 → 改从头生成 → 再失败标 Dropped"尚未实现
