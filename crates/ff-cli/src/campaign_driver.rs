@@ -30,6 +30,8 @@ pub struct CampaignArgs {
     pub manager_epochs: u32,
     pub max_round_tokens: u64,
     pub crate_version: Option<String>,
+    /// 显式 commit；缺省读目标 crate 的 git HEAD
+    pub commit: Option<String>,
 }
 
 fn exe() -> Result<PathBuf, FuzzForgeError> {
@@ -89,7 +91,12 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             if let Ok(it) = std::fs::read_dir(&prev) {
                 for e in it.flatten() {
                     let p = e.path();
-                    if p.extension().map(|x| x == "md").unwrap_or(false) {
+                    let is_md = p.extension().map(|x| x == "md").unwrap_or(false);
+                    let is_meta = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy() == "provenance.json")
+                        .unwrap_or(false);
+                    if is_md || is_meta {
                         if let Some(name) = p.file_name() {
                             let _ = std::fs::copy(&p, out.join("inputs/prev_guidance").join(name));
                         }
@@ -156,7 +163,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         // 每轮落账本
-        let target_commit = read_target_commit(&args.src).unwrap_or_else(|| "unknown".to_string());
+        let target_commit = args
+            .commit
+            .clone()
+            .or_else(|| read_target_commit(&args.src))
+            .unwrap_or_else(|| "unknown".to_string());
         if !run_ff(&[
             "findings".to_string(),
             "--out".to_string(),
@@ -195,6 +206,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
 fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut rows = Vec::new();
+    let mut total_tokens: u64 = 0;
+    let mut total_measured: u64 = 0;
+    let mut total_llm_error: u64 = 0;
+    let mut all_have_denominator = true;
     for n in 1..=args.rounds {
         let out = args.base.join(format!("r{n}"));
         let text = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
@@ -224,22 +239,36 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             .ok()
             .and_then(|t| t.lines().next().map(|l| l.to_string()))
             .unwrap_or_else(|| "—".to_string());
+        total_tokens += get("tokens").parse().unwrap_or(0);
+        total_measured += get("measured").parse().unwrap_or(0);
+        total_llm_error += get("llm_error").parse().unwrap_or(0);
+        if denom == "—" {
+            all_have_denominator = false;
+        }
         rows.push((n, get("measured"), get("tokens"), get("llm_error"), denom, triage, findings));
     }
 
     let mut md = format!(
-        "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: crate 级冻结（第 1 轮确定，后续复用）\n\n",
+        "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n\n",
         args.crate_name,
         args.src.display(),
         args.rounds,
         args.k,
         args.fuzz_secs,
-        args.max_round_tokens
+        args.max_round_tokens,
+        if all_have_denominator {
+            "crate 级冻结"
+        } else {
+            "未冻结（有轮次缺分母，不可跨轮比较）"
+        }
     );
     md.push_str("| 轮 | measured | tokens | llm_error | 分母 | triage | findings |\n|---|---|---|---|---|---|---|\n");
     for (n, m, t, e, d, tr, f) in &rows {
         md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {tr} | {f} |\n"));
     }
+    md.push_str(&format!(
+        "\n**合计**：measured={total_measured}，tokens={total_tokens}，llm_error={total_llm_error}\n"
+    ));
     md.push_str("\n> 断点续跑：再次运行同一命令时，只有写了 `campaign_round_complete.json` 的轮次会被跳过（该标记在 agent-round + coverage + findings 全部成功后写入）。\n");
     let path: PathBuf = args.base.join("report.md");
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;

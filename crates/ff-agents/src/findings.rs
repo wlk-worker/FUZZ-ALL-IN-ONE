@@ -294,7 +294,12 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
         s.push_str("- （没有 confirmed finding）\n");
     } else {
         for f in &findings {
-            s.push_str(&format!("- `{}`\n", f.display()));
+            let label = std::fs::read_to_string(f)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Finding>(&t).ok())
+                .map(|x| x.triage.label().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            s.push_str(&format!("- `{}` [{}]\n", f.display(), label));
         }
     }
     s

@@ -214,24 +214,27 @@ struct CampaignCliArgs {
     #[arg(long, value_name = "PATH")]
     base: PathBuf,
     /// 轮数（>= 1）
-    #[arg(long, value_name = "N", default_value_t = 3)]
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     rounds: u32,
     /// 预设：smoke（验管道）或 campaign（真跑）
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=12))]
     k: Option<u32>,
-    #[arg(long = "fuzz-secs", value_name = "N")]
+    #[arg(long = "fuzz-secs", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     fuzz_secs: Option<u64>,
     #[arg(long = "agent-epochs", value_name = "N")]
     agent_epochs: Option<u32>,
     #[arg(long = "manager-epochs", value_name = "N")]
     manager_epochs: Option<u32>,
-    #[arg(long = "max-round-tokens", value_name = "N")]
+    #[arg(long = "max-round-tokens", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_round_tokens: Option<u64>,
     /// crate 版本（写进 findings 账本）
     #[arg(long = "crate-version", value_name = "SEMVER")]
     crate_version: Option<String>,
+    /// 显式 commit（缺省读目标 crate 的 git HEAD；两者都没有时账本会拒收）
+    #[arg(long, value_name = "SHA")]
+    commit: Option<String>,
 }
 
 /// `ff minimize` 的参数。
@@ -473,6 +476,7 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         manager_epochs: args.manager_epochs.unwrap_or(pme),
         max_round_tokens: args.max_round_tokens.unwrap_or(pbudget),
         crate_version: args.crate_version,
+        commit: args.commit,
     })
     .await
 }
