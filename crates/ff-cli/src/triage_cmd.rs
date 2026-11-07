@@ -77,6 +77,11 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         replays,
         table_sha: table_sha.clone(),
         crate_src: Some(args.src.clone()),
+        harness_src: Some(
+            args.out
+                .join("harnesses")
+                .join(format!("harness_{}.rs", args.harness)),
+        ),
     };
     let verdict = triage(&evidence, &table)
         .map_err(|e| FuzzForgeError::State(format!("triage 拒绝：{e}")))?;

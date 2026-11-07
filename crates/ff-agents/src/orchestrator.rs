@@ -1004,6 +1004,10 @@ impl RoundDispatcher {
                         replays,
                         table_sha: table_sha.clone(),
                         crate_src: Some(self.cfg.src.clone()),
+                        harness_src: Some(
+                            root.join("harnesses")
+                                .join(format!("harness_{}.rs", r.id)),
+                        ),
                     };
                     if let Some(recorded) = &r.panic_at {
                         let replayed = evidence

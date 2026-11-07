@@ -170,7 +170,11 @@ fn build_finding(
         repro_command: repro,
         replays,
         triage: finding_triage,
-        oracle_type: "panic/asan".to_string(),
+        oracle_type: if triage_text.contains("ORACLE") || triage_text.contains("oracle 断言") {
+            "invariant".to_string()
+        } else {
+            "panic/asan".to_string()
+        },
         cost_tokens,
         commit: commit.to_string(),
         harness_sha256: harness_sha,

@@ -48,6 +48,8 @@ pub struct CrashEvidence {
     pub table_sha: String,
     /// crate 源码根（用来查"panic 位置所属函数是否文档承诺 panic"）；None 则跳过第三判据。
     pub crate_src: Option<std::path::PathBuf>,
+    /// 产生该 crash 的 harness 源文件；用来识别 `// ORACLE:` 声明的语义 oracle。
+    pub harness_src: Option<std::path::PathBuf>,
 }
 
 /// 判定结果。
@@ -186,7 +188,27 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             hint,
             doc_mismatch: false,
         }),
-        CrashClass::HarnessCode { file, line } => Ok(Triage {
+        CrashClass::HarnessCode { file, line } => {
+            // oracle 标记：harness 顶部写了 `// ORACLE: <不变式>` 时，断言失败是**语义发现**，
+            // 不是 harness 写错——按 candidate 处理（value oracle），否则逻辑类缺陷永远进不了账本。
+            let oracle = ev.harness_src.as_ref().and_then(|p| {
+                let text = std::fs::read_to_string(p).ok()?;
+                text.lines()
+                    .find(|l| l.trim_start().starts_with("// ORACLE:"))
+                    .map(|l| l.trim_start().trim_start_matches("// ORACLE:").trim().to_string())
+            });
+            if let Some(inv) = oracle {
+                return Ok(Triage {
+                    verdict: Verdict::Candidate,
+                    anchor: format!("{file}:{line}"),
+                    repro_command: Some(repro_command),
+                    replay_summary: Some(replay_summary),
+                    rationale: format!("oracle 断言失败（value oracle）：{inv}。原文：{}", truncate(&message)),
+                    hint: "这是语义 oracle 抓到的值错误：去查被调用 API 的返回值/不变量，不要改 oracle".to_string(),
+                    doc_mismatch: false,
+                });
+            }
+            Ok(Triage {
             verdict: Verdict::HarnessError,
             anchor: format!("{file}:{line}"),
             repro_command: Some(repro_command),
@@ -194,7 +216,8 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             rationale: format!("panic 落在 harness 自己的源文件里。原文：{}", truncate(&message)),
             hint,
             doc_mismatch: false,
-        }),
+            })
+        }
         CrashClass::Candidate { file, line } => {
             // 第三判据（与 Unknown 分支同一判据）：表外 panic 如果落在
             // "文档承诺会 panic" 的函数上，那仍是有文档的契约 —— 按 harness 违约处理。
@@ -550,6 +573,7 @@ mod tests {
                 .collect(),
             table_sha: "deadbeef".to_string(),
             crate_src: None,
+            harness_src: None,
         }
     }
 
@@ -672,6 +696,7 @@ mod tests {
             ],
             table_sha: "sha".to_string(),
             crate_src: Some(d.clone()),
+            harness_src: None,
         };
 
         // 行 4 在 documented truncate 里 -> harness-error
@@ -710,6 +735,7 @@ mod tests {
             replays,
             table_sha: "sha".to_string(),
             crate_src: Some(d.clone()),
+            harness_src: None,
         };
         let t = triage(&e, &table()).expect("triage");
         assert_eq!(t.verdict, Verdict::Candidate, "{t:?}");
@@ -730,6 +756,7 @@ mod tests {
             ],
             table_sha: "deadbeef".to_string(),
             crate_src: None,
+            harness_src: None,
         };
         let t = triage(&e, &table()).expect("triage");
         assert_eq!(t.verdict, Verdict::Unclassified, "{t:?}");
