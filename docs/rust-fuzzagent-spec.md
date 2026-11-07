@@ -257,11 +257,11 @@ $OUTPUT/
 | 位置 | 形态 | 为什么 |
 |---|---|---|
 | HarnessAgent / FuzzerExecutorAgent / CoverageAnalyzerAgent | **LLM 会话**（独立上下文 + 工具白名单 + 产物门） | 需要读源码、写 harness、读覆盖缺口，LLM 有不可替代的作用 |
+| SeedAgent | **LLM 会话** | 种子是「按 harness 字节协议编码的操作序列」，必须先读懂解码逻辑；LLM 读 harness 源码批量生成，再由真实二进制验证（崩掉的删除） |
 | BuilderAgent | **确定性组件**（`cargo fuzz init` + `cargo fuzz build`） | 构建命令是固定的；让模型"构建"只会引入随机失败 |
 | DictionaryAgent | **确定性组件**（从源码常量/panic 站点生成 dict） | 词典是源码里的字面量，机械穷举即可 |
-| SeedAgent | **确定性组件**（从 API 面/常量生成种子） | 同上 |
 | CrashAnalyzerAgent | **确定性组件**（3 次重放 + panic 表机械三分类） | 判定必须有机械锚点，交给 LLM 会制造"看起来像"的结论 |
 
 结论：Manager 仍然只观察状态、只派活；目录门控、K 路并发、产物判据全部保留。
-但这 7 个位置里有 4 个**不是 LLM agent**——这是刻意的产品取舍，不是没实现。
-如果要求 7 个都必须是 LLM 会话，需要把上面 4 步改成 agent 并重新评估可靠性/成本。
+7 个位置里 4 个是 LLM 会话、3 个是确定性组件；后者是刻意的产品取舍，不是没实现。
+如果要求 7 个都必须是 LLM 会话，需要把构建/字典/崩溃判定改成 agent 并重新评估可靠性/成本。

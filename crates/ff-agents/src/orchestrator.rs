@@ -285,7 +285,15 @@ impl Ctx {
                     ..SessionConfig::default()
                 },
             ),
-            other => return Err(format!("本阶段只挂了 harness/executor/coverage，收到 {other:?}")),
+            AgentKind::Seed => (
+                prompt::seed_prompt(&self.crate_name, &src, &out),
+                SessionConfig {
+                    max_epochs: 8,
+                    max_token_len: 80_000,
+                    ..SessionConfig::default()
+                },
+            ),
+            other => return Err(format!("本阶段只挂了 seed/harness/executor/coverage，收到 {other:?}")),
         };
         let system = format!("{system}\n\n{}", prompt::RESPONSE_FORMAT);
         let registry = self.toolbox.build(kind);
@@ -1453,6 +1461,75 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     }
 
     /// 跑一轮 campaign：并发执行 + 写归因表 + 写 Repair 指令。
+    /// SeedAgent：让 LLM 读 harness 的字节解码协议，批量写结构化种子；
+    /// 写完后用真实二进制逐个验证——崩掉的种子删除（否则 campaign 一启动就被种子崩掉）。
+    async fn seed_pass(&self) {
+        let root = self.ctx.env.root();
+        let seeds = root.join("seeds");
+        let _ = std::fs::create_dir_all(&seeds);
+        let before: std::collections::BTreeSet<String> = std::fs::read_dir(&seeds)
+            .map(|it| {
+                it.flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let task = "读 harnesses/ 下所有 harness 的输入解码协议，在 seeds/ 写 12-24 个结构化种子；\
+                    每个 ≤256 字节；用 bash 跑对应 harness 验证 exit=0，崩掉的删掉；不要改其它目录。";
+        if let Err(e) = self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
+            tracing::warn!(error = %e, "SeedAgent 失败，继续用确定性种子");
+            return;
+        }
+        let bins: Vec<PathBuf> = list_harness_ids(&root.join("harnesses"))
+            .into_iter()
+            .filter_map(|id| {
+                let b = self
+                    .ctx
+                    .src
+                    .join("fuzz/target/x86_64-unknown-linux-gnu/release")
+                    .join(format!("harness_{id}"));
+                b.is_file().then_some(b)
+            })
+            .collect();
+        if bins.is_empty() {
+            return;
+        }
+        let (mut kept, mut dropped) = (0usize, 0usize);
+        if let Ok(it) = std::fs::read_dir(&seeds) {
+            for e in it.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if before.contains(&name) || !e.path().is_file() {
+                    continue;
+                }
+                let mut ok = false;
+                for bin in &bins {
+                    let spec = ShellSpec {
+                        command: format!("'{}' '{}' 2>&1", bin.display(), e.path().display()),
+                        cwd: bin.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                        timeout: std::time::Duration::from_secs(10),
+                    };
+                    if let Ok(o) = self.ctx.toolbox.runner.run(&spec).await {
+                        if o.status == 0 {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    kept += 1;
+                } else {
+                    let _ = std::fs::remove_file(e.path());
+                    dropped += 1;
+                }
+            }
+        }
+        if dropped > 0 {
+            tracing::warn!(kept, dropped, "SeedAgent 种子校验：崩掉的已删除");
+        } else if kept > 0 {
+            tracing::info!(kept, "SeedAgent 种子已通过验证");
+        }
+    }
+
     async fn run_campaign_set(&self) -> Result<String, String> {
         let runner = match &self.campaign {
             Some(r) => Arc::clone(r),
@@ -1474,7 +1551,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 failed.len()
             ));
         }
-        let plans = self.build_plans();        if plans.is_empty() {
+        // SeedAgent：读 harness 解码协议，生成结构化种子并逐个验证（不崩才保留）。
+        self.seed_pass().await;
+        let plans = self.build_plans();
+        if plans.is_empty() {
             return Err("编译清扫后仍没有可跑的 harness".to_string());
         }
         let k = plans.len();

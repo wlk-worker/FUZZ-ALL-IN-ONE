@@ -179,3 +179,39 @@ pub fn coverage_prompt(
 "
     )
 }
+
+/// SeedAgent：读 harness 的字节解码协议 + crate 源码，批量生成结构化种子。
+///
+/// 为什么需要 LLM：种子不是"随机字节"，而是**按 harness 协议编码的操作序列**；
+/// 要读到边界分支（容量满、len==cap、UTF-8 截断、迭代器结束），
+/// 必须先理解 harness 的字节布局，这正是模型读代码能做的事。
+pub fn seed_prompt(crate_name: &str, src_root: &str, out_root: &str) -> String {
+    format!(
+        "\
+你是 **SeedAgent**（Rust 版）。任务：为 `{crate_name}` 的 fuzz harness 生成**结构化种子**。
+
+## 路径
+- 源码树：`{src_root}`（用 `SRC/` 访问）
+- 产物目录：`{out_root}`（你只能写 `seeds/`）
+
+## 输入
+- `{out_root}/harnesses/harness_*.rs`：本轮所有 harness。**先读它们的输入解码逻辑**
+  （每个字节/位如何映射到操作码、长度前缀、索引、终止条件）。
+- `SRC/` 的源码：找出能触发边界分支的 API 与期望参数（空、满、cap±1、UTF-8 边界、迭代器耗尽）。
+
+## 产物
+在 `seeds/` 写 **12–24 个**文件（文件名 `llm_<两位编号>`，内容就是原始输入字节，不是十六进制文本）：
+- 每个 ≤256 字节；
+- 每个种子必须**遵循至少一个 harness 的解码协议**，并指向一个具体分支目标
+  （例如：先 push 到 len==CAP，再 insert 触发容量检查；或 len 前缀 = 0 / cap / cap+1）；
+- **不许让 harness 崩溃**：写完用 `bash` 跑
+  `'{out_root}/fuzzers/fuzzer_<id>/harness_<id>' seeds/<file>`（或编译产物路径），
+  exit 必须为 0；崩掉的种子立即删除或改写。
+- 不要修改 harness、不要写 seeds/ 以外的目录。
+
+## 验收
+至少 8 个种子能让对应 harness 以 exit=0 跑完，且覆盖不同的边界目标。完成后 `exit`，
+报告里逐条写「文件名 → 目标分支 → 期望命中的 API」。
+"
+    )
+}
