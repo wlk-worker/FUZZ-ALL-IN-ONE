@@ -453,3 +453,43 @@ slot8 array_string.rs:208 arrayvec.rs:179 arrayvec_impl.rs:39
 - **本阶段 guidance 三轮会话的 token 合计没被记录**（guidances 子命令此前不打印合计）。
   已修：现在会打印 `本轮 guidance 会话合计 tokens`。已知单槽样本：224k（撞 220k 上限）、
   260k（撞 260k 上限）；其余未验证。
+
+## M4.5 完成：panic 表修正 / 固定分母 / gap 分配（2026-11-07T13:34:30+08:00）
+
+### A. panic 站点表修正
+- 排除 `macro_rules!` 定义体里的 `panic!`（用花括号计数屏蔽整块）；
+- 排除 `#[cfg(test)] mod` 与 `#[test]`/`test_*` 函数；
+- 文档承诺判定改为"fn 自己的连续 `///` 块里出现 `Panics`"（arrayvec 写的是
+  `***Panics***`，不是 `# Panics`——上一版按后者找，所以 22/22 全"未标注"）；
+- 函数名补全（`pub(crate) fn` / `unsafe fn` / `async fn` 等前缀）。
+
+实测（`ARRAYVEC_SRC=~/targets/arrayvec cargo test -p ff-agents --lib scan_real -- --ignored`）：
+```
+站点数：14
+arrayvec.rs:311  panic_oob!  try_insert   文档承诺=是
+array_string.rs:374  panic!  remove        文档承诺=是
+char.rs 0 条（全是 test_*）；lib.rs 0 条（全在 macro_rules! 体内）
+所有站点函数名都已解析
+```
+**回归**：k2b 那条已知输入 `arrayvec.rs:311:13` → `ContractPanic`（不是 Candidate）。
+
+### B. 固定 crate 级分母
+- `Denominator::freeze` 取所有已测 harness 的并集（分支按 `file:line:col` 认身份），落盘
+  `coverage/denominator.json|md`；project 级改用固定分母，其余级标注"仅本二进制可比"。
+- 实测：**两份 digest 的分母都是 35**；0001 覆盖 20/35 (57.1%)，0002 覆盖 9/35 (25.7%)。
+  0002 之前那个 `17/17 = 100%` 消失——它只是分母缩水。
+- 残余：并集分母仍小于"理论全量"（从未被实例化的泛型不在内），需要"链接全部"的参照构建。
+
+### C. 分配器改按未覆盖分支数
+- 解析 digest 的 `branch c/t`，`uncovered = t-c`，只保留 `>0`，降序分配；任务里写明该槽
+  背后的未覆盖分支数；真实 gap 少于 K 时**显式降 K**。
+- 实测 `--print-plan`：
+```
+真实 gap 4 个 → K 从 8 降为 4
+slot 1 try_insert（2）  slot 2 pop（1）  slot 3 pop_at（1）  slot 4 swap_pop（1）
+```
+  `as_slice` / `as_mut_slice` / `push` / `clear` 已不再成为 slot（它们是 0/0 的直筒包装）。
+
+### 顺带
+- `runs/m35-gate2/round_report.md` 已注明：写错路径的 `harness_0001_guidance.md` 是遗留文件，
+  **不参与结论**。

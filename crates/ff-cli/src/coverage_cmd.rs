@@ -137,6 +137,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     let pub_apis = scan_pub_apis(&args.src);
     let marker = format!("{}/", args.src.join("src").display());
 
+    let mut collected: Vec<(String, PathBuf, ff_cov::profile::CoverageProfile)> = Vec::new();
     for (id, corpus) in targets {
         let target = format!("harness_{id}");
         let cov_root = args.out.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
@@ -203,7 +204,33 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         }
 
         let profile = parse_export(&export.stdout, &marker)?;
-        write_report(&cov_root, &profile, &pub_apis, &id)?;
+        collected.push((id, cov_root, profile));
+    }
+
+    // 固定 crate 级分母：所有已测 harness 的并集，冻结一次。
+    // 不固定分母的话，一个"链接更少"的 harness 会拿到更高的百分比（100% 只是分母缩水）。
+    let refs: Vec<&ff_cov::profile::CoverageProfile> =
+        collected.iter().map(|(_, _, p)| p).collect();
+    let denominator = ff_cov::profile::Denominator::freeze(&refs);
+    let denom_dir = args.out.join("coverage");
+    std::fs::create_dir_all(&denom_dir).map_err(|e| FuzzForgeError::io(&denom_dir, e))?;
+    let denom_json = denom_dir.join("denominator.json");
+    std::fs::write(
+        &denom_json,
+        serde_json::to_vec_pretty(&denominator).unwrap_or_default(),
+    )
+    .map_err(|e| FuzzForgeError::io(&denom_json, e))?;
+    let denom_md = denom_dir.join("denominator.md");
+    std::fs::write(&denom_md, denominator.render_md().as_bytes())
+        .map_err(|e| FuzzForgeError::io(&denom_md, e))?;
+    println!(
+        "固定 crate 级分母：{} 条分支站点（{}）",
+        denominator.branch_total(),
+        denom_md.display()
+    );
+
+    for (id, cov_root, profile) in collected {
+        write_report(&cov_root, &profile, &pub_apis, &id, &denominator)?;
     }
     Ok(())
 }
@@ -213,12 +240,25 @@ fn write_report(
     profile: &CoverageProfile,
     pub_apis: &[String],
     id: &str,
+    denominator: &ff_cov::profile::Denominator,
 ) -> Result<(), FuzzForgeError> {
     let json_path = cov_root.join("profile.json");
     let body = serde_json::to_vec_pretty(profile).unwrap_or_default();
     std::fs::write(&json_path, body).map_err(|e| FuzzForgeError::io(&json_path, e))?;
 
-    let digest = profile.digest_md(pub_apis, 12);
+    let covered_fixed = denominator.covered_by(profile);
+    let total_fixed = denominator.branch_total();
+    let mut digest = format!(
+        "# 六级覆盖摘要\n\n## project（**固定 crate 级分母**，跨 harness 可比）\n\
+         - 本 harness 覆盖分支 {covered_fixed}/{total_fixed} ({:.1}%)\n\
+         - 注意：下面各级的 branch 数字是**本二进制**的实例化结果，只在同一 harness 内可比。\n\n",
+        if total_fixed == 0 {
+            0.0
+        } else {
+            covered_fixed as f32 * 100.0 / total_fixed as f32
+        }
+    );
+    digest.push_str(&profile.digest_md(pub_apis, 12));
     let digest_path = cov_root.join("digest.md");
     std::fs::write(&digest_path, digest.as_bytes())
         .map_err(|e| FuzzForgeError::io(&digest_path, e))?;
@@ -226,7 +266,7 @@ fn write_report(
     let (bt, bc) = profile.branch_totals();
     let (ft, fc) = profile.function_totals();
     let mut md = format!(
-        "# 六级覆盖报告 harness_{id}\n\n- project: branch {bc}/{bt}，function {fc}/{ft}\n\n{digest}\n"
+        "# 六级覆盖报告 harness_{id}\n\n- 固定分母：{covered_fixed}/{total_fixed}\n- 本二进制：branch {bc}/{bt}，function {fc}/{ft}\n\n{digest}\n"
     );
     md.push_str("\n## branch 明细（未覆盖，最多 60 条）\n\n");
     for b in profile.branches.iter().filter(|b| b.count == 0).take(60) {
@@ -242,7 +282,7 @@ fn write_report(
     std::fs::write(&md_path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&md_path, e))?;
 
     println!(
-        "harness_{id}: branch {bc}/{bt} function {fc}/{ft} → {}",
+        "harness_{id}: 固定分母 {covered_fixed}/{total_fixed}；本二进制 branch {bc}/{bt} → {}",
         md_path.display()
     );
     Ok(())

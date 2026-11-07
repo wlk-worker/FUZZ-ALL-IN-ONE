@@ -78,3 +78,28 @@ run.json 把旧结果记到新 harness 头上。
 **诚实边界**：`function` 与 `doc_promises` 是启发式（向上找最近 `fn`、只认紧贴的文档块），
 分类只回答"位置是否落在已登记站点"，**不回答"这个 panic 该不该发生"**。
 断言：`panic_table::tests::*`、`orchestrator::tests::failed_campaign_is_classified_against_panic_table`。
+
+## D8. 固定的 crate 级覆盖分母
+
+**原实现**（M4 第一版）：每份 profile 自己算分母，于是 `17/17 = 100%`。
+**本实现**：`Denominator::freeze(&profiles)` 取所有已测 harness 的并集（分支按
+`file:line:col` 认身份），落盘冻结；六级 digest 的 project 级改用固定分母，
+其余级明确标注"本二进制实例化结果，只在同一 harness 内可比"。
+
+**动因**（audit 实测）：0001 报了 52 条分支、0002 只有 17 条——0002 没链接 ArrayString，
+分母缩水到只剩它自己实例化过的代码，于是"100%"只是分母变小。分母不固定，
+跨 harness 的任何比较（包括"该退休了"这种分配决策）都是错的。
+**残余**：并集分母仍小于"理论全量"（从未被任何 harness 实例化的泛型单态化不在内）；
+要彻底解决需要一次"链接全部"的参照构建，列为后续工作。
+断言：`ff coverage` 输出的两份 digest 的 project 分母必须相同（实测同为 35）。
+
+## D9. 分配器按"未覆盖分支数"排序，排除 0/0
+
+**原实现**：把 digest 里的 API 名按字母轮转发给 K 个 slot。
+**本实现**：解析 `branch c/t`，`uncovered = t - c`；只保留 `uncovered > 0`，按降序分配；
+每个 slot 的任务里写明"背后未覆盖分支数"；真实 gap 少于 K 时**显式降 K**并打印原因。
+
+**动因**（audit 实测）：`as_slice` / `as_mut_slice` / `push` / `clear` 的 branch 是 0/0，
+调用它们不会到达新代码，只是让数字从 0 变成 1——这是覆盖率剧场。LLM 被用在了
+"选题"这一层，而选题本该由插桩数据决定。
+断言：`guidances --print-plan` 输出里不再出现 0/0 函数，且每槽带未覆盖分支数。

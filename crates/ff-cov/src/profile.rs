@@ -258,6 +258,79 @@ impl CoverageProfile {
     }
 }
 
+/// 固定的 crate 级分母。
+///
+/// 为什么必须固定：branch/function 分母是 **per-binary** 的——一个没链接
+/// `ArrayString` 的 harness，分母只剩它自己实例化过的代码，于是 `17/17 = 100%`
+/// 看起来"覆盖满了"，其实只是分母缩水。分母不固定，任何跨 harness 比较都是错的。
+///
+/// 做法：取**所有已测 harness 的并集**作为分母（谁实例化过就算数），落盘冻结。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Denominator {
+    /// (文件, 行, 列) 三元组是分支的稳定身份。
+    pub branches: Vec<(String, u32, u32)>,
+    pub functions: Vec<String>,
+}
+
+impl CoverageProfile {
+    pub fn branch_keys(&self) -> std::collections::BTreeSet<(String, u32, u32)> {
+        self.branches
+            .iter()
+            .map(|b| (b.file.clone(), b.line, b.col))
+            .collect()
+    }
+
+    pub fn function_names(&self) -> std::collections::BTreeSet<String> {
+        self.functions.iter().map(|f| f.name.clone()).collect()
+    }
+}
+
+impl Denominator {
+    pub fn freeze(profiles: &[&CoverageProfile]) -> Self {
+        let mut branches = std::collections::BTreeSet::new();
+        let mut functions = std::collections::BTreeSet::new();
+        for p in profiles {
+            branches.extend(p.branch_keys());
+            functions.extend(p.function_names());
+        }
+        Self {
+            branches: branches.into_iter().collect(),
+            functions: functions.into_iter().collect(),
+        }
+    }
+
+    pub fn branch_total(&self) -> u32 {
+        self.branches.len() as u32
+    }
+
+    /// 这个 harness 在**固定分母**下覆盖了多少分支。
+    pub fn covered_by(&self, profile: &CoverageProfile) -> u32 {
+        let hit = profile.branch_keys();
+        let covered: std::collections::BTreeSet<(String, u32, u32)> = profile
+            .branches
+            .iter()
+            .filter(|b| b.count > 0)
+            .map(|b| (b.file.clone(), b.line, b.col))
+            .collect();
+        // 只算固定分母里的、且被本 harness 覆盖到的
+        self.branches
+            .iter()
+            .filter(|k| hit.contains(*k) && covered.contains(*k))
+            .count() as u32
+    }
+
+    pub fn render_md(&self) -> String {
+        let mut s = String::from("# 固定的 crate 级分母\n\n");
+        s.push_str(&format!(
+            "- 分支站点：{}（来自 {} 个 harness 的并集，已冻结）\n",
+            self.branches.len(),
+            "全部已测"
+        ));
+        s.push_str(&format!("- 函数：{}\n", self.functions.len()));
+        s
+    }
+}
+
 fn pct(covered: u32, total: u32) -> f32 {
     if total == 0 {
         0.0

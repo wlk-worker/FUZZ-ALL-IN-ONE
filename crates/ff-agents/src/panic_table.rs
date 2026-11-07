@@ -112,22 +112,30 @@ impl PanicTable {
                 Err(_) => continue,
             };
             let lines: Vec<&str> = text.lines().collect();
+            let masks = Masks::build(&lines);
             for (idx, line) in lines.iter().enumerate() {
                 let kind = match panic_kind(line) {
                     Some(k) => k,
                     None => continue,
                 };
-                // `//` 注释行里提到的宏不算站点
                 if line.trim_start().starts_with("//") {
                     continue;
                 }
-                let (function, doc_promises) = enclosing_fn(&lines, idx);
+                // 宏定义体里的 panic! 是模板，不是调用点
+                if masks.in_macro[idx] || masks.in_test_mod[idx] {
+                    continue;
+                }
+                let enclosing = enclosing_fn(&lines, idx);
+                // 测试函数里的 assert!/panic! 不算契约站点
+                if enclosing.is_test {
+                    continue;
+                }
                 sites.push(PanicSite {
                     file: file.clone(),
                     line: idx + 1,
                     kind,
-                    function,
-                    doc_promises,
+                    function: enclosing.function,
+                    doc_promises: enclosing.doc_promises,
                 });
             }
         }
@@ -236,62 +244,151 @@ fn panic_kind(line: &str) -> Option<PanicKind> {
     }
 }
 
-/// 向上找最近的 `fn name(`，并检查它的文档里有没有 `Panics`。
-fn enclosing_fn(lines: &[&str], site_idx: usize) -> (Option<String>, bool) {
+/// 行级屏蔽表：宏定义体、`#[cfg(test)]` 模块体。
+///
+/// 用花括号计数（不解析字符串/注释里的花括号）——这是启发式，宁可漏屏蔽也
+/// 不要错屏蔽；错屏蔽会让契约站点凭空消失。
+#[derive(Debug, Default)]
+struct Masks {
+    in_macro: Vec<bool>,
+    in_test_mod: Vec<bool>,
+}
+
+impl Masks {
+    fn build(lines: &[&str]) -> Self {
+        let mut in_macro = vec![false; lines.len()];
+        let mut in_test_mod = vec![false; lines.len()];
+        mask_block(lines, "macro_rules!", &mut in_macro);
+        // `#[cfg(test)]` 紧跟的 mod（中间可能隔一行属性）
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim() != "#[cfg(test)]" {
+                continue;
+            }
+            for j in i + 1..lines.len().min(i + 4) {
+                if lines[j].contains("mod ") && lines[j].contains('{') {
+                    mask_from_brace(lines, j, &mut in_test_mod);
+                    break;
+                }
+            }
+        }
+        Self {
+            in_macro,
+            in_test_mod,
+        }
+    }
+}
+
+fn mask_block(lines: &[&str], marker: &str, mask: &mut [bool]) {
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains(marker) {
+            mask_from_brace(lines, i, mask);
+        }
+    }
+}
+
+fn mask_from_brace(lines: &[&str], start: usize, mask: &mut [bool]) {
+    let mut depth = 0i32;
+    let mut opened = false;
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        mask[i] = true;
+        for c in line.chars() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            break;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Enclosing {
+    function: Option<String>,
+    doc_promises: bool,
+    is_test: bool,
+}
+
+/// 向上找最近的 `fn name(`，并检查它自己的文档块里是否写了 `Panics`。
+fn enclosing_fn(lines: &[&str], site_idx: usize) -> Enclosing {
     let mut fn_idx = None;
     for i in (0..site_idx).rev() {
         let line = lines[i];
-        if let Some(_name) = fn_name(line) {
+        if fn_name(line).is_some() {
             fn_idx = Some(i);
             break;
         }
-        // 遇模块边界就停
         if line.trim_start().starts_with("mod ") && line.trim_end().ends_with('{') {
             break;
         }
     }
     let idx = match fn_idx {
         Some(i) => i,
-        None => return (None, false),
+        None => return Enclosing::default(),
     };
-    // 只认紧贴在 fn 上方的连续文档块：再往前就是别的函数的文档了
-    let mut doc = false;
+
+    // fn 上方：先跳过属性行，再收集连续的 `///` 文档块
+    let mut doc_promises = false;
+    let mut attrs: Vec<&str> = Vec::new();
     let mut i = idx;
     while i > 0 {
         i -= 1;
-        let l = lines[i].trim_start();
-        if l.starts_with("///") || l.starts_with("//!") {
-            let lowered = l.to_lowercase();
-            if lowered.contains("# panics") {
-                doc = true;
-            }
+        let t = lines[i].trim_start();
+        if t.starts_with("#[") {
+            attrs.push(t);
             continue;
         }
-        if l.starts_with("#[") {
+        if t.starts_with("///") || t.starts_with("//!") {
+            let lowered = t.to_lowercase();
+            if lowered.contains("panics") {
+                doc_promises = true;
+            }
             continue;
         }
         break;
     }
-    (fn_name(lines[idx]), doc)
+
+    let name = fn_name(lines[idx]);
+    let is_test = attrs.iter().any(|a| a.starts_with("#[test]"))
+        || name.as_deref().map(|n| n.starts_with("test_")).unwrap_or(false);
+
+    Enclosing {
+        function: name,
+        doc_promises,
+        is_test,
+    }
 }
 
+/// 从函数签名行取函数名（支持 `pub fn` / `pub(crate) fn` / `unsafe fn` 等）。
 fn fn_name(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
-    if !(trimmed.starts_with("fn ")
-        || trimmed.starts_with("pub fn ")
-        || trimmed.starts_with("pub(crate) fn ")
-        || trimmed.starts_with("pub(super) fn ")
-        || trimmed.starts_with("async fn ")
-        || trimmed.starts_with("pub async fn ")
-        || trimmed.starts_with("const fn ")
-        || trimmed.starts_with("pub const fn ")
-        || trimmed.starts_with("unsafe fn ")
-        || trimmed.starts_with("pub unsafe fn "))
-    {
-        return None;
+    let prefixes = [
+        "pub fn ",
+        "pub(crate) fn ",
+        "pub(super) fn ",
+        "pub(in ",
+        "async fn ",
+        "pub async fn ",
+        "const fn ",
+        "pub const fn ",
+        "unsafe fn ",
+        "pub unsafe fn ",
+        "fn ",
+    ];
+    let mut rest = None;
+    for p in prefixes {
+        if let Some(r) = trimmed.strip_prefix(p) {
+            rest = Some(r);
+            break;
+        }
     }
-    let after = trimmed.split("fn ").nth(1)?;
-    let name: String = after
+    let rest = rest?;
+    let name: String = rest
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
@@ -401,6 +498,66 @@ mod tests {
         assert!(text.contains("panic 契约"), "{text}");
         assert!(text.contains("try_*"), "必须带上通用陷阱: {text}");
         assert!(text.contains("索引越界照样 panic"), "{text}");
+    }
+
+    /// 对真实 crate 的验收（按需跑）：
+    /// `ARRAYVEC_SRC=~/targets/arrayvec cargo test -p ff-agents --lib scan_real -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scan_real_crate_meets_contract_acceptance() {
+        let root = std::env::var("ARRAYVEC_SRC").expect("ARRAYVEC_SRC 未设置");
+        let table = PanicTable::scan(PathBuf::from(&root).as_path());
+        println!("{}", table.render_md());
+
+        // 1) 两个已知契约 panic 必须标"文档承诺 = 是"
+        for (fname, line) in [("arrayvec.rs", 311usize), ("array_string.rs", 374usize)] {
+            let site = table
+                .sites
+                .iter()
+                .find(|s| s.file.ends_with(fname) && s.line == line)
+                .unwrap_or_else(|| panic!("{fname}:{line} 不应缺席"));
+            assert!(site.doc_promises, "{fname}:{line} 的文档承诺应为是");
+        }
+        // 2) 测试代码与宏定义体必须消失
+        assert!(
+            !table.sites.iter().any(|s| s.file.ends_with("char.rs")),
+            "char.rs 的站点全是测试代码: {:?}",
+            table
+                .sites
+                .iter()
+                .filter(|s| s.file.ends_with("char.rs"))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !table.sites.iter().any(|s| s.file.ends_with("lib.rs")),
+            "lib.rs 的站点全在 macro_rules! 体内"
+        );
+        assert!(
+            !table
+                .sites
+                .iter()
+                .any(|s| s.file.ends_with("arrayvec.rs") && s.line == 59),
+            "arrayvec.rs:59 是 panic_oob! 宏定义体"
+        );
+        // 3) 函数名必须解析出来
+        for s in &table.sites {
+            assert!(s.function.is_some(), "站点没解析出函数名: {s:?}");
+        }
+        // 3.5) 回归：k2b 那个已知的 try_insert 越界输入必须判 ContractPanic
+        let k2b = table.classify(Some(
+            "/home/wlk/targets/arrayvec/src/arrayvec.rs:311:13",
+        ));
+        assert!(
+            k2b.is_contract_panic(),
+            "k2b 的 try_insert 越界输入必须是 ContractPanic，实际 {k2b:?}"
+        );
+
+        // 4) 总数应落在合理区间（实测 14 上下；收紧到 10..=20，避免扫描器悄悄坏掉）
+        assert!(
+            (10..=20).contains(&table.len()),
+            "站点数 {} 不在预期区间",
+            table.len()
+        );
     }
 
     #[test]

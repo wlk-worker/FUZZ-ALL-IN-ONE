@@ -29,6 +29,8 @@ pub struct GuidanceArgs {
     pub validate_only: bool,
     /// 只重跑这些 slot（1 起，逗号分隔）；空表示全部。
     pub only_slots: Vec<u32>,
+    /// 只打印分组计划，不调用 LLM。
+    pub print_plan: bool,
 }
 
 const REQUIRED_SECTIONS: [&str; 3] = ["目标 API 组", "必需 helper", "期望参数值"];
@@ -36,7 +38,7 @@ const REQUIRED_SECTIONS: [&str; 3] = ["目标 API 组", "必需 helper", "期望
 struct Prepared {
     id: String,
     digest: String,
-    targets: Vec<String>,
+    gaps: Vec<(String, u32)>,
     groups: Vec<Vec<String>>,
     env: Environment,
 }
@@ -61,28 +63,65 @@ fn prepare(args: &GuidanceArgs) -> Result<Prepared, FuzzForgeError> {
         .join("coverage/digest.md");
     let digest = std::fs::read_to_string(&digest_path)
         .map_err(|e| FuzzForgeError::io(&digest_path, e))?;
-    let targets = api_candidates(&digest);
-    let groups = partition(&targets, args.k);
-    if groups.iter().all(|g| g.is_empty()) {
+    let gaps = gap_candidates(&digest);
+    if gaps.is_empty() {
         return Err(FuzzForgeError::State(
-            "摘要里没有未覆盖函数，无法分配 guidance 目标".to_string(),
+            "摘要里没有未覆盖分支的 API（全是 0/0 或已覆盖），没有 gap 可分".to_string(),
         ));
     }
+    let targets: Vec<String> = gaps.iter().map(|(n, _)| n.clone()).collect();
+    let effective_k = args.k.min(targets.len() as u32).max(1);
+    if effective_k < args.k {
+        eprintln!(
+            "注意：真实 gap 只有 {} 个（按未覆盖分支数、排除 0/0），本轮 K 从 {} 显式降为 {}",
+            targets.len(),
+            args.k,
+            effective_k
+        );
+    }
+    let groups = partition(&targets, effective_k);
     let env = Environment::new(&args.out);
     env.ensure_layout()?;
     Ok(Prepared {
         id,
         digest,
-        targets,
+        gaps,
         groups,
         env,
     })
 }
 
+/// 只打印分组计划（不调用 LLM、不花钱）。
+pub fn print_plan(args: GuidanceArgs) -> Result<(), FuzzForgeError> {
+    let p = prepare(&args)?;
+    let k = args.k.min(p.gaps.len() as u32).max(1);
+    println!(
+        "分组计划（按未覆盖分支数排序，已排除 0/0 分支的函数；真实 gap {} 个，K={k}）:",
+        p.gaps.len()
+    );
+    for (i, g) in partition_gaps(&p.gaps, k).iter().enumerate() {
+        let total: u32 = g.iter().map(|(_, n)| *n).sum();
+        println!(
+            "  slot {}: {:?}（背后未覆盖分支 {}）",
+            i + 1,
+            g.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            total
+        );
+    }
+    Ok(())
+}
+
 /// 只复验已有文件，不调用 LLM（不花钱）。
 pub fn validate_only(args: GuidanceArgs) -> Result<(), FuzzForgeError> {
     let p = prepare(&args)?;
-    let report = validate(&p.env.root().to_path_buf(), &p.id, args.k, &p.targets, &p.groups);
+    let names: Vec<String> = p.gaps.iter().map(|(n, _)| n.clone()).collect();
+    let report = validate(
+        p.env.root(),
+        &p.id,
+        p.groups.len() as u32,
+        &names,
+        &p.groups,
+    );
     let md_path = p.env.root().join("guidance_validation.md");
     std::fs::write(&md_path, report.render().as_bytes())
         .map_err(|e| FuzzForgeError::io(&md_path, e))?;
@@ -102,16 +141,26 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
     if args.validate_only {
         return validate_only(args);
     }
+    if args.print_plan {
+        let p = prepare(&args)?;
+        println!("分组计划（按未覆盖分支数排序，已排除 0/0）：");
+        for (i, g) in partition_gaps(&gap_candidates(&p.digest), args.k).iter().enumerate() {
+            let total: u32 = g.iter().map(|(_, n)| *n).sum();
+            println!("  slot {}: {:?}（未覆盖分支 {}）", i + 1, g.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), total);
+        }
+        return Ok(());
+    }
     let Prepared {
         id,
         digest,
-        targets,
+        gaps,
         groups,
         env,
     } = prepare(&args)?;
 
     // 2) K 路并行，每路写一份
     let mut set = tokio::task::JoinSet::new();
+    let gap_groups = partition_gaps(&gaps, groups.len() as u32);
     for (idx, group) in groups.iter().enumerate() {
         let slot = (idx + 1) as u32;
         if !args.only_slots.is_empty() && !args.only_slots.contains(&slot) {
@@ -127,6 +176,10 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
         let digest = digest.clone();
         let id = id.clone();
         let group = group.clone();
+        let gap_total: u32 = gap_groups
+            .get(idx)
+            .map(|g| g.iter().map(|(_, n)| *n).sum())
+            .unwrap_or(0);
         let cfg = SessionConfig {
             max_epochs: args.agent_epochs,
             max_token_len: args.max_tokens,
@@ -142,6 +195,7 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
             let task = format!(
                 "六级摘要（插桩实测）：\n\n{digest}\n\n\
                  你负责 slot {slot}。**目标 API 组由系统指定**（不要改、不要加别的）：{group:?}。\n\
+                 该目标背后有 **{gap_total}** 条未覆盖分支（来自插桩统计）——这是你要打穿的东西。\n\
                  立刻调用 generate_coverage_guidance_report(harness_id=\"{id}\", slot={slot}, content=...) 写这一份，\
                  正文必须含 `## 目标 API 组`、`## 必需 helper`、`## 期望参数值或序列` 三节，\
                  目标 API 组里只写上面给定的函数名（用反引号）。写完就 exit。"
@@ -170,7 +224,8 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
     let total_tokens: u64 = outcomes.iter().map(|(_, _, t, _)| *t).sum();
 
     // 3) 确定性验收
-    let report = validate(&env.root().to_path_buf(), &id, args.k, &targets, &groups);
+    let names: Vec<String> = gaps.iter().map(|(n, _)| n.clone()).collect();
+    let report = validate(env.root(), &id, groups.len() as u32, &names, &groups);
     let md_path = env.root().join("guidance_validation.md");
     std::fs::write(&md_path, report.render().as_bytes())
         .map_err(|e| FuzzForgeError::io(&md_path, e))?;
@@ -205,66 +260,51 @@ fn first_harness_with_coverage(out: &Path) -> Option<String> {
     None
 }
 
-/// 从摘要取"目标 API"候选：**优先 `## api`**（源码确认过的 pub 函数），
-/// 只有 api 级为空时才退到 `## function`。
-pub fn api_candidates(digest: &str) -> Vec<String> {
-    let apis = section_names(digest, "api");
-    if !apis.is_empty() {
-        return apis;
-    }
-    section_names(digest, "function")
-}
-
-/// 取某个 `## xxx` 小节里 `- \`name\`` 形式的名字（保序、去重）。
-pub fn section_names(digest: &str, section_key: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// 按**未覆盖分支数**取候选，排除 0/0 的直筒函数。
+///
+/// 之前按"API 名字轮转"发牌，结果 `as_slice` / `as_mut_slice` / `push` / `clear`
+/// 这些 branch 0/0 的薄包装也成了 slot——调用它们不会到达任何新代码，
+/// 只是让一个数字从 0 变成 1。这是覆盖率剧场，不是找 gap。
+pub fn gap_candidates(digest: &str) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
     let mut in_section = false;
     for line in digest.lines() {
         let t = line.trim();
         if t.starts_with("## ") {
-            in_section = t.contains(section_key);
+            in_section = t.contains("api");
             continue;
         }
         if !in_section {
             continue;
         }
-        if let Some(rest) = t.strip_prefix("- `") {
-            if let Some(end) = rest.find('`') {
-                let name = rest[..end].trim();
-                if !name.is_empty() && !out.iter().any(|n| n == name) {
-                    out.push(name.to_string());
-                }
-            }
+        let Some(rest) = t.strip_prefix("- `") else {
+            continue;
+        };
+        let Some(end) = rest.find('`') else {
+            continue;
+        };
+        let name = rest[..end].trim().to_string();
+        let tail = &rest[end + 1..];
+        let Some(bpos) = tail.find("branch ") else {
+            continue;
+        };
+        let frac = &tail[bpos + 7..];
+        let mut it = frac.split('/');
+        let covered: u32 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let total: u32 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let uncovered = total.saturating_sub(covered);
+        if uncovered == 0 {
+            continue; // 0/0 或全covered：不是 gap
+        }
+        if !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, uncovered));
         }
     }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     out
 }
 
-/// 从摘要的 `## function` 一节取未覆盖分支最多的函数名（保持顺序）。
-pub fn uncovered_functions(digest: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_section = false;
-    for line in digest.lines() {
-        let t = line.trim();
-        if t.starts_with("## ") {
-            in_section = t.contains("function");
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        // 形如 `- \`push\`: 未覆盖分支 3`
-        if let Some(rest) = t.strip_prefix("- `") {
-            if let Some(end) = rest.find('`') {
-                let name = rest[..end].trim();
-                if !name.is_empty() && !name.starts_with('{') {
-                    out.push(name.to_string());
-                }
-            }
-        }
-    }
-    out
-}
+
 
 /// 轮转分组成 K 份，尽量均匀；空组也保留（slot 编号不能跳）。
 pub fn partition(items: &[String], k: u32) -> Vec<Vec<String>> {
@@ -272,6 +312,16 @@ pub fn partition(items: &[String], k: u32) -> Vec<Vec<String>> {
     let mut groups = vec![Vec::new(); k];
     for (i, item) in items.iter().enumerate() {
         groups[i % k].push(item.clone());
+    }
+    groups
+}
+
+/// 带 gap 数的分组：每组是 (API 名, 未覆盖分支数)。
+pub fn partition_gaps(gaps: &[(String, u32)], k: u32) -> Vec<Vec<(String, u32)>> {
+    let k = k.max(1) as usize;
+    let mut groups: Vec<Vec<(String, u32)>> = vec![Vec::new(); k];
+    for (i, g) in gaps.iter().enumerate() {
+        groups[i % k].push(g.clone());
     }
     groups
 }
@@ -527,11 +577,6 @@ mod tests {
         assert_eq!(g[2], vec!["c"]);
     }
 
-    #[test]
-    fn uncovered_functions_parses_digest_section() {
-        let digest = "# 摘要\n\n## function（未覆盖分支最多）\n- `push`: 未覆盖分支 3\n- `pop`: 未覆盖分支 1\n\n## branch blockers\n- `push` @ x:1 未覆盖 3 个分支\n";
-        assert_eq!(uncovered_functions(digest), vec!["push", "pop"]);
-    }
 
     #[test]
     fn distinct_guidances_pass() {

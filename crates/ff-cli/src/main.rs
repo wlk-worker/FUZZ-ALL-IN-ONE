@@ -157,6 +157,9 @@ struct GuidancesCliArgs {
     /// 只重跑这些 slot（逗号分隔，1 起）
     #[arg(long = "only-slots", value_name = "1,2")]
     only_slots: Option<String>,
+    /// 只打印分组计划（不调用 LLM）
+    #[arg(long = "print-plan", default_value_t = false)]
+    print_plan: bool,
 }
 
 /// `ff coverage` 的参数。
@@ -320,12 +323,16 @@ async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FuzzForgeError>
         agent_epochs: args.agent_epochs,
         max_tokens: args.max_tokens,
         validate_only: args.validate_only,
+        print_plan: args.print_plan,
         only_slots: args
             .only_slots
             .as_deref()
             .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default(),
     };
+    if args.print_plan {
+        return guidance_cmd::print_plan(guidance_args);
+    }
     if args.validate_only {
         return guidance_cmd::validate_only(guidance_args);
     }
