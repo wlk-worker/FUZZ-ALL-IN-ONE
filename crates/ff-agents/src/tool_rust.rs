@@ -557,6 +557,7 @@ impl ObserveStatesTool {
         let build_script = build_dir.join("build.sh").is_file();
         let harnesses: Vec<String> = list_names(&root.join("harnesses"), "rs", "harness_");
         let guidances: Vec<String> = list_names(&root.join("coverage_guidance"), "md", "");
+        let repairs: Vec<String> = list_names(&root.join("crash_reports"), "md", "repair_");
 
         let mut campaigns = String::new();
         let mut crash_total = 0u64;
@@ -602,12 +603,13 @@ impl ObserveStatesTool {
 
         format!(
             "\n[结构化状态]\n\
-             build/: {build_files} 个文件{}；harnesses/: {:?}；guidance/: {:?}\n\
+             build/: {build_files} 个文件{}；harnesses/: {:?}；guidance/: {:?}；repair 指令：{}\n\
              campaigns:{campaigns}\n\
              crash 文件合计：{crash_total}",
             if build_script { "（含 build.sh）" } else { "（缺 build.sh）" },
             harnesses,
-            guidances
+            guidances,
+            repairs.join(",")
         )
     }
 }

@@ -1,0 +1,284 @@
+//! `ff campaign-set`：K 路 campaign 并发（M3 的实测入口，不花 LLM 钱）。
+//!
+//! 它做四件事，顺序是死的：
+//! 1. 把 `harnesses/harness_<id>.rs` 逐个编译（ASan），编译不过的槽位直接淘汰并记录；
+//! 2. 每条幸存 harness 建**独立 corpus 快照** + 独立 artifact/log 目录；
+//! 3. `ff_exec::run_campaign_set` 并发跑 K 路（硬上限 12）；
+//! 4. 轮末合并 corpus，写归因表（每路一行，**不是并集**）。
+//!
+//! 归因表是 M3 的验收物：崩溃槽位标 `Aborted` 且不参与统计；成功槽位各自独立。
+
+use ff_agents::environment::{AgentKind, Environment};
+use ff_agents::tool::{CommandRunner, FileSandbox, Tool};
+use ff_agents::tool_rust::{harness_source_path, CompileHarnessTool};
+use ff_core::FuzzForgeError;
+use ff_exec::campaign_set::{
+    run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::runner::TokioRunner;
+
+pub struct CampaignSetArgs {
+    pub src: PathBuf,
+    pub out: PathBuf,
+    pub slices: u32,
+    pub slice_secs: u64,
+    pub dictionary: Option<PathBuf>,
+    pub base_corpus: Option<PathBuf>,
+}
+
+pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
+    if !args.src.is_dir() {
+        return Err(FuzzForgeError::config(format!(
+            "源码树不存在：{}",
+            args.src.display()
+        )));
+    }
+    if args.slices == 0 || args.slice_secs == 0 {
+        return Err(FuzzForgeError::config("slices 与 slice-secs 都必须 >= 1"));
+    }
+
+    let env = Environment::new(&args.out);
+    env.ensure_layout()?;
+    let runner: std::sync::Arc<dyn CommandRunner> = std::sync::Arc::new(TokioRunner);
+
+    let ids = list_harness_ids(&env.root().join("harnesses"))?;
+    if ids.is_empty() {
+        return Err(FuzzForgeError::config(format!(
+            "{} 里没有任何 harness_*.rs，先让 Harness agent 产出",
+            env.root().join("harnesses").display()
+        )));
+    }
+
+    // 1) 编译
+    let mut compiled: Vec<String> = Vec::new();
+    let mut compile_failed: Vec<(String, String)> = Vec::new();
+    for id in &ids {
+        let sandbox = FileSandbox::new(env.clone(), AgentKind::Harness, args.src.clone());
+        let tool = CompileHarnessTool::new(sandbox, std::sync::Arc::clone(&runner));
+        let args_json = serde_json::json!({ "harness_id": id });
+        match tool.invoke(&args_json).await {
+            Ok(_) => compiled.push(id.clone()),
+            Err(e) => {
+                let first = e.0.lines().next().unwrap_or("编译失败").to_string();
+                compile_failed.push((id.clone(), first));
+            }
+        }
+    }
+    if compiled.is_empty() {
+        return Err(FuzzForgeError::config("全部 harness 编译失败，没有可跑的槽位"));
+    }
+
+    // 2) 每路独立 corpus 快照 + 目录
+    let mut specs = Vec::new();
+    for id in &compiled {
+        let work = env.root().join("fuzzers").join(format!("fuzzer_{id}"));
+        let corpus = work.join("corpus");
+        let base = args.base_corpus.clone().unwrap_or_else(|| env.root().join("corpus_base"));
+        let copied = snapshot_corpus(&base, &corpus)?;
+        tracing::info!(harness = %id, seeded = copied, "campaign 槽位就绪");
+        let binary = binary_path(&args.src, id);
+        let mut spec = CampaignSpec::new(
+            id.clone(),
+            binary,
+            args.src.join("fuzz"),
+            corpus,
+            work.join("crashes"),
+        )
+        .duration(Duration::from_secs(args.slice_secs))
+        .slices(args.slices)
+        .log_dir(work.join("logs"));
+        spec.dictionary = args.dictionary.clone();
+        specs.push(spec);
+    }
+
+    // 3) 并发跑
+    let outcomes = run_campaign_set(specs).await?;
+
+    // 4) 轮末合并 corpus + 归因表
+    let merged = env.root().join("corpus_merged");
+    std::fs::create_dir_all(&merged).map_err(|e| FuzzForgeError::io(&merged, e))?;
+    let mut merged_files = 0u64;
+    for o in outcomes.iter().filter(|o| o.status.is_measured()) {
+        let corpus = env
+            .root()
+            .join("fuzzers")
+            .join(format!("fuzzer_{}", o.id))
+            .join("corpus");
+        merged_files += snapshot_corpus(&corpus, &merged)?;
+    }
+
+    // 3.5) panic 回灌通道：崩溃槽位写成 Repair 指令，下一轮 Harness Generator 直接读
+    let repair_dir = env.root().join("crash_reports");
+    std::fs::create_dir_all(&repair_dir).map_err(|e| FuzzForgeError::io(&repair_dir, e))?;
+    let mut repairs = 0usize;
+    for o in outcomes.iter().filter(|o| !o.status.is_measured()) {
+        let path = repair_dir.join(format!("repair_{}.md", o.id));
+        let body = render_repair(o);
+        std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+        repairs += 1;
+    }
+    tracing::info!(repairs, "崩溃槽位已生成 Repair 指令");
+
+    let table = render_table(&outcomes, &compile_failed);
+    let md = env.root().join("attribution.md");
+    std::fs::write(&md, table.as_bytes()).map_err(|e| FuzzForgeError::io(&md, e))?;
+    let json = env.root().join("attribution.json");
+    let payload = serde_json::json!({
+        "slices": args.slices,
+        "slice_secs": args.slice_secs,
+        "merged_corpus_files": merged_files,
+        "compiled": compiled,
+        "compile_failed": compile_failed.iter().map(|(id, e)| serde_json::json!({"id": id, "error": e})).collect::<Vec<_>>(),
+        "campaigns": outcomes,
+    });
+    std::fs::write(
+        &json,
+        serde_json::to_vec_pretty(&payload).unwrap_or_default(),
+    )
+    .map_err(|e| FuzzForgeError::io(&json, e))?;
+
+    println!("{table}");
+    println!("归因表：{}", md.display());
+    println!("明细：{}", json.display());
+    println!("合并 corpus：{} 个新文件", merged_files);
+    Ok(())
+}
+
+fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {
+    let mut ids = Vec::new();
+    if dir.is_dir() {
+        let it = std::fs::read_dir(dir).map_err(|e| FuzzForgeError::io(dir, e))?;
+        for e in it.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(rest) = name.strip_prefix("harness_") {
+                if let Some(id) = rest.strip_suffix(".rs") {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+fn binary_path(src: &Path, id: &str) -> PathBuf {
+    src.join("fuzz/target/x86_64-unknown-linux-gnu/release")
+        .join(format!("harness_{id}"))
+}
+
+fn n(v: Option<u64>) -> String {
+    match v {
+        Some(x) => x.to_string(),
+        None => "未测量".to_string(),
+    }
+}
+
+/// 崩溃槽位 → 给 Harness Generator 的 Repair 指令。
+///
+/// 注意：这里**不做因果裁决**（不说"这是库的 bug"或"这是 harness 的 bug"）。
+/// 第 4 轮的教训是 agent 会自信地给出错误归因；这里只给事实（panic 位置、artifact、
+/// 日志），把判断留给下一轮 Harness Generator，并要求它用一次真实 campaign 自证。
+fn render_repair(o: &CampaignOutcome) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("# Repair 指令：harness_{}\n\n", o.id));
+    s.push_str(&format!(
+        "- 状态：{:?}，exit={:?}，跑了 {} 片\n",
+        o.status, o.exit_code, o.slices_run
+    ));
+    s.push_str(&format!(
+        "- panic 位置：{}\n",
+        o.panic_at.as_deref().unwrap_or("未捕获到 panic 行")
+    ));
+    s.push_str(&format!(
+        "- crash artifact：{}\n",
+        o.crashes
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "无".to_string())
+    ));
+    s.push_str(&format!("- 日志目录：{}\n", o.log.display()));
+    s.push_str(&format!(
+        "- 覆盖统计：{}（进程在汇总前退出，未测量）\n",
+        if o.coverage.is_none() { "缺失" } else { "有" }
+    ));
+    s.push_str(
+        "\n## 给 Harness Generator 的要求\n\n\
+         1. 上一轮的 harness 在第 1 个 exec 就终止，没有产出任何覆盖数字。\n\
+         2. 先读 panic 位置对应的源码（用 open/goto），确认这个 panic 是：\n\
+         \x20  - 落在 harness 自己的源文件里 → harness 的索引/长度/边界检查缺失；\n\
+         \x20  - 落在 crate 源码里 → 先读该 API 的文档，看它是否**明文承诺**会 panic；\n\
+         \x20  - 两者都不确定 → 在 harness 里加 guard 或 catch_unwind，并在 guidance 里写清楚你的判据。\n\
+         3. 不要只删掉触发 panic 的那个操作——那是把问题藏起来；要么加边界检查，要么明确记录\n\
+         \x20  该 panic 是契约行为并用 catch_unwind 让 campaign 继续跑。\n\
+         4. 下一轮必须让这个 harness 至少跑满 1e4 execs 并有正常汇总统计，否则视为未修复。\n",
+    );
+    s
+}
+
+fn render_table(outcomes: &[CampaignOutcome], compile_failed: &[(String, String)]) -> String {
+    let measured: Vec<&CampaignOutcome> = outcomes.iter().filter(|o| o.status.is_measured()).collect();
+    let aborted: Vec<&CampaignOutcome> = outcomes.iter().filter(|o| !o.status.is_measured()).collect();
+
+    let mut s = String::new();
+    s.push_str("# K 路 campaign 归因表\n\n");
+    s.push_str(&format!(
+        "- 槽位：{} 个（成功 {} / 失败 {} / 编译淘汰 {}）\n",
+        outcomes.len() + compile_failed.len(),
+        measured.len(),
+        aborted.len(),
+        compile_failed.len()
+    ));
+    s.push_str(&format!(
+        "- 成功槽位合计：execs={} 新增语料={}\n",
+        measured.iter().map(|o| o.execs).sum::<u64>(),
+        measured.iter().map(|o| o.new_units).sum::<u64>()
+    ));
+    s.push_str(
+        "\n| harness | 状态 | 片 | execs | cov | ft | corpus | crashes | plateau |\n|---|---|---|---|---|---|---|---|---|\n",
+    );
+    for o in outcomes {
+        s.push_str(&o.render_row());
+        s.push('\n');
+    }
+    if !aborted.is_empty() {
+        s.push_str("\n## 失败槽位（不参与归因）\n\n");
+        for o in &aborted {
+            s.push_str(&format!(
+                "- `{}`：{:?} exit={:?} panic={} artifact={}（槽位已释放）\n",
+                o.id,
+                o.status,
+                o.exit_code,
+                o.panic_at.as_deref().unwrap_or("-"),
+                o.crashes
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "无".to_string())
+            ));
+        }
+    }
+    if !compile_failed.is_empty() {
+        s.push_str("\n## 编译淘汰\n\n");
+        for (id, err) in compile_failed {
+            s.push_str(&format!("- `{id}`：{err}\n"));
+        }
+    }
+    s
+}
+
+/// 供外部脚本/测试使用：单个槽位是否算"测量成功"。
+pub fn is_measured(status: CampaignStatus) -> bool {
+    status == CampaignStatus::Measured
+}
+
+/// 兼容：把整轮结果渲染成一行摘要。
+pub fn summary_line(outcomes: &[CampaignOutcome]) -> String {
+    let ok = outcomes.iter().filter(|o| is_measured(o.status)).count();
+    format!(
+        "campaigns={} measured={ok} aborted={}",
+        outcomes.len(),
+        outcomes.len() - ok
+    )
+}

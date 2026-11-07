@@ -239,3 +239,55 @@ arm 20 需要 0x14）得出"`0a` 到不了 remove、最短复现是 `00 14`"，�
 而流水线里没有任何东西去推翻它**。论文的核心主张是"每个决策扎根于运行时证据"。
 对策是 D4 的证据门；**残余风险**：只写"结构结论"、不落到具体字节的句子绕得过这道门，
 所以 M4 的六级覆盖数据必须来自插桩而不是 agent 转述。
+
+## M3 部分完成：K 路 campaign 并发 + 归因（2026-11-07T12:18:29+08:00）
+
+### 新增
+- `crates/ff-exec/src/campaign_set.rs`（K 路并发引擎，与 executor 分工明确）：
+  - `executor` = 同一个 harness 起 N 实例共享 corpus（实测覆盖率死的，32 路吃 14.8 GB）；
+  - `campaign_set` = **K 个不同 harness × 各 1 进程 × 各自 corpus 快照**，各自判 plateau；
+  - 硬上限 `MAX_CAMPAIGNS = 12`；每路 6 片默认，连续 2 片无新增语料即判 plateau；
+  - 一路崩溃收敛成 `CampaignStatus::Aborted`，**槽位释放、不参与归因**；
+  - 覆盖统计是 `Option`：进程在汇总前退出 = `None`（未测量），不是 0。
+- `ff campaign-set` 子命令（不花 LLM 钱）：编译全部 harness → 建独立 corpus 快照 →
+  并发跑 → 轮末合并 corpus → 写 `attribution.md/json` + 每个崩溃槽位的 `crash_reports/repair_<id>.md`。
+- **panic 回灌通道**：Repair 指令只给事实（panic 位置、artifact、日志、覆盖缺失），
+  **不做因果裁决**；要求 Harness Generator 自己读源码判断，并用下一轮 campaign 自证修复。
+- `observe_current_states` 增加 repair 指令列表——下一轮派活时 Manager 能直接看到。
+
+### 实测（`~/runs/m3-campaign-set/`，8 个 harness 混合集）
+
+| 指标 | 实测 |
+|---|---|
+| 同时在跑的 fuzzer 进程 | **8**（`ps -eo comm` 采样，36 次采样） |
+| 总 RSS 峰值 | **3935 MB**（< 6 GB 目标） |
+| 槽位 | 8（成功 5 / Aborted 3 / 编译淘汰 0） |
+| 成功槽位 execs 合计 | 47,396,468 |
+| 新增语料合计 | 2018（轮末合并 2002，去重后） |
+
+归因表（每路独立，不是并集）：
+
+| harness | 状态 | 片 | execs | cov | ft | corpus | crashes | plateau |
+|---|---|---|---|---|---|---|---|---|
+| 0001 | Measured | 3 | 3,608,663 | 498 | 2635 | 581 | 0 | 未收敛 |
+| 0002 | Aborted | 1 | 2 | 未测量 | 未测量 | 0 | 1 | — |
+| 0003 | Measured | 3 | 2,292,167 | 471 | 3145 | 958 | 0 | 未收敛 |
+| 0004 | Measured | 3 | 6,243,751 | 296 | 1526 | 460 | 0 | 未收敛 |
+| 0005 | Measured | 3 | 14,340,218 | 61 | 105 | 19 | 0 | plateau@3片 |
+| 0006 | Measured | 2 | 20,911,669 | 14 | 14 | 0 | 0 | plateau@2片 |
+| 0007 | Aborted | 1 | 5 | 未测量 | 未测量 | 1 | 1 | — |
+| 0008 | Aborted | 1 | 1 | 未测量 | 未测量 | 0 | 1 | — |
+
+三个 Aborted 的 panic 位置（真实捕获，写进了 Repair 指令）：
+- 0002 → `arrayvec/src/array_string.rs:374:21`
+- 0007 → `arrayvec/src/arrayvec.rs:311:13`
+- 0008 → `fuzz_targets/harness_0008.rs:6:9`（**panic 落在 harness 自己源文件里**，artifact 是空输入）
+
+### 诚实说明
+- 我原计划"6 好 + 2 死"，实际是 **5 好 + 3 死**：两个历史轮次的 harness 也会在
+  `remove` 未 clamp 上崩。混合集的意图（验证故障隔离）不受影响，但"历史 harness 可用"
+  这个假设是错的。
+- `harness_0006`（我手写的只读 harness）2 片就 plateau、cov 只有 14 —— 它太小，
+  这不是并发引擎的问题，是 harness 太弱。
+- **还没做的**：LLM 轮内 K 路生成（Manager 一轮产出 K 个 harness 并行生成 → 编译 →
+  campaign-set → guidance）。当前 `agent-round` 仍是 1 个 harness；并发引擎已经能独立驱动。

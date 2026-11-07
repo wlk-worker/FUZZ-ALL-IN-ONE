@@ -23,6 +23,7 @@
 
 mod adapter;
 mod autoprofile;
+mod campaign_cmd;
 mod generator;
 mod llm_generator;
 mod runner;
@@ -67,6 +68,8 @@ enum Command {
     Status(WorkdirArgs),
     /// 用 Manager + 三个专家 agent（LLM 驱动）在真实 crate 上跑一轮
     AgentRound(AgentRoundArgs),
+    /// K 路 campaign 并发（不花 LLM 钱，用于并发隔离与归因验收）
+    CampaignSet(CampaignSetCliArgs),
 }
 
 /// `ff run` 的参数。
@@ -112,6 +115,29 @@ struct AgentRoundArgs {
     manager_epochs: u32,
 }
 
+/// `ff campaign-set` 的参数。
+#[derive(Debug, Args)]
+struct CampaignSetCliArgs {
+    /// crate 源码树（只读）
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// 产物目录（内含 harnesses/）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// 每路跑几片
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    slices: u32,
+    /// 每片多少秒
+    #[arg(long = "slice-secs", value_name = "N", default_value_t = 20)]
+    slice_secs: u64,
+    /// 可选字典
+    #[arg(long, value_name = "PATH")]
+    dictionary: Option<PathBuf>,
+    /// 可选基础语料（每路复制一份快照）
+    #[arg(long = "base-corpus", value_name = "PATH")]
+    base_corpus: Option<PathBuf>,
+}
+
 /// `ff resume` / `ff status` 共用的参数。
 #[derive(Debug, Args)]
 struct WorkdirArgs {
@@ -135,6 +161,17 @@ async fn main() -> ExitCode {
             Ok(())
         }
         Command::AgentRound(args) => agent_round_command(args).await,
+        Command::CampaignSet(args) => {
+            campaign_cmd::run(campaign_cmd::CampaignSetArgs {
+                src: args.src,
+                out: args.out,
+                slices: args.slices,
+                slice_secs: args.slice_secs,
+                dictionary: args.dictionary,
+                base_corpus: args.base_corpus,
+            })
+            .await
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

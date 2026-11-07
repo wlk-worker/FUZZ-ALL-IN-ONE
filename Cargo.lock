@@ -350,6 +350,7 @@ dependencies = [
  "ff-core",
  "hex",
  "libc",
+ "serde",
  "sha2",
  "tokio",
  "tracing",

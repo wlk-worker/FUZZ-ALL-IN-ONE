@@ -33,6 +33,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod campaign_set;
 pub mod corpus;
 pub mod executor;
 pub mod process;
@@ -41,6 +42,10 @@ pub mod tail;
 #[cfg(test)]
 mod test_support;
 
+pub use campaign_set::{
+    run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus, Plateau,
+    MAX_CAMPAIGNS,
+};
 pub use corpus::{
     collect_artifacts, corpus_hashes, new_hashes_since, ArtifactKind, InstanceArtifacts,
 };
