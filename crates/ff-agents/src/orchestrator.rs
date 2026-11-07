@@ -682,13 +682,24 @@ impl RoundDispatcher {
                     if let Ok(mut m) = self.slot_outcomes.lock() {
                         m.insert(id.clone(), format!("派活失败: {e}"));
                     }
-                    let llm = e.contains("llm error") || e.contains("HTTP 400") || e.contains("LLM");
+                    let protocol = e.contains("function.arguments") || e.contains("must be in JSON format");
+                    let llm = protocol || e.contains("llm error") || e.contains("HTTP 400") || e.contains("LLM");
                     if llm {
                         self.llm_error
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     if let Ok(mut m) = self.slot_status.lock() {
-                        m.insert(id, if llm { "llm_error" } else { "compile_fail" }.to_string());
+                        m.insert(
+                            id,
+                            if protocol {
+                                "protocol_error"
+                            } else if llm {
+                                "llm_error"
+                            } else {
+                                "compile_fail"
+                            }
+                            .to_string(),
+                        );
                     }
                     let run = AgentRun {
                         agent: "harness".to_string(),

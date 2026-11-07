@@ -97,6 +97,23 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         }
     }
 
+    // 幂等：扫一遍 findings/*.json，凡当前门槛不接受的 -> 改名为 .revoked（不再进清单）
+    if let Ok(it) = std::fs::read_dir(out.join("findings")) {
+        for e in it.flatten() {
+            let path = e.path();
+            if path.extension().map(|x| x == "json").unwrap_or(false) {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Ok(f) = serde_json::from_str::<ff_agents::findings::Finding>(&text) {
+                        if !f.missing_fields().is_empty() {
+                            let revoked = path.with_extension("json.revoked");
+                            let _ = std::fs::rename(&path, revoked);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let llm_error = read_round_llm_error(out);
     let index = render_index(out, unclassified, llm_error);
     let md = out.join("findings.md");

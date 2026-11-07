@@ -267,6 +267,10 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
     for p in &findings {
         if let Ok(text) = std::fs::read_to_string(p) {
             if let Ok(f) = serde_json::from_str::<Finding>(&text) {
+                // 幂等：当前门槛不接受的条目不进 headline、也不出现在清单里
+                if !f.missing_fields().is_empty() {
+                    continue;
+                }
                 match f.triage {
                     FindingTriage::Confirmed => real += 1,
                     FindingTriage::ConfirmedInjected => injected += 1,
@@ -294,12 +298,14 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
         s.push_str("- （没有 confirmed finding）\n");
     } else {
         for f in &findings {
-            let label = std::fs::read_to_string(f)
+            let parsed = std::fs::read_to_string(f)
                 .ok()
-                .and_then(|t| serde_json::from_str::<Finding>(&t).ok())
-                .map(|x| x.triage.label().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            s.push_str(&format!("- `{}` [{}]\n", f.display(), label));
+                .and_then(|t| serde_json::from_str::<Finding>(&t).ok());
+            let Some(x) = parsed else { continue };
+            if !x.missing_fields().is_empty() {
+                continue; // 被当前门槛拒收的条目不投影进清单
+            }
+            s.push_str(&format!("- `{}` [{}]\n", f.display(), x.triage.label()));
         }
     }
     s

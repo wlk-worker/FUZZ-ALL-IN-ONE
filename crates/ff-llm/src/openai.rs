@@ -55,6 +55,12 @@ impl fmt::Debug for OpenAiLlmClient {
     }
 }
 
+/// 协议级 400（function.arguments 非 JSON）是偶发序列化错误：允许重问一次，
+/// 否则无人值守时一个槽位会直接 0 tokens 报废。
+fn is_protocol_retry(body: &str) -> bool {
+    body.contains("function.arguments") || body.contains("must be in JSON format")
+}
+
 impl OpenAiLlmClient {
     /// 用调用方注入的 api key 构造客户端。
     ///

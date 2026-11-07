@@ -64,6 +64,13 @@ async fn run_ff_env(
 
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+    // P1-2：工作副本。所有 fuzz 写入（fuzz/、fuzz_targets/、target/）都落在 <base>/src，
+    // 用户给的 --src 全程只读；同一 crate 并发跑多个 campaign 也不会互踩 [[bin]]。
+    let work_src = args.base.join("src");
+    if !work_src.join("Cargo.toml").is_file() {
+        copy_tree(&args.src, &work_src)?;
+        println!("[campaign] 工作副本：{}（源树只读）", work_src.display());
+    }
     let mut frozen_denominator: Option<PathBuf> = None;
 
     for n in 1..=args.rounds {
@@ -115,7 +122,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "--crate".to_string(),
             args.crate_name.clone(),
             "--src".to_string(),
-            args.src.display().to_string(),
+            work_src.display().to_string(),
             "--out".to_string(),
             out.display().to_string(),
             "--k".to_string(),
@@ -143,7 +150,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let mut cov = vec![
             "coverage".to_string(),
             "--src".to_string(),
-            args.src.display().to_string(),
+            work_src.display().to_string(),
             "--out".to_string(),
             out.display().to_string(),
         ];
@@ -170,13 +177,13 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let target_commit = args
             .commit
             .clone()
-            .unwrap_or_else(|| source_tree_sha(&args.src));
+            .unwrap_or_else(|| source_tree_sha(&args.src)); // 用原始源树，不受副本影响
         if !run_ff(&[
             "findings".to_string(),
             "--out".to_string(),
             out.display().to_string(),
             "--src".to_string(),
-            args.src.display().to_string(),
+            work_src.display().to_string(),
             "--crate".to_string(),
             args.crate_name.clone(),
             "--crate-version".to_string(),
@@ -292,6 +299,30 @@ fn chrono_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs().to_string())
         .unwrap_or_default()
+}
+
+/// 递归复制源码树（跳过 target/.git 等构建产物），供 campaign 在 run 目录里构建。
+fn copy_tree(from: &Path, to: &Path) -> Result<(), FuzzForgeError> {
+    fn walk(from: &Path, to: &Path) -> Result<(), FuzzForgeError> {
+        std::fs::create_dir_all(to).map_err(|e| FuzzForgeError::io(to, e))?;
+        let it = std::fs::read_dir(from).map_err(|e| FuzzForgeError::io(from, e))?;
+        for e in it.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if name == "target" || name == ".git" {
+                continue;
+            }
+            let dest = to.join(&name);
+            if p.is_dir() {
+                // 跳过 fuzz/target（构建产物），但保留 fuzz 本身
+                walk(&p, &dest)?;
+            } else if let Ok(bytes) = std::fs::read(&p) {
+                std::fs::write(&dest, bytes).map_err(|e| FuzzForgeError::io(&dest, e))?;
+            }
+        }
+        Ok(())
+    }
+    walk(from, to)
 }
 
 /// 源码树内容 sha256：对 src 下所有文件按相对路径排序后逐个喂入哈希。
