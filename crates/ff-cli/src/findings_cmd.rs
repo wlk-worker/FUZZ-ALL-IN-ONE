@@ -97,6 +97,27 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         }
     }
 
+    // G2b：被现行 triage 推翻的旧 finding 也要撤销（不只是"字段不全"的）。
+    if let Ok(it) = std::fs::read_dir(out.join("findings")) {
+        for e in it.flatten() {
+            let path = e.path();
+            if path.extension().map(|x| x == "json").unwrap_or(false) {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Ok(f) = serde_json::from_str::<ff_agents::findings::Finding>(&text) {
+                        let triage_path = dir.join(format!("harness_{}_triage.md", f.harness_id));
+                        let ok = std::fs::read_to_string(&triage_path)
+                            .map(|t| t.contains("candidate") || t.contains("library-bug"))
+                            .unwrap_or(false);
+                        if !ok {
+                            let revoked = path.with_extension("json.revoked");
+                            let _ = std::fs::rename(&path, revoked);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 幂等：扫一遍 findings/*.json，凡当前门槛不接受的 -> 改名为 .revoked（不再进清单）
     if let Ok(it) = std::fs::read_dir(out.join("findings")) {
         for e in it.flatten() {
