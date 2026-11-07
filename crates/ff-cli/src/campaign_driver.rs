@@ -64,12 +64,38 @@ async fn run_ff_env(
 
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+    let manifest = serde_json::json!({
+        "crate": args.crate_name,
+        "src": args.src.display().to_string(),
+        "rounds": args.rounds,
+        "k": args.k,
+        "fuzz_secs": args.fuzz_secs,
+        "max_round_tokens": args.max_round_tokens,
+        "started_at": chrono_now(),
+    });
+    let manifest_path = args.base.join("manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default())
+        .map_err(|e| FuzzForgeError::io(&manifest_path, e))?;
     // P1-2：工作副本。所有 fuzz 写入（fuzz/、fuzz_targets/、target/）都落在 <base>/src，
     // 用户给的 --src 全程只读；同一 crate 并发跑多个 campaign 也不会互踩 [[bin]]。
     let work_src = args.base.join("src");
+    let src_sha = args
+        .commit
+        .clone()
+        .unwrap_or_else(|| source_tree_sha(&args.src));
+    let stamp = work_src.join(".ff_src_sha");
+    let stale_worktree = work_src.join("Cargo.toml").is_file()
+        && std::fs::read_to_string(&stamp)
+            .map(|s| s.trim() != src_sha)
+            .unwrap_or(true);
+    if stale_worktree {
+        println!("[campaign] 工作副本与 --src 不一致，重建");
+        let _ = std::fs::remove_dir_all(&work_src);
+    }
     if !work_src.join("Cargo.toml").is_file() {
         copy_tree(&args.src, &work_src)?;
         println!("[campaign] 工作副本：{}（源树只读）", work_src.display());
+        let _ = std::fs::write(&stamp, format!("{src_sha}\n"));
     }
     // G4：干净 crate 没有 fuzz bundle——自动 bootstrap（此前要人手工 cargo fuzz init，
     // 且报错文案指向永远不会被派出的 BuilderAgent）。
@@ -385,9 +411,45 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         if cells[2] != "Measured" { continue; }
         let id = cells[1].to_string();
         let execs: u64 = cells[3].replace(',', "").trim().parse().unwrap_or(0);
-        // 覆盖：读该 harness 的 coverage_report.md 的"固定分母 X/Y"
+        // D5：优先读结构化数据（denominator.json 的 branches + profile.json 的 count>0），
+        // 文本解析（全角冒号）只作兜底。
+        let cov_dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
+        let covered_structured: Option<u64> = (|| {
+            let denom: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(out.join("coverage/denominator.json")).ok()?).ok()?;
+            let keys: std::collections::BTreeSet<String> = denom
+                .get("branches")?
+                .as_array()?
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{}:{}:{}",
+                        b.get("file").and_then(|x| x.as_str()).unwrap_or(""),
+                        b.get("line").and_then(|x| x.as_u64()).unwrap_or(0),
+                        b.get("col").and_then(|x| x.as_u64()).unwrap_or(0)
+                    )
+                })
+                .collect();
+            let prof: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(cov_dir.join("profile.json")).ok()?).ok()?;
+            let hit: std::collections::BTreeSet<String> = prof
+                .get("branches")?
+                .as_array()?
+                .iter()
+                .filter(|b| b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0)
+                .map(|b| {
+                    format!(
+                        "{}:{}:{}",
+                        b.get("file").and_then(|x| x.as_str()).unwrap_or(""),
+                        b.get("line").and_then(|x| x.as_u64()).unwrap_or(0),
+                        b.get("col").and_then(|x| x.as_u64()).unwrap_or(0)
+                    )
+                })
+                .collect();
+            Some(keys.intersection(&hit).count() as u64)
+        })();
         let cr = out.join(format!("fuzzers/fuzzer_{id}/coverage/coverage_report.md"));
-        let covered = std::fs::read_to_string(&cr)
+        let covered = covered_structured.unwrap_or_else(|| std::fs::read_to_string(&cr)
             .ok()
             .and_then(|t| {
                 t.lines().find(|l| l.contains("固定分母")).and_then(|l| {
@@ -400,7 +462,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                     digits.parse::<u64>().ok()
                 })
             })
-            .unwrap_or(0);
+            .unwrap_or(0));
         match &best {
             Some((_, bc, be)) if (*bc, *be) >= (covered, execs) => {}
             _ => best = Some((id, covered, execs)),

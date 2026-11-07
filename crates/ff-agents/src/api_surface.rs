@@ -86,6 +86,10 @@ pub fn extract(src_root: &Path) -> String {
                 .trim()
                 .to_string();
             let doc = doc_first_line(&lines, i);
+            // D8：宏里展开出来的伪 owner（`_mirrored!`）不是真 API，注入 prompt 会误导模型
+            if impl_ty.as_deref().map(|t| t.contains('!') || t.contains("_mirrored")).unwrap_or(false) {
+                continue;
+            }
             let owner = impl_ty.clone().unwrap_or_else(|| {
                 f.file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -154,6 +158,8 @@ fn doc_first_line(lines: &[&str], idx: usize) -> String {
 /// `Foo::bar(x: u8) -> bool`：参数与返回保留，去掉 `self` 之外的生命周期噪音。
 fn format_sig(owner: &str, sig: &str) -> String {
     let name = sig
+        .strip_prefix("const ")
+        .unwrap_or(sig)
         .strip_prefix("fn ")
         .unwrap_or(sig)
         .split('(')

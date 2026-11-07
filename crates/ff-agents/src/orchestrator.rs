@@ -137,6 +137,11 @@ pub struct RoundReport {
     pub guidance_prompt: Vec<(String, String)>,
     /// (请求 K, 实际 K, 原因)
     pub k_plan: (u32, u32, String),
+    /// complete / failed（失败轮不许长得像完成）
+    pub round_status: String,
+    /// 按 agent 汇总的 tokens 与未归属差额（账要平）
+    pub tokens_attributed: u64,
+    pub tokens_unattributed: u64,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -178,14 +183,9 @@ impl RoundReport {
             self.guidances.len(),
             self.tokens
         ));
-        out.push_str(&format!("llm_error={}\n", self.llm_error));
-        out.push_str(&format!(
-            "k_requested={} k_actual={} k_reason={}\n",
-            self.k_plan.0, self.k_plan.1, self.k_plan.2
-        ));
-        for (id, st) in &self.slot_status {
-            out.push_str(&format!("slot_status: {id}={st}\n"));
-        }
+        out.push_str(&format!("round_status={}\n", self.round_status));
+        out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
+        out.push_str(&format!("tokens_unattributed={}\n", self.tokens_unattributed));
         for (id, g) in &self.guidance_prompt {
             out.push_str(&format!("guidance_prompt: {id}={g}\n"));
         }
@@ -530,12 +530,21 @@ impl RoundDispatcher {
             crate_name: self.cfg.crate_name.clone(),
             manager_epochs: session.stats().epochs,
             manager_outcome: describe(&outcome),
+            tokens_attributed: runs.iter().map(|r| r.stats.total_tokens()).sum(),
+            tokens_unattributed: tokens.saturating_sub(
+                runs.iter().map(|r| r.stats.total_tokens()).sum::<u64>(),
+            ),
             runs,
             harness_files: list_ext(&self.ctx.env.root().join("harnesses"), "rs"),
             campaigns: attribution.len(),
             measured,
             attribution,
             guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
+            round_status: if matches!(self.stage(), Stage::RoundComplete) {
+                "complete".to_string()
+            } else {
+                "failed".to_string()
+            },
             tokens,
             panic_table_sha,
             slot_status: self
