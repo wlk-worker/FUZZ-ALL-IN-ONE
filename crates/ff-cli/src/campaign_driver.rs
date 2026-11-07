@@ -133,8 +133,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         ], &frozen_env)
         .await?;
         if !ok {
+            let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
-                "R{n} 的 agent-round 失败；已完成的轮次保留，可再次运行本命令断点续跑"
+                "R{n} 的 agent-round 失败；已写 report.md（缺测记 null）；已完成的轮次保留，可重跑本命令续跑"
             )));
         }
 
@@ -151,8 +152,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             cov.push(den.display().to_string());
         }
         if !run_ff(&cov).await? {
+            let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
-                "R{n} 的 ff coverage 失败；不写完成标记，下一次运行会重跑该轮"
+                "R{n} 的 ff coverage 失败；已写 report.md（缺测记 null）；不写完成标记"
             )));
         }
         if frozen_denominator.is_none() {
@@ -163,11 +165,12 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         // 每轮落账本
+        // P0：provenance 必须是**机械可得**的。tarball crate 没有 git，
+        // 所以用源码树内容 sha256 当主来源（git HEAD 只作可选补充）。
         let target_commit = args
             .commit
             .clone()
-            .or_else(|| read_target_commit(&args.src))
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or_else(|| source_tree_sha(&args.src));
         if !run_ff(&[
             "findings".to_string(),
             "--out".to_string(),
@@ -183,8 +186,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         ])
         .await?
         {
+            let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
-                "R{n} 的 ff findings 失败；不写完成标记"
+                "R{n} 的 ff findings 失败；已写 report.md；不写完成标记"
             )));
         }
 
@@ -210,15 +214,17 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut total_measured: u64 = 0;
     let mut total_llm_error: u64 = 0;
     let mut all_have_denominator = true;
+    let mut missing_rounds: u64 = 0;
     for n in 1..=args.rounds {
         let out = args.base.join(format!("r{n}"));
         let text = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
+        // 缺测写 null（不写 0）——"没测到"和"测到 0"必须是两个数
         let get = |key: &str| -> String {
             text.split(&format!("{key}="))
                 .nth(1)
                 .and_then(|s| s.split_whitespace().next())
-                .unwrap_or("—")
-                .to_string()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "null".to_string())
         };
         let triage = if text.contains("triage: ") {
             text.split("triage: ")
@@ -239,10 +245,14 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             .ok()
             .and_then(|t| t.lines().next().map(|l| l.to_string()))
             .unwrap_or_else(|| "—".to_string());
-        total_tokens += get("tokens").parse().unwrap_or(0);
-        total_measured += get("measured").parse().unwrap_or(0);
-        total_llm_error += get("llm_error").parse().unwrap_or(0);
-        if denom == "—" {
+        if let Ok(v) = get("tokens").parse::<u64>() {
+            total_tokens += v;
+        } else {
+            missing_rounds += 1;
+        }
+        total_measured += get("measured").parse::<u64>().unwrap_or(0);
+        total_llm_error += get("llm_error").parse::<u64>().unwrap_or(0);
+        if denom == "null" || denom == "—" {
             all_have_denominator = false;
         }
         rows.push((n, get("measured"), get("tokens"), get("llm_error"), denom, triage, findings));
@@ -267,7 +277,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {tr} | {f} |\n"));
     }
     md.push_str(&format!(
-        "\n**合计**：measured={total_measured}，tokens={total_tokens}，llm_error={total_llm_error}\n"
+        "\n**合计**：measured={total_measured}，tokens={total_tokens}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
     ));
     md.push_str("\n> 断点续跑：再次运行同一命令时，只有写了 `campaign_round_complete.json` 的轮次会被跳过（该标记在 agent-round + coverage + findings 全部成功后写入）。\n");
     let path: PathBuf = args.base.join("report.md");
@@ -284,24 +294,41 @@ fn chrono_now() -> String {
         .unwrap_or_default()
 }
 
-/// 目标 crate 的 git HEAD（从 src 往上找 .git/HEAD）。产品入口的 provenance 必须来自目标，不是 ff-cli 版本号。
-fn read_target_commit(src: &Path) -> Option<String> {
-    let mut cur = src.to_path_buf();
-    loop {
-        let head = cur.join(".git/HEAD");
-        if let Ok(text) = std::fs::read_to_string(&head) {
-            let t = text.trim().to_string();
-            if let Some(rest) = t.strip_prefix("ref: ") {
-                if let Ok(sha) = std::fs::read_to_string(cur.join(".git").join(rest)) {
-                    return Some(sha.trim().to_string());
+/// 源码树内容 sha256：对 src 下所有文件按相对路径排序后逐个喂入哈希。
+/// **机械可得**（tarball/无 git 也可），替代"必须 git commit"的假 provenance。
+fn source_tree_sha(src: &Path) -> String {
+    use sha2::Digest;
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(it) = std::fs::read_dir(&dir) {
+            for e in it.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    files.push(p);
                 }
             }
-            return Some(t);
-        }
-        if !cur.pop() {
-            return None;
         }
     }
+    files.sort();
+    let mut h = sha2::Sha256::new();
+    for f in files {
+        let rel = f.strip_prefix(src).unwrap_or(&f).display().to_string();
+        h.update(rel.as_bytes());
+        h.update([0u8]);
+        if let Ok(bytes) = std::fs::read(&f) {
+            h.update(&bytes);
+        }
+        h.update([0u8]);
+    }
+    let mut out = String::with_capacity(72);
+    out.push_str("src-sha256:");
+    for b in h.finalize() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// 分档默认参数：冒烟 vs 真跑（产品文档里要区分这两档）。

@@ -135,6 +135,8 @@ pub struct RoundReport {
     pub llm_error: usize,
     /// 每个槽位实际注入的 guidance（name#sha8 / none）——证明 guidance 进过 prompt。
     pub guidance_prompt: Vec<(String, String)>,
+    /// (请求 K, 实际 K, 原因)
+    pub k_plan: (u32, u32, String),
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -177,6 +179,10 @@ impl RoundReport {
             self.tokens
         ));
         out.push_str(&format!("llm_error={}\n", self.llm_error));
+        out.push_str(&format!(
+            "k_requested={} k_actual={} k_reason={}\n",
+            self.k_plan.0, self.k_plan.1, self.k_plan.2
+        ));
         for (id, st) in &self.slot_status {
             out.push_str(&format!("slot_status: {id}={st}\n"));
         }
@@ -304,6 +310,8 @@ pub struct RoundDispatcher {
     llm_error: std::sync::atomic::AtomicUsize,
     /// 每个槽位实际注入的 guidance（name#sha8 / none）——证明 guidance 真的进了 prompt。
     guidance_prompt: Mutex<std::collections::BTreeMap<String, String>>,
+    /// 最近一次扇出的 K：请求 / 实际 / 原因（静默降 K 的反面）。
+    k_plan: Mutex<(u32, u32, String)>,
     /// executor 跑完 0 measured 时置真（硬门：立即止损）。
     measured_zero: std::sync::atomic::AtomicBool,
     baseline: Baseline,
@@ -354,6 +362,7 @@ impl RoundDispatcher {
             slot_status: Mutex::new(std::collections::BTreeMap::new()),
             llm_error: std::sync::atomic::AtomicUsize::new(0),
             guidance_prompt: Mutex::new(std::collections::BTreeMap::new()),
+            k_plan: Mutex::new((0, 0, "未扇出".to_string())),
             measured_zero: std::sync::atomic::AtomicBool::new(false),
             baseline,
         })
@@ -498,6 +507,11 @@ impl RoundDispatcher {
                 .lock()
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
+            k_plan: self
+                .k_plan
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or((0, 0, "未知".to_string())),
             guidance_shas: guidance_provenance
                 .iter()
                 .map(|(n, s)| (n.clone(), s.clone()))
@@ -536,6 +550,18 @@ impl RoundDispatcher {
         if matches!(self.stage(), Stage::RepairPending) && k > 1 {
             tracing::warn!(from = k, to = 1, "RepairPending：收敛到单槽补丁路径");
             k = 1;
+        }
+        // K 钳制必须显式：请求 K / 实际 K / 原因 进轮报告（此前注释承诺不降、代码静默降）
+        if let Ok(mut g) = self.k_plan.lock() {
+            let reason = if k < self.cfg.k {
+                format!(
+                    "预算钳制（remaining={remaining}, per_slot={PER_SLOT}, 请求 {}）",
+                    self.cfg.k
+                )
+            } else {
+                "无钳制".to_string()
+            };
+            *g = (self.cfg.k, k, reason);
         }
         let base = self
             .next_harness_id()
