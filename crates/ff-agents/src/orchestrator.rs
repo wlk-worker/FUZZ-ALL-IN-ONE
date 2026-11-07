@@ -600,6 +600,15 @@ impl RoundDispatcher {
                     .join("\n")
             })
             .unwrap_or_default();
+        // P1：API 面 grounding。LLM 凭记忆写 API 语义是 A/D 的共同根因
+        // （zero_filled 的 len、take 的返回值、TinyVec 没有 dedup）。
+        let api_surface = crate::api_surface::extract(&self.cfg.src);
+        let api_block = format!(
+            "\n\n## crate 的真实 API 面（**只能使用这里出现的签名与方法名**；\n\
+             清单里没有的名字一律视为不存在，不许凭记忆写）\n\n{}",
+            api_surface
+        );
+
         // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
         // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
         let guidances: Vec<(String, String)> = self.load_prev_guidance();
@@ -631,7 +640,7 @@ impl RoundDispatcher {
                  只负责这一路：独立读源码、独立写 `harnesses/harness_{id}.rs`、独立编译。\
                  尽量选一组与其他路不重叠的 API（不知道别人选了什么，就选你判断最能展开状态的）。\
                  在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。\n\
-                 {hints}{guidance_note}",
+                 {hints}{guidance_note}{api_block}",
                 slot + 1
             );
             let slot_id = id.clone();

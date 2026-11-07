@@ -17,6 +17,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod api_surface;
 pub mod environment;
 pub mod findings;
 pub mod campaign;
