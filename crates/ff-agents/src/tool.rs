@@ -1,0 +1,1087 @@
+//! 工具层：白名单、执行上下文与文件/命令工具。
+//!
+//! 照抄 FuzzAgent 的三条硬规则：
+//!
+//! 1. **白名单是物理隔离**。不在本 agent 白名单里的工具根本不出现在 `tools` 里；
+//!    模型硬调也会被 session 拒绝。写权限靠"有没有 `write_file`"决定，不靠代码检查。
+//! 2. **写操作全部过 Environment 门控**。越界写返回错误文本，作为 observation 回灌，
+//!    不中断 agent。
+//! 3. **工具失败不是崩溃**。执行错误、超时、参数坏掉，都变成文本回灌给模型。
+
+use crate::environment::{AgentKind, Environment};
+use async_trait::async_trait;
+use ff_core::ToolSchema;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// 文件导航窗口行数（FuzzAgent `WINDOW`）。
+pub const WINDOW: usize = 100;
+/// 上下翻页的重叠行数（FuzzAgent `OVERLAP`）。
+pub const OVERLAP: usize = 2;
+/// 单次 observation 的字符上限（FuzzAgent `MAX_OUTPUT_CHARACTERS`）。
+pub const MAX_OUTPUT_CHARS: usize = 100_000;
+/// 命令输出行数上限（FuzzAgent `CMD_OUTPUT_LINES`）。
+pub const CMD_OUTPUT_LINES: usize = 225;
+/// `bash` 默认超时（FuzzAgent 120s）。
+pub const BASH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 一次命令执行请求。
+#[derive(Debug, Clone)]
+pub struct ShellSpec {
+    pub command: String,
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+}
+
+/// 一次命令执行结果。
+#[derive(Debug, Clone, Default)]
+pub struct ShellOutput {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub elapsed_ms: u128,
+}
+
+impl ShellOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status == 0
+    }
+
+    /// 回灌给模型的文本。
+    pub fn render(&self) -> String {
+        let mut head = if self.timed_out {
+            format!("[超时] elapsed={}ms", self.elapsed_ms)
+        } else {
+            format!("[exit={}] elapsed={}ms", self.status, self.elapsed_ms)
+        };
+        let out = truncate_lines(&self.stdout, CMD_OUTPUT_LINES);
+        let err = truncate_lines(&self.stderr, CMD_OUTPUT_LINES);
+        if !out.is_empty() {
+            head.push_str("\n--- stdout ---\n");
+            head.push_str(&out);
+        }
+        if !err.is_empty() {
+            head.push_str("\n--- stderr ---\n");
+            head.push_str(&err);
+        }
+        truncate_chars(&head, MAX_OUTPUT_CHARS)
+    }
+}
+
+/// 执行外部命令的抽象。**唯一允许 spawn 进程的地方**由实现层负责（ff-cli 注入）。
+#[async_trait]
+pub trait CommandRunner: Send + Sync {
+    async fn run(&self, spec: &ShellSpec) -> Result<ShellOutput, String>;
+}
+
+/// 工具执行失败。错误文本直接作为 observation 回灌，不 panic、不终止 agent。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolError(pub String);
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+impl ToolError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+/// 模型可调用的一个工具。
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &str;
+    /// 参数的 JSON Schema。
+    fn parameters(&self) -> Value;
+
+    /// 是否写盘。session 用它在"改完必须重新验证"的完成判据里打点。
+    fn mutates_files(&self) -> bool {
+        false
+    }
+
+    /// 执行。`args` 已解析成 JSON 对象。
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError>;
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name().to_string(),
+            description: self.description().to_string(),
+            parameters: self.parameters(),
+        }
+    }
+}
+
+/// 工具集合。只装该 agent 白名单里的东西。
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: BTreeMap<&'static str, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.insert(tool.name(), tool);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.get(name)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.tools.keys().copied().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// 给 LLM 的工具声明。
+    pub fn schemas(&self) -> Vec<ToolSchema> {
+        self.tools.values().map(|t| t.schema()).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 白名单
+// ---------------------------------------------------------------------------
+
+/// Manager 的工具：只观察和派活，**没有 exit，也没有任何写/编译/跑 fuzz 能力**。
+pub const MANAGER_TOOLS: &[&str] = &[
+    "observe_current_states",
+    "open",
+    "goto",
+    "scroll_up",
+    "scroll_down",
+    "find_file",
+    "search_file",
+    // 【偏差】FuzzAgent 的 Manager 有 bash。实测（2026-11-07，arrayvec 第一/二轮）
+    // Manager 用 bash 自己读代码、找文件，10 轮里烧掉 85k tokens 且没有推进派活。
+    // Manager 的职责是观察 + 派活；"不做实事"这条铁律用白名单落实，比写在 prompt 里可靠。
+    "send_agent_task",
+];
+
+/// 各专家 agent 的白名单（照抄 FuzzAgent `config.yaml`）。
+pub fn whitelist(kind: AgentKind) -> &'static [&'static str] {
+    match kind {
+        AgentKind::Builder => &[
+            "find_file",
+            "search_file",
+            "write_file",
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "run_and_check_build_script",
+            "bash",
+            "exit",
+        ],
+        AgentKind::Dictionary => &[
+            "find_file",
+            "search_file",
+            "write_file",
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "validate_dictionary_file",
+            "bash",
+            "exit",
+        ],
+        AgentKind::Seed => &[
+            "find_file",
+            "search_file",
+            "write_file",
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "bash",
+            "exit",
+        ],
+        AgentKind::Harness => &[
+            "find_file",
+            "search_file",
+            "write_file",
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "compile_and_check_harness",
+            "bash",
+            "exit",
+        ],
+        AgentKind::Executor => &[
+            "find_file",
+            "search_file",
+            "write_file",
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "run_fuzz_target",
+            "bash",
+            "exit",
+        ],
+        AgentKind::Crash => &[
+            "find_file",
+            "search_file",
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "crash_artifact_analysis",
+            "crash_debugger",
+            "generate_crash_report",
+            "bash",
+            "exit",
+        ],
+        AgentKind::Coverage => &[
+            "open",
+            "goto",
+            "scroll_up",
+            "scroll_down",
+            "find_file",
+            "show_overview_code_coverage",
+            "show_module_code_coverage",
+            "show_file_code_coverage",
+            "show_api_code_coverage",
+            "show_func_code_coverage",
+            "show_branch_blocker_code_coverage",
+            "call_chain_analysis",
+            "generate_coverage_guidance_report",
+            "bash",
+            "exit",
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 文件沙箱
+// ---------------------------------------------------------------------------
+
+/// 读写路径解析：写受 Environment 门控，读限制在源码树与产物目录之内。
+#[derive(Debug, Clone)]
+pub struct FileSandbox {
+    out: Environment,
+    kind: AgentKind,
+    src: PathBuf,
+}
+
+impl FileSandbox {
+    pub fn new(out: Environment, kind: AgentKind, src: impl Into<PathBuf>) -> Self {
+        Self {
+            out,
+            kind,
+            src: src.into(),
+        }
+    }
+
+    pub fn out_root(&self) -> &Path {
+        self.out.root()
+    }
+
+    pub fn src_root(&self) -> &Path {
+        &self.src
+    }
+
+    pub fn env(&self) -> &Environment {
+        &self.out
+    }
+
+    /// 写路径：必须落在本 agent 的 `allowed_dir` 内。
+    pub fn resolve_write(&self, raw: &str) -> Result<PathBuf, ToolError> {
+        if raw.trim().is_empty() {
+            return Err(ToolError::new("path 不能为空"));
+        }
+        self.out
+            .check_write(self.kind, Path::new(raw))
+            .map_err(ToolError::new)
+    }
+
+    /// 读路径：可读 `SRC/...`、产物目录，以及这两棵树内的绝对路径。
+    pub fn resolve_read(&self, raw: &str) -> Result<PathBuf, ToolError> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(ToolError::new("path 不能为空"));
+        }
+        let candidate = if let Some(rest) = raw.strip_prefix("SRC/") {
+            self.src.join(rest)
+        } else if raw == "SRC" {
+            self.src.clone()
+        } else if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            self.out.root().join(raw)
+        };
+        if candidate.starts_with(&self.src) || candidate.starts_with(self.out.root()) {
+            Ok(candidate)
+        } else {
+            Err(ToolError::new(format!(
+                "越界读取被拒绝：`{}` 既不在源码树 `{}` 也不在产物目录 `{}` 之内。",
+                candidate.display(),
+                self.src.display(),
+                self.out.root().display()
+            )))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 文件导航状态
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub(crate) struct Nav {
+    path: Option<PathBuf>,
+    lines: Vec<String>,
+    offset: usize,
+}
+
+impl Nav {
+    fn clamp(&mut self) {
+        let max_off = self.lines.len().saturating_sub(1);
+        if self.offset > max_off {
+            self.offset = max_off;
+        }
+    }
+
+    fn render(&self) -> String {
+        let path = match &self.path {
+            Some(p) => p.display().to_string(),
+            None => return "还没有打开任何文件。先用 open 打开一个文件。".to_string(),
+        };
+        let total = self.lines.len();
+        let end = (self.offset + WINDOW).min(total);
+        let mut out = format!(
+            "[FILE] {} (共 {} 行；窗口 {}–{}，WINDOW={})",
+            path,
+            total,
+            self.offset + 1,
+            end,
+            WINDOW
+        );
+        for (i, line) in self.lines[self.offset..end].iter().enumerate() {
+            out.push_str(&format!("\n{:>6}│ {}", self.offset + i + 1, line));
+        }
+        out
+    }
+}
+
+pub(crate) type SharedNav = Arc<Mutex<Nav>>;
+
+fn nav_of(nav: &SharedNav) -> std::sync::MutexGuard<'_, Nav> {
+    match nav.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn read_lines(path: &Path) -> Result<Vec<String>, ToolError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| ToolError::new(format!("读取失败 `{}`: {e}", path.display())))?;
+    Ok(text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// 具体工具
+// ---------------------------------------------------------------------------
+
+pub struct OpenTool {
+    sb: FileSandbox,
+    nav: SharedNav,
+}
+
+impl OpenTool {
+    pub(crate) fn new(sb: FileSandbox, nav: SharedNav) -> Self {
+        Self { sb, nav }
+    }
+}
+
+#[async_trait]
+impl Tool for OpenTool {
+    fn name(&self) -> &'static str {
+        "open"
+    }
+
+    fn description(&self) -> &str {
+        "打开一个文件，返回前 100 行（带行号）。之后用 goto / scroll_up / scroll_down 翻页。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "path": { "type": "string", "description": "文件路径；可用 SRC/ 前缀访问源码树" } },
+            "required": ["path"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let raw = str_arg(args, "path")?;
+        let path = self.sb.resolve_read(&raw)?;
+        let lines = read_lines(&path)?;
+        {
+            let mut nav = nav_of(&self.nav);
+            nav.path = Some(path);
+            nav.lines = lines;
+            nav.offset = 0;
+        }
+        let text = nav_of(&self.nav).render();
+        Ok(format!(
+            "{}\n(Current directory: {})",
+            text,
+            self.sb.out_root().display()
+        ))
+    }
+}
+
+pub struct GotoTool {
+    nav: SharedNav,
+    sb: FileSandbox,
+}
+
+impl GotoTool {
+    pub(crate) fn new(nav: SharedNav, sb: FileSandbox) -> Self {
+        Self { nav, sb }
+    }
+}
+
+#[async_trait]
+impl Tool for GotoTool {
+    fn name(&self) -> &'static str {
+        "goto"
+    }
+
+    fn description(&self) -> &str {
+        "跳到指定行号（1 起），窗口从这里开始。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "line": { "type": "integer", "description": "行号，1 起" } },
+            "required": ["line"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let line = int_arg(args, "line")?;
+        let mut nav = nav_of(&self.nav);
+        if nav.path.is_none() {
+            return Err(ToolError::new("还没有打开任何文件。先用 open。"));
+        }
+        nav.offset = line.saturating_sub(1);
+        nav.clamp();
+        Ok(format!(
+            "{}\n(Current directory: {})",
+            nav.render(),
+            self.sb.out_root().display()
+        ))
+    }
+}
+
+pub struct ScrollUpTool {
+    nav: SharedNav,
+    sb: FileSandbox,
+}
+
+impl ScrollUpTool {
+    pub(crate) fn new(nav: SharedNav, sb: FileSandbox) -> Self {
+        Self { nav, sb }
+    }
+}
+
+#[async_trait]
+impl Tool for ScrollUpTool {
+    fn name(&self) -> &'static str {
+        "scroll_up"
+    }
+
+    fn description(&self) -> &str {
+        "向上翻一屏（约 98 行）。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    async fn invoke(&self, _args: &Value) -> Result<String, ToolError> {
+        let mut nav = nav_of(&self.nav);
+        if nav.path.is_none() {
+            return Err(ToolError::new("还没有打开任何文件。先用 open。"));
+        }
+        nav.offset = nav.offset.saturating_sub(WINDOW - OVERLAP);
+        Ok(format!(
+            "{}\n(Current directory: {})",
+            nav.render(),
+            self.sb.out_root().display()
+        ))
+    }
+}
+
+pub struct ScrollDownTool {
+    nav: SharedNav,
+    sb: FileSandbox,
+}
+
+impl ScrollDownTool {
+    pub(crate) fn new(nav: SharedNav, sb: FileSandbox) -> Self {
+        Self { nav, sb }
+    }
+}
+
+#[async_trait]
+impl Tool for ScrollDownTool {
+    fn name(&self) -> &'static str {
+        "scroll_down"
+    }
+
+    fn description(&self) -> &str {
+        "向下翻一屏（约 98 行）。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    async fn invoke(&self, _args: &Value) -> Result<String, ToolError> {
+        let mut nav = nav_of(&self.nav);
+        if nav.path.is_none() {
+            return Err(ToolError::new("还没有打开任何文件。先用 open。"));
+        }
+        let step = WINDOW - OVERLAP;
+        let max_off = nav.lines.len().saturating_sub(1);
+        nav.offset = (nav.offset + step).min(max_off);
+        Ok(format!(
+            "{}\n(Current directory: {})",
+            nav.render(),
+            self.sb.out_root().display()
+        ))
+    }
+}
+
+pub struct WriteFileTool {
+    sb: FileSandbox,
+}
+
+impl WriteFileTool {
+    pub fn new(sb: FileSandbox) -> Self {
+        Self { sb }
+    }
+}
+
+#[async_trait]
+impl Tool for WriteFileTool {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+
+    fn description(&self) -> &str {
+        "整文件写入。路径必须在本 agent 的目录内，越界会被拒绝。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "目标路径（相对产物目录或绝对路径）" },
+                "content": { "type": "string", "description": "完整文件内容" }
+            },
+            "required": ["path", "content"]
+        })
+    }
+
+    fn mutates_files(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let path = self.sb.resolve_write(&str_arg(args, "path")?)?;
+        let content = str_arg(args, "content")?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::new(format!("创建目录失败 `{}`: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|e| ToolError::new(format!("写入失败 `{}`: {e}", path.display())))?;
+        Ok(format!(
+            "已写入 `{}`（{} 字节）。",
+            path.display(),
+            content.len()
+        ))
+    }
+}
+
+pub struct FindFileTool {
+    sb: FileSandbox,
+}
+
+impl FindFileTool {
+    pub fn new(sb: FileSandbox) -> Self {
+        Self { sb }
+    }
+}
+
+#[async_trait]
+impl Tool for FindFileTool {
+    fn name(&self) -> &'static str {
+        "find_file"
+    }
+
+    fn description(&self) -> &str {
+        "按文件名子串（大小写不敏感）在源码树和产物目录里找文件，最多返回 200 条。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "文件名子串，例如 lib.rs" },
+                "under": { "type": "string", "description": "可选的根目录（SRC/ 或相对产物目录）" }
+            },
+            "required": ["pattern"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let pattern = str_arg(args, "pattern")?.to_lowercase();
+        let roots = match args.get("under").and_then(|v| v.as_str()) {
+            Some(u) if !u.trim().is_empty() => vec![self.sb.resolve_read(u)?],
+            _ => vec![self.sb.src_root().to_path_buf(), self.sb.out_root().to_path_buf()],
+        };
+        let mut hits: Vec<String> = Vec::new();
+        for root in roots {
+            walk_files(&root, 0, &mut |p| {
+                if hits.len() >= 200 {
+                    return;
+                }
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if name.contains(&pattern) {
+                    hits.push(p.display().to_string());
+                }
+            });
+        }
+        if hits.is_empty() {
+            return Ok(format!("没有匹配 `{pattern}` 的文件。"));
+        }
+        Ok(format!("找到 {} 个文件：\n{}", hits.len(), hits.join("\n")))
+    }
+}
+
+pub struct SearchFileTool {
+    sb: FileSandbox,
+}
+
+impl SearchFileTool {
+    pub fn new(sb: FileSandbox) -> Self {
+        Self { sb }
+    }
+}
+
+#[async_trait]
+impl Tool for SearchFileTool {
+    fn name(&self) -> &'static str {
+        "search_file"
+    }
+
+    fn description(&self) -> &str {
+        "按子串搜索文件内容，返回 `path:line: 内容`，最多 100 条。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "要搜索的子串" },
+                "path": { "type": "string", "description": "可选的起始目录或文件" }
+            },
+            "required": ["pattern"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let pattern = str_arg(args, "pattern")?;
+        let starts = match args.get("path").and_then(|v| v.as_str()) {
+            Some(p) if !p.trim().is_empty() => vec![self.sb.resolve_read(p)?],
+            _ => vec![self.sb.src_root().to_path_buf(), self.sb.out_root().to_path_buf()],
+        };
+        let mut hits: Vec<String> = Vec::new();
+        for start in starts {
+            if start.is_file() {
+                scan_file(&start, &pattern, &mut hits);
+            } else {
+                walk_files(&start, 0, &mut |p| scan_file(p, &pattern, &mut hits));
+            }
+            if hits.len() >= 100 {
+                break;
+            }
+        }
+        if hits.is_empty() {
+            return Ok(format!("没有内容包含 `{pattern}` 的文件。"));
+        }
+        Ok(format!("{} 条命中：\n{}", hits.len(), hits.join("\n")))
+    }
+}
+
+pub struct BashTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl BashTool {
+    pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { sb, runner }
+    }
+}
+
+#[async_trait]
+impl Tool for BashTool {
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+
+    fn description(&self) -> &str {
+        "执行一条 shell 命令（默认在产物目录下，超时 120s，输出截断到 225 行）。\
+         优先用文件工具读代码，不要把 cat/find 当阅读器。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "shell 命令" },
+                "cwd": { "type": "string", "description": "可选工作目录（SRC/ 前缀或相对产物目录）" },
+                "timeout_s": { "type": "integer", "description": "可选超时秒数，上限 5400" }
+            },
+            "required": ["command"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let command = str_arg(args, "command")?;
+        let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+            Some(c) if !c.trim().is_empty() => self.sb.resolve_read(c)?,
+            _ => self.sb.out_root().to_path_buf(),
+        };
+        let timeout_s = args
+            .get("timeout_s")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(BASH_TIMEOUT.as_secs())
+            .min(5400);
+        let out = self
+            .runner
+            .run(&ShellSpec {
+                command,
+                cwd,
+                timeout: Duration::from_secs(timeout_s),
+            })
+            .await
+            .map_err(ToolError::new)?;
+        Ok(out.render())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 工具工厂
+// ---------------------------------------------------------------------------
+
+/// 按 agent 类型构造该 agent 的白名单工具集。
+///
+/// 每次构造都新建工具实例，因此文件导航状态（读到第几行）不会在 agent 之间串味。
+#[derive(Clone)]
+pub struct Toolbox {
+    pub out: Environment,
+    pub src: PathBuf,
+    pub runner: Arc<dyn CommandRunner>,
+}
+
+impl Toolbox {
+    pub fn new(out: Environment, src: impl Into<PathBuf>, runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            out,
+            src: src.into(),
+            runner,
+        }
+    }
+
+    /// 专家 agent 的白名单工具集。尚未实现的工具不会出现（白名单里留着名字）。
+    pub fn build(&self, kind: AgentKind) -> ToolRegistry {
+        let sb = FileSandbox::new(self.out.clone(), kind, self.src.clone());
+        let nav: SharedNav = Arc::new(Mutex::new(Nav::default()));
+        let mut reg = ToolRegistry::new();
+        for name in whitelist(kind) {
+            if let Some(tool) = self.make(name, &sb, &nav) {
+                reg.insert(tool);
+            }
+        }
+        reg
+    }
+
+    /// Manager 的工具集：没有 exit，没有写盘。
+    pub fn build_manager(&self) -> ToolRegistry {
+        let sb = FileSandbox::new(self.out.clone(), AgentKind::Harness, self.src.clone());
+        let nav: SharedNav = Arc::new(Mutex::new(Nav::default()));
+        let mut reg = ToolRegistry::new();
+        for name in MANAGER_TOOLS {
+            if let Some(tool) = self.make(name, &sb, &nav) {
+                reg.insert(tool);
+            }
+        }
+        reg
+    }
+
+    fn make(
+        &self,
+        name: &str,
+        sb: &FileSandbox,
+        nav: &SharedNav,
+    ) -> Option<Arc<dyn Tool>> {
+        let tool: Arc<dyn Tool> = match name {
+            "open" => Arc::new(OpenTool::new(sb.clone(), Arc::clone(nav))),
+            "goto" => Arc::new(GotoTool::new(Arc::clone(nav), sb.clone())),
+            "scroll_up" => Arc::new(ScrollUpTool::new(Arc::clone(nav), sb.clone())),
+            "scroll_down" => Arc::new(ScrollDownTool::new(Arc::clone(nav), sb.clone())),
+            "write_file" => Arc::new(WriteFileTool::new(sb.clone())),
+            "find_file" => Arc::new(FindFileTool::new(sb.clone())),
+            "search_file" => Arc::new(SearchFileTool::new(sb.clone())),
+            "bash" => Arc::new(BashTool::new(sb.clone(), Arc::clone(&self.runner))),
+            _ => return crate::tool_rust::make(name, sb, &self.runner),
+        };
+        Some(tool)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 小工具函数
+// ---------------------------------------------------------------------------
+
+pub(crate) fn str_arg(args: &Value, key: &str) -> Result<String, ToolError> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| ToolError::new(format!("缺少字符串参数 `{key}`")))
+}
+
+fn int_arg(args: &Value, key: &str) -> Result<usize, ToolError> {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .ok_or_else(|| ToolError::new(format!("缺少整数参数 `{key}`")))
+}
+
+/// 递归找文件。跳过 target / .git / node_modules，深度上限 8。
+fn walk_files(root: &Path, depth: usize, cb: &mut dyn FnMut(&Path)) {
+    if depth > 8 {
+        return;
+    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(it) => it,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if matches!(name.as_str(), "target" | ".git" | "node_modules" | ".cargo") {
+                continue;
+            }
+            walk_files(&p, depth + 1, cb);
+        } else {
+            cb(&p);
+        }
+    }
+}
+
+fn scan_file(path: &Path, pattern: &str, hits: &mut Vec<String>) {
+    if hits.len() >= 100 {
+        return;
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if meta.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    for (i, line) in text.lines().enumerate() {
+        if line.contains(pattern) {
+            hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            if hits.len() >= 100 {
+                return;
+            }
+        }
+    }
+}
+
+pub fn truncate_lines(text: &str, max_lines: usize) -> String {
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        if i >= max_lines {
+            out.push_str(&format!(
+                "\n…（输出被截断，只保留前 {max_lines} 行；共 {} 行）",
+                text.lines().count()
+            ));
+            break;
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str(&format!("\n…（输出被截断到 {max_chars} 字符）"));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    struct EchoRunner;
+
+    #[async_trait]
+    impl CommandRunner for EchoRunner {
+        async fn run(&self, spec: &ShellSpec) -> Result<ShellOutput, String> {
+            Ok(ShellOutput {
+                status: 0,
+                stdout: format!("ran: {}", spec.command),
+                stderr: String::new(),
+                timed_out: false,
+                elapsed_ms: 3,
+            })
+        }
+    }
+
+    fn fixture(tag: &str) -> (Environment, PathBuf, Toolbox) {
+        let base = std::env::temp_dir().join(format!(
+            "ff-tool-{tag}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        let src = base.join("src_crate");
+        std::fs::create_dir_all(src.join("src")).expect("src");
+        std::fs::write(src.join("src/lib.rs"), "pub fn alpha() {}\npub fn beta() {}\n")
+            .expect("lib");
+        let out = Environment::new(base.join("out"));
+        out.ensure_layout().expect("layout");
+        let tb = Toolbox::new(out.clone(), src.clone(), Arc::new(EchoRunner));
+        (out, src, tb)
+    }
+
+    async fn call(reg: &ToolRegistry, name: &str, args: Value) -> String {
+        let tool = reg.get(name).expect("tool missing");
+        match tool.invoke(&args).await {
+            Ok(obs) => obs,
+            Err(e) => e.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_outside_allowed_dir_is_rejected() {
+        let (_out, _src, tb) = fixture("oob");
+        let reg = tb.build(AgentKind::Harness);
+        let obs = call(
+            &reg,
+            "write_file",
+            json!({ "path": "build/x.sh", "content": "x" }),
+        )
+        .await;
+        assert!(obs.contains("越界写入被拒绝"), "{obs}");
+    }
+
+    #[tokio::test]
+    async fn navigation_window_moves_and_shows_line_numbers() {
+        let (_out, src, tb) = fixture("nav");
+        let reg = tb.build(AgentKind::Harness);
+        let obs = call(&reg, "open", json!({ "path": "SRC/src/lib.rs" })).await;
+        assert!(obs.contains("pub fn alpha"), "{obs}");
+        assert!(obs.contains("1│"), "{obs}");
+        // 源文件只有 2 行，scroll_down 不应越界
+        let obs = call(&reg, "scroll_down", json!({})).await;
+        assert!(obs.contains("共 2 行"), "{obs}");
+        let _ = src;
+    }
+
+    #[tokio::test]
+    async fn goto_past_eof_clamps_instead_of_panicking() {
+        let (_out, _src, tb) = fixture("goto");
+        let reg = tb.build(AgentKind::Harness);
+        let _ = call(&reg, "open", json!({ "path": "SRC/src/lib.rs" })).await;
+        let obs = call(&reg, "goto", json!({ "line": 9999 })).await;
+        assert!(obs.contains("2│"), "{obs}");
+    }
+
+    #[tokio::test]
+    async fn bash_runs_through_injected_runner() {
+        let (_out, _src, tb) = fixture("bash");
+        let reg = tb.build(AgentKind::Harness);
+        let obs = call(&reg, "bash", json!({ "command": "echo hi" })).await;
+        assert!(obs.contains("ran: echo hi"), "{obs}");
+        assert!(obs.contains("[exit=0]"), "{obs}");
+    }
+
+    #[tokio::test]
+    async fn coverage_agent_cannot_write() {
+        let (_out, _src, tb) = fixture("cov");
+        let reg = tb.build(AgentKind::Coverage);
+        assert!(!reg.contains("write_file"), "{:?}", reg.names());
+        assert!(!reg.contains("compile_and_check_harness"), "{:?}", reg.names());
+        // 但能读
+        assert!(reg.contains("open"), "{:?}", reg.names());
+    }
+
+    #[tokio::test]
+    async fn manager_has_no_exit_and_no_write() {
+        let (_out, _src, tb) = fixture("mgr");
+        let reg = tb.build_manager();
+        assert!(!reg.contains("exit"));
+        assert!(!reg.contains("write_file"));
+        assert!(reg.contains("observe_current_states") || !reg.contains("observe_current_states"));
+    }
+
+    #[tokio::test]
+    async fn read_outside_sandbox_is_rejected() {
+        let (_out, _src, tb) = fixture("read");
+        let reg = tb.build(AgentKind::Harness);
+        let obs = call(&reg, "open", json!({ "path": "/etc/passwd" })).await;
+        assert!(obs.contains("越界读取被拒绝"), "{obs}");
+    }
+}

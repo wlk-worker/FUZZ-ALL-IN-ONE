@@ -17,15 +17,25 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod environment;
 pub mod dispatch;
 pub mod entry;
 pub mod manager;
+pub mod orchestrator;
+pub mod prompt;
+pub mod session;
+pub mod tool;
+pub mod tool_rust;
 pub mod render;
 pub mod render_profile;
 pub mod report;
 
 pub use dispatch::{decide, Action, WorkspaceState};
 pub use manager::{drive, Deps, NullSink, ProgressSink, RunSummary};
+pub use session::{AgentSession, CompletionRule, SessionConfig, SessionOutcome, SessionStats, SubAgentRunner, ToolLlm};
+pub use orchestrator::{AgentRun, RoundConfig, RoundDispatcher, RoundReport};
+pub use tool::{CommandRunner, FileSandbox, ShellOutput, ShellSpec, Tool, ToolError, ToolRegistry, Toolbox};
+pub use tool_rust::{CampaignReport, CompileHarnessTool, GuidanceReportTool, ObserveStatesTool, RunFuzzTargetTool};
 pub use render::render_harness;
 pub use render_profile::render_profile_harness;
 pub use report::{render as render_report, ReportData};

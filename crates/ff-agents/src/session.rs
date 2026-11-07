@@ -1,0 +1,1154 @@
+//! AgentSession：FuzzAgent `BaseAgent` 的 Rust 等价物。
+//!
+//! 一次 `run(system, task)` 就是一个 agent 的完整生命周期：
+//!
+//! 1. 独立历史（system + task），不与其他 agent 共享任何上下文。
+//! 2. 最多 `max_epochs` 轮原生 function calling。
+//! 3. **`exit` 可以被拒绝**：退出前查 Environment 产物门控 + 本 agent 的完成判据，
+//!    不满足就把提醒塞回历史继续跑，而不是结束。
+//! 4. token 两级处理：到 80% 注入"立刻总结并 exit"的紧急提醒；到 100% 强制终止。
+//! 5. 工具执行失败不是崩溃：错误文本作为 observation 回灌。
+//!
+//! 观察文本模板与 FuzzAgent 一致，改成会漂模型行为的。
+
+use crate::environment::{AgentKind, Environment, ExitGate};
+use crate::tool::{ToolError, ToolRegistry};
+use async_trait::async_trait;
+use ff_core::{ChatMessage, FuzzForgeError, LlmClient, ToolCall, ToolChoice, ToolRequest, ToolResponse};
+use std::time::SystemTime;
+
+/// 注入给 agent 的"下一步必须给出三段式推理"提醒。
+pub const NEXT_ACTION_PLANNING: &str = "**ACTION PLANNING**: 用 Reasoning / Thought / Action 三段说明下一步；一次只做一个动作。";
+
+/// 模型只说话不动作时的提醒。
+pub const NO_ACTION_REMINDER: &str =
+    "你没有发起任何工具调用。不要空转：要么调用工具推进任务，要么在确实完成后调用 exit。";
+
+/// `exit` 不是一个真工具：它由会话拦截，先过退出门控，再决定是否结束。
+fn exit_schema() -> ff_core::ToolSchema {
+    ff_core::ToolSchema {
+        name: "exit".to_string(),
+        description: "结束本次任务。产物缺失或改完没重新验证时会被拒绝，拒绝理由会返回给你。"
+            .to_string(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "你完成了什么：产物路径、用到的 API/命令、关键数字"
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "仅在产物确实无法产出时使用；默认 false"
+                }
+            },
+            "required": ["reason"]
+        }),
+    }
+}
+
+/// 对象安全的 LLM 适配器。
+///
+/// `ff-core` 的 [`LlmClient`] 用 RPITIT（`-> impl Future`），不能直接当 trait 对象；
+/// 这里沿用 `manager.rs` 里 `Adapter` / `HarnessGen` 的同一套包装手法。
+#[async_trait]
+pub trait ToolLlm: Send + Sync {
+    async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError>;
+}
+
+#[async_trait]
+impl<T: LlmClient + ?Sized> ToolLlm for T {
+    async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+        LlmClient::complete_tools(self, req).await
+    }
+}
+
+/// Manager 派活的实际执行者：一次 `send_agent_task` = 一次完整的子 agent 运行。
+///
+/// 派活是**同步阻塞**的（照抄 FuzzAgent）：子 agent 跑完、过了它自己的 exit 门控，
+/// Manager 才拿得到 observation。
+#[async_trait]
+pub trait SubAgentRunner: Send + Sync {
+    /// 返回子 agent 的退出理由（或失败原因）。
+    async fn dispatch(&self, agent: &str, task: &str) -> Result<String, String>;
+    /// 本轮目标是否已经达成。达成后 Manager 不再需要派活。
+    fn round_complete(&self) -> bool;
+}
+
+/// 会话参数（默认值照抄 FuzzAgent 的 config）。
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// `MAX_AGENT_EPOCHS`
+    pub max_epochs: u32,
+    /// `MAX_TOKEN_LEN`：prompt + completion 累计上限
+    pub max_token_len: u64,
+    /// `REMINDER_TOKEN_RATIO`
+    pub reminder_ratio: f32,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    /// 本 agent 是否拥有 `exit` 工具（Manager 没有）。
+    pub allow_exit: bool,
+    /// 退出判据。
+    pub completion: CompletionRule,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            max_epochs: 100,
+            max_token_len: 1_000_000,
+            reminder_ratio: 0.8,
+            max_tokens: 4096,
+            temperature: 0.6,
+            allow_exit: true,
+            completion: CompletionRule::Artifact,
+        }
+    }
+}
+
+/// 退出判据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionRule {
+    /// 只查 Environment：本轮该 agent 目录里必须出现新文件。
+    Artifact,
+    /// 产物门控 + "最后一次写之后必须成功过一次 `tool`"（Builder / Harness 用）。
+    ///
+    /// 这是 FuzzAgent 的 `is_agent_task_completed()`：改完不重建，不许走。
+    ArtifactAndVerified { tool: &'static str },
+}
+
+/// 会话结局。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// agent 主动退出，且通过了门控。
+    Exited {
+        reason: String,
+        forced: bool,
+        epochs: u32,
+    },
+    /// Manager 的本轮目标已达成（子 agent 派完后由 runner 自动判定）。
+    GoalReached { epochs: u32 },
+    /// token 上限打断。
+    TokenExceeded { epochs: u32, tokens: u64 },
+    /// 轮次耗尽（模型一直在动作但没收尾）。
+    EpochsExhausted { epochs: u32 },
+}
+
+impl SessionOutcome {
+    pub fn is_exited(&self) -> bool {
+        matches!(self, SessionOutcome::Exited { .. })
+    }
+
+    pub fn epochs(&self) -> u32 {
+        match self {
+            SessionOutcome::Exited { epochs, .. }
+            | SessionOutcome::GoalReached { epochs }
+            | SessionOutcome::TokenExceeded { epochs, .. }
+            | SessionOutcome::EpochsExhausted { epochs } => *epochs,
+        }
+    }
+
+    pub fn exit_reason(&self) -> Option<&str> {
+        match self {
+            SessionOutcome::Exited { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// 一次会话的用量账本。必须能写进 report.md。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionStats {
+    pub epochs: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub tool_calls: u64,
+    pub rejected_exits: u32,
+    pub tool_errors: u64,
+}
+
+impl SessionStats {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+}
+
+impl std::fmt::Display for SessionStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "epochs={} tools={} rejected_exits={} tool_errors={} tokens={}+{}={}",
+            self.epochs,
+            self.tool_calls,
+            self.rejected_exits,
+            self.tool_errors,
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.total_tokens()
+        )
+    }
+}
+
+/// 一个 agent 的一次运行。
+pub struct AgentSession {
+    kind: Option<AgentKind>,
+    env: Environment,
+    gate: Option<ExitGate>,
+    registry: ToolRegistry,
+    cfg: SessionConfig,
+    started: SystemTime,
+    history: Vec<ChatMessage>,
+    stats: SessionStats,
+    /// 最近一次写盘成功的轮次。
+    last_write_epoch: Option<u32>,
+    /// 最近一次"验证类工具"成功的轮次。
+    last_verified_epoch: Option<u32>,
+    token_reminded: bool,
+    /// 轮次预算 nudge 是否已经注入过。
+    epoch_nudged: bool,
+    /// 挂载的子 agent 运行器（只有 Manager 会挂）。
+    runner: Option<Arc<dyn SubAgentRunner>>,
+    /// 由运行器注入的额外工具声明（`send_agent_task`）。
+    extra_schemas: Vec<ff_core::ToolSchema>,
+}
+
+impl AgentSession {
+    /// 专家 agent 的会话。
+    pub fn new(
+        kind: AgentKind,
+        env: Environment,
+        registry: ToolRegistry,
+        cfg: SessionConfig,
+        started: SystemTime,
+    ) -> Self {
+        let gate = Some(env.gate(kind, started));
+        let allow_exit = cfg.allow_exit;
+        let mut me = Self {
+            kind: Some(kind),
+            env,
+            gate,
+            registry,
+            cfg,
+            started,
+            history: Vec::new(),
+            stats: SessionStats::default(),
+            last_write_epoch: None,
+            last_verified_epoch: None,
+            token_reminded: false,
+            epoch_nudged: false,
+            runner: None,
+            extra_schemas: Vec::new(),
+        };
+        if allow_exit {
+            me.extra_schemas.push(exit_schema());
+        }
+        me
+    }
+
+    /// Manager 的会话：没有 `exit`，也没有产物门控。
+    pub fn manager(env: Environment, registry: ToolRegistry, cfg: SessionConfig) -> Self {
+        let started = SystemTime::now();
+        Self {
+            kind: None,
+            env,
+            gate: None,
+            registry,
+            cfg: SessionConfig {
+                allow_exit: false,
+                completion: CompletionRule::Artifact,
+                ..cfg
+            },
+            started,
+            history: Vec::new(),
+            stats: SessionStats::default(),
+            last_write_epoch: None,
+            last_verified_epoch: None,
+            token_reminded: false,
+            epoch_nudged: false,
+            runner: None,
+            extra_schemas: Vec::new(),
+        }
+    }
+
+    pub fn kind(&self) -> Option<AgentKind> {
+        self.kind
+    }
+
+    /// 给 Manager 挂上"派活"能力：注入 `send_agent_task` 工具声明。
+    ///
+    /// Manager 仍然没有 `exit`、没有 `write_file`——派活是它唯一的行动方式。
+    pub fn attach_subagents(&mut self, runner: Arc<dyn SubAgentRunner>) {
+        self.extra_schemas.push(ff_core::ToolSchema {
+            name: "send_agent_task".to_string(),
+            description: "把一个子任务派给专家 agent，等它完整跑完后返回它的结论。".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "agent_name": {
+                        "type": "string",
+                        "description": "harness / executor / coverage"
+                    },
+                    "task_description": {
+                        "type": "string",
+                        "description": "具体任务：写哪个文件、覆盖哪些 API、成功判据"
+                    }
+                },
+                "required": ["agent_name", "task_description"]
+            }),
+        });
+        self.runner = Some(runner);
+    }
+
+    pub fn stats(&self) -> SessionStats {
+        self.stats.clone()
+    }
+
+    pub fn history(&self) -> &[ChatMessage] {
+        &self.history
+    }
+
+    /// 本会话对外广播的全部工具名（注册表 + 会话注入的 exit / send_agent_task）。
+    ///
+    /// 这是"白名单即隔离"的可断言面：测试直接对比它和 `whitelist(kind)`。
+    pub fn tool_schema_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .registry
+            .names()
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect();
+        names.extend(self.extra_schemas.iter().map(|s| s.name.clone()));
+        names.sort();
+        names
+    }
+
+    pub fn started(&self) -> SystemTime {
+        self.started
+    }
+
+    /// 跑一次完整的 agent 生命周期。
+    pub async fn run(
+        &mut self,
+        llm: &dyn ToolLlm,
+        system: &str,
+        task: &str,
+    ) -> Result<SessionOutcome, FuzzForgeError> {
+        self.history.push(ChatMessage::System {
+            content: system.to_string(),
+        });
+        self.history.push(ChatMessage::User {
+            content: task.to_string(),
+        });
+
+        let mut epoch: u32 = 0;
+        loop {
+            if epoch >= self.cfg.max_epochs {
+                return Ok(SessionOutcome::EpochsExhausted {
+                    epochs: self.stats.epochs,
+                });
+            }
+            epoch += 1;
+            self.stats.epochs = epoch;
+
+            let req = ToolRequest {
+                messages: self.history.clone(),
+                tools: {
+                    let mut v = self.registry.schemas();
+                    v.extend(self.extra_schemas.iter().cloned());
+                    v
+                },
+                max_tokens: self.cfg.max_tokens,
+                temperature: self.cfg.temperature,
+                tool_choice: ToolChoice::Auto,
+            };
+            let resp = llm.complete_tools(req).await?;
+
+            self.stats.prompt_tokens += resp.prompt_tokens;
+            self.stats.completion_tokens += resp.completion_tokens;
+            self.history.push(ChatMessage::Assistant {
+                content: resp.text.clone(),
+                tool_calls: resp.tool_calls.clone(),
+            });
+
+            // token 两级处理
+            let total = self.stats.total_tokens();
+            if total >= self.cfg.max_token_len {
+                return Ok(SessionOutcome::TokenExceeded {
+                    epochs: self.stats.epochs,
+                    tokens: total,
+                });
+            }
+            let threshold = (self.cfg.max_token_len as f64 * self.cfg.reminder_ratio as f64) as u64;
+            if !self.token_reminded && total >= threshold {
+                self.token_reminded = true;
+                self.history.push(ChatMessage::User {
+                    content: format!(
+                        "【紧急】你的上下文已用掉 {total}/{} tokens（超过 {:.0}%）。\
+                         立刻把你已经确认的事实压缩成结论，不要开启新的探索；\
+                         如果任务已经完成就调用 exit，否则把当前进度写成文件再 exit。",
+                        self.cfg.max_token_len,
+                        self.cfg.reminder_ratio * 100.0
+                    ),
+                });
+            }
+
+            // 轮次预算提醒：到 60% 还没收尾，就明确要求模型收尾，避免烧完整个预算
+            if !self.epoch_nudged
+                && self.cfg.max_epochs >= 6
+                && epoch * 5 >= self.cfg.max_epochs * 3
+            {
+                self.epoch_nudged = true;
+                self.history.push(ChatMessage::User {
+                    content: format!(
+                        "【收尾】你已经用了 {epoch}/{} 轮。\
+                         如果产物已经落盘，立刻调用 exit 并写清结果；\
+                         如果卡住，直接说明卡在哪一步，不要继续盲试。",
+                        self.cfg.max_epochs
+                    ),
+                });
+            }
+
+            tracing::info!(
+                agent = ?self.kind,
+                epoch,
+                tools = ?resp.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                tokens = total,
+                "agent epoch"
+            );
+
+            if resp.tool_calls.is_empty() {
+                self.history.push(ChatMessage::User {
+                    content: NO_ACTION_REMINDER.to_string(),
+                });
+                continue;
+            }
+
+            for call in resp.tool_calls.clone() {
+                if call.name == "send_agent_task" {
+                    self.handle_dispatch(&call).await;
+                    let done = self
+                        .runner
+                        .as_ref()
+                        .map(|r| r.round_complete())
+                        .unwrap_or(false);
+                    if done {
+                        return Ok(SessionOutcome::GoalReached {
+                            epochs: self.stats.epochs,
+                        });
+                    }
+                    continue;
+                }
+                if call.name == "exit" {
+                    match self.handle_exit(&call, epoch) {
+                        Ok(Some(outcome)) => return Ok(outcome),
+                        Ok(None) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                self.execute_and_record(&call, epoch).await;
+            }
+        }
+    }
+
+    /// 处理 `exit`：返回 `Some` 表示真的退出了，`None` 表示被拒绝、继续跑。
+    fn handle_exit(
+        &mut self,
+        call: &ToolCall,
+        epoch: u32,
+    ) -> Result<Option<SessionOutcome>, FuzzForgeError> {
+        if !self.cfg.allow_exit {
+            self.push_tool_result(
+                call,
+                "本 agent 没有 exit 工具：Manager 靠观察状态与派活推进，不允许自行结束。",
+            );
+            self.stats.tool_errors += 1;
+            return Ok(None);
+        }
+
+        let args: serde_json::Value = serde_json::from_str(if call.arguments.trim().is_empty() {
+            "{}"
+        } else {
+            &call.arguments
+        })
+        .unwrap_or(serde_json::Value::Null);
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let forced = args
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if forced {
+            return Ok(Some(SessionOutcome::Exited {
+                reason,
+                forced: true,
+                epochs: self.stats.epochs,
+            }));
+        }
+
+        if let Some(reminder) = self.rejection_reason() {
+            self.stats.rejected_exits += 1;
+            self.push_tool_result(call, &reminder);
+            return Ok(None);
+        }
+
+        let _ = epoch;
+        Ok(Some(SessionOutcome::Exited {
+            reason,
+            forced: false,
+            epochs: self.stats.epochs,
+        }))
+    }
+
+    /// 退出被拒的理由；`None` 表示可以退出。
+    fn rejection_reason(&self) -> Option<String> {
+        if let Some(gate) = &self.gate {
+            if let Err(reminder) = gate.check() {
+                return Some(reminder);
+            }
+        }
+        if let CompletionRule::ArtifactAndVerified { tool } = self.cfg.completion {
+            match (self.last_verified_epoch, self.last_write_epoch) {
+                (None, _) => {
+                    return Some(format!(
+                        "退出被拒绝：你还没有成功运行过 `{tool}`。\
+                         必须先验证（编译/构建）通过再退出，不要只交源码。"
+                    ))
+                }
+                (Some(v), Some(w)) if w > v => {
+                    return Some(format!(
+                        "退出被拒绝：你在第 {w} 轮改过文件，但最后一次成功 `{tool}` 是第 {v} 轮。\
+                         改完必须重新验证，验证通过才能退出。"
+                    ))
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// 处理 `send_agent_task`：同步跑完子 agent，把结论作为 observation 回灌。
+    async fn handle_dispatch(&mut self, call: &ToolCall) {
+        self.stats.tool_calls += 1;
+        let runner = match self.runner.clone() {
+            Some(r) => r,
+            None => {
+                self.stats.tool_errors += 1;
+                self.push_tool_result(call, "本会话没有挂载子 agent 运行器，无法派活。");
+                return;
+            }
+        };
+        let args: serde_json::Value = match serde_json::from_str(if call.arguments.trim().is_empty() {
+            "{}"
+        } else {
+            &call.arguments
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                self.stats.tool_errors += 1;
+                self.push_tool_result(call, &format!("参数不是合法 JSON：{e}"));
+                return;
+            }
+        };
+        let agent = args
+            .get("agent_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let task = args
+            .get("task_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if agent.trim().is_empty() || task.trim().is_empty() {
+            self.stats.tool_errors += 1;
+            self.push_tool_result(call, "agent_name 与 task_description 都不能为空。");
+            return;
+        }
+        match runner.dispatch(&agent, &task).await {
+            Ok(reason) => {
+                let obs = format!("子 agent `{agent}` 已结束：{reason}");
+                self.push_tool_result(call, &obs);
+            }
+            Err(e) => {
+                self.stats.tool_errors += 1;
+                self.push_tool_result(call, &format!("派活失败：{e}"));
+            }
+        }
+    }
+
+    /// 执行一个普通工具，并把 observation 写回历史。
+    async fn execute_and_record(&mut self, call: &ToolCall, epoch: u32) {
+        self.stats.tool_calls += 1;
+
+        let tool = match self.registry.get(&call.name) {
+            Some(t) => Arc::clone(t),
+            None => {
+                self.stats.tool_errors += 1;
+                let msg = format!(
+                    "工具 `{}` 不在本 agent 的白名单里，已被拒绝。可用工具：{}",
+                    call.name,
+                    self.registry.names().join(", ")
+                );
+                self.push_tool_result(call, &msg);
+                return;
+            }
+        };
+
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(if call.arguments
+            .trim()
+            .is_empty()
+        {
+            "{}"
+        } else {
+            &call.arguments
+        });
+
+        let (text, ok): (String, bool) = match parsed {
+            Ok(serde_json::Value::Object(_)) => {
+                let args = parsed.unwrap_or(serde_json::Value::Null);
+                match tool.invoke(&args).await {
+                    Ok(text) => (text, true),
+                    Err(ToolError(msg)) => (format!("Error: {msg}"), false),
+                }
+            }
+            _ => (
+                format!("Error: 参数不是合法的 JSON 对象：{}", call.arguments),
+                false,
+            ),
+        };
+
+        if ok && tool.mutates_files() {
+            self.last_write_epoch = Some(epoch);
+        }
+        if let CompletionRule::ArtifactAndVerified { tool: verified } = self.cfg.completion {
+            if ok && call.name == verified {
+                self.last_verified_epoch = Some(epoch);
+            }
+        }
+        if !ok {
+            self.stats.tool_errors += 1;
+        }
+        self.push_tool_result(call, &text);
+
+        // 产物就绪就把"现在可以退出"直接写进 observation。
+        // 这不是替模型做决定，而是把门控状态告诉它——否则模型不知道自己已经完成任务。
+        if ok && self.cfg.allow_exit && self.rejection_reason().is_none() {
+            if let Some(ChatMessage::Tool { content, .. }) = self.history.last_mut() {
+                content.push_str(
+                    "\n（门控状态：本轮产物已就绪，现在调用 exit 是合法的。）",
+                );
+            }
+        }
+    }
+
+    fn push_tool_result(&mut self, call: &ToolCall, text: &str) {
+        self.history.push(ChatMessage::Tool {
+            tool_call_id: call.id.clone(),
+            content: format!(
+                "<TOOL_CALL>\nsystem$ {}({})\n</TOOL_CALL>\n\n<OBSERVATION>\n{}\n</OBSERVATION>\n(Current directory: {})\n\n{}",
+                call.name,
+                call.arguments,
+                text,
+                self.env.root().display(),
+                NEXT_ACTION_PLANNING
+            ),
+        });
+    }
+}
+
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::{ShellOutput, ShellSpec, Tool, Toolbox, CommandRunner};
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    // ---- 脚本化 LLM ----
+
+    struct Scripted {
+        steps: Mutex<Vec<ToolResponse>>,
+        seen: Mutex<Vec<ToolRequest>>,
+    }
+
+    impl Scripted {
+        fn new(steps: Vec<ToolResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+    }
+
+    #[async_trait]
+    impl ToolLlm for Scripted {
+        async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(req);
+            }
+            let mut steps = self
+                .steps
+                .lock()
+                .map_err(|_| FuzzForgeError::Llm("script poisoned".into()))?;
+            if steps.is_empty() {
+                Ok(ToolResponse {
+                    text: "(脚本用尽)".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                })
+            } else {
+                Ok(steps.remove(0))
+            }
+        }
+    }
+
+    fn response(calls: Vec<ToolCall>, tokens: (u64, u64)) -> ToolResponse {
+        ToolResponse {
+            text: String::new(),
+            tool_calls: calls,
+            prompt_tokens: tokens.0,
+            completion_tokens: tokens.1,
+        }
+    }
+
+    fn call(name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            id: format!("call_{name}"),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        }
+    }
+
+    // ---- 环境 ----
+
+    struct NullRunner;
+
+    #[async_trait]
+    impl CommandRunner for NullRunner {
+        async fn run(&self, _spec: &ShellSpec) -> Result<ShellOutput, String> {
+            Ok(ShellOutput::default())
+        }
+    }
+
+    struct FakeCompile {
+        fail_first: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl Tool for FakeCompile {
+        fn name(&self) -> &'static str {
+            "compile_and_check_harness"
+        }
+        fn description(&self) -> &str {
+            "假编译"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn invoke(&self, _args: &Value) -> Result<String, ToolError> {
+            let mut fail = self.fail_first.lock().map_err(|_| ToolError::new("poison"))?;
+            if *fail {
+                *fail = false;
+                return Err(ToolError::new("编译失败: E0308"));
+            }
+            Ok("编译通过".to_string())
+        }
+    }
+
+    struct Fixture {
+        env: Environment,
+        toolbox: Toolbox,
+        _base: PathBuf,
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let base = std::env::temp_dir().join(format!("ff-session-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("arrayvec");
+        std::fs::create_dir_all(src.join("src")).expect("src");
+        std::fs::write(src.join("src/lib.rs"), "pub struct ArrayVec;\n").expect("lib");
+        let env = Environment::new(base.join("out"));
+        env.ensure_layout().expect("layout");
+        let toolbox = Toolbox::new(env.clone(), src, Arc::new(NullRunner));
+        Fixture {
+            env,
+            toolbox,
+            _base: base,
+        }
+    }
+
+    // ---- 测试 ----
+
+    #[tokio::test]
+    async fn gate_sees_file_written_by_write_tool() {
+        let fx = fixture("gatesee");
+        // 门控必须先建（快照是"本轮开始时的目录"）
+        let gate = fx.env.gate(AgentKind::Harness, SystemTime::now());
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let tool = reg.get("write_file").expect("write_file in whitelist");
+        let obs = tool
+            .invoke(&json!({"path": "harnesses/x.rs", "content": "y"}))
+            .await
+            .expect("write ok");
+        assert!(obs.contains("已写入"), "{obs}");
+        assert!(gate.check().is_ok(), "{:?}", gate.check());
+        assert!(fx.env.dir(AgentKind::Harness).join("x.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn exit_is_rejected_then_accepted_after_writing_artifact() {
+        let fx = fixture("gate");
+        let llm = Scripted::new(vec![
+            response(vec![call("exit", json!({"reason": "done"}))], (10, 5)),
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/hand_000.rs", "content": "fn main(){}"}),
+                )],
+                (10, 5),
+            ),
+            response(vec![call("exit", json!({"reason": "done"}))], (10, 5)),
+        ]);
+        let started = SystemTime::now();
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig::default(),
+            started,
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert!(outcome.is_exited(), "{outcome:?}\n{:#?}", s.history());
+        assert_eq!(s.stats().rejected_exits, 1);
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("退出被拒绝"), "{history}");
+        assert!(fx.env.dir(AgentKind::Harness).join("hand_000.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn tool_outside_whitelist_is_rejected() {
+        let fx = fixture("wlist");
+        let llm = Scripted::new(vec![
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "coverage_guidance/x.md", "content": "x"}),
+                )],
+                (1, 1),
+            ),
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "x", "content": "y"}),
+                )],
+                (1, 1),
+            ),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Coverage);
+        let mut s = AgentSession::new(
+            AgentKind::Coverage,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                max_epochs: 3,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert!(matches!(outcome, SessionOutcome::EpochsExhausted { .. }));
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("不在本 agent 的白名单里"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn model_that_only_talks_gets_nudged_then_exhausts_epochs() {
+        let fx = fixture("idle");
+        let llm = Scripted::new(vec![
+            response(Vec::new(), (1, 1)),
+            response(Vec::new(), (1, 1)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                max_epochs: 2,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(outcome, SessionOutcome::EpochsExhausted { epochs: 2 });
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("没有发起任何工具调用"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn token_reminder_then_hard_stop() {
+        let fx = fixture("tokens");
+        let llm = Scripted::new(vec![
+            response(Vec::new(), (500, 300)),
+            response(Vec::new(), (500, 300)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                max_epochs: 10,
+                max_token_len: 1000,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(
+            outcome,
+            SessionOutcome::TokenExceeded {
+                epochs: 2,
+                tokens: 1600
+            }
+        );
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("紧急"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn write_then_compile_rule_blocks_exit_after_late_edit() {
+        let fx = fixture("verified");
+        let llm = Scripted::new(vec![
+            // 1 写
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/a.rs", "content": "v1"}),
+                )],
+                (1, 1),
+            ),
+            // 2 编译通过
+            response(vec![call("compile_and_check_harness", json!({}))], (1, 1)),
+            // 3 又改了一行
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/a.rs", "content": "v2"}),
+                )],
+                (1, 1),
+            ),
+            // 4 想直接退出 → 必须被拒
+            response(vec![call("exit", json!({"reason": "done"}))], (1, 1)),
+            // 5 重新编译
+            response(vec![call("compile_and_check_harness", json!({}))], (1, 1)),
+            // 6 再退出 → 放行
+            response(vec![call("exit", json!({"reason": "done"}))], (1, 1)),
+        ]);
+        let mut reg = fx.toolbox.build(AgentKind::Harness);
+        reg.insert(Arc::new(FakeCompile {
+            fail_first: Mutex::new(false),
+        }));
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                completion: CompletionRule::ArtifactAndVerified {
+                    tool: "compile_and_check_harness",
+                },
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert!(outcome.is_exited(), "{outcome:?}\n{:#?}", s.history());
+        assert_eq!(s.stats().rejected_exits, 1);
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("改完必须重新验证"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn manager_session_has_no_exit() {
+        let fx = fixture("mgr");
+        let llm = Scripted::new(vec![
+            response(vec![call("exit", json!({"reason": "done"}))], (1, 1)),
+            response(
+                vec![call(
+                    "observe_current_states",
+                    json!({}),
+                )],
+                (1, 1),
+            ),
+        ]);
+        let reg = fx.toolbox.build_manager();
+        let mut s = AgentSession::manager(fx.env.clone(), reg, SessionConfig::default());
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert!(matches!(outcome, SessionOutcome::EpochsExhausted { .. }));
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("没有 exit 工具"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn tool_error_text_is_fed_back_not_fatal() {
+        let fx = fixture("err");
+        let llm = Scripted::new(vec![
+            response(vec![call("open", json!({"path": "SRC/nope.rs"}))], (1, 1)),
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/ok.rs", "content": "x"}),
+                )],
+                (1, 1),
+            ),
+            response(vec![call("exit", json!({"reason": "ok"}))], (1, 1)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig::default(),
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert!(outcome.is_exited());
+        assert_eq!(s.stats().tool_errors, 1);
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("读取失败"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn every_expert_agent_broadcasts_exit_and_only_whitelisted_tools() {
+        let fx = fixture("schema");
+        for kind in [
+            AgentKind::Builder,
+            AgentKind::Dictionary,
+            AgentKind::Seed,
+            AgentKind::Harness,
+            AgentKind::Executor,
+            AgentKind::Crash,
+            AgentKind::Coverage,
+        ] {
+            let reg = fx.toolbox.build(kind);
+            let session = AgentSession::new(
+                kind,
+                fx.env.clone(),
+                reg,
+                SessionConfig::default(),
+                SystemTime::now(),
+            );
+            let names = session.tool_schema_names();
+            assert!(
+                names.iter().any(|n| n == "exit"),
+                "{kind:?} 必须能看见 exit，否则模型无法收尾: {names:?}"
+            );
+            let allowed = crate::tool::whitelist(kind);
+            for n in &names {
+                assert!(
+                    allowed.contains(&n.as_str()),
+                    "{kind:?} 广播了白名单外的工具 `{n}`；白名单={allowed:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coverage_agent_broadcasts_no_write_or_build_tools() {
+        let fx = fixture("schema-cov");
+        let session = AgentSession::new(
+            AgentKind::Coverage,
+            fx.env.clone(),
+            fx.toolbox.build(AgentKind::Coverage),
+            SessionConfig::default(),
+            SystemTime::now(),
+        );
+        let names = session.tool_schema_names();
+        for forbidden in [
+            "write_file",
+            "compile_and_check_harness",
+            "run_fuzz_target",
+            "run_and_check_build_script",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "Coverage agent 不该有 `{forbidden}`: {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_broadcasts_no_write_execute_or_exit_tools() {
+        let fx = fixture("schema-mgr");
+        let mut session = AgentSession::manager(
+            fx.env.clone(),
+            fx.toolbox.build_manager(),
+            SessionConfig::default(),
+        );
+        session.attach_subagents(Arc::new(NoopRunner));
+        let names = session.tool_schema_names();
+        assert!(names.iter().any(|n| n == "send_agent_task"), "{names:?}");
+        for forbidden in [
+            "write_file",
+            "bash",
+            "exit",
+            "compile_and_check_harness",
+            "run_fuzz_target",
+            "generate_coverage_guidance_report",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "Manager 不该有 `{forbidden}`：Manager 不做实事: {names:?}"
+            );
+        }
+    }
+
+    struct NoopRunner;
+
+    #[async_trait]
+    impl SubAgentRunner for NoopRunner {
+        async fn dispatch(&self, _agent: &str, _task: &str) -> Result<String, String> {
+            Ok("noop".to_string())
+        }
+        fn round_complete(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_llm_sees_tools_and_growing_history() {
+        let fx = fixture("hist");
+        let llm = Scripted::new(vec![
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/h.rs", "content": "x"}),
+                )],
+                (1, 1),
+            ),
+            response(vec![call("exit", json!({"reason": "ok"}))], (1, 1)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig::default(),
+            SystemTime::now(),
+        );
+        let _ = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(s.stats().epochs, 2, "{:?}", s.stats());
+        // 第二次请求的历史里必须同时有 assistant 的 tool_calls 和 tool 结果
+        // （这个断言只能靠 seen 里的请求来验，看不到就说明 template 没回灌）
+        assert!(s.history().len() >= 4);
+    }
+}

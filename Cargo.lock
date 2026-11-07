@@ -296,6 +296,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "ff-core",
+ "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

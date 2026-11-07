@@ -6,6 +6,7 @@
 //! ff run     --crate <name> [--rounds N] [--fuzz-secs N] [--instances N] [--workdir PATH]
 //! ff resume  [--workdir PATH]
 //! ff status  [--workdir PATH]
+//! ff agent-round --crate <name> --src <PATH> --out <PATH>   # LLM agent 跑一轮
 //! ```
 //!
 //! `status` 真实读取落盘状态：`<workdir>/manifest.json` 与
@@ -24,6 +25,7 @@ mod adapter;
 mod autoprofile;
 mod generator;
 mod llm_generator;
+mod runner;
 mod sink;
 mod source_context;
 mod variant;
@@ -63,6 +65,8 @@ enum Command {
     Resume(WorkdirArgs),
     /// 打印 workdir 里的当前进度
     Status(WorkdirArgs),
+    /// 用 Manager + 三个专家 agent（LLM 驱动）在真实 crate 上跑一轮
+    AgentRound(AgentRoundArgs),
 }
 
 /// `ff run` 的参数。
@@ -83,6 +87,29 @@ struct RunArgs {
     /// run 目录（manifest.json 所在目录）
     #[arg(long, value_name = "PATH", default_value = ".")]
     workdir: PathBuf,
+}
+
+/// `ff agent-round` 的参数。
+#[derive(Debug, Args)]
+struct AgentRoundArgs {
+    /// 目标 crate 名称
+    #[arg(long = "crate", value_name = "NAME")]
+    crate_name: String,
+    /// crate 源码树（只读）
+    #[arg(long, value_name = "PATH")]
+    src: PathBuf,
+    /// 产物目录（agent 的 $OUTPUT）
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    /// 每个 campaign 的秒数
+    #[arg(long = "fuzz-secs", value_name = "N", default_value_t = 120)]
+    fuzz_secs: u64,
+    /// 单个专家 agent 的最大轮次
+    #[arg(long = "agent-epochs", value_name = "N", default_value_t = 40)]
+    agent_epochs: u32,
+    /// Manager 的最大轮次
+    #[arg(long = "manager-epochs", value_name = "N", default_value_t = 24)]
+    manager_epochs: u32,
 }
 
 /// `ff resume` / `ff status` 共用的参数。
@@ -107,6 +134,7 @@ async fn main() -> ExitCode {
             println!("{}", collect_status(&args.workdir).render());
             Ok(())
         }
+        Command::AgentRound(args) => agent_round_command(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -158,6 +186,72 @@ fn llm_client_from_env() -> Option<llm_generator::Client> {
             None
         }
     }
+}
+
+/// 从环境变量取配置；缺了就**报错**，绝不静默回退到确定性路径。
+fn require_env(primary: &str, fallback: &str) -> Result<String, FuzzForgeError> {
+    std::env::var(primary)
+        .ok()
+        .or_else(|| std::env::var(fallback).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            FuzzForgeError::Llm(format!(
+                "缺少 {primary}（或 {fallback}）：agent 模式必须接真实模型，不允许回退到确定性路径"
+            ))
+        })
+}
+
+/// `ff agent-round`：Manager + Harness/Executor/Coverage 三个 agent 跑一轮。
+async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError> {
+    if !args.src.is_dir() {
+        return Err(FuzzForgeError::config(format!(
+            "源码树不存在：{}",
+            args.src.display()
+        )));
+    }
+    let base_url = require_env("RUSTFUZZ_LLM_BASE_URL", "OPENAI_BASE_URL")?;
+    let model = require_env("RUSTFUZZ_LLM_MODEL", "OPENAI_MODEL")?;
+
+    let mut config = LlmConfig {
+        base_url,
+        model: model.clone(),
+        ..LlmConfig::default()
+    };
+    config.max_tokens = 4096;
+    config.temperature = 0.6;
+    let client = ff_llm::OpenAiLlmClient::from_env(config)?;
+
+    let round_cfg = ff_agents::orchestrator::RoundConfig {
+        crate_name: args.crate_name.clone(),
+        src: args.src.clone(),
+        out: args.out.clone(),
+        campaign_budget_s: args.fuzz_secs,
+        agent_epochs: args.agent_epochs,
+        manager_epochs: args.manager_epochs,
+    };
+    let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
+    let command_runner: std::sync::Arc<dyn ff_agents::tool::CommandRunner> =
+        std::sync::Arc::new(runner::TokioRunner);
+    let dispatcher = std::sync::Arc::new(
+        ff_agents::orchestrator::RoundDispatcher::new(round_cfg, llm, command_runner)?,
+    );
+    let report = dispatcher.run_round().await?;
+    println!("{}", report.render());
+
+    let markdown = format!(
+        "# ff agent-round\n\n- crate: `{}`\n- model: `{}`\n- started: {:?}\n- finished: {:?}\n\n## 汇总\n\n```\n{}\n```\n",
+        report.crate_name,
+        model,
+        report.started_at,
+        report.finished_at,
+        report.render()
+    );
+    let path = args.out.join("round_report.md");
+    std::fs::write(&path, markdown.as_bytes())
+        .map_err(|e| FuzzForgeError::io(&path, e))?;
+    println!("report: {}", path.display());
+    Ok(())
 }
 
 /// `ff run`：折配置 → 写 manifest 与 workspace 指针 → 交给 `execute`。
