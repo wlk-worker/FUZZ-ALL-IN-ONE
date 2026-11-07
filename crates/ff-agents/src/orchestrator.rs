@@ -602,6 +602,11 @@ impl RoundDispatcher {
             .unwrap_or_default();
         // P1：API 面 grounding。LLM 凭记忆写 API 语义是 A/D 的共同根因
         // （zero_filled 的 len、take 的返回值、TinyVec 没有 dedup）。
+        // 进化：上一轮最优个体（campaign 通过 FF_ELITE_HARNESS 传入源码路径）。
+        // slot 0 原样保留（只修编译），slot 1.. 各做一个**不同方向**的补丁。
+        let elite_path = std::env::var("FF_ELITE_HARNESS").ok().filter(|p| {
+            !p.is_empty() && std::path::Path::new(p).is_file()
+        });
         let api_surface = crate::api_surface::extract(&self.cfg.src);
         let api_block = format!(
             "\n\n## crate 的真实 API 面（**只能使用这里出现的签名与方法名**；\n\
@@ -616,6 +621,31 @@ impl RoundDispatcher {
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
             let ctx = self.ctx.clone();
+            // 方向：slot 0 = 保留精英（只修编译）；其余槽各取一个 guidance 作为补丁方向，
+            // 没有 guidance 时退化为"加深状态序列"，不重复方向。
+            let direction_note = if let Some(elite) = &elite_path {
+                let dir = if slot == 0 {
+                    "原样保留（只允许修编译错误，禁止改逻辑）".to_string()
+                } else if let Some((name, _)) = guidances.get(slot as usize) {
+                    format!("只针对 `{name}` 里列出的目标 API 组打补丁，其余部分原样保留")
+                } else {
+                    "只加深状态序列（+50% 操作步数），其余部分原样保留".to_string()
+                };
+                format!(
+                    "\n\n## 精英保留（本轮必须遵守）\n\
+                     上一轮最优 harness 在 `{elite}`。**先用 bash `cp` 把它复制到 \n\
+                     `harnesses/harness_{id}.rs`，然后只做下面这一个方向的补丁：\n\
+                     方向：{dir}\n\
+                     禁止：重写整个文件、换一套操作、删掉已有 API 覆盖。
+                     硬要求：最终文件与精英源码**必须至少有一处不同**（空 diff 视为未完成）；
+                     但差异只允许落在你这一路的方向内。",
+                    elite = elite,
+                    id = id,
+                    dir = dir
+                )
+            } else {
+                String::new()
+            };
             let guidance_note = match guidances.get(slot as usize) {
                 Some((name, text)) => {
                     if let Ok(mut m) = self.guidance_prompt.lock() {
@@ -640,7 +670,7 @@ impl RoundDispatcher {
                  只负责这一路：独立读源码、独立写 `harnesses/harness_{id}.rs`、独立编译。\
                  尽量选一组与其他路不重叠的 API（不知道别人选了什么，就选你判断最能展开状态的）。\
                  在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。\n\
-                 {hints}{guidance_note}{api_block}",
+                 {hints}{guidance_note}{direction_note}{api_block}",
                 slot + 1
             );
             let slot_id = id.clone();

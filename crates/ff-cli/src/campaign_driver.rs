@@ -151,6 +151,18 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         println!("[campaign] ==== R{n}/{} start ====", args.rounds);
+        // 进化：把上一轮选出的精英源码路径传给 agent-round（slot 0 原样保留）
+        let elite_file = args.base.join("elite.json");
+        let mut elite_env: Vec<(&str, String)> = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(&elite_file) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(p) = v.get("source_path").and_then(|x| x.as_str()) {
+                    if std::path::Path::new(p).is_file() {
+                        elite_env.push(("FF_ELITE_HARNESS", p.to_string()));
+                    }
+                }
+            }
+        }
         let frozen_env: Vec<(&str, String)> = frozen_denominator
             .iter()
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
@@ -175,7 +187,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             args.manager_epochs.to_string(),
             "--max-round-tokens".to_string(),
             args.max_round_tokens.to_string(),
-        ], &frozen_env)
+        ], &[frozen_env, elite_env.clone()].concat())
         .await?;
         if !ok {
             let _ = write_report(&args);
@@ -236,6 +248,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 "R{n} 的 ff findings 失败；已写 report.md；不写完成标记"
             )));
         }
+
+        // 进化选择：读 attribution 与各 harness 的固定分母覆盖，选出本轮最优。
+        select_elite(&args, n)?;
 
         // 全部成功才写完成标记
         let marker_body = serde_json::json!({
@@ -353,6 +368,72 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
     println!("[campaign] 报告：{}", path.display());
     println!("{md}");
+    Ok(())
+}
+
+/// 选择本轮最优个体：覆盖分支数优先，其次 execs；崩溃/未测的不能当选。
+/// 写 elite.json（下一轮作为 slot 0 输入）与 lineage.jsonl（可归因）。
+fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
+    let out = args.base.join(format!("r{round}"));
+    let attr = std::fs::read_to_string(out.join("attribution.md")).unwrap_or_default();
+    let mut best: Option<(String, u64, u64)> = None; // (id, covered, execs)
+    for line in attr.lines() {
+        let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+        if cells.len() < 6 || !cells[1].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if cells[2] != "Measured" { continue; }
+        let id = cells[1].to_string();
+        let execs: u64 = cells[3].replace(',', "").trim().parse().unwrap_or(0);
+        // 覆盖：读该 harness 的 coverage_report.md 的"固定分母 X/Y"
+        let cr = out.join(format!("fuzzers/fuzzer_{id}/coverage/coverage_report.md"));
+        let covered = std::fs::read_to_string(&cr)
+            .ok()
+            .and_then(|t| {
+                t.lines().find(|l| l.contains("固定分母")).and_then(|l| {
+                    let rest = l.split("固定分母").nth(1)?;
+                    let digits: String = rest
+                        .chars()
+                        .skip_while(|c| !c.is_ascii_digit())
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    digits.parse::<u64>().ok()
+                })
+            })
+            .unwrap_or(0);
+        match &best {
+            Some((_, bc, be)) if (*bc, *be) >= (covered, execs) => {}
+            _ => best = Some((id, covered, execs)),
+        }
+    }
+    let Some((id, covered, execs)) = best else {
+        println!("[campaign] R{round}：没有可选的 measured 个体（跳过精英更新）");
+        return Ok(());
+    };
+    let src = out.join("harnesses").join(format!("harness_{id}.rs"));
+    let elite = serde_json::json!({
+        "round": round,
+        "harness_id": id,
+        "source_path": src.display().to_string(),
+        "covered_branches": covered,
+        "execs": execs,
+    });
+    let elite_file = args.base.join("elite.json");
+    std::fs::write(&elite_file, serde_json::to_vec_pretty(&elite).unwrap_or_default())
+        .map_err(|e| FuzzForgeError::io(&elite_file, e))?;
+    let line = serde_json::json!({
+        "round": round,
+        "selected_harness": id,
+        "covered_branches": covered,
+        "execs": execs,
+    });
+    use std::io::Write;
+    let lineage = args.base.join("lineage.jsonl");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&lineage)
+        .map_err(|e| FuzzForgeError::io(&lineage, e))?;
+    writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default())
+        .map_err(|e| FuzzForgeError::io(&lineage, e))?;
+    println!("[campaign] R{round} 精英：harness_{id}（覆盖 {covered}，execs {execs}）");
     Ok(())
 }
 
