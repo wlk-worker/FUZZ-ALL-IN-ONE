@@ -140,7 +140,9 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
             if path.extension().map(|x| x == "json").unwrap_or(false) {
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if let Ok(f) = serde_json::from_str::<ff_agents::findings::Finding>(&text) {
-                        if !f.missing_fields().is_empty() {
+                        // 字段不全，或者 headline 记录已经站不住（崩在 harness / 0 字节输入 /
+                        // 重放不齐）——后者是 `--injected` 直通晋升留下的假记录。
+                        if !f.missing_fields().is_empty() || !finding_evidence_ok(&f) {
                             let revoked = path.with_extension("json.revoked");
                             let _ = std::fs::rename(&path, revoked);
                         }
@@ -198,11 +200,32 @@ fn build_finding(
 
     let replays = parse_replays(triage_text);
     let verdict = parse_field(triage_text, "- 判定：`").unwrap_or_default();
+    // 证据门：confirmed / confirmed-injected 都必须满足机械条件。
+    // `--injected` 只说明"靶子 crate 被注入过缺陷"，不是一条 finding 的证据；
+    // 上一版只要加 `--injected` 就把任何 candidate 晋升成 confirmed-injected，
+    // 连"崩在 harness 自己、触发输入 0 字节"的记录都能进 headline。
+    let anchor_in_src = match src {
+        Some(s) => anchor_path_in_src(&anchor, s),
+        None => false,
+    };
+    let replay_ok = replays.len() == 3
+        && replays.iter().all(|r| r.exit_code != 0)
+        && replays
+            .iter()
+            .map(|r| normalize_top(&r.stack_top))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == 1;
+    let reproducible = anchor_in_src && bytes > 0 && replay_ok;
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug -> confirmed；
     // 其余（candidate）也可复现，但**不计入 headline**。
     let finding_triage = if injected {
-        FindingTriage::ConfirmedInjected
-    } else if verdict == "library-bug" {
+        if reproducible {
+            FindingTriage::ConfirmedInjected
+        } else {
+            FindingTriage::Candidate
+        }
+    } else if verdict == "library-bug" && reproducible {
         FindingTriage::Confirmed
     } else {
         FindingTriage::Candidate
@@ -244,6 +267,26 @@ fn build_finding(
         round_id: round_id.to_string(),
         harness_id: harness_id.to_string(),
     }
+}
+
+/// 三次重放的栈顶对比：去掉 `thread '<unnamed>' (<tid>)` 前缀（tid 每次都变）。
+fn normalize_top(s: &str) -> String {
+    match s.find("panicked at") {
+        Some(i) => s[i..].trim().to_string(),
+        None => s.trim().to_string(),
+    }
+}
+
+/// 锚点是否落在 crate 源码树里（harness 自己的断言、fuzz_targets 都不算）。
+fn anchor_path_in_src(anchor: &str, src: &Path) -> bool {
+    let file = anchor.rsplit_once(':').map(|(f, _)| f).unwrap_or(anchor);
+    if file.contains("fuzz_targets") || file.contains("/harnesses/") {
+        return false;
+    }
+    let root = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    let f = Path::new(file);
+    let f = f.canonicalize().unwrap_or_else(|_| f.to_path_buf());
+    f.starts_with(&root)
 }
 
 /// 把 `file:line` 反查成 `Impl::fn`，再尽力走一跳委派得到公开 API。
@@ -440,5 +483,74 @@ fn read_git_head(out: &Path) -> Option<String> {
         if !cur.pop() {
             return None;
         }
+    }
+}
+
+/// headline 记录是否仍然站得住（幂等重跑时撤销假记录用）。
+/// 这三条正是 `--injected` 直通晋升当初漏掉的：崩在 harness、0 字节输入、重放不齐。
+fn finding_evidence_ok(f: &Finding) -> bool {
+    if f.api_impl.contains("fuzz_targets") || f.api_impl.contains("/harnesses/") {
+        return false;
+    }
+    if f.trigger_input.bytes == 0 {
+        return false;
+    }
+    if matches!(
+        f.triage,
+        FindingTriage::Confirmed | FindingTriage::ConfirmedInjected
+    ) {
+        return f.replays.len() == 3 && f.replays.iter().all(|r| r.exit_code != 0);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Finding {
+        serde_json::from_str(s).expect("finding json")
+    }
+
+    fn stamp() -> String {
+        std::env::temp_dir()
+            .join(format!("ff-trigger-{}.bin", std::process::id()))
+            .display()
+            .to_string()
+    }
+
+    #[test]
+    fn evidence_gate_rejects_harness_anchor_and_empty_input() {
+        let p = stamp();
+        std::fs::write(&p, [1u8]).expect("w");
+        let base = format!(
+            r#"{{"crate_name":"c","crate_version":"v","api_impl":"{}",
+                "trigger_input":{{"path":"{}","sha256":"aa","bytes":{}}},
+                "expected_vs_actual":"e","repro_command":"r",
+                "replays":[{{"exit_code":77,"stack_top":"a"}},{{"exit_code":77,"stack_top":"a"}},{{"exit_code":77,"stack_top":"a"}}],
+                "triage":"confirmed-injected","oracle_type":"panic/asan","cost_tokens":0,
+                "commit":"c","harness_sha256":"h","binary_sha256":"b","round_id":"r","harness_id":"1"}}"#,
+            "fuzz_targets/harness_0001.rs:11", p, 1
+        );
+        assert!(!finding_evidence_ok(&parse(&base)), "崩在 harness 不该进 headline");
+
+        let empty = base.replace("\"bytes\":1", "\"bytes\":0");
+        assert!(!finding_evidence_ok(&parse(&empty)), "0 字节输入不该进 headline");
+
+        let ok = base.replace("fuzz_targets/harness_0001.rs:11", "/src/src/lib.rs:5");
+        assert!(finding_evidence_ok(&parse(&ok)), "crate 内锚点 + 非空输入应通过");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn anchor_path_in_src_rejects_harness_paths() {
+        let d = std::env::temp_dir().join(format!("ff-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).expect("dir");
+        std::fs::write(d.join("src/lib.rs"), "fn a() {}").expect("w");
+        let anchor = format!("{}:1", d.join("src/lib.rs").display());
+        assert!(anchor_path_in_src(&anchor, &d));
+        assert!(!anchor_path_in_src("fuzz_targets/harness_0001.rs:1", &d));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

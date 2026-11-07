@@ -27,8 +27,13 @@ pub fn extract(src_root: &Path) -> String {
     extract_by_scan(src_root)
 }
 
-/// 从 rustdoc JSON 里抽公开函数：`index` 里带 `name` + `docs` + `inner.function` 的条目。
+/// 从 rustdoc JSON 里抽公开函数：方法归属靠 `index` 里的 `impl` 条目
+/// （`inner.impl.for` + `inner.impl.items` 的 id 列表），签名靠 `inner.function.sig`。
+///
 /// 只做 best-effort（rustdoc JSON 的 schema 随 nightly 变动），失败返回空 -> 调用方回退。
+/// **不许返回降级清单**：如果 impl 存在却一个 owner 都解析不出来，说明 schema 变了，
+/// 返回空让行扫描兜底（上一版返回 `crate::push()` 之类无 owner/无签名的名字，
+/// 反而覆盖了原本可用的行扫描）。
 pub fn extract_rustdoc(json: &str) -> String {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
         return String::new();
@@ -36,15 +41,54 @@ pub fn extract_rustdoc(json: &str) -> String {
     let Some(index) = v.get("index").and_then(|i| i.as_object()) else {
         return String::new();
     };
-    let mut lines: Vec<String> = Vec::new();
+    // rustdoc 用 crate_id 区分来源：0 是本 crate，其余是 core/std/依赖（不要）。
+    let local = |item: &serde_json::Value| {
+        item.get("crate_id").and_then(|x| x.as_u64()) == Some(0)
+    };
+
+    // 1) impl -> (方法 id -> owner 类型名)
+    let mut owner_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut impl_count = 0usize;
     for item in index.values() {
-        let Some(name) = item.get("name").and_then(|n| n.as_str()) else { continue };
-        let Some(inner) = item.get("inner") else { continue };
-        let Some(func) = inner.get("function") else { continue };
-        // 只保留有签名的函数
-        if func.get("sig").is_none() && func.get("decl").is_none() {
+        let Some(imp) = item.get("inner").and_then(|i| i.get("impl")) else { continue };
+        if !local(item) {
             continue;
         }
+        impl_count += 1;
+        let owner = imp
+            .get("for")
+            .and_then(render_ty)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "crate".to_string());
+        if let Some(items) = imp.get("items").and_then(|x| x.as_array()) {
+            for assoc in items {
+                // rustdoc 的 items 是 id 数组（数字），不是对象。
+                if let Some(aid) = assoc.as_u64() {
+                    owner_of.insert(aid.to_string(), owner.clone());
+                }
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut methods = 0usize;
+    for (id, item) in index {
+        if !local(item) {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(|n| n.as_str()) else { continue };
+        let Some(func) = item.get("inner").and_then(|i| i.get("function")) else { continue };
+        let Some(sig) = func.get("sig") else { continue };
+        let owner = owner_of.get(id).cloned().unwrap_or_else(|| "crate".to_string());
+        if owner != "crate" {
+            methods += 1;
+        }
+        let params = render_params(sig);
+        let ret = sig
+            .get("output")
+            .and_then(render_ty)
+            .map(|t| format!(" -> {t}"))
+            .unwrap_or_default();
         let doc = item
             .get("docs")
             .and_then(|d| d.as_str())
@@ -56,22 +100,104 @@ pub fn extract_rustdoc(json: &str) -> String {
             .chars()
             .take(80)
             .collect::<String>();
-        let owner = item
-            .get("parent")
-            .and_then(|p| index.get(p.as_str()?))
-            .and_then(|p| p.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("crate");
-        lines.push(format!("- `{owner}::{name}()` — {doc}"));
+        lines.push(format!("- `{owner}::{name}({params}){ret}` — {doc}"));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    // 有 impl 却解析不出任何方法的 owner：schema 不认识了，交给行扫描。
+    if impl_count > 0 && methods == 0 {
+        return String::new();
     }
     lines.sort();
     lines.dedup();
-    lines.truncate(200);
-    let mut out = lines.join("\n");
-    if !out.is_empty() {
+    let mut out = String::new();
+    for l in lines.iter().take(160) {
+        if out.len() + l.len() > 12_000 {
+            out.push_str("- …（清单已截断：只保留前 160 条/12KB）\n");
+            break;
+        }
+        out.push_str(l);
         out.push('\n');
     }
     out
+}
+
+/// 把 rustdoc 的类型 JSON 渲染成可读文本；不认识的形状返回空（调用方用 `_`）。
+fn render_ty(v: &serde_json::Value) -> Option<String> {
+    if let Some(g) = v.get("generic") {
+        return g.as_str().map(|s| s.to_string());
+    }
+    if let Some(p) = v.get("primitive") {
+        return p.as_str().map(|s| s.to_string());
+    }
+    if let Some(rp) = v.get("resolved_path") {
+        return rp.get("path").and_then(|p| p.as_str()).map(|s| s.to_string());
+    }
+    if let Some(b) = v.get("borrowed_ref") {
+        let inner = b.get("type").and_then(render_ty).unwrap_or_else(|| "_".into());
+        let lt = b.get("lifetime").and_then(|l| l.as_str()).map(|l| format!("{l} ")).unwrap_or_default();
+        let m = if b.get("is_mutable").and_then(|m| m.as_bool()).unwrap_or(false) { "mut " } else { "" };
+        return Some(format!("&{lt}{m}{inner}"));
+    }
+    if let Some(s) = v.get("slice") {
+        return Some(format!("[{}]", s.get("generic").and_then(|g| g.as_str()).unwrap_or("_")));
+    }
+    if let Some(a) = v.get("array") {
+        let inner = a.get("type").and_then(render_ty).unwrap_or_else(|| "_".into());
+        let len = a.get("len").and_then(|l| l.as_str()).unwrap_or("_");
+        return Some(format!("[{inner}; {len}]"));
+    }
+    if let Some(t) = v.get("tuple") {
+        let parts: Vec<String> = t
+            .as_array()?
+            .iter()
+            .map(|x| render_ty(x).unwrap_or_else(|| "_".into()))
+            .collect();
+        return Some(format!("({})", parts.join(", ")));
+    }
+    if let Some(r) = v.get("raw_pointer") {
+        let inner = r.get("type").and_then(render_ty).unwrap_or_else(|| "_".into());
+        let m = if r.get("is_mutable").and_then(|m| m.as_bool()).unwrap_or(false) { "mut" } else { "const" };
+        return Some(format!("*{m} {inner}"));
+    }
+    if v.get("impl_trait").is_some() {
+        return Some("impl Trait".into());
+    }
+    if v.get("dyn_trait").is_some() {
+        return Some("dyn Trait".into());
+    }
+    if let Some(q) = v.get("qualified_path") {
+        return q.get("name").and_then(|n| n.as_str()).map(|s| s.to_string());
+    }
+    if v.get("infer").is_some() {
+        return Some("_".into());
+    }
+    if v.get("function_pointer").is_some() {
+        return Some("fn(..)".into());
+    }
+    None
+}
+
+/// `["self", {...}], ["x", {...}]` -> `self, x: T`
+fn render_params(sig: &serde_json::Value) -> String {
+    let Some(inputs) = sig.get("inputs").and_then(|x| x.as_array()) else {
+        return String::new();
+    };
+    inputs
+        .iter()
+        .filter_map(|pair| {
+            let a = pair.as_array()?;
+            let name = a.first()?.as_str()?;
+            let ty = a.get(1).and_then(render_ty).unwrap_or_else(|| "_".into());
+            Some(if name == "self" {
+                "self".to_string()
+            } else {
+                format!("{name}: {ty}")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// 行扫描回退实现（原逻辑）。
@@ -236,26 +362,45 @@ fn format_sig(owner: &str, sig: &str) -> String {
 }
 
 
-    #[test]
-    fn extract_rustdoc_uses_parent_and_doc_first_line() {
-        let json = r#"{
-          "index": {
-            "0": {"name": "push", "docs": "Push one element. Panics if full.", "parent": "1",
-                  "inner": {"function": {"sig": {"inputs": []}}}},
-            "1": {"name": "ArrayVec", "inner": {"struct": {}}},
-            "2": {"name": "private", "inner": {"function": {"sig": {"inputs": []}}}}
-          }
-        }"#;
-        let out = extract_rustdoc(json);
-        assert!(out.contains("ArrayVec::push()"), "{out}");
-        assert!(out.contains("Push one element"), "{out}");
-        assert!(!out.contains("Panics if full"), "只取 doc 首句: {out}");
-        assert!(out.contains("crate::private()"), "无 parent 归到 crate: {out}");
-    }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_rustdoc_uses_impl_items_for_owner_and_sig() {
+        // 真实形状（tinyvec 实测）：函数条目没有 parent；owner 来自 impl 条目的
+        // `inner.impl.for`，归属关系来自 `inner.impl.items`（id 数组）；签名在 `sig`。
+        let json = r#"{
+          "index": {
+            "10": {"id":10,"crate_id":0,"name":"push","docs":"Push one element. Panics if full.",
+                   "inner":{"function":{"sig":{"inputs":[["self",{"borrowed_ref":{"lifetime":null,"is_mutable":true,"type":{"generic":"Self"}}}],["x",{"generic":"T"}]],"output":null}}}},
+            "11": {"id":11,"crate_id":0,"name":"len","docs":"Length.",
+                   "inner":{"function":{"sig":{"inputs":[["self",{"generic":"Self"}]],"output":{"primitive":"usize"}}}}},
+            "20": {"id":20,"crate_id":0,"name":null,
+                   "inner":{"impl":{"for":{"resolved_path":{"path":"ArrayVec","id":19,"args":null}},"items":[10,11]}}},
+            "30": {"id":30,"crate_id":0,"name":"free_fn","docs":"Free.",
+                   "inner":{"function":{"sig":{"inputs":[],"output":null}}}},
+            "40": {"id":40,"crate_id":1,"name":"foreign","docs":"外部条目。",
+                   "inner":{"function":{"sig":{"inputs":[],"output":null}}}}
+          }
+        }"#;
+        let out = extract_rustdoc(json);
+        assert!(out.contains("ArrayVec::push(self, x: T)"), "{out}");
+        assert!(out.contains("ArrayVec::len(self) -> usize"), "{out}");
+        assert!(out.contains("crate::free_fn()"), "{out}");
+        assert!(out.contains("Push one element"), "{out}");
+        assert!(!out.contains("Panics if full"), "只取 doc 首句: {out}");
+        assert!(!out.contains("foreign"), "crate_id!=0 的外部条目不应出现: {out}");
+    }
+
+    #[test]
+    fn extract_rustdoc_returns_empty_when_schema_unknown() {
+        // 有 impl、但 items 指向不存在的条目：不能给降级清单，必须回退行扫描。
+        let json = r#"{"index":{
+            "20":{"crate_id":0,"name":null,"inner":{"impl":{"for":{"resolved_path":{"path":"X"}},"items":[999]}}}
+        }}"#;
+        assert!(extract_rustdoc(json).is_empty());
+    }
 
     #[test]
     fn extracts_pub_fn_with_doc_and_impl_type() {

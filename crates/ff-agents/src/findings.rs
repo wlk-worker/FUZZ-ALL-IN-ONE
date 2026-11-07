@@ -222,6 +222,17 @@ pub fn record(out: &Path, finding: Finding, raw_artifact: Option<&Path>) -> Ledg
             res.accepted.push(id);
         }
     } else {
+        // 幂等：同一 id 已经有一条合格记录时，这次字段不全的重建不许把它降级，
+        // 也不许在 near_misses 里重复计数（历史 bug：同一 harness 既在 findings 里被
+        // headline 数一次，又在 near_misses 里单列一次，accepted=0/rejected=1 同时出现）。
+        let accepted = out.join("findings").join(format!("{id}.json"));
+        if accepted.is_file() {
+            let stale = out.join("near_misses").join(&id);
+            if stale.is_dir() {
+                let _ = std::fs::remove_dir_all(&stale);
+            }
+            return res;
+        }
         let dir = out.join("near_misses").join(&id);
         std::fs::create_dir_all(&dir).ok();
         let miss: Vec<String> = missing.iter().map(|s| s.to_string()).collect();

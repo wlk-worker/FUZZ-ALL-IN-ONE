@@ -76,7 +76,13 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 单轮参数：`--k`（并行路数，8 路≈2.8M 预算）、`--fuzz-secs`（campaign 时长）、`--max-round-tokens`
 （**预算唯一事实源**，同时给编排器与 LLM 客户端）。超预算会显式停，不静默降 K。
 
-已知限制：Web Search 接口未实现（Dictionary/Seed 无信息来源）；Crash/Coverage 只有半套 agent 工具；
+架构与论文的 7 个专家位置的对应关系（**别把 4 个确定性组件当成 LLM agent**）：
+- **LLM 会话（3）**：Harness（生成/修 harness）、Executor（跑 campaign 并解释归因）、Coverage（读六级覆盖给下一轮指导）。
+- **确定性组件（4）**：Builder（构建与插桩）、Dictionary（字典）、Seed（种子语料）、Crash（3 次重放 + 机械三分类）。
+  这四步的答案在源码/产物里（构建命令、字典 token、种子、栈顶），交给模型只会引入幻觉和 token 成本。
+
+已知限制：Web Search 接口未实现（Dictionary/Seed 无外部信息来源，字典只从 crate 源码常量与 panic 站点生成）；
+API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；
 真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
 
 ## 安全与隔离（读之前必须知道）

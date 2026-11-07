@@ -41,19 +41,21 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
 }
 
 /// 跑一条子命令并把输出接出去；返回是否成功。
-async fn run_ff(args: &[String]) -> Result<bool, FuzzForgeError> {
-    run_ff_env(args, &[]).await
+async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, FuzzForgeError> {
+    run_ff_env(args, &[], timeout).await
 }
 
 /// 每轮子进程硬超时：harness 生成 + campaign + coverage 的最坏情况给足，但绝不无限等。
 fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
     let fuzz = args.fuzz_secs.saturating_mul(args.k as u64 * 2 + 2);
-    std::time::Duration::from_secs(fuzz + 45 * 60)
+    // 下限 90 分钟；fuzz 时长调大时按实际规模放大，避免误杀长轮。
+    std::time::Duration::from_secs(fuzz.saturating_add(45 * 60).max(90 * 60))
 }
 
 async fn run_ff_env(
     args: &[String],
     envs: &[(&str, String)],
+    timeout: std::time::Duration,
 ) -> Result<bool, FuzzForgeError> {
     let mut cmd = tokio::process::Command::new(exe()?);
     for (k, v) in envs {
@@ -62,15 +64,25 @@ async fn run_ff_env(
     cmd.args(args)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        // 双保险：即便下面显式 start_kill 失败，drop 时也会带走子进程。
+        .kill_on_drop(true);
     // D19：看门狗。超时视为本轮失败（会写 report 且不写完成标记）。
-    let timeout = std::time::Duration::from_secs(90 * 60);
-    match tokio::time::timeout(timeout, cmd.status()).await {
-        Err(_) => Err(FuzzForgeError::State(format!(
-            "子命令超时（{}s）：已强制结束，本轮判失败",
-            timeout.as_secs()
-        ))),
-        Ok(Err(e)) => Err(FuzzForgeError::State(format!("子命令启动失败: {e}"))),
+    // 关键：`cmd.status()` 超时只会丢弃 future，子进程仍然活着并继续写同一个 --base；
+    // 必须 spawn 出来、显式 kill、再 wait 回收。
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| FuzzForgeError::State(format!("子命令启动失败: {e}")))?;
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(FuzzForgeError::State(format!(
+                "子命令超时（{}s）：已 kill 子进程，本轮判失败",
+                timeout.as_secs()
+            )))
+        }
+        Ok(Err(e)) => Err(FuzzForgeError::State(format!("子命令等待失败: {e}"))),
         Ok(Ok(status)) => Ok(status.success()),
     }
 }
@@ -241,6 +253,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .iter()
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
             .collect();
+        let round_deadline = round_timeout(&args);
         let ok = run_ff_env(&[
             "agent-round".to_string(),
             "--crate".to_string(),
@@ -261,7 +274,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             args.manager_epochs.to_string(),
             "--max-round-tokens".to_string(),
             args.max_round_tokens.to_string(),
-        ], &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat())
+        ], &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat(), round_deadline)
         .await?;
         if !ok {
             let _ = write_report(&args);
@@ -282,7 +295,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             cov.push("--denominator".to_string());
             cov.push(den.display().to_string());
         }
-        if !run_ff(&cov).await? {
+        if !run_ff(&cov, round_deadline).await? {
             let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
                 "R{n} 的 ff coverage 失败；已写 report.md（缺测记 null）；不写完成标记"
@@ -314,7 +327,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             args.crate_version.clone().unwrap_or_else(|| "unknown".to_string()),
             "--commit".to_string(),
             target_commit.clone(),
-        ])
+        ], round_deadline)
         .await?
         {
             let _ = write_report(&args);
@@ -400,23 +413,35 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         if denom == "null" || denom == "—" {
             all_have_denominator = false;
         }
-        let mut cov_line = "null".to_string();
+        // 覆盖列取**本轮最好**的 fuzzer，而不是 readdir 的第一个：
+        // 上一版按目录顺序取第一个，evolve-verify r1 因此显示 0/32（真实最好 9/32）。
+        let mut best_cov: Option<(u64, String)> = None;
         if let Ok(it) = std::fs::read_dir(out.join("fuzzers")) {
             for e in it.flatten() {
                 let cr = e.path().join("coverage/coverage_report.md");
-                if let Ok(ct) = std::fs::read_to_string(&cr) {
-                    if let Some(l) = ct.lines().find(|l| l.contains("固定分母")) {
-                        cov_line = l.trim().to_string();
-                        break;
-                    }
+                let Ok(ct) = std::fs::read_to_string(&cr) else { continue };
+                let Some(l) = ct.lines().find(|l| l.contains("固定分母")) else { continue };
+                let Some(n) = l.split("固定分母").nth(1).and_then(|rest| {
+                    rest.chars()
+                        .skip_while(|c| !c.is_ascii_digit())
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u64>()
+                        .ok()
+                }) else { continue };
+                if best_cov.as_ref().map(|(b, _)| n > *b).unwrap_or(true) {
+                    best_cov = Some((n, l.trim().to_string()));
                 }
             }
         }
+        let cov_line = best_cov
+            .map(|(_, l)| format!("{l}（本轮最好）"))
+            .unwrap_or_else(|| "null".to_string());
         rows.push((n, get("measured"), get("tokens"), get("llm_error"), denom, cov_line, triage, findings));
     }
 
     let mut md = format!(
-        "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n\n",
+        "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n- 分母口径：**参与并集的 harness 链接进二进制的分支并集**，不是 crate 全量分支；冻结后跨轮/跨 harness 比较才成立。\n\n",
         args.crate_name,
         args.src.display(),
         args.rounds,
@@ -429,7 +454,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "未冻结（有轮次缺分母，不可跨轮比较）"
         }
     );
-    md.push_str("| 轮 | measured | tokens | llm_error | 分母 | 覆盖(分支) | triage | findings |\n|---|---|---|---|---|---|---|---|\n");
+    md.push_str("| 轮 | measured | tokens | llm_error | 分母 | 覆盖(分支,本轮最好) | triage | findings |\n|---|---|---|---|---|---|---|---|\n");
     for (n, m, t, e, d, c, tr, f) in &rows {
         md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {c} | {tr} | {f} |\n"));
     }
@@ -480,42 +505,16 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         // D5：优先读结构化数据（denominator.json 的 branches + profile.json 的 count>0），
         // 文本解析（全角冒号）只作兜底。
         let cov_dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
-        let covered_structured: Option<u64> = (|| {
-            let denom: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(out.join("coverage/denominator.json")).ok()?).ok()?;
-            let keys: std::collections::BTreeSet<String> = denom
-                .get("branches")?
-                .as_array()?
-                .iter()
-                .map(|b| {
-                    format!(
-                        "{}:{}:{}",
-                        b.get("file").and_then(|x| x.as_str()).unwrap_or(""),
-                        b.get("line").and_then(|x| x.as_u64()).unwrap_or(0),
-                        b.get("col").and_then(|x| x.as_u64()).unwrap_or(0)
-                    )
-                })
-                .collect();
-            let prof: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(cov_dir.join("profile.json")).ok()?).ok()?;
-            let hit: std::collections::BTreeSet<String> = prof
-                .get("branches")?
-                .as_array()?
-                .iter()
-                .filter(|b| b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0)
-                .map(|b| {
-                    format!(
-                        "{}:{}:{}",
-                        b.get("file").and_then(|x| x.as_str()).unwrap_or(""),
-                        b.get("line").and_then(|x| x.as_u64()).unwrap_or(0),
-                        b.get("col").and_then(|x| x.as_u64()).unwrap_or(0)
-                    )
-                })
-                .collect();
-            Some(keys.intersection(&hit).count() as u64)
-        })();
-        let cr = out.join(format!("fuzzers/fuzzer_{id}/coverage/coverage_report.md"));
-        let covered = covered_structured.unwrap_or_else(|| std::fs::read_to_string(&cr)
+        let covered_structured = covered_from_structured(
+            &out.join("coverage/denominator.json"),
+            &cov_dir.join("profile.json"),
+        );
+        let cr = cov_dir.join("coverage_report.md");
+        // 结构化结果只在 >0 时采信：0 可能是解析口径错（历史 bug：把数组当对象读，
+        // 32 条分支塌成一个 key、命中恒 0），也可能是真没覆盖——后者文本兜底同样是 0。
+        let covered = covered_structured
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| std::fs::read_to_string(&cr)
             .ok()
             .and_then(|t| {
                 t.lines().find(|l| l.contains("固定分母")).and_then(|l| {
@@ -563,6 +562,48 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         .map_err(|e| FuzzForgeError::io(&lineage, e))?;
     println!("[campaign] R{round} 精英：harness_{id}（覆盖 {covered}，execs {execs}）");
     Ok(())
+}
+
+/// 结构化覆盖：冻结分母（crate 级分支并集）与本次 profile（命中分支）取交集。
+///
+/// `denominator.json` 里 `Denominator.branches: Vec<(String,u32,u32)>` 被 serde 序列化成
+/// **数组** `[file, line, col]`；`profile.json` 里的分支是对象 `{file,line,col,count}`。
+/// 两种形状都要认——上一版只按对象读，32 条分母全塌成同一个 `::0:0`，命中恒 0，
+/// 精英选择退化成"只比 execs"（D5 的实际回归）。
+fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64> {
+    fn key(v: &serde_json::Value) -> Option<String> {
+        if let Some(a) = v.as_array() {
+            return Some(format!(
+                "{}:{}:{}",
+                a.first()?.as_str()?,
+                a.get(1)?.as_u64()?,
+                a.get(2)?.as_u64()?
+            ));
+        }
+        Some(format!(
+            "{}:{}:{}",
+            v.get("file")?.as_str()?,
+            v.get("line")?.as_u64()?,
+            v.get("col")?.as_u64()?
+        ))
+    }
+    let denom: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(denom_path).ok()?).ok()?;
+    let keys: std::collections::BTreeSet<String> =
+        denom.get("branches")?.as_array()?.iter().filter_map(key).collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let prof: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(profile_path).ok()?).ok()?;
+    let hit: std::collections::BTreeSet<String> = prof
+        .get("branches")?
+        .as_array()?
+        .iter()
+        .filter(|b| b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0)
+        .filter_map(key)
+        .collect();
+    Some(keys.intersection(&hit).count() as u64)
 }
 
 /// 所有已完成轮次的 tokens 合计（用于总预算）。
@@ -708,5 +749,33 @@ mod tests {
         std::fs::write(d.join("r1/round_report.md"), "tokens=1000\n").expect("w");
         std::fs::write(d.join("r2/round_report.md"), "tokens=250\n").expect("w");
         assert_eq!(sum_round_tokens(&d), 1250);
+    }
+
+    #[test]
+    fn structured_coverage_reads_tuple_denominator_and_object_profile() {
+        // 真实形状：denominator.branches 是 [file,line,col] 数组（Vec<(String,u32,u32)>），
+        // profile.branches 是 {file,line,col,count} 对象。二者必须能对上。
+        let d = std::env::temp_dir().join(format!("ff-cov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        let denom = d.join("denominator.json");
+        let prof = d.join("profile.json");
+        std::fs::write(
+            &denom,
+            r#"{"branches":[["/s/a.rs",1,2],["/s/a.rs",3,4],["/s/b.rs",5,6],["/s/b.rs",7,8]]}"#,
+        )
+        .expect("w");
+        std::fs::write(
+            &prof,
+            r#"{"branches":[
+                {"function":"f","file":"/s/a.rs","line":1,"col":2,"count":0},
+                {"function":"f","file":"/s/a.rs","line":3,"col":4,"count":9},
+                {"function":"g","file":"/s/b.rs","line":5,"col":6,"count":1},
+                {"function":"g","file":"/s/b.rs","line":99,"col":0,"count":7}
+            ]}"#,
+        )
+        .expect("w");
+        // 命中 2 条（第 2、3 条）；第 4 条不在分母里，第 1 条 count=0。
+        assert_eq!(covered_from_structured(&denom, &prof), Some(2));
     }
 }

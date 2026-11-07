@@ -191,6 +191,16 @@ impl RoundReport {
         out.push_str(&format!("round_status={}\n", self.round_status));
         out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
         out.push_str(&format!("tokens_unattributed={}\n", self.tokens_unattributed));
+        // 这三个字段是 campaign_driver / findings / 验收脚本的读取口径，
+        // 不能只放在 RoundReport 结构里而不落盘（否则"静默归零"）。
+        out.push_str(&format!("llm_error={}\n", self.llm_error));
+        out.push_str(&format!(
+            "k_requested={} k_actual={} k_reason={}\n",
+            self.k_plan.0, self.k_plan.1, self.k_plan.2
+        ));
+        for (id, st) in &self.slot_status {
+            out.push_str(&format!("slot_status: {id}={st}\n"));
+        }
         for (id, g) in &self.guidance_prompt {
             out.push_str(&format!("guidance_prompt: {id}={g}\n"));
         }
@@ -780,6 +790,7 @@ impl RoundDispatcher {
                         m.insert(id.clone(), run.outcome.clone());
                     }
                     // D11：非 slot 0 的变体必须与精英源码不同（空 diff 视为未变异）
+                    let mut empty_mutation = false;
                     if let Some(elite) = &elite_path {
                         let mine = self
                             .ctx
@@ -799,14 +810,12 @@ impl RoundDispatcher {
                                 .map(|(a, b)| a == b)
                                 .unwrap_or(false);
                             if same {
-                                if let Ok(mut m) = self.slot_status.lock() {
-                                    m.insert(id.clone(), "empty_mutation".to_string());
-                                }
+                                empty_mutation = true;
                                 tracing::warn!(harness = %id, "变体与精英逐字节相同：标记 empty_mutation");
                             }
                         }
                     }
-                    let st = if run.outcome.starts_with("exited") {
+                    let mut st = if run.outcome.starts_with("exited") {
                         "ok"
                     } else if run.outcome.contains("token 上限") || run.outcome.contains("轮次耗尽") {
                         "budget_exhausted"
@@ -815,6 +824,11 @@ impl RoundDispatcher {
                     } else {
                         "ok"
                     };
+                    // D11 的标记必须能活到最后：上一版先写 empty_mutation、紧接着被
+                    // 下面按 outcome 算出的状态无条件覆盖，等于没做。
+                    if empty_mutation {
+                        st = "empty_mutation";
+                    }
                     if let Ok(mut m) = self.slot_status.lock() {
                         m.insert(id, st.to_string());
                     }
@@ -1017,16 +1031,22 @@ impl RoundDispatcher {
     }
 
     /// 同二进制、同输入重放 3 次（triage 硬要求）。
-    async fn replay(&self, binary: &Path, artifact: &Path) -> Vec<Replay> {
+    ///
+    /// 返回 `(replays, crate_frame)`：后者是从 **backtrace** 里抓到的第一个 crate 源码帧。
+    /// 从 core/std 传播出来的 panic（例如 `Vec::insert` 的越界）栈顶在 core，
+    /// 必须靠这个帧才能反查到用户的 API。
+    async fn replay(&self, binary: &Path, artifact: &Path) -> (Vec<Replay>, Option<String>) {
         let mut out = Vec::new();
+        let mut crate_frame: Option<String> = None;
         for _ in 0..3 {
             let res = self
                 .ctx
                 .toolbox
                 .runner
                 .run(&ShellSpec {
+                    // D10：开 backtrace，否则 core 传播的 panic 只有 core 帧。
                     command: format!(
-                        "'{}' '{}' 2>&1",
+                        "RUST_BACKTRACE=1 '{}' '{}' 2>&1",
                         binary.display(),
                         artifact.display()
                     ),
@@ -1037,6 +1057,21 @@ impl RoundDispatcher {
             match res {
                 Ok(o) => {
                     let text = format!("{}\n{}", o.stdout, o.stderr);
+                    if crate_frame.is_none() {
+                        crate_frame = text
+                            .split(" at ")
+                            .skip(1)
+                            .filter_map(|loc| loc.split_whitespace().next())
+                            .map(|loc| loc.trim_end_matches(',').to_string())
+                            .find(|loc| {
+                                loc.contains("/src/")
+                                    && !loc.contains("/rustc/")
+                                    && !loc.contains("/library/core/")
+                                    && !loc.contains("/library/std/")
+                                    && !loc.contains("fuzz_targets")
+                                    && !loc.contains("/harnesses/")
+                            });
+                    }
                     // 存**原始 panic 行**：预先抽成位置会让 triage 再解析时丢掉 message
                     out.push(Replay {
                         exit_code: o.status,
@@ -1057,7 +1092,7 @@ impl RoundDispatcher {
                 }
             }
         }
-        out
+        (out, crate_frame)
     }
 
     /// 组装 K 路 campaign 计划（只挑已编译且新鲜的 harness）。
@@ -1439,7 +1474,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             // 有 artifact 就做 3 次确定性重放 + 机械三分类；没有 artifact 就只写通用 repair
             if let Some(artifact) = r.crashes.first() {
                 if let Some(binary) = binaries.get(&r.id) {
-                    let replays = self.replay(binary, artifact).await;
+                    let (replays, crate_frame) = self.replay(binary, artifact).await;
                     // 裁定只看"这个 artifact 自己重放出来的位置"：
                     // campaign 的 panic_at 是从日志尾部抽的，可能对应另一个 crash 文件（实测出现过
                     // 记录 311、重放 375 的不一致）。两者不同时记一条 warn，但以重放为准。
@@ -1485,6 +1520,23 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                             let p = repair_dir.join(format!("harness_{}_triage.md", r.id));
                             std::fs::write(&p, body.as_bytes())
                                 .map_err(|e| format!("写 triage 报告失败: {e}"))?;
+                            // D9：产品链路也必须落结构化 triage JSON。
+                            // 上一版只有 `ff triage` 子命令会写，campaign 只写 md，
+                            // 于是 findings 的 D10 crate_frame 永远读不到（恒 None）。
+                            let jp = repair_dir.join(format!("harness_{}_triage.json", r.id));
+                            let jb = serde_json::json!({
+                                "harness_id": r.id,
+                                "verdict": t.verdict.label(),
+                                "anchor": t.anchor,
+                                "repro_command": t.repro_command,
+                                "doc_mismatch": t.doc_mismatch,
+                                "table_sha": table_sha,
+                                "crate_frame": crate_frame,
+                            });
+                            let _ = std::fs::write(
+                                &jp,
+                                serde_json::to_vec_pretty(&jb).unwrap_or_default(),
+                            );
                             repairs += 1;
                             continue;
                         }
@@ -1542,7 +1594,9 @@ impl SubAgentRunner for RoundDispatcher {
                 Ok(outcome)
             }
             other => Err(format!(
-                "未知 agent `{other}`。本轮可派：harness / executor / coverage"
+                "未知 agent `{other}`。LLM 会话可派：harness / executor / coverage；\
+                 builder / dictionary / seed / crash 是确定性组件（由编排器在对应阶段直接执行，\
+                 产物分别落在 build/ dictionary/ seeds/ crash_reports/）"
             )),
         }
     }
@@ -1722,6 +1776,30 @@ mod tests {
     use ff_core::{FuzzForgeError, ToolCall, ToolRequest, ToolResponse};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn round_report_renders_consumer_fields() {
+        // campaign_driver / findings / 验收脚本都按这些 key 读 round_report.md；
+        // 只把字段塞进结构体、不写进 render 就等于"静默归零"。
+        let r = RoundReport {
+            crate_name: "c".into(),
+            llm_error: 2,
+            k_plan: (4, 3, "预算钳制".into()),
+            slot_status: vec![
+                ("0001".into(), "ok".into()),
+                ("0002".into(), "empty_mutation".into()),
+            ],
+            round_status: "failed".into(),
+            tokens_attributed: 10,
+            tokens_unattributed: 1,
+            ..Default::default()
+        };
+        let s = r.render();
+        assert!(s.contains("llm_error=2"), "{s}");
+        assert!(s.contains("k_requested=4 k_actual=3 k_reason=预算钳制"), "{s}");
+        assert!(s.contains("slot_status: 0002=empty_mutation"), "{s}");
+        assert!(s.contains("round_status=failed"), "{s}");
+    }
 
     /// 按工具表 + 任务文本判断"我在跟谁说话"。
     fn role_of(req: &ToolRequest) -> String {
