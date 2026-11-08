@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// 七个专家 agent（Manager 不在其中：它不写盘）。
+/// 按目录门控的专家角色（Manager 不在其中：它不写盘）。
+/// Executor 是确定性组件，不存在 LLM 会话，因此不在 enum 里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Builder,
     Dictionary,
     Seed,
     Harness,
-    Executor,
     Crash,
     Coverage,
 }
@@ -28,7 +28,6 @@ impl AgentKind {
             AgentKind::Dictionary => "dictionary",
             AgentKind::Seed => "seeds",
             AgentKind::Harness => "harnesses",
-            AgentKind::Executor => "fuzzers",
             AgentKind::Crash => "crash_reports",
             AgentKind::Coverage => "coverage_guidance",
         }
@@ -41,7 +40,6 @@ impl AgentKind {
             AgentKind::Dictionary => "字典文件",
             AgentKind::Seed => "种子语料",
             AgentKind::Harness => "harness 源文件",
-            AgentKind::Executor => "fuzzer 运行记录",
             AgentKind::Crash => "崩溃分析报告",
             AgentKind::Coverage => "覆盖引导报告",
         }

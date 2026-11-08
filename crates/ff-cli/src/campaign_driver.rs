@@ -703,10 +703,27 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         return Ok(());
     };
     let src = out.join("harnesses").join(format!("harness_{id}.rs"));
+    // B5/M8：corpus 必须按 lineage 跟着精英走，而不是按下一轮会变的 slot id 重建。
+    // 下一轮编排器读这两个字段，把同一 lineage 的 corpus 灌进精英保留槽。
+    let corpus = out.join(format!("fuzzers/fuzzer_{id}")).join("corpus");
+    let lineage = std::fs::read_to_string(
+        out.join(format!("fuzzers/fuzzer_{id}"))
+            .join("lineage.json"),
+    )
+    .ok()
+    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    .and_then(|v| {
+        v.get("lineage")
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string())
+    })
+    .unwrap_or_else(|| format!("r{round}#{id}"));
     let elite = serde_json::json!({
         "round": round,
         "harness_id": id,
         "source_path": src.display().to_string(),
+        "corpus_path": corpus.display().to_string(),
+        "lineage": lineage,
         "covered_branches": covered,
         "execs": execs,
     });

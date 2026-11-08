@@ -1367,7 +1367,6 @@ mod tests {
             AgentKind::Dictionary,
             AgentKind::Seed,
             AgentKind::Harness,
-            AgentKind::Executor,
             AgentKind::Crash,
             AgentKind::Coverage,
         ] {

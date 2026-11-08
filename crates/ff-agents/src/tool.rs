@@ -228,18 +228,6 @@ pub fn whitelist(kind: AgentKind) -> &'static [&'static str] {
             "bash",
             "exit",
         ],
-        AgentKind::Executor => &[
-            "find_file",
-            "search_file",
-            "write_file",
-            "open",
-            "goto",
-            "scroll_up",
-            "scroll_down",
-            "run_fuzz_target",
-            "bash",
-            "exit",
-        ],
         AgentKind::Crash => &[
             "find_file",
             "search_file",

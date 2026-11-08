@@ -271,7 +271,8 @@ $OUTPUT/
 
 所有 harness 的输入解码统一用 Rust Fuzzing Authority 的 **`arbitrary::Unstructured`**
 （cargo-fuzz/libFuzzer 生态标准，`cargo-fuzz` 模板本身也依赖 `arbitrary`）。
-`compile_and_check_harness` 自动把 `arbitrary` 依赖注入 `fuzz/Cargo.toml`，并拒绝
-没有使用 `Unstructured` 的 harness。理由：自己发明帧格式会重造轮子，且各 harness
-协议不一致时，种子/语料无法跨 harness 复用；`arbitrary` 提供经过广泛验证的
-长度前缀、边界处理与越界 `Err` 语义。
+`compile_and_check_harness` 自动把 `arbitrary` 依赖注入 `fuzz/Cargo.toml`，并生成
+`fuzz_target!` 入口层；agent 只写 `pub fn harness(u: &mut arbitrary::Unstructured)`。
+协议正确性由类型系统保证（body 里没有 `data`，写 `data[i]` 编译不过），不再依赖字符串检查。
+理由：自己发明帧格式会重造轮子，且各 harness 协议不一致时，种子/语料无法跨 harness 复用；
+`arbitrary` 提供经过广泛验证的长度前缀、边界处理与越界 `Err` 语义。

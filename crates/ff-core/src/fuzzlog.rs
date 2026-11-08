@@ -1,0 +1,232 @@
+//! libFuzzer 日志的**单一解析实现**（M9）。
+//!
+//! 之前有三份互相漂移的解析器：`ff-exec/campaign_set.rs`、`ff-agents/tool_rust.rs`、
+//! `ff-agents/triage.rs`。同一条日志在不同路径上会得到不同的 `execs` / `cov` / panic 位置，
+//! 归因与验收就不可复核。所有解析只在这里实现一次；调用方只做薄包装。
+//!
+//! 纪律：解析不到就是 `None`，**不猜、不补 0**。
+
+/// libFuzzer 最终汇总。缺任一字段都表示"没测到"。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FinalStats {
+    pub execs: Option<u64>,
+    pub coverage: Option<u64>,
+    pub features: Option<u64>,
+    pub elapsed_s: Option<u64>,
+}
+
+impl FinalStats {
+    /// 是否拿到"完整汇总"（execs + cov）。缺任一都算没测到。
+    pub fn present(&self) -> bool {
+        self.execs.is_some() && self.coverage.is_some()
+    }
+}
+
+/// 一行里 `key` 之后的第一个十进制数（允许空白）。
+pub fn number_after(line: &str, key: &str) -> Option<u64> {
+    let idx = line.find(key)? + key.len();
+    let digits: String = line[idx..]
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+/// `key` 之前紧邻的十进制数（例如 `Done 42000 runs in ...` 的 42000）。
+pub fn digits_before(text: &str, idx: usize) -> Option<u64> {
+    let head = &text[..idx];
+    let digits: String = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+/// 从整段日志里取执行数：`Done N runs in ...` 与
+/// `stat::number_of_executed_units:` 都认，取最大值。
+pub fn parse_execs(text: &str) -> Option<u64> {
+    let mut best = None;
+    for line in text.lines() {
+        if let Some(idx) = line.find(" runs in ") {
+            if let Some(v) = digits_before(line, idx) {
+                best = Some(v);
+            }
+        }
+        if let Some(rest) = line.strip_prefix("stat::number_of_executed_units:") {
+            if let Ok(v) = rest.trim().parse::<u64>() {
+                best = Some(best.map_or(v, |b: u64| b.max(v)));
+            }
+        }
+    }
+    best
+}
+
+/// 最后一次出现的 `<key> <digits>`（`cov:` / `ft:` / `exec/s`）。
+pub fn last_metric(text: &str, key: &str) -> Option<u64> {
+    let mut found = None;
+    for line in text.lines() {
+        if let Some(v) = number_after(line, key) {
+            found = Some(v);
+        }
+    }
+    found
+}
+
+/// 最后一次出现的 `stat::<key>:`（`-print_final_stats=1` 的稳定口径）。
+pub fn last_stat(text: &str, key: &str) -> Option<u64> {
+    let mut found = None;
+    let prefix = format!("stat::{key}:");
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            if let Ok(v) = rest.trim().parse::<u64>() {
+                found = Some(v);
+            }
+        }
+    }
+    found
+}
+
+/// 解析 libFuzzer 最终汇总。解析不到返回 `None`，**不猜、不补 0**。
+pub fn final_stats(text: &str) -> FinalStats {
+    let mut stats = FinalStats {
+        execs: parse_execs(text)
+            .or_else(|| last_stat(text, "number_of_executed_units")),
+        coverage: last_metric(text, "cov:"),
+        features: last_metric(text, "ft:"),
+        elapsed_s: None,
+    };
+    for line in text.lines() {
+        if let Some(idx) = line.find(" runs in ") {
+            let secs = &line[idx + " runs in ".len()..];
+            let digits: String = secs
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                stats.elapsed_s = Some(v);
+            }
+        }
+    }
+    stats
+}
+
+/// 从栈顶行/日志里抽 `file:line[:col]`。
+///
+/// 接受两种形态：完整 panic 行（`... panicked at file:line:col:`）或裸位置
+/// （`file:line:col`）。早先 `triage` 只认前者、`campaign_set` 只认后者，
+/// 导致同一条重放记录在一处能解析、另一处解析不出来。
+pub fn location_from_top(top: Option<&str>) -> Option<String> {
+    let raw = top?;
+    let rest = match raw.find("panicked at ") {
+        Some(idx) => &raw[idx + "panicked at ".len()..],
+        None => raw.trim(),
+    };
+    let token = rest.split_whitespace().next()?.trim_end_matches(':');
+    let mut parts = token.rsplitn(3, ':');
+    let col = parts.next()?;
+    let line = parts.next()?;
+    let file = parts.next()?;
+    if line.chars().all(|c| c.is_ascii_digit()) && !file.is_empty() && !col.is_empty() {
+        Some(format!("{file}:{line}:{col}"))
+    } else {
+        None
+    }
+}
+
+/// 从日志里抽 `panicked at <file>:<line>:<col>` 的原文（第一处）。
+pub fn panic_location(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.contains("panicked at "))
+        .and_then(|l| location_from_top(Some(l)))
+}
+
+/// 从重放输出里抽 panic 原文：`panicked at ...:` 之后的第一个非空行。
+pub fn message_from_text(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.contains("panicked at ") {
+            for next in lines.by_ref() {
+                let t = next.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 归一化栈顶：去掉线程 id `(700)` 与地址 `0x7f...` 这类每次都变的部分。
+pub fn normalize_top(top: Option<&str>) -> String {
+    let raw = top.unwrap_or("<no-stack>");
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '(' {
+            // 只吞掉纯数字线程 id：`(700)`；其它括号原样保留。
+            let rest: String = chars.clone().take_while(|x| x.is_ascii_digit()).collect();
+            if !rest.is_empty() && chars.clone().nth(rest.len()) == Some(')') {
+                for _ in 0..rest.len() + 1 {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execs_cover_runs_line_and_final_stat() {
+        let text = "#1 DONE cov: 42 ft: 90\nDone 1000 runs in 1 second(s)\nstat::number_of_executed_units: 1200\n";
+        assert_eq!(parse_execs(text), Some(1200));
+        let one = "Done 42000 runs in 60 second(s)\n";
+        assert_eq!(final_stats(one).execs, Some(42000));
+        assert_eq!(final_stats(one).elapsed_s, Some(60));
+        assert_eq!(final_stats("no stats"), FinalStats::default());
+    }
+
+    #[test]
+    fn panic_location_accepts_full_line_and_bare_location() {
+        let full = "thread '<unnamed>' (7) panicked at /tmp/x/harness_0001.rs:12:5:";
+        assert_eq!(
+            panic_location(full).as_deref(),
+            Some("/tmp/x/harness_0001.rs:12:5")
+        );
+        assert_eq!(
+            location_from_top(Some("/tmp/x/harness_0001.rs:12:5")).as_deref(),
+            Some("/tmp/x/harness_0001.rs:12:5")
+        );
+        assert_eq!(panic_location("nothing"), None);
+        // 消息本身不能当成位置
+        assert_eq!(location_from_top(Some("panicked at capacity overflow:")), None);
+    }
+
+    #[test]
+    fn message_is_the_first_line_after_panic() {
+        let text = "thread 'x' panicked at /x/src/lib.rs:4:5:\ncalled `Option::unwrap()` on a `None` value\nnote: run with RUST_BACKTRACE=1\n";
+        assert_eq!(
+            message_from_text(text).as_deref(),
+            Some("called `Option::unwrap()` on a `None` value")
+        );
+    }
+
+    #[test]
+    fn normalize_top_strips_thread_ids_but_not_other_parens() {
+        assert_eq!(
+            normalize_top(Some("thread '<unnamed>' (700) panicked at x:1:2")),
+            "thread '<unnamed>'  panicked at x:1:2"
+        );
+        assert!(normalize_top(Some("std::vec::Vec<u8> (slice)")).contains("(slice)"));
+    }
+}

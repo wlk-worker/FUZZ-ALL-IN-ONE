@@ -7,6 +7,7 @@ pub mod config;
 pub mod coverage;
 pub mod error;
 pub mod exec;
+pub mod fuzzlog;
 pub mod harness;
 pub mod ids;
 pub mod outcome;

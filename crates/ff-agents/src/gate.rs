@@ -3,7 +3,7 @@
 //! 设计要点（见 `docs/p0a-step1-contract.md`）：
 //! - 准入是**单一咽喉**：`build_plans` 只接受 `admit_all` 返回的 id；
 //! - 凭据按轮存放（`<out>/gate/`），key = 源码 sha + 二进制 sha + seeds sha + 协议 + 策略；
-//! - 结构不合格 → `quarantined`；Legacy harness 放行但 `evidence_eligible=false`；
+//! - 结构不合格 → `quarantined`；body（wrapper V1）发证据资格，Legacy 放行但 `evidence_eligible=false`；
 //! - 本模块**不做 smoke**（第 3 步），只在报告里留 `soft_fails` 空集。
 
 use serde::{Deserialize, Serialize};
@@ -251,15 +251,34 @@ impl Gate {
         if !fresh {
             return Ok(quarantined(self, id, "stale_binary", ProtocolVersion::Unknown));
         }
-        // B4：编译源必须与 harnesses 源逐字节一致（bash 直写 fuzz_targets 的旁路）。
+        // B4 / 第 2 步：编译源必须等于"工具应从 body 生成的那份"。
+        // body 形态 -> 生成的 wrapper；旧写法 -> 原样。注意不是"和 harnesses 源相同"：
+        // wrapper 协议下两者本来就不同，相同反而说明工具没生成入口。
+        let source_text = std::fs::read_to_string(&src).unwrap_or_default();
+        let shape = crate::tool_rust::detect_shape(&source_text);
+        if shape == crate::tool_rust::SourceShape::MissingEntry {
+            return Ok(quarantined(
+                self,
+                id,
+                "missing_harness_entry",
+                ProtocolVersion::Unknown,
+            ));
+        }
+        let expected = match shape {
+            crate::tool_rust::SourceShape::Body => crate::tool_rust::wrap_body(&source_text),
+            _ => source_text.clone(),
+        };
         let compiled = self.compiled_source(id);
         if !compiled.is_file() {
-            return Ok(quarantined(self, id, "missing_compiled_source", ProtocolVersion::Unknown));
+            return Ok(quarantined(
+                self,
+                id,
+                "missing_compiled_source",
+                ProtocolVersion::Unknown,
+            ));
         }
         let same = std::fs::read(&compiled)
-            .ok()
-            .zip(std::fs::read(&src).ok())
-            .map(|(a, b)| a == b)
+            .map(|b| b == expected.as_bytes())
             .unwrap_or(false);
         if !same {
             return Ok(quarantined(
@@ -269,14 +288,8 @@ impl Gate {
                 ProtocolVersion::Unknown,
             ));
         }
-        let source_text = std::fs::read_to_string(&src).unwrap_or_default();
-        let stripped = strip_comments_and_strings(&source_text);
-        // 第 1 步只有文本级检查（wrapper 是第 2 步）：可以记录"看起来用了 Unstructured"，
-        // 但**不发 V1 证书**——protocol 一律 Unknown，evidence_eligible=false。
-        let uses_unstructured =
-            stripped.contains("Unstructured::new(") && !stripped.contains("data[");
-        let protocol = if uses_unstructured {
-            ProtocolVersion::Unknown
+        let protocol = if shape == crate::tool_rust::SourceShape::Body {
+            ProtocolVersion::V1
         } else {
             ProtocolVersion::Legacy
         };
@@ -286,10 +299,14 @@ impl Gate {
             return Ok(r);
         }
         let now = now_unix();
-        let (legacy, evidence, reason, stage) = if uses_unstructured {
-            (false, false, "structural_ok", GateStage::Admitted)
+        let (legacy, evidence, reason, stage) = match protocol {
+            ProtocolVersion::V1 => (false, true, "structural_ok", GateStage::Admitted),
+            _ => (true, false, "legacy_admitted", GateStage::Admitted),
+        };
+        let soft_fails = if legacy {
+            vec!["legacy_protocol: 不参与 P-gate 证据（agent 仍自己写 fuzz_target!）".to_string()]
         } else {
-            (true, false, "legacy_admitted", GateStage::Admitted)
+            Vec::new()
         };
         let report = GateReport {
             schema_version: GATE_SCHEMA_VERSION,
@@ -298,7 +315,7 @@ impl Gate {
             stage,
             admitted: true,
             admit_reason: reason.to_string(),
-            soft_fails: Vec::new(),
+            soft_fails,
             evidence_eligible: evidence,
             legacy,
             protocol,
@@ -412,7 +429,7 @@ fn quarantined(gate: &Gate, id: &str, reason: &str, protocol: ProtocolVersion) -
 }
 
 fn policy_hash() -> String {
-    sha256_hex(b"policy-v1:structural=1;smoke=none;protocol=text-v1")
+    sha256_hex(b"policy-v2:structural=1;smoke=none;protocol=wrapper-v1;legacy=admit-no-evidence")
 }
 
 fn now_unix() -> u64 {
@@ -550,4 +567,48 @@ mod tests {
         assert!(matches!(store.load("0001"), LoadResult::Missing));
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn v1_body_and_legacy_are_classified_and_keyed_apart() {
+        let base = std::env::temp_dir().join(format!("ff-gate-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out = base.join("out");
+        let src = base.join("src");
+        std::fs::create_dir_all(out.join("harnesses")).unwrap();
+        std::fs::create_dir_all(src.join("fuzz/fuzz_targets")).unwrap();
+        std::fs::create_dir_all(src.join("fuzz/target/x86_64-unknown-linux-gnu/release")).unwrap();
+        let bin = src.join("fuzz/target/x86_64-unknown-linux-gnu/release/harness_0001");
+
+        let body = "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { let _ = u.arbitrary::<u8>(); }\n";
+        std::fs::write(out.join("harnesses/harness_0001.rs"), body).unwrap();
+        std::fs::write(
+            src.join("fuzz/fuzz_targets/harness_0001.rs"),
+            crate::tool_rust::wrap_body(body),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&bin, b"#!/bin/true\n").unwrap();
+
+        let gate = Gate::new(&out, &src);
+        let r = gate.admit("0001").unwrap();
+        assert!(r.admitted);
+        assert_eq!(r.protocol, ProtocolVersion::V1);
+        assert!(r.evidence_eligible, "body 形态必须发证据资格");
+        assert!(!r.legacy);
+        assert!(r.soft_fails.is_empty());
+
+        // 旧写法：自己写 fuzz_target!，编译源 = 源码；应放行但无证据资格，且 key 不同
+        let legacy = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nuse arbitrary::Unstructured;\nfuzz_target!(|data: &[u8]| { let mut u = Unstructured::new(data); let _ = u.arbitrary::<u8>(); });\n";
+        std::fs::write(out.join("harnesses/harness_0001.rs"), legacy).unwrap();
+        std::fs::write(src.join("fuzz/fuzz_targets/harness_0001.rs"), legacy).unwrap();
+        std::fs::write(&bin, b"#!/bin/true-2\n").unwrap();
+        let r2 = gate.admit("0001").unwrap();
+        assert!(r2.admitted);
+        assert_eq!(r2.protocol, ProtocolVersion::Legacy);
+        assert!(!r2.evidence_eligible);
+        assert!(r2.legacy);
+        assert_ne!(r.key.hash(), r2.key.hash(), "协议变化必须换 key");
+        assert!(!r2.soft_fails.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

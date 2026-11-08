@@ -276,14 +276,6 @@ impl Ctx {
                     ..SessionConfig::default()
                 },
             ),
-            AgentKind::Executor => (
-                prompt::executor_prompt(&self.crate_name, &out, self.campaign_budget_s),
-                SessionConfig {
-                    max_epochs: self.agent_epochs,
-                    max_token_len: 250_000,
-                    ..SessionConfig::default()
-                },
-            ),
             AgentKind::Coverage => (
                 prompt::coverage_prompt(&self.crate_name, &src, &out, id),
                 SessionConfig {
@@ -303,7 +295,7 @@ impl Ctx {
                     ..SessionConfig::default()
                 },
             ),
-            other => return Err(format!("本阶段只挂了 seed/harness/executor/coverage，收到 {other:?}")),
+            other => return Err(format!("本阶段 LLM 会话只挂了 seed/harness/coverage（executor 走 campaign_set），收到 {other:?}")),
         };
         let system = format!("{system}\n\n{}", prompt::RESPONSE_FORMAT);
         let registry = self.toolbox.build(kind);
@@ -413,6 +405,8 @@ pub struct RoundDispatcher {
     gate_summary: Mutex<Vec<(String, String)>>,
     /// 执行期探针与 gate 结论相反的次数。
     gate_conflicts: std::sync::atomic::AtomicUsize,
+    /// 本轮精英保留槽（slot 0）。corpus 按 lineage 继承靠它，不靠会变的 slot id（B5/M8）。
+    elite_slot: Mutex<Option<String>>,
     baseline: Baseline,
 }
 
@@ -448,6 +442,49 @@ struct Baseline {
     harnesses: usize,
     guidances: usize,
 }
+
+/// 上一轮精英的 corpus 来源（campaign_driver 写 `<base>/elite.json`）。
+#[derive(Debug, Clone)]
+struct EliteInfo {
+source_path: PathBuf,
+corpus_path: Option<PathBuf>,
+harness_id: String,
+lineage: String,
+}
+
+fn read_elite(root: &Path) -> Option<EliteInfo> {
+let base = root.parent()?;
+let text = std::fs::read_to_string(base.join("elite.json")).ok()?;
+let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+let source_path = PathBuf::from(v.get("source_path")?.as_str()?);
+let harness_id = v
+    .get("harness_id")
+    .and_then(|x| x.as_str())
+    .unwrap_or("")
+    .to_string();
+let corpus_path = v
+    .get("corpus_path")
+    .and_then(|x| x.as_str())
+    .map(PathBuf::from);
+let lineage = v
+    .get("lineage")
+    .and_then(|x| x.as_str())
+    .map(|x| x.to_string())
+    .unwrap_or_else(|| {
+        format!(
+            "r{}#{}",
+            v.get("round").and_then(|r| r.as_u64()).unwrap_or(0),
+            harness_id
+        )
+    });
+Some(EliteInfo {
+    source_path,
+    corpus_path,
+    harness_id,
+    lineage,
+})
+}
+
 
 impl RoundDispatcher {
     pub fn new(
@@ -493,6 +530,7 @@ impl RoundDispatcher {
             measured_zero: std::sync::atomic::AtomicBool::new(false),
             gate_summary: Mutex::new(Vec::new()),
             gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
+            elite_slot: Mutex::new(None),
             baseline,
         })
     }
@@ -785,6 +823,11 @@ impl RoundDispatcher {
         let mut set = tokio::task::JoinSet::new();
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
+            if slot == 0 && elite_path.is_some() {
+                if let Ok(mut g) = self.elite_slot.lock() {
+                    *g = Some(id.clone());
+                }
+            }
             let ctx = self.ctx.clone();
             // 方向：slot 0 = 保留精英（只修编译）；其余槽各取一个 guidance 作为补丁方向，
             // 没有 guidance 时退化为"加深状态序列"，不重复方向。
@@ -1251,6 +1294,11 @@ impl RoundDispatcher {
     /// 全局 `corpus_merged` 默认不读（跨协议污染，B2）。
     fn build_plans(&self, admitted: &[(String, String)]) -> Vec<CampaignPlan> {
         let root = self.ctx.env.root();
+        let elite = read_elite(root);
+        let round_tag = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "round".to_string());
         let mut plans = Vec::new();
         for (id, gate_key) in admitted {
             let source = root.join("harnesses").join(format!("harness_{id}.rs"));
@@ -1297,24 +1345,61 @@ impl RoundDispatcher {
                 binary
             };
             let corpus = work.join("corpus");
-            // Seed 组件：corpus 为空时才灌（不覆盖 libFuzzer 已经攒下的语料）。
-            // 只灌 **本 harness 自己接受** 的种子——不同 harness 协议不同，
-            // 别人的合法种子可能就是自己的崩溃输入（实测 0001/0002 因此开局即崩）。
-            // accepted.json 缺失/损坏时**不**回退全量：宁可不灌，也不跨协议污染。
-            let corpus_empty = std::fs::read_dir(&corpus)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(true);
-            if corpus_empty {
+            let corpus_existed = std::fs::read_dir(&corpus)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false);
+            // lineage 判据：slot 0（精英保留）或源码逐字节等于精英。
+            // 不能用 slot id 本身——下一轮所有 harness 都会换新 id（B5/M8）。
+            let slot_match = self
+                .elite_slot
+                .lock()
+                .map(|g| g.as_deref() == Some(id.as_str()))
+                .unwrap_or(false);
+            let bytes_same = elite
+                .as_ref()
+                .and_then(|e| {
+                    std::fs::read(&source)
+                        .ok()
+                        .zip(std::fs::read(&e.source_path).ok())
+                        .map(|(a, b)| a == b)
+                })
+                .unwrap_or(false);
+            let elite_match = elite.is_some() && (slot_match || bytes_same);
+            let mut inherited_from: Option<String> = None;
+            let mut copied = 0u64;
+            if !corpus_existed {
+                // 跨轮回灌：只从**同一 lineage** 的上一轮 corpus 复制，不做全局并集（B5/M8）。
+                if elite_match {
+                    if let Some(cp) = elite.as_ref().and_then(|e| e.corpus_path.as_ref()) {
+                        match copy_corpus(cp, &corpus) {
+                            Ok(n) => {
+                                copied = n;
+                                inherited_from = Some(cp.display().to_string());
+                                tracing::info!(
+                                    harness = %id,
+                                    files = n,
+                                    from = %cp.display(),
+                                    "按 lineage 继承上一轮精英 corpus"
+                                );
+                            }
+                            Err(e) => tracing::warn!(harness = %id, error = %e, "继承精英 corpus 失败"),
+                        }
+                    }
+                }
+                // Seed 组件：只灌本 harness 自己接受的种子（B2）。
+                // accepted.json 缺失/损坏时**不**回退全量：宁可不灌，也不跨协议污染。
                 match std::fs::read_to_string(root.join("seeds/accepted.json"))
                     .ok()
-                    .and_then(|t| serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&t).ok())
+                    .and_then(|t| {
+                        serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&t).ok()
+                    })
                 {
                     Some(map) => {
                         if let Some(list) = map.get(id) {
                             let _ = std::fs::create_dir_all(&corpus);
                             for name in list {
                                 let p = root.join("seeds").join(name);
-                                if p.is_file() {
+                                if p.is_file() && !corpus.join(name).exists() {
                                     let _ = std::fs::copy(&p, corpus.join(name));
                                 }
                             }
@@ -1326,6 +1411,28 @@ impl RoundDispatcher {
                     ),
                 }
             }
+            let lineage_id = if elite_match {
+                elite
+                    .as_ref()
+                    .map(|e| e.lineage.clone())
+                    .unwrap_or_else(|| format!("{round_tag}#{id}"))
+            } else {
+                format!("{round_tag}#{id}")
+            };
+            let lineage_body = serde_json::json!({
+                "harness_id": id,
+                "lineage": lineage_id,
+                "elite_slot": slot_match,
+                "parent_harness": elite.as_ref().map(|e| e.harness_id.clone()),
+                "inherited_corpus": inherited_from,
+                "copied_files": copied,
+                "corpus_existed": corpus_existed,
+            });
+            let _ = std::fs::create_dir_all(&work);
+            let _ = std::fs::write(
+                work.join("lineage.json"),
+                serde_json::to_vec_pretty(&lineage_body).unwrap_or_default(),
+            );
             let dict = root.join("dictionary/tokens.dict");
             plans.push(CampaignPlan {
                 id: id.clone(),
@@ -1565,53 +1672,19 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         if bins.is_empty() {
             return;
         }
-        let mut accepted: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        let (mut total, mut usable) = (0usize, 0usize);
-        if let Ok(it) = std::fs::read_dir(&seeds) {
-            for e in it.flatten() {
-                if !e.path().is_file() {
-                    continue;
-                }
-                let name = e.file_name().to_string_lossy().to_string();
-                if name == "accepted.json" {
-                    continue;
-                }
-                total += 1;
-                let mut any = false;
-                for (id, bin) in &bins {
-                    let spec = ShellSpec {
-                        command: format!("'{}' '{}' 2>&1", bin.display(), e.path().display()),
-                        cwd: bin.parent().unwrap_or(Path::new(".")).to_path_buf(),
-                        timeout: std::time::Duration::from_secs(10),
-                    };
-                    if let Ok(o) = self.ctx.toolbox.runner.run(&spec).await {
-                        if o.status == 0 {
-                            accepted.entry(id.clone()).or_default().push(name.clone());
-                            any = true;
-                        }
-                    }
-                }
-                if any {
-                    usable += 1;
-                }
-            }
-        }
+        let acceptance = crate::seed::accept_seeds(
+            self.ctx.toolbox.runner.as_ref(),
+            &seeds,
+            &bins,
+        )
+        .await;
         let path = seeds.join("accepted.json");
-        // 原子写：进程被杀/磁盘满留下截断 JSON 时，下一轮会把它当"无种子"而不是
-        // 回退全量（M3）。tmp + rename。
-        let tmp = seeds.join("accepted.json.tmp");
-        match serde_json::to_vec_pretty(&accepted)
-            .map_err(|e| e.to_string())
-            .and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string()))
-            .and_then(|_| std::fs::rename(&tmp, &path).map_err(|e| e.to_string()))
-        {
-            Ok(()) => {}
-            Err(e) => tracing::warn!(error = %e, "写 seeds/accepted.json 失败（本轮不灌种子）"),
+        if let Err(e) = crate::seed::write_accepted(&seeds, &acceptance.matrix) {
+            tracing::warn!(error = %e, "写 seeds/accepted.json 失败（本轮不灌种子）");
         }
         tracing::info!(
-            total,
-            usable,
+            total = acceptance.total,
+            usable = acceptance.usable,
             path = %path.display(),
             "种子已按 harness 逐个校验"
         );
@@ -2327,7 +2400,7 @@ mod tests {
             resp(vec![tc(
                 "write_file",
                 json!({"path": format!("harnesses/harness_{id}.rs"),
-                       "content": "#![no_main]\nuse libfuzzer_sys::fuzz_target;\n// 统一输入协议：Unstructured\nfuzz_target!(|d: &[u8]| { let _ = d; });\n"}),
+                       "content": "use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\npub fn harness(_u: &mut Unstructured) {}\n"}),
             )]),
             resp(vec![tc("compile_and_check_harness", json!({"harness_id": id}))]),
             resp(vec![tc("exit", json!({"reason": format!("harness_{id} 覆盖 ArrayVec::push/truncate")}))]),
@@ -2775,4 +2848,75 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(n, 0, "全局 corpus_merged 不得灌入单 harness corpus");
     }
+    #[test]
+    fn build_plans_inherits_elite_corpus_by_lineage_not_slot_id() {
+        let fx = fixture("lineage", 2);
+        write_harness_pair(&fx, "0001");
+        write_harness_pair(&fx, "0002");
+        let body = "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n";
+        // 上一轮的精英源码（0009）与本轮 slot 0（0001）逐字节相同 -> 同一 lineage
+        let elite_src = fx.cfg.out.join("harnesses/harness_0009.rs");
+        std::fs::write(&elite_src, body).expect("elite src");
+        std::fs::write(fx.cfg.out.join("harnesses/harness_0001.rs"), body).expect("successor");
+        let bin_dir = fx
+            .cfg
+            .src
+            .join("fuzz/target/x86_64-unknown-linux-gnu/release");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(bin_dir.join("harness_0001"), b"#!/bin/true\n").expect("bin");
+        let elite_corpus = fx.cfg.out.join("fuzzers/fuzzer_0009/corpus");
+        std::fs::create_dir_all(&elite_corpus).expect("elite corpus");
+        std::fs::write(elite_corpus.join("elite-seed"), b"\x01\x02").expect("seed");
+        std::fs::write(
+            fx.base.join("elite.json"),
+            serde_json::to_vec_pretty(&json!({
+                "round": 1,
+                "harness_id": "0009",
+                "source_path": elite_src.display().to_string(),
+                "corpus_path": elite_corpus.display().to_string(),
+                "lineage": "L-0009",
+            }))
+            .expect("json"),
+        )
+        .expect("elite.json");
+
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }),
+            None,
+        )
+        .expect("disp");
+        let plans = disp.build_plans(&[
+            ("0001".to_string(), "k1".to_string()),
+            ("0002".to_string(), "k2".to_string()),
+        ]);
+        assert_eq!(plans.len(), 2);
+        // 0001 继承了精英 corpus
+        assert!(fx
+            .cfg
+            .out
+            .join("fuzzers/fuzzer_0001/corpus/elite-seed")
+            .is_file());
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0001/lineage.json")).expect("meta"),
+        )
+        .expect("json");
+        assert_eq!(meta["lineage"], "L-0009");
+        assert_eq!(meta["parent_harness"], "0009");
+        assert_eq!(meta["copied_files"], 1);
+        // 0002 与精英不同 -> 自己的 lineage，不继承
+        assert!(!fx
+            .cfg
+            .out
+            .join("fuzzers/fuzzer_0002/corpus/elite-seed")
+            .exists());
+        let meta2: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0002/lineage.json")).expect("meta"),
+        )
+        .expect("json");
+        assert_ne!(meta2["lineage"], "L-0009");
+        assert!(meta2["inherited_corpus"].is_null());
+    }
+
 }

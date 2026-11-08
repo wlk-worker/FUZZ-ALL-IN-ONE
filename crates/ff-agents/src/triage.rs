@@ -341,27 +341,8 @@ fn truncate(s: &str) -> String {
     }
 }
 
-/// 从栈顶行里抽 `file:line:col`（`panicked at <file>:<line>:<col>:`）。
-pub fn location_from_top(top: Option<&str>) -> Option<String> {
-    let raw = top?;
-    // 接受两种形态：完整 panic 行（`... panicked at file:line:col:`）或裸位置（`file:line:col`）。
-    // 后者是编排器重放时存下来的形态；早先只认前者，导致自己的重放结果反而解析不出位置。
-    let rest = match raw.find("panicked at ") {
-        Some(idx) => &raw[idx + "panicked at ".len()..],
-        None => raw.trim(),
-    };
-    let token = rest.split_whitespace().next()?.trim_end_matches(':');
-    // 必须像 file:line:col，避免把整句当成位置
-    let mut parts = token.rsplitn(3, ':');
-    let _col = parts.next()?;
-    let line = parts.next()?;
-    let file = parts.next()?;
-    if line.chars().all(|c| c.is_ascii_digit()) && !file.is_empty() {
-        Some(format!("{file}:{line}:{_col}"))
-    } else {
-        None
-    }
-}
+// 解析实现统一在 ff-core::fuzzlog（M9），这里只保留对外 re-export。
+pub use ff_core::fuzzlog::{location_from_top, message_from_text, normalize_top};
 
 /// panic message -> 类别（用于与文档承诺比对）。
 pub fn panic_category(message: &str) -> Option<crate::panic_table::DocCondition> {
@@ -393,66 +374,6 @@ fn split_location(anchor: &str) -> Option<(String, usize)> {
         }
     };
     Some((file.to_string(), line))
-}
-
-/// 从重放输出里抽 panic 原文：`panicked at ...:` 之后的第一个非空行。
-pub fn message_from_text(text: &str) -> Option<String> {
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if line.contains("panicked at ") {
-            for next in lines.by_ref() {
-                let t = next.trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 归一化栈顶：去掉线程 id `(700)` 与地址 `0x7f...` 这类每次都变的部分。
-pub fn normalize_top(top: Option<&str>) -> String {
-    let raw = top.unwrap_or("<no-stack>");
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '(' {
-            // 纯数字的括号 = 线程 id
-            let mut buf = String::new();
-            while let Some(&d) = chars.peek() {
-                if d == ')' {
-                    chars.next();
-                    break;
-                }
-                buf.push(d);
-                chars.next();
-            }
-            if !buf.is_empty() && buf.chars().all(|c| c.is_ascii_digit()) {
-                out.push_str("(<tid>)");
-            } else {
-                out.push('(');
-                out.push_str(&buf);
-                out.push(')');
-            }
-            continue;
-        }
-        if c == '0' && chars.peek() == Some(&'x') {
-            // 跳过 0x... 地址
-            chars.next();
-            while let Some(&d) = chars.peek() {
-                if d.is_ascii_hexdigit() {
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            out.push_str("<addr>");
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 fn format_replays(replays: &[Replay]) -> String {
@@ -825,4 +746,63 @@ mod tests {
         assert!(!verify_fixed(true, 9_999));
         assert!(!verify_fixed(false, 1_000_000));
     }
+    #[test]
+    fn labeled_fixture_precision_at_least_80_percent() {
+        // P-gate 的 triage 精度门槛：10 条带标签样本（5 decode / 3 model / 2 library）。
+        // decode/model 都落在 harness 源文件里 -> HarnessError；library 是表外 crate 位置 -> Candidate。
+        struct Case {
+            label: &'static str,
+            panic_at: &'static str,
+            message: &'static str,
+            expect: Verdict,
+        }
+        let cases = [
+            Case { label: "decode-slice-start", panic_at: "/w/fuzz_targets/harness_0001.rs:10:5", message: "range start index 2 out of range for slice of length 1", expect: Verdict::HarnessError },
+            Case { label: "decode-slice-end", panic_at: "/w/fuzz_targets/harness_0002.rs:11:5", message: "range end index 9 out of range for slice of length 3", expect: Verdict::HarnessError },
+            Case { label: "decode-index", panic_at: "/w/fuzz_targets/harness_0003.rs:12:5", message: "index out of bounds: the len is 1 but the index is 5", expect: Verdict::HarnessError },
+            Case { label: "decode-unwrap", panic_at: "/w/fuzz_targets/harness_0004.rs:13:5", message: "called `Option::unwrap()` on a `None` value", expect: Verdict::HarnessError },
+            Case { label: "decode-sub-overflow", panic_at: "/w/fuzz_targets/harness_0005.rs:14:5", message: "attempt to subtract with overflow", expect: Verdict::HarnessError },
+            Case { label: "model-len", panic_at: "/w/fuzz_targets/harness_0006.rs:20:5", message: "assertion `left == right` failed: len", expect: Verdict::HarnessError },
+            Case { label: "model-order", panic_at: "/w/fuzz_targets/harness_0007.rs:21:5", message: "assertion failed: w == model", expect: Verdict::HarnessError },
+            Case { label: "model-truncate", panic_at: "/w/fuzz_targets/harness_0008.rs:22:5", message: "assertion `left == right` failed: truncate", expect: Verdict::HarnessError },
+            Case { label: "library-remove", panic_at: "/x/arrayvec/src/arrayvec.rs:9999:1", message: "removal index (is 0) should be < len (is 0)", expect: Verdict::Candidate },
+            Case { label: "library-index", panic_at: "/x/smallvec/src/lib.rs:8888:1", message: "index out of bounds: the len is 2 but the index is 9", expect: Verdict::Candidate },
+        ];
+        let table = table();
+        let mut correct = 0usize;
+        let mut wrong: Vec<String> = Vec::new();
+        for c in &cases {
+            let e = CrashEvidence {
+                harness_id: "0001".to_string(),
+                artifact: PathBuf::from("/tmp/crash"),
+                binary: PathBuf::from("/tmp/harness_0001"),
+                panic_at: Some(c.panic_at.to_string()),
+                replays: (0..3)
+                    .map(|_| Replay {
+                        exit_code: 77,
+                        stack_top: Some(c.panic_at.to_string()),
+                        message: Some(c.message.to_string()),
+                    })
+                    .collect(),
+                table_sha: "deadbeef".to_string(),
+                crate_src: None,
+                harness_src: None,
+            };
+            let got = triage(&e, &table).expect("triage").verdict;
+            if got == c.expect {
+                correct += 1;
+            } else {
+                wrong.push(format!("{}: got {} want {}", c.label, got.label(), c.expect.label()));
+            }
+        }
+        let precision = correct as f64 / cases.len() as f64;
+        assert!(
+            precision >= 0.8,
+            "triage 精度 {:.2} < 0.80；错例：{:?}",
+            precision,
+            wrong
+        );
+        assert!(wrong.is_empty(), "10 条标注样本必须全对；错例：{:?}", wrong);
+    }
+
 }

@@ -1,89 +1,60 @@
-# 当前状态（2026-11-08T00:47+08:00）
-
-机器即将断电，这里记录断点，下次从这里继续。
+# 当前状态（2026-11-08 晚）
 
 ## 代码
 
-- HEAD = `3f553aa`（`feat(seed)`：确定性种子/字典）
-- `cargo test --workspace` = **283 passed / 0 failed / 3 ignored**
-- 未提交：无（`git status` 应为干净）
-- 备份：`rustfuzz-src-backup.tgz` 已放在 Windows 工作目录（不含 `target/`）
+- 本轮基于 `14fbefe`（P0-A 第 1 步），完成第 2 步 wrapper / lineage / M4 / M9（见 `git log` 顶部提交）。
+- `cargo test --workspace` = **298 passed / 0 failed / 3 ignored**（ff-agents 141、ff-cli 44、ff-core 10、
+  ff-exec 28、ff-cov 30、ff-store 23、ff-llm 14、ff-testkit 7、doc 1）。
+- `cargo clippy --workspace --all-targets` = **0 error**。
+- 备份：`rustfuzz-src-backup.tgz` 在 Windows 工作目录（不含 `target/`）。
 
-## 验收状态
+## 本轮完成
 
-专家二次复审（HEAD=1017068）仍判「不可签收」，剩余：
+1. **第 2 步 wrapper（V1）**：`compile_and_check_harness` 只接受 body
+   （`pub fn harness(&mut Unstructured)`），工具生成 `fuzz_target!` 入口；body 里拿不到 `data`，
+   `data[i]` 在类型层面编译不过。gate 判 `V1` + `evidence_eligible=true`；
+   旧写法的 `fuzz_target!` 仍可编译，但标 `Legacy`、`evidence_eligible=false`。
+   改动：`tool_rust.rs`（`detect_shape`/`wrap_body`/`body_contract`）、`gate.rs`（协议判定 + key）、
+   `prompt.rs`（只写 body）、`README.md`、`docs/rust-fuzzagent-spec.md`。
+2. **B5/M8 lineage**：`elite.json` 增加 `corpus_path` / `lineage`；下一轮 `build_plans`
+   按 `elite_slot`（slot 0）或源码逐字节相同判同一 lineage，把上一轮精英 corpus 复制进新槽，
+   并写 `fuzzers/fuzzer_<id>/lineage.json`（lineage / parent / inherited / copied）。
+   不再用会变的 slot id 找 corpus。测试：`build_plans_inherits_elite_corpus_by_lineage_not_slot_id`。
+3. **M4 完整**：`seed::accept_seeds`（seed × harness 校验）+ `write_accepted`（原子写）
+   成为唯一实现，`agent-round` 与 `campaign-set` 共用；`campaign-set` 也生成确定性
+   seeds/dictionary 并把本 harness 接受的种子灌进 corpus。
+4. **M9**：新增 `ff-core::fuzzlog` 作为 libFuzzer 日志唯一解析器（execs/cov/ft/elapsed/panic/
+   location/message/normalize_top）；`campaign_set`、`tool_rust`、`triage` 全部改为薄包装。
+   删除 ExecutorAgent 死代码：`executor_prompt`、`Ctx::run_agent` 的 Executor 分支、
+   `AgentKind::Executor`（enum + 白名单 + 测试引用）。`dispatch("executor")` 仍直接调 campaign_set。
+5. **种子提示**：`prompt.rs` 里“len 前缀 = 0/cap/cap+1”改成“末尾条数字节”；harness prompt
+   同步成 body 契约（不再教 model 写 `fuzz_target!`）。
 
-1. **B1**：需要一次 **post-commit 二进制**的 campaign 产物（manifest 里有
-   `git_head` / `binary_sha256` / `binary_mtime`）。上一轮 `accept-head4`
-   早于提交，不算数。
-2. **2h 无人值守**：`~/runs/accept-long` 在 00:47 被手动停止（跑了约 44 分钟，
-   417M execs，cov 196，fuzzer_0002 崩过一次：契约 panic，triage 会判 harness-error）。
-   该目录无完成标记，**重跑会从 r1 重新开始**。
-3. **真实协议 400 补槽**：无法按需触发，只有离线单测。
-4. 7 个专家位置里只有 3 个 LLM 会话（builder/dictionary/seed/crash 是确定性组件；
-   seed/dictionary 刚补成真的，见 `crates/ff-agents/src/seed.rs`）。
+## P-gate 合成验收（真实二进制，非单测）
 
-## 已验证的补充证据
+靶：`/home/wlk/runs/pgate/crate`（两个 core 传播缺陷，均不在 `panic!` 表里）。
 
-- B5 后代回收：`~/runs/accept-timeout4`，超时落在 fuzz 阶段，
-  `超时：已 kill 后代进程 pid=2168 descendants=1`，无残留 harness 进程，report 全 null、无 marker
-- K 钳制：`~/runs/accept-clamp`，`k_requested=8 k_actual=1 k_reason=预算钳制（remaining=550539, per_slot=350000）`
-- logic-oracle：`findings/logic-oracle-0001.json.revoked`，`findings_injected=0`，near_misses=0
-- 失败轮不写 marker：`~/runs/accept-timeout3`
+- **gate**：`out/gate/0001.json` = `protocol=V1`、`admitted=true`、`evidence_eligible=true`、
+  `admit_reason=structural_ok`；说明 wrapper 生成的入口被准入。
+- **已知洞回放**：`out` 的 campaign 在 19 execs 崩，artifact
+  `crash-4419035453cb…`；`ff triage` = **candidate**，3 次重放均 `exit=77`、
+  栈顶同为 `crate/src/lib.rs:51:19`，panic 原文 `removal index (is 0) should be < len (is 0)`。
+- **第二条 novel 路径**：`out2` 只走 `Buf::get`；campaign 1 exec 崩，`ff triage` = **candidate**，
+  3 次重放均 `exit=77`、锚点 `lib.rs:56`，原文 `index out of bounds: the len is 0 but the index is 0`。
+- **triage 精度**：单测 `labeled_fixture_precision_at_least_80_percent` 用 10 条带标签样本
+  （5 decode / 3 model / 2 library），要求 ≥80% 且当前 10/10。
 
-## 下次继续（按顺序）
+> 注意：这是**流程验收**（gate/wrapper/campaign/triage 真跑通），不是对某个真实 crate 的漏洞发现。
+> “novel”指第二条表外路径，不是第三方库的未知漏洞。
 
-```bash
-cd /home/wlk/rustfuzz
-export PATH="$HOME/.cargo/bin:$PATH"
-source scripts/llm-env.sh
+## 仍未做（明确记录）
 
-# 1) 用 HEAD 重建（含 seed/dictionary）
-cargo build -p ff-cli
-git rev-parse HEAD
-sha256sum target/debug/ff-cli
-
-# 2) post-commit 短跑（B1 证据，约 10 分钟）
-target/debug/ff-cli campaign --crate tinyvec \
-  --src /home/wlk/targets/tinyvec-accept --base /home/wlk/runs/accept-head5 \
-  --rounds 1 --k 2 --fuzz-secs 60 --agent-epochs 12 --manager-epochs 12 \
-  --max-round-tokens 1200000 --crate-version 1.13.3
-
-# 3) 2h 无人值守（可选，隔夜）
-#    把上面命令改成 --base /home/wlk/runs/accept-long2 --fuzz-secs 7200
-
-# 4) 核对：manifest.json 的 git_head/binary_sha256、r1/round_report.md、
-#    report.md、transcripts/index.jsonl、campaign_round_complete.json
-#    并确认 fuzzer 日志出现 -dict=... 与 seeds 已灌入 corpus
-```
-
----
-
-## P0-A 第 1 步已实现（2026-11-08 下午）
-
-单一准入链：`compile_sweep -> seed_pass(ready) -> admit_all -> build_plans(admitted) -> run_set`。
-
-- 新增 `crates/ff-agents/src/gate.rs`：`ArtifactKey`（source/binary/seeds sha + protocol + policy）、
-  `GateStore`（tmp+rename、corrupt/future 隔离、history）、`admit`/`admit_all`/`verify_plan`。
-- `compile_sweep` 返回 `SweepOutcome{ready,failed,dropped}`；Dropped 槽写 `quarantined`，
-  不再从账本消失；`build_plans` 只接受 admitted（修 B1）。
-- `campaign_runner`：每个 plan 必产 `CampaignResult`（gate 拒绝 → SpawnFailed+gate_reason），
-  探针超时改为放行（slow-or-hang），不再静默丢槽（修 B3）。
-- gate 结构检查含：源码存在、二进制存在且新于源码、**编译源 == harnesses 源逐字节一致**、
-  去注释/去字符串后要求 `Unstructured::new(` 且无 `data[`（B4 最小口径；第 2 步 wrapper 才发 V1 证书）。
-- repair：成功后重新 admit 才计入 measured；同 id **替换**不追加；失败计数只统计 Aborted，
-  落盘 `<base>/state/repair_failures.json`（修 M1/M2）。
-- corpus：删除全局 `corpus_merged` 读取；accepted.json 缺失/损坏时不回退全量；
-  accepted.json 原子写（修 B2/M3）。
-- `campaign-set` 走同一个 `admit_all`，默认不再读全局 base corpus（M4 部分）。
-- `write_bin_to_file` hex 非 ASCII 不再 panic；manifest 加锁避免并发 lost-update；
-  repair 窗口切片越界不再 panic（M5/M6/M7）。
-- 种子方向修正：`arbitrary_len` 从**末尾**取长度，种子/prompt 已改（M10）。
-
-**仍未做（明确记录）**：
-- B5/M8：跨轮 corpus 回灌（要按 lineage key 随精英走，不能用 slot id）——第 1 步**有意不做**，避免喂错；
-- M4 完整版：`campaign-set` 尚未接 `seed::ensure`/`seed_pass`；
-- M9：三套 libFuzzer 日志解析未合并；ExecutorAgent prompt/白名单仍是死代码（已在 README 标注）；
-- 第 2 步 wrapper（工具生成 `fuzz_target!`，agent 只写 `fn harness(&mut Unstructured)`）；
-- P-gate（已知洞回放 / novel confirmed / triage precision≥80%）尚未开始。
-
+- **2h 无人值守**：没有在本轮跑满 2 小时的 campaign；短跑与合成靶只证明链路。
+- **真实协议 400 补槽**：仍是离线单测，未按需触发真实 provider 400。
+- **`-fork` / deep preset / `-merge=1`**：未接入；跨轮 corpus 目前是 lineage 复制，不是 libFuzzer merge。
+- **真实第三方 crate 的 Confirmed finding**：仍为 0；triage 对“panic 落在 harness”仍判 harness-error，
+  断言型 oracle 需要在 harness 顶部写 `// ORACLE:`（已有通道，但没有真实样本）。
+- **post-commit 真实 LLM 短跑**：`accept-head10` 在 manager/harness 的 LLM 调用处停住
+  （provider 延迟，>10 分钟没有下一个 epoch），已 kill，无残留；因此本轮没有真实
+  agent-round 产物，V1 的端到端证据来自 campaign-set 合成靶（真二进制/真 gate/真 triage）。
+- **smoke 闸门（第 3 步）**：未做 fast/full smoke；gate 目前只做结构/协议准入。

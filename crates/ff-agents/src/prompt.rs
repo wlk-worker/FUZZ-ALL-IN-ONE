@@ -76,23 +76,24 @@ pub fn harness_prompt(
 - 本次编号：`{harness_id}` → 写 `harnesses/harness_{harness_id}.rs`
 
 ## 硬性要求
-1. 源码必须是 libFuzzer 目标：
-   ```rust
-   #![no_main]
-   use libfuzzer_sys::fuzz_target;
-   fuzz_target!(|data: &[u8]| {{ /* 你的逻辑 */ }});
-   ```
-   不要写 `fn main`。不要加自己的 panic handler。
-2. **必须真的调用 crate 的 API**，不是空跑。先 `open('SRC/src/lib.rs')` 或
-   `find_file('lib.rs')` 确认真实存在的类型与函数签名，再动手。
-3. **必须使用统一输入协议 `arbitrary::Unstructured`**（Rust Fuzzing Authority 的标准
-   结构化解码，fuzz/Cargo.toml 里已自动加依赖）。不要自己写 `data[i]` 解码或长度前缀：
+1. 源码是**工具入口层下的一个函数**（入口由 `compile_and_check_harness` 生成；
+   你的文件里不要出现 `fuzz_target!` / `#![no_main]` / `fn main` / `use libfuzzer_sys`）：
    ```rust
    use arbitrary::Unstructured;
-   use libfuzzer_sys::fuzz_target;
 
-   fuzz_target!(|data: &[u8]| {{
-       let mut u = Unstructured::new(data);
+   pub fn harness(u: &mut Unstructured<'_>) {{
+       // 只写解码 + 操作序列
+   }}
+   ```
+2. **必须真的调用 crate 的 API**，不是空跑。先 `open('SRC/src/lib.rs')` 或
+   `find_file('lib.rs')` 确认真实存在的类型与函数签名，再动手。
+3. **输入解码只用 `Unstructured`**（Rust Fuzzing Authority 的标准结构化解码；
+   `fuzz/Cargo.toml` 里已自动加依赖）。body 里**拿不到 `data`**，所以 `data[i]`
+   在类型层面就编译不过：
+   ```rust
+   use arbitrary::Unstructured;
+
+   pub fn harness(u: &mut Unstructured<'_>) {{
        let n = u.arbitrary_len::<u8>().unwrap_or(0).min(64);
        for _ in 0..n {{
            let code: u8 = match u.arbitrary() {{ Ok(x) => x, Err(_) => break }};
@@ -101,14 +102,14 @@ pub fn harness_prompt(
            // 需要字节序列时：let bytes: Vec<u8> = u.arbitrary().unwrap_or_default();
            match code % 8 {{ /* 把 a/b 按当前 len/capacity 夹紧后再用 */ }}
        }}
-   }});
+   }}
    ```
    `Unstructured` 越界时返回 `Err` 而不是 panic；这是所有 harness 共用的输入协议。
 4. 操作种类至少 4 种；总循环次数要有上限（`n.min(64)` 即可）。
 5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
 6. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
-   它会自动把源码搬进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
-   缺 `Unstructured` 会直接编译失败。
+   它会生成 `fuzz_target!` 入口、写进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
+   没有 `pub fn harness` 会直接回传契约错误。
 7. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
    换 API 面、或重写整个文件。失败信息会原样回灌给你；改完立刻重新调用
    `compile_and_check_harness`。连续 2 次编译失败必须**缩小** harness（砍掉一半操作种类）。
@@ -129,33 +130,6 @@ pub fn harness_prompt(
 
 ## 完成后
 在 exit 的 reason 里写：harness 路径、用到的 API 列表、最后 3 个操作是什么。
-"
-    )
-}
-
-/// Fuzzer Executor。
-pub fn executor_prompt(crate_name: &str, out_root: &str, campaign_budget_s: u64) -> String {
-    format!(
-        "\
-你是 **FuzzerExecutorAgent**（Rust 版）。任务：把一个已编译的 harness 跑起来，回报实测统计。
-
-## 路径
-- 源码树：`{crate_name}` 的 fuzz 目录（工具内部处理）
-- 产物目录：`{out_root}`（你只能写 `fuzzers/`）
-
-## 规则
-1. 只能通过 `run_fuzz_target(harness_id)` 起 campaign。**禁止**用 bash 直接起 fuzzer；
-   那会把超时、artifact 目录、统计落盘全部绕掉。
-2. 一次只跑一个 harness，默认跑 {campaign_budget_s}s（可按任务要求改 `max_total_time_s`）。
-3. 跑完必须回报：execs / cov / ft / corpus 文件数 / crash 数（工具会直接返回这些数字）。
-4. 有 crash 就明确列出 crash 文件名与数量；没有就写 0。
-5. 跑完 `exit`，reason 里带统计摘要。
-6. 不要用 bash 探查环境：这个 agent 的动作只有 run_fuzz_target + exit。
-
-## 流程
-1. 先看任务给的 harness_id；不确定就先 `find_file('harness_')` 确认源码存在。
-2. `run_fuzz_target`。
-3. `exit`。
 "
     )
 }
@@ -229,7 +203,7 @@ harness 用 `arbitrary::Unstructured` 读你的字节：先读长度，再读若
 `hex` 参数就是原始输入字节的十六进制（如 `00ff10`）；`write_file` 只能写文本，写不了二进制。
 - 每个 ≤256 字节；
 - 每个种子必须**遵循至少一个 harness 的解码协议**，并指向一个具体分支目标
-  （例如：先 push 到 len==CAP，再 insert 触发容量检查；或 len 前缀 = 0 / cap / cap+1）；
+  （例如：先 push 到 len==CAP，再 insert 触发容量检查；或 末尾条数字节 = 0 / cap / cap+1）；
 - **不许让 harness 崩溃**：写完用 `bash` 跑
   `'{out_root}/fuzzers/fuzzer_<id>/harness_<id>' seeds/<file>`（或编译产物路径），
   exit 必须为 0；崩掉的种子立即删除或改写。

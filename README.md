@@ -80,16 +80,21 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 - **LLM 会话（3）**：Harness（生成/修 harness）、Coverage（读六级覆盖给下一轮指导）、Seed（读 harness 的字节解码协议，批量生成结构化种子；生成后用真实二进制逐个验证，崩掉的删除）。
 - **确定性组件（4）**：Builder（构建与插桩）、Dictionary（字典）、Executor（直接调 campaign_set 跑 fuzz，不跑 LLM 会话）、Crash（3 次重放 + 机械三分类）。
   这四步的答案在源码/产物里（构建命令、字典 token、执行结果、栈顶），交给模型只会引入幻觉和 token 成本。
-  （仓库里仍保留 ExecutorAgent 的 prompt/白名单，但 dispatch 不会启动它，属于待清理的死代码。）
+  （ExecutorAgent 的 LLM prompt/白名单已删除；`dispatch("executor")` 直接调 campaign_set。）
 
 统一输入协议：所有 harness 用 Rust Fuzzing Authority 的 **`arbitrary::Unstructured`**
 （cargo-fuzz 生态标准，`compile_and_check_harness` 自动注入依赖），不再各自发明字节解码；
 种子按 harness 逐个校验后才灌入 corpus（`seeds/accepted.json`，原子写），避免 A 的合法种子把 B 崩掉。
 注意 `arbitrary_len` 从**末尾**取长度字节，种子生成/文档都按这个方向写。
 
+第 2 步 wrapper 协议：agent 只写 `pub fn harness(u: &mut arbitrary::Unstructured)`，
+`compile_and_check_harness` 生成 `fuzz_target!` 入口；gate 判 `V1` 且 `evidence_eligible=true`。
+旧的自写 `fuzz_target!` 仍可编译，但标 `Legacy`、无 P-gate 证据资格。
+
 准入闸（P0-A 第 1 步）：`gate/<id>.json` 记录源码/二进制/种子 sha + 协议 + 策略的 key；
 `build_plans` 只接受 `admit_all` 返回的 id；执行器用 `verify_plan` 二次校验。
 结构不合格的槽位进 `quarantined`，不会从账本里静默消失。
+跨轮 corpus 按精英 lineage 回灌（`elite.json` 的 `corpus_path`/`lineage`），不按会变的 slot id。
 
 已知限制：Web Search 接口未实现（Dictionary/Seed 无外部信息来源，字典只从 crate 源码常量与 panic 站点生成）；
 API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；

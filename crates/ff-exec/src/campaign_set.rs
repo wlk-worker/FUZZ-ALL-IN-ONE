@@ -369,76 +369,22 @@ fn list_artifacts(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn digits_before(text: &str, idx: usize) -> Option<u64> {
-    let head = &text[..idx];
-    let digits: String = head
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    digits.parse::<u64>().ok()
-}
-
+// 解析实现统一在 ff-core::fuzzlog（M9）；这里只保留薄包装，避免又一份漂移的解析器。
 fn parse_execs(text: &str) -> Option<u64> {
-    let mut best = None;
-    for line in text.lines() {
-        if let Some(idx) = line.find(" runs in ") {
-            if let Some(v) = digits_before(line, idx) {
-                best = Some(v);
-            }
-        }
-        if let Some(rest) = line.strip_prefix("stat::number_of_executed_units:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                best = Some(best.map_or(v, |b: u64| b.max(v)));
-            }
-        }
-    }
-    best
+    ff_core::fuzzlog::parse_execs(text)
 }
 
 fn last_metric(text: &str, key: &str) -> Option<u64> {
-    let mut found = None;
-    for line in text.lines() {
-        if let Some(idx) = line.find(key) {
-            let after = &line[idx + key.len()..];
-            let digits: String = after
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(v) = digits.parse::<u64>() {
-                found = Some(v);
-            }
-        }
-    }
-    found
+    ff_core::fuzzlog::last_metric(text, key)
 }
 
 fn last_stat(text: &str, key: &str) -> Option<u64> {
-    let mut found = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(&format!("stat::{key}:")) {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                found = Some(v);
-            }
-        }
-    }
-    found
+    ff_core::fuzzlog::last_stat(text, key)
 }
 
 /// 从日志里抽 `panicked at <file>:<line>:<col>` 的原文。
 pub fn parse_panic(text: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(idx) = line.find("panicked at ") {
-            let rest = line[idx + "panicked at ".len()..].trim();
-            let loc = rest.split_whitespace().next().unwrap_or(rest);
-            return Some(loc.trim_end_matches(':').to_string());
-        }
-    }
-    None
+    ff_core::fuzzlog::panic_location(text)
 }
 
 #[cfg(test)]

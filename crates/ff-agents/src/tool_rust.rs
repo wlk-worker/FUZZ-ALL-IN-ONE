@@ -118,6 +118,58 @@ pub fn ensure_arbitrary_dep(manifest: &str) -> String {
     out
 }
 
+/// 源码形态（第 2 步 wrapper 协议的单一判据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceShape {
+    /// 只写了 `pub fn harness(&mut Unstructured)`：由工具生成 `fuzz_target!` 入口。
+    Body,
+    /// 旧写法：自己写 `fuzz_target!`。兼容，但 `evidence_eligible=false`。
+    LegacyFuzzTarget,
+    /// 既没有 `fn harness` 也没有 `fuzz_target!`：无法建立输入协议。
+    MissingEntry,
+}
+
+/// 判断 harness 源码属于哪种形态（去注释/字符串后判定，防注释绕过）。
+pub fn detect_shape(source: &str) -> SourceShape {
+    let stripped = crate::gate::strip_comments_and_strings(source);
+    if stripped.contains("fuzz_target!") {
+        return SourceShape::LegacyFuzzTarget;
+    }
+    if stripped.contains("fn harness") && stripped.contains("Unstructured") {
+        return SourceShape::Body;
+    }
+    SourceShape::MissingEntry
+}
+
+/// 工具生成的入口层：agent 拿不到 `data`，`Unstructured` 由函数签名强制。
+///
+/// 这是第 2 步的核心：协议正确性不再靠字符串检查，而靠**类型系统**——
+/// body 里写 `data[i]` 根本编译不过（`data` 不在作用域里）。
+pub fn wrap_body(body: &str) -> String {
+    format!(
+        "#![no_main]\n// 本文件由 ff 工具根据 harnesses/ 下的 body 生成；agent 不写这一层。\n\
+         use libfuzzer_sys::fuzz_target;\n\n{body}\n\n\
+         fuzz_target!(|data: &[u8]| {{\n    \
+         let mut u = arbitrary::Unstructured::new(data);\n    \
+         harness(&mut u);\n}});\n"
+    )
+}
+
+/// 形态不合格时回灌给 agent 的契约（带最小示例，避免只报“找不到入口”）。
+pub fn body_contract() -> &'static str {
+    r#"harness 必须只写一个函数（工具会生成 fuzz_target! 入口）：
+
+use arbitrary::Unstructured;
+
+pub fn harness(u: &mut Unstructured<'_>) {
+    let op: u8 = match u.arbitrary() { Ok(x) => x, Err(_) => return };
+    // 用 op 驱动 crate API；越界时 arbitrary() 返回 Err，不会 panic
+}
+
+不要写 `fuzz_target!`、`#![no_main]`、`fn main` 或 `use libfuzzer_sys`；
+不要用 `data[i]`——入口层由工具生成，body 里没有 `data`。"#
+}
+
 /// 并发 harness 会话会同时 read-modify-write `fuzz/Cargo.toml`；
 /// 用 `<manifest>.lock` 做互斥，避免 lost-update 丢 `[[bin]]`（M6）。
 struct ManifestLock {
@@ -203,15 +255,22 @@ impl Tool for CompileHarnessTool {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ToolError::new(format!("建目录失败: {e}")))?;
         }
-        if !body.contains("Unstructured") {
-            return Err(ToolError::new(
-                "harness 必须使用统一输入协议 `arbitrary::Unstructured`：\
-                 `use arbitrary::Unstructured; let mut u = Unstructured::new(data);`，\
-                 然后用 `u.arbitrary::<u8>()` / `u.arbitrary_len::<u8>()` 逐项读取。\
-                 不要自己按 `data[i]` 解码或写长度前缀——那会导致不同 harness 协议互不兼容。",
-            ));
-        }
-        std::fs::write(&target, body.as_bytes())
+        let shape = detect_shape(&body);
+        let compiled = match shape {
+            SourceShape::Body => wrap_body(&body),
+            SourceShape::LegacyFuzzTarget => {
+                if !body.contains("Unstructured") {
+                    return Err(ToolError::new(
+                        "旧写法 harness 也必须使用 `arbitrary::Unstructured` 解码；建议改成 body 形态（只写 `pub fn harness(&mut Unstructured)`）。",
+                    ));
+                }
+                body.clone()
+            }
+            SourceShape::MissingEntry => {
+                return Err(ToolError::new(body_contract()));
+            }
+        };
+        std::fs::write(&target, compiled.as_bytes())
             .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", target.display())))?;
 
         let _lock = ManifestLock::acquire(&manifest);
@@ -329,77 +388,12 @@ impl CampaignReport {
     }
 }
 
-/// libFuzzer 汇总行解析结果。全部是 `Option`：解析不到就是没测到。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FinalStats {
-    pub execs: Option<u64>,
-    pub coverage: Option<u64>,
-    pub features: Option<u64>,
-    pub elapsed_s: Option<u64>,
-}
+// 解析实现统一在 ff-core::fuzzlog（M9）；这里只保留对外类型与薄包装。
+pub use ff_core::fuzzlog::FinalStats;
 
-impl FinalStats {
-    /// 是否拿到了"完整汇总"（execs + cov）。缺任一都算没测到。
-    pub fn present(&self) -> bool {
-        self.execs.is_some() && self.coverage.is_some()
-    }
-}
-
-/// 从 libFuzzer 输出里解析汇总。解析不到返回 `None`，**不猜、不补 0**。
+/// 从 libFuzzer 输出里解析汇总。解析不到返回全 `None`，**不猜、不补 0**。
 pub fn parse_final_stats(output: &str) -> FinalStats {
-    let mut stats = FinalStats::default();
-
-    for line in output.lines().rev() {
-        if stats.execs.is_none() {
-            if let Some(idx) = line.find(" runs in ") {
-                let head = &line[..idx];
-                let digits: String = head
-                    .chars()
-                    .rev()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                if let Ok(v) = digits.parse::<u64>() {
-                    stats.execs = Some(v);
-                }
-                if let Some(sec_idx) = line.find(" second") {
-                    let secs: String = line[..sec_idx]
-                        .chars()
-                        .rev()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect();
-                    if let Ok(v) = secs.parse::<u64>() {
-                        stats.elapsed_s = Some(v);
-                    }
-                }
-            }
-        }
-        if stats.coverage.is_none() && line.contains("cov:") {
-            stats.coverage = number_after(line, "cov:");
-        }
-        if stats.features.is_none() && line.contains("ft:") {
-            stats.features = number_after(line, "ft:");
-        }
-        if stats.present() && stats.features.is_some() {
-            break;
-        }
-    }
-    stats
-}
-
-fn number_after(line: &str, key: &str) -> Option<u64> {
-    let idx = line.find(key)? + key.len();
-    let digits: String = line[idx..]
-        .chars()
-        .skip_while(|c| c.is_whitespace())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u64>().ok()
+    ff_core::fuzzlog::final_stats(output)
 }
 
 fn sha256_file(path: &Path) -> Option<String> {
@@ -1199,7 +1193,7 @@ mod tests {
         let sandbox = sb(&fx, AgentKind::Harness);
         std::fs::write(
             harness_source_path(&sandbox, "0001"),
-            "// Unstructured\nfn main() { let _ = arrayvec::ArrayVec::<u8, 4>::new(); }\n",
+            "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { let _ = u.arbitrary::<u8>(); let _ = arrayvec::ArrayVec::<u8, 4>::new(); }\n",
         )
         .expect("harness");
         let runner = Arc::new(FakeRunner::creating_binary());
@@ -1212,6 +1206,11 @@ mod tests {
         assert!(out.contains("sha256="), "编译通过要带上二进制哈希: {out}");
         let target = fx.src.join("fuzz/fuzz_targets/harness_0001.rs");
         assert!(target.is_file(), "源码必须被搬进 fuzz_targets");
+        let compiled = std::fs::read_to_string(&target).expect("target");
+        assert!(compiled.contains("fuzz_target!(|data: &[u8]|"), "工具必须生成入口: {compiled}");
+        assert!(compiled.contains("harness(&mut u);"), "入口必须调用 body: {compiled}");
+        assert!(compiled.contains("pub fn harness"), "body 必须原样拼接: {compiled}");
+        assert!(!compiled.contains("fn main"), "不得生成 fn main: {compiled}");
         let manifest = std::fs::read_to_string(fx.src.join("fuzz/Cargo.toml")).expect("m");
         assert!(manifest.contains("name = \"harness_0001\""), "{manifest}");
         let spec = runner.seen.lock().expect("seen")[0].clone();
@@ -1249,7 +1248,7 @@ mod tests {
     async fn compile_failure_returns_diagnostics() {
         let fx = fixture("fail");
         let sandbox = sb(&fx, AgentKind::Harness);
-        std::fs::write(harness_source_path(&sandbox, "0003"), "// Unstructured\nfn main() { oops }\n").expect("h");
+        std::fs::write(harness_source_path(&sandbox, "0003"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) { oops }\n").expect("h");
         let runner = Arc::new(FakeRunner::with_replies(vec![(
             101,
             String::new(),
@@ -1268,7 +1267,7 @@ mod tests {
     async fn compile_refuses_when_binary_was_not_really_rebuilt() {
         let fx = fixture("stale");
         let sandbox = sb(&fx, AgentKind::Harness);
-        std::fs::write(harness_source_path(&sandbox, "0004"), "// Unstructured\nfn main() {}\n").expect("h");
+        std::fs::write(harness_source_path(&sandbox, "0004"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("h");
         // runner 返回 0 但不产二进制：cargo 说 Finished，实际什么都没重建
         let runner = Arc::new(FakeRunner::ok());
         let tool = CompileHarnessTool::new(sandbox, runner);
@@ -1312,8 +1311,8 @@ stat::number_of_executed_units: 900000
     #[tokio::test]
     async fn run_writes_run_json_with_present_stats() {
         let fx = fixture("run");
-        let sandbox = sb(&fx, AgentKind::Executor);
-        std::fs::write(harness_source_path(&sandbox, "0001"), "// Unstructured\nfn main() {}\n").expect("src");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0001"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
         tick();
         write_binary(&fx, "0001");
         let artifacts = fx.env.root().join("fuzzers/fuzzer_0001/crashes");
@@ -1348,8 +1347,8 @@ stat::number_of_executed_units: 900000
     #[tokio::test]
     async fn crashed_campaign_records_null_not_zero() {
         let fx = fixture("crashed");
-        let sandbox = sb(&fx, AgentKind::Executor);
-        std::fs::write(harness_source_path(&sandbox, "0007"), "// Unstructured\nfn main() {}\n").expect("src");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0007"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
         tick();
         write_binary(&fx, "0007");
         let artifacts = fx.env.root().join("fuzzers/fuzzer_0007/crashes");
@@ -1382,10 +1381,10 @@ stat::number_of_executed_units: 900000
     #[tokio::test]
     async fn run_refuses_binary_older_than_source() {
         let fx = fixture("stalerefuse");
-        let sandbox = sb(&fx, AgentKind::Executor);
+        let sandbox = sb(&fx, AgentKind::Harness);
         write_binary(&fx, "0008");
         tick();
-        std::fs::write(harness_source_path(&sandbox, "0008"), "// Unstructured\nfn main() {}\n").expect("src");
+        std::fs::write(harness_source_path(&sandbox, "0008"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
         let runner = Arc::new(FakeRunner::ok());
         let tool = RunFuzzTargetTool::new(sandbox, runner);
         let err = tool
@@ -1398,8 +1397,8 @@ stat::number_of_executed_units: 900000
     #[tokio::test]
     async fn run_without_binary_fails_with_hint() {
         let fx = fixture("nobin");
-        let sandbox = sb(&fx, AgentKind::Executor);
-        std::fs::write(harness_source_path(&sandbox, "0009"), "// Unstructured\nfn main() {}\n").expect("src");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0009"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
         let tool = RunFuzzTargetTool::new(sandbox, Arc::new(FakeRunner::ok()));
         let err = tool
             .invoke(&json!({"harness_id": "0009"}))
@@ -1437,7 +1436,7 @@ stat::number_of_executed_units: 900000
     #[tokio::test]
     async fn guidance_from_wrong_agent_is_rejected() {
         let fx = fixture("guidedenied");
-        let sandbox = sb(&fx, AgentKind::Executor);
+        let sandbox = sb(&fx, AgentKind::Harness);
         let tool = GuidanceReportTool::new(sandbox, Arc::new(FakeRunner::ok()));
         let err = tool
             .invoke(&json!({ "harness_id": "0001", "slot": 1, "content": "x"}))
@@ -1521,7 +1520,7 @@ op 字节：0x00 push、0x01 insert
     #[tokio::test]
     async fn observe_states_lists_dirs_and_last_run() {
         let fx = fixture("observe");
-        let sandbox = sb(&fx, AgentKind::Executor);
+        let sandbox = sb(&fx, AgentKind::Harness);
         let run_dir = fx.env.root().join("fuzzers/fuzzer_0001");
         std::fs::create_dir_all(&run_dir).expect("fuzzer dir");
         std::fs::write(run_dir.join("run.json"), "{\"coverage\": 42}").expect("run.json");

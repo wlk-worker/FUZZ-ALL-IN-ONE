@@ -145,6 +145,74 @@ fn scan(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// 逐 harness 验证种子的结果。`matrix[id]` 只含该 harness 实际 exit=0 的种子。
+#[derive(Debug, Clone, Default)]
+pub struct SeedAcceptance {
+    pub matrix: std::collections::BTreeMap<String, Vec<String>>,
+    pub total: usize,
+    pub usable: usize,
+}
+
+/// 逐 harness 验证 `seeds/` 下的普通文件，得到 seed × harness 矩阵。
+///
+/// 这个函数**不含 LLM**：SeedAgent 生成的种子与确定性种子走同一套验证，
+/// `ff campaign-set` 与 `agent-round` 也因此不会再出现两套口径（M4）。
+pub async fn accept_seeds(
+    runner: &dyn crate::tool::CommandRunner,
+    seeds_dir: &Path,
+    bins: &[(String, PathBuf)],
+) -> SeedAcceptance {
+    let mut out = SeedAcceptance::default();
+    if bins.is_empty() {
+        return out;
+    }
+    let Ok(it) = std::fs::read_dir(seeds_dir) else {
+        return out;
+    };
+    for e in it.flatten() {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "accepted.json" || name.ends_with(".tmp") {
+            continue;
+        }
+        out.total += 1;
+        let mut any = false;
+        for (id, bin) in bins {
+            let spec = crate::tool::ShellSpec {
+                command: format!("'{}' '{}' 2>&1", bin.display(), path.display()),
+                cwd: bin.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                timeout: std::time::Duration::from_secs(10),
+            };
+            if let Ok(o) = runner.run(&spec).await {
+                if o.status == 0 {
+                    out.matrix.entry(id.clone()).or_default().push(name.clone());
+                    any = true;
+                }
+            }
+        }
+        if any {
+            out.usable += 1;
+        }
+    }
+    out
+}
+
+/// 原子写 `seeds/accepted.json`（tmp + rename），避免截断 JSON 被下一轮当成"无种子"。
+pub fn write_accepted(
+    seeds_dir: &Path,
+    matrix: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(seeds_dir);
+    let path = seeds_dir.join("accepted.json");
+    let tmp = seeds_dir.join("accepted.json.tmp");
+    let body = serde_json::to_vec_pretty(matrix).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

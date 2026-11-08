@@ -10,7 +10,7 @@
 
 use ff_agents::environment::{AgentKind, Environment};
 use ff_agents::tool::{CommandRunner, FileSandbox, Tool};
-use ff_agents::tool_rust::{harness_source_path, CompileHarnessTool};
+use ff_agents::tool_rust::CompileHarnessTool;
 use ff_core::FuzzForgeError;
 use ff_exec::campaign_set::{
     run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus,
@@ -70,6 +70,25 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     if compiled.is_empty() {
         return Err(FuzzForgeError::config("全部 harness 编译失败，没有可跑的槽位"));
     }
+    // M4：确定性 seed/dictionary 与 agent-round 走同一套（接受矩阵 + 原子写）。
+    // 必须在 gate 之前：ArtifactKey.seeds_sha256 要记录本轮实际种子。
+    let (_, auto_dict) = ff_agents::seed::ensure(&args.src, &env.root());
+    let seed_bins: Vec<(String, PathBuf)> = compiled
+        .iter()
+        .map(|id| (id.clone(), binary_path(&args.src, id)))
+        .filter(|(_, p)| p.is_file())
+        .collect();
+    let seeds_dir = env.root().join("seeds");
+    let acceptance = ff_agents::seed::accept_seeds(&TokioRunner, &seeds_dir, &seed_bins).await;
+    if let Err(e) = ff_agents::seed::write_accepted(&seeds_dir, &acceptance.matrix) {
+        tracing::warn!(error = %e, "写 seeds/accepted.json 失败（campaign-set 不灌种子）");
+    }
+    tracing::info!(
+        total = acceptance.total,
+        usable = acceptance.usable,
+        "campaign-set 种子已按 harness 逐个校验"
+    );
+
     // 与 agent-round 走同一个准入实现（不给 campaign-set 留第二个咽喉）。
     let gate = ff_agents::gate::Gate::new(&env.root(), &args.src);
     let (admitted_pairs, gate_reports) = gate.admit_all(&compiled, &[]);
@@ -97,7 +116,19 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             Some(base) => snapshot_corpus(base, &corpus)?,
             None => 0,
         };
-        tracing::info!(harness = %id, seeded = copied, "campaign 槽位就绪");
+        // 只灌本 harness 自己接受的种子：不同协议互灌 = 开局即崩（B2）。
+        let mut seed_files = 0u64;
+        if let Some(list) = acceptance.matrix.get(id) {
+            for name in list {
+                let p = seeds_dir.join(name);
+                if p.is_file() && !corpus.join(name).exists() {
+                    if std::fs::copy(&p, corpus.join(name)).is_ok() {
+                        seed_files += 1;
+                    }
+                }
+            }
+        }
+        tracing::info!(harness = %id, seeded = copied, seeds = seed_files, "campaign 槽位就绪");
         // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，/target 里的会被下一轮覆盖，
         // 所以 campaign 一编译完就把产物复制到 fuzzer 目录并记 sha（finding 的必需字段）。
         let built = binary_path(&args.src, id);
@@ -129,7 +160,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         .duration(Duration::from_secs(args.slice_secs))
         .slices(args.slices)
         .log_dir(work.join("logs"));
-        spec.dictionary = args.dictionary.clone();
+        spec.dictionary = args.dictionary.clone().or_else(|| auto_dict.clone());
         specs.push(spec);
     }
 
