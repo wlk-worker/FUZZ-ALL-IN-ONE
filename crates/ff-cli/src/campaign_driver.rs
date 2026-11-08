@@ -23,7 +23,6 @@ pub struct CampaignArgs {
     pub crate_name: String,
     pub src: PathBuf,
     pub base: PathBuf,
-    pub rounds: u32,
     pub k: u32,
     pub fuzz_secs: u64,
     pub agent_epochs: u32,
@@ -39,14 +38,12 @@ pub struct CampaignArgs {
 }
 
 impl CampaignArgs {
-    /// 实际轮数：有 total_secs 时按“每轮 fuzz + 固定开销”估算，至少 1 轮。
-    fn planned_rounds(&self) -> u32 {
-        if let Some(total) = self.total_secs {
+    /// 有 total_secs：按“每轮 fuzz + 固定开销”估算轮数；没有则不设上限（无限进化）。
+    fn planned_rounds(&self) -> Option<u32> {
+        self.total_secs.map(|total| {
             let per = self.fuzz_secs.saturating_add(240).max(60);
             ((total / per).max(1)).min(1000) as u32
-        } else {
-            self.rounds
-        }
+        })
     }
 }
 
@@ -212,8 +209,24 @@ fn provenance_fields() -> serde_json::Value {
 }
 
 /// 已完成轮次里最晚的完成时间（从 marker 里读，不靠内存状态）。
-fn last_marker_time(base: &Path, rounds: u32) -> Option<String> {
-    (1..=rounds)
+fn round_dirs(base: &Path) -> Vec<u32> {
+    let mut ns: Vec<u32> = std::fs::read_dir(base)
+        .map(|it| {
+            it.flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.strip_prefix('r').and_then(|x| x.parse::<u32>().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ns.sort_unstable();
+    ns
+}
+
+fn last_marker_time(base: &Path) -> Option<String> {
+    round_dirs(base)
+        .into_iter()
         .filter_map(|n| {
             std::fs::read_to_string(base.join(format!("r{n}/campaign_round_complete.json")))
                 .ok()
@@ -227,7 +240,7 @@ fn last_marker_time(base: &Path, rounds: u32) -> Option<String> {
 /// 只写一次的话，"跑到 r2 崩了"和"根本没开始"在盘上分不出来。
 /// 启动时不能把已完成轮次重置成 0 —— 续跑会把历史抹掉。
 fn write_manifest(args: &CampaignArgs, completed: u32) {
-    let last = last_marker_time(&args.base, args.planned_rounds());
+    let last = last_marker_time(&args.base);
     let mut manifest = serde_json::json!({
         "crate": args.crate_name,
         "src": args.src.display().to_string(),
@@ -253,7 +266,8 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
 
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
-    let already = (1..=args.planned_rounds())
+    let already = round_dirs(&args.base)
+        .into_iter()
         .filter(|n| {
             args.base
                 .join(format!("r{n}"))
@@ -339,7 +353,13 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     }
     let mut frozen_denominator: Option<PathBuf> = None;
 
-    for n in 1..=args.planned_rounds() {
+    let started = std::time::Instant::now();
+    for n in 1..=u32::MAX {
+        if let Some(total) = args.total_secs {
+            if n > 1 && started.elapsed().as_secs() >= total {
+                break;
+            }
+        }
         let out = args.base.join(format!("r{n}"));
         // D4：只有**完整成功**的轮次才写 campaign_round_complete.json；
         // 续跑只认这个标记，不再只看 round_report.md（后者在 0 measured 时也会被写）。
@@ -392,7 +412,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             }
         }
 
-        println!("[campaign] ==== R{n}/{} start ====", args.planned_rounds());
+        println!(
+            "[campaign] ==== R{n}/{} start ====",
+            args.planned_rounds().map(|x| x.to_string()).unwrap_or_else(|| "∞".into())
+        );
         // 进化：把上一轮选出的精英源码路径传给 agent-round（slot 0 原样保留）
         let elite_file = args.base.join("elite.json");
         let mut elite_env: Vec<(&str, String)> = Vec::new();
@@ -539,7 +562,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .map_err(|e| FuzzForgeError::io(&marker, e))?;
         write_manifest(&args, n);
 
-        println!("[campaign] ==== R{n}/{} end ====", args.planned_rounds());
+        println!(
+            "[campaign] ==== R{n}/{} end ====",
+            args.planned_rounds().map(|x| x.to_string()).unwrap_or_else(|| "∞".into())
+        );
     }
 
     write_report(&args)
@@ -552,7 +578,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut total_llm_error: u64 = 0;
     let mut all_have_denominator = true;
     let mut missing_rounds: u64 = 0;
-    for n in 1..=args.planned_rounds() {
+    for n in round_dirs(&args.base) {
         let out = args.base.join(format!("r{n}"));
         let text = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
         // 缺测写 null（不写 0）——"没测到"和"测到 0"必须是两个数
@@ -623,7 +649,9 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n- 分母口径：**参与并集的 harness 链接进二进制的分支并集**，不是 crate 全量分支；冻结后跨轮/跨 harness 比较才成立。\n\n",
         args.crate_name,
         args.src.display(),
-        args.planned_rounds(),
+        args.planned_rounds()
+            .map(|x| x.to_string())
+            .unwrap_or_else(|| "auto（无限进化，手动停止）".into()),
         args.k,
         args.fuzz_secs,
         args.max_round_tokens,

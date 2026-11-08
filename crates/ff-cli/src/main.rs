@@ -213,10 +213,7 @@ struct CampaignCliArgs {
     /// 运行根目录（每轮 r1..rN 建在下面；重复运行即断点续跑）
     #[arg(long, value_name = "PATH")]
     base: PathBuf,
-    /// 轮数（>= 1）；给了 --total-secs 时忽略本参数
-    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
-    rounds: u32,
-    /// 总时长（秒）：按 --fuzz-secs 自动决定轮数，时间到就停；不再手动数轮
+    /// 总时长（秒）：不设则无限进化，直到手动停止；设了则按 --fuzz-secs 自动算轮数
     #[arg(long = "total-secs", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     total_secs: Option<u64>,
     /// 预设：smoke（验管道）或 campaign（真跑）
@@ -475,7 +472,6 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         crate_name: args.crate_name,
         src: args.src,
         base: args.base,
-        rounds: args.rounds,
         k: args.k.unwrap_or(pk),
         fuzz_secs: args.fuzz_secs.unwrap_or(pfs),
         agent_epochs: args.agent_epochs.unwrap_or(pae),
@@ -736,10 +732,10 @@ async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
     let workspace = std::env::current_dir().map_err(|error| FuzzForgeError::io(".", error))?;
     let config = RunConfig {
         start_round: ff_core::RoundId::first(),
+        rounds: args.rounds,
         crate_name: args.crate_name,
         workspace,
         workdir: args.workdir,
-        rounds: args.rounds,
         fuzz_duration_secs: args.fuzz_secs,
         instances_per_target: args.instances,
         max_targets: 5,
