@@ -209,6 +209,15 @@ pub trait SubAgentRunner: Send + Sync {
     }
 }
 
+/// LLM 错误是否属于超时（用于连续超时熔断）。
+pub fn is_timeout_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("timed out")
+        || t.contains("timeout")
+        || t.contains("超时")
+        || t.contains("operation timed out")
+}
+
 /// 会话参数（默认值照抄 FuzzAgent 的 config）。
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -224,6 +233,8 @@ pub struct SessionConfig {
     pub allow_exit: bool,
     /// 退出判据。
     pub completion: CompletionRule,
+    /// 每 epoch 追加进度日志的路径（None = 不写）。
+    pub progress_path: Option<std::path::PathBuf>,
 }
 
 impl Default for SessionConfig {
@@ -236,6 +247,7 @@ impl Default for SessionConfig {
             temperature: 0.6,
             allow_exit: true,
             completion: CompletionRule::Artifact,
+            progress_path: None,
         }
     }
 }
@@ -501,6 +513,7 @@ impl AgentSession {
         });
 
         let mut epoch: u32 = 0;
+        let mut consecutive_timeouts: u32 = 0;
         loop {
             if epoch >= self.cfg.max_epochs {
                 return Ok(SessionOutcome::EpochsExhausted {
@@ -521,7 +534,32 @@ impl AgentSession {
                 temperature: self.cfg.temperature,
                 tool_choice: ToolChoice::Auto,
             };
-            let resp = llm.complete_tools(req).await?;
+            let resp = match llm.complete_tools(req).await {
+                Ok(r) => {
+                    consecutive_timeouts = 0;
+                    r
+                }
+                Err(e) => {
+                    let text = e.to_string();
+                    if is_timeout_error(&text) {
+                        consecutive_timeouts += 1;
+                        self.stats.tool_errors += 1;
+                        if consecutive_timeouts >= 3 {
+                            return Err(FuzzForgeError::Llm(format!(
+                                "llm_timeout: 连续 3 次 LLM 请求超时（{text}）"
+                            )));
+                        }
+                        self.history.push(ChatMessage::User {
+                            content: format!(
+                                "【LLM 超时】上一次请求超时（第 {consecutive_timeouts}/3 次）。\
+                                 请缩小输出、直接给出下一步动作；连续 3 次超时会终止本 agent。"
+                            ),
+                        });
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
 
             self.stats.prompt_tokens += resp.prompt_tokens;
             self.stats.completion_tokens += resp.completion_tokens;
@@ -575,6 +613,7 @@ impl AgentSession {
                 tokens = total,
                 "agent epoch"
             );
+            self.append_progress(epoch, total, &resp);
 
             // 退出邀请的计数：产物已齐但本回合没有调用 exit -> 记一次无视
             if self.cfg.allow_exit {
@@ -631,6 +670,34 @@ impl AgentSession {
                 }
                 self.execute_and_record(&call, epoch).await;
             }
+        }
+    }
+
+    /// 每个 epoch 追加一行进度（外部 watchdog/运维可实时看到卡在哪一步）。
+    fn append_progress(&self, epoch: u32, tokens: u64, resp: &ToolResponse) {
+        let Some(path) = &self.cfg.progress_path else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let line = serde_json::json!({
+            "agent": self.kind.map(|k| format!("{k:?}")),
+            "epoch": epoch,
+            "tokens": tokens,
+            "tools": resp.tool_calls.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            "unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default());
         }
     }
 
@@ -1482,4 +1549,41 @@ mod tests {
         // （这个断言只能靠 seen 里的请求来验，看不到就说明 template 没回灌）
         assert!(s.history().len() >= 4);
     }
+    #[tokio::test]
+    async fn three_consecutive_llm_timeouts_abort_with_llm_timeout() {
+        struct TimeoutLlm {
+            calls: Mutex<u32>,
+        }
+        #[async_trait]
+        impl ToolLlm for TimeoutLlm {
+            async fn complete_tools(
+                &self,
+                _req: ToolRequest,
+            ) -> Result<ToolResponse, FuzzForgeError> {
+                *self.calls.lock().expect("calls") += 1;
+                Err(FuzzForgeError::Llm("operation timed out".to_string()))
+            }
+        }
+        let fx = fixture("timeoutllm");
+        let mut session = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            fx.toolbox.build(AgentKind::Harness),
+            SessionConfig {
+                max_epochs: 10,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let llm = TimeoutLlm {
+            calls: Mutex::new(0),
+        };
+        let err = session
+            .run(&llm, "sys", "task")
+            .await
+            .expect_err("连续超时必须熔断");
+        assert!(err.to_string().contains("llm_timeout"), "{err}");
+        assert_eq!(*llm.calls.lock().expect("calls"), 3, "必须在第 3 次超时终止");
+    }
+
 }

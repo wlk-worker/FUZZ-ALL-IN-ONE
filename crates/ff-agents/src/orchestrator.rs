@@ -148,6 +148,8 @@ pub struct RoundReport {
     pub gate: Vec<(String, String)>,
     pub gate_disabled: bool,
     pub gate_conflicts: usize,
+    /// coverage 会话超时/失败，本轮沿用上一轮 guidance（不是静默完成）。
+    pub coverage_degraded: bool,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -211,6 +213,7 @@ impl RoundReport {
         }
         out.push_str(&format!("gate_disabled={}\n", self.gate_disabled));
         out.push_str(&format!("gate_conflicts={}\n", self.gate_conflicts));
+        out.push_str(&format!("coverage_degraded={}\n", self.coverage_degraded));
         for (id, g) in &self.guidance_prompt {
             out.push_str(&format!("guidance_prompt: {id}={g}\n"));
         }
@@ -273,6 +276,7 @@ impl Ctx {
                     completion: CompletionRule::ArtifactAndVerified {
                         tool: "compile_and_check_harness",
                     },
+                    progress_path: Some(self.out.join("state/agent_progress.jsonl")),
                     ..SessionConfig::default()
                 },
             ),
@@ -284,6 +288,7 @@ impl Ctx {
                     // 提到 140k，让它在预算内收敛（仍低于单槽 350k 的 harness 预算）。
                     max_token_len: 140_000,
                     completion: CompletionRule::GuidanceReady,
+                    progress_path: Some(self.out.join("state/agent_progress.jsonl")),
                     ..SessionConfig::default()
                 },
             ),
@@ -292,6 +297,7 @@ impl Ctx {
                 SessionConfig {
                     max_epochs: 8,
                     max_token_len: 80_000,
+                    progress_path: Some(self.out.join("state/agent_progress.jsonl")),
                     ..SessionConfig::default()
                 },
             ),
@@ -301,10 +307,39 @@ impl Ctx {
         let registry = self.toolbox.build(kind);
         let started = SystemTime::now();
         let mut session = AgentSession::new(kind, self.env.clone(), registry, cfg, started);
-        let outcome = session
-            .run(self.llm.as_ref(), &system, task)
-            .await
-            .map_err(|e| format!("{kind:?} 会话失败: {e}"))?;
+        let budget = stage_budget(kind);
+        let (hb_path, hb_global) = heartbeat_paths(&self.out, kind, id);
+        write_heartbeat(&hb_path, kind, id, "running", budget);
+        write_heartbeat(&hb_global, kind, id, "running", budget);
+        let hb_loop_path = hb_path.clone();
+        let hb_loop_global = hb_global.clone();
+        let hb_id = id.to_string();
+        let heartbeat = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                write_heartbeat(&hb_loop_path, kind, &hb_id, "running", budget);
+                write_heartbeat(&hb_loop_global, kind, &hb_id, "running", budget);
+            }
+        });
+        let outcome = tokio::time::timeout(budget, session.run(self.llm.as_ref(), &system, task)).await;
+        heartbeat.abort();
+        let outcome = match outcome {
+            Ok(Ok(o)) => {
+                write_heartbeat(&hb_path, kind, id, "done", budget);
+                o
+            }
+            Ok(Err(e)) => {
+                write_heartbeat(&hb_path, kind, id, "error", budget);
+                return Err(format!("{kind:?} 会话失败: {e}"));
+            }
+            Err(_) => {
+                write_heartbeat(&hb_path, kind, id, "timeout", budget);
+                return Err(format!(
+                    "llm_timeout: {kind:?} 阶段超过 {}s 无进展，已中断会话",
+                    budget.as_secs()
+                ));
+            }
+        };
         let stats = session.stats();
         // 全量轨迹日志：不截断、不抽样。一天也就几百 MB，省这个没意义；
         // 截断恰恰会让编译错误/误判无法复核（验收缺陷 H3）。
@@ -405,6 +440,8 @@ pub struct RoundDispatcher {
     gate_summary: Mutex<Vec<(String, String)>>,
     /// 执行期探针与 gate 结论相反的次数。
     gate_conflicts: std::sync::atomic::AtomicUsize,
+    /// coverage 会话超时/失败时置真（本轮沿用上一轮 guidance，不阻塞下一轮）。
+    coverage_degraded: std::sync::atomic::AtomicBool,
     /// 本轮精英保留槽（slot 0）。corpus 按 lineage 继承靠它，不靠会变的 slot id（B5/M8）。
     elite_slot: Mutex<Option<String>>,
     baseline: Baseline,
@@ -441,6 +478,57 @@ fn load_repair_failures(root: &Path) -> std::collections::BTreeMap<String, u32> 
 struct Baseline {
     harnesses: usize,
     guidances: usize,
+}
+
+/// 每个 agent 会话的阶段硬超时（到点即杀，不让一轮卡到 90 分钟）。
+pub fn stage_budget(kind: AgentKind) -> Duration {
+    let specific = match kind {
+        AgentKind::Harness => "FF_STAGE_HARNESS_SECS",
+        AgentKind::Seed => "FF_STAGE_SEED_SECS",
+        AgentKind::Coverage => "FF_STAGE_COVERAGE_SECS",
+        _ => "FF_STAGE_AGENT_SECS",
+    };
+    let default = match kind {
+        AgentKind::Harness => 900,
+        AgentKind::Seed => 300,
+        AgentKind::Coverage => 480,
+        _ => 600,
+    };
+    for key in [specific, "FF_STAGE_AGENT_SECS"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 {
+                    return Duration::from_secs(n);
+                }
+            }
+        }
+    }
+    Duration::from_secs(default)
+}
+
+fn heartbeat_paths(out: &Path, kind: AgentKind, id: &str) -> (PathBuf, PathBuf) {
+    (
+        out.join("state")
+            .join(format!("heartbeat_{:?}_{id}.json", kind)),
+        out.join("state/heartbeat.json"),
+    )
+}
+
+fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, budget: Duration) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body = serde_json::json!({
+        "agent": format!("{kind:?}"),
+        "harness_id": id,
+        "state": state,
+        "stage_budget_s": budget.as_secs(),
+        "updated_unix": SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    let _ = std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default());
 }
 
 /// 上一轮精英的 corpus 来源（campaign_driver 写 `<base>/elite.json`）。
@@ -530,6 +618,7 @@ impl RoundDispatcher {
             measured_zero: std::sync::atomic::AtomicBool::new(false),
             gate_summary: Mutex::new(Vec::new()),
             gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
+            coverage_degraded: std::sync::atomic::AtomicBool::new(false),
             elite_slot: Mutex::new(None),
             baseline,
         })
@@ -719,6 +808,9 @@ impl RoundDispatcher {
                 .unwrap_or_default(),
             gate_disabled: false,
             gate_conflicts: self.gate_conflicts.load(std::sync::atomic::Ordering::Relaxed),
+            coverage_degraded: self
+                .coverage_degraded
+                .load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -1616,6 +1708,33 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         out
     }
 
+    /// coverage 失败时写一份带 `degraded` 标记的 guidance（并复制上一轮），
+    /// 让 RoundComplete 可继续，同时在报告里留下 `coverage_degraded=true`。
+    fn write_degraded_guidance(&self, reason: &str) -> String {
+        let root = self.ctx.env.root();
+        let dir = root.join("coverage_guidance");
+        let _ = std::fs::create_dir_all(&dir);
+        let prev = root.join("inputs/prev_guidance");
+        let mut copied = 0usize;
+        if let Ok(it) = std::fs::read_dir(&prev) {
+            for e in it.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "md").unwrap_or(false) {
+                    if let Some(name) = p.file_name() {
+                        if std::fs::copy(&p, dir.join(name)).is_ok() {
+                            copied += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let body = format!(
+            "# coverage degraded\n\n- reason: {reason}\n- reused_previous: {copied}\n             - 本轮 coverage 会话超时/失败；沿用上一轮 guidance，不阻塞下一轮。\n"
+        );
+        let _ = std::fs::write(dir.join("_degraded.md"), body.as_bytes());
+        format!("coverage_degraded: {reason}（reused_previous={copied}）")
+    }
+
     /// 当前阶段。**这是 Manager 合法动作的唯一来源。**
     fn stage(&self) -> Stage {
         let root = self.ctx.env.root();
@@ -2024,13 +2143,21 @@ impl SubAgentRunner for RoundDispatcher {
                 // 先算六级覆盖（会写 coverage/denominator.json 与 digest.md），再派 agent
                 self.ensure_coverage_digest().await?;
                 let id = self.current_harness_id();
-                let run = self
-                    .ctx
-                    .run_agent(AgentKind::Coverage, task, &id)
-                    .await?;
-                let outcome = run.outcome.clone();
-                self.record(run);
-                Ok(outcome)
+                match self.ctx.run_agent(AgentKind::Coverage, task, &id).await {
+                    Ok(run) => {
+                        let outcome = run.outcome.clone();
+                        self.record(run);
+                        Ok(outcome)
+                    }
+                    Err(e) => {
+                        // coverage 是"下一轮的指导"，不是本轮成败：超时/失败降级，沿用上一轮。
+                        self.coverage_degraded
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        let note = self.write_degraded_guidance(&e);
+                        tracing::warn!(error = %e, "coverage 降级：{note}");
+                        Ok(note)
+                    }
+                }
             }
             other => Err(format!(
                 "未知 agent `{other}`。LLM 会话可派：harness / executor / coverage；\
@@ -3062,6 +3189,14 @@ mod tests {
             .expect("json");
             assert_eq!(meta["canonical"], true, "{}", p.id);
         }
+    }
+
+    #[test]
+    fn stage_budgets_are_bounded_by_kind() {
+        assert_eq!(stage_budget(AgentKind::Harness).as_secs(), 900);
+        assert_eq!(stage_budget(AgentKind::Seed).as_secs(), 300);
+        assert_eq!(stage_budget(AgentKind::Coverage).as_secs(), 480);
+        assert_eq!(stage_budget(AgentKind::Builder).as_secs(), 600);
     }
 
 }

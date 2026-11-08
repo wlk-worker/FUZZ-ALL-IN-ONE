@@ -689,7 +689,27 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         )?
         .with_repairer(repairer),
     );
-    let report = dispatcher.run_round().await?;
+    let report = match dispatcher.run_round().await {
+        Ok(r) => r,
+        Err(e) => {
+            // 超时/失败也必须落 round_report（round_status 显式），不能只留一个空 out 目录。
+            let hb = std::fs::read_to_string(args.out.join("state/heartbeat.json"))
+                .unwrap_or_else(|_| "<no heartbeat>".to_string());
+            let text = e.to_string();
+            let label = if text.contains("llm_timeout") || text.contains("超时") {
+                "timeout"
+            } else {
+                "failed"
+            };
+            let md = format!(
+                "# ff agent-round (failed)\n\n- crate: `{}`\n- round_status={label}\n- error: `{e}`\n- last_heartbeat:\n```json\n{hb}\n```\n",
+                args.crate_name
+            );
+            let path = args.out.join("round_report.md");
+            let _ = std::fs::write(&path, md.as_bytes());
+            return Err(e);
+        }
+    };
     println!("{}", report.render());
 
     let markdown = format!(

@@ -23,7 +23,17 @@ use std::fmt;
 use std::time::Duration;
 
 /// 请求总超时：120 秒。
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// 单请求硬超时：`FF_LLM_TIMEOUT_SECS` 可覆盖（0/非法值回退默认）。
+pub fn http_timeout() -> Duration {
+    std::env::var("FF_LLM_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_TIMEOUT)
+}
 
 /// 失败后的重试等待：2 秒（退化策略是"一次重试"，不做无限退避）。
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -78,7 +88,7 @@ impl OpenAiLlmClient {
         }
 
         let http = Client::builder()
-            .timeout(DEFAULT_TIMEOUT)
+            .timeout(http_timeout())
             .build()
             .map_err(|e| FuzzForgeError::Llm(format!("构建 HTTP 客户端失败: {e}")))?;
 
