@@ -100,6 +100,13 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     if !gate_rejected.is_empty() {
         tracing::warn!(rejected = ?gate_rejected, "campaign-set 准入隔离（见 gate/）");
     }
+    // P0-A 第 3 步：smoke（FF_GATE_SMOKE=fast|full 显式开启）。
+    let smoke_cfg = ff_agents::gate::SmokeConfig::from_env();
+    let (admitted_pairs, smoke_failed) =
+        ff_agents::gate::smoke_admit(&gate, runner.as_ref(), admitted_pairs, &smoke_cfg).await;
+    for r in &smoke_failed {
+        tracing::warn!(reason = %r.reason, mode = %r.mode, "smoke 未通过：槽位已隔离");
+    }
     let compiled: Vec<String> = admitted_pairs.into_iter().map(|(id, _)| id).collect();
     if compiled.is_empty() {
         return Err(FuzzForgeError::config("所有 harness 都被 gate 隔离，没有可跑的槽位"));

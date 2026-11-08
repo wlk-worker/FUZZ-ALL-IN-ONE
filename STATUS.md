@@ -3,7 +3,7 @@
 ## 代码
 
 - 本轮基于 `14fbefe`（P0-A 第 1 步），完成第 2 步 wrapper / lineage / M4 / M9（见 `git log` 顶部提交）。
-- `cargo test --workspace` = **298 passed / 0 failed / 3 ignored**（ff-agents 141、ff-cli 44、ff-core 10、
+- `cargo test --workspace` = **300 passed / 0 failed / 3 ignored**（ff-agents 143、ff-cli 44、ff-core 10、
   ff-exec 28、ff-cov 30、ff-store 23、ff-llm 14、ff-testkit 7、doc 1）。
 - `cargo clippy --workspace --all-targets` = **0 error**。
 - 备份：`rustfuzz-src-backup.tgz` 在 Windows 工作目录（不含 `target/`）。
@@ -29,6 +29,10 @@
    `AgentKind::Executor`（enum + 白名单 + 测试引用）。`dispatch("executor")` 仍直接调 campaign_set。
 5. **种子提示**：`prompt.rs` 里“len 前缀 = 0/cap/cap+1”改成“末尾条数字节”；harness prompt
    同步成 body 契约（不再教 model 写 `fuzz_target!`）。
+6. **P0-A 第 3 步 smoke（opt-in）**：`gate.rs` 增加 `SmokeConfig`/`SmokeReport` 与
+   `smoke_admit`；`FF_GATE_SMOKE=fast|full` 开启，fast=空 corpus、full=只灌本 harness 接受的种子；
+   判定 `stats_present && exit==0 && crashes==0 && execs>=min`，失败槽降为 `Quarantined` 并从白名单移除。
+   默认 off（避免把“空输入即崩的真缺陷”误隔离；那需要第 4 步归因）。`campaign-set` 与 `agent-round` 都已接线。
 
 ## P-gate 合成验收（真实二进制，非单测）
 
@@ -57,4 +61,5 @@
 - **post-commit 真实 LLM 短跑**：`accept-head10` 在 manager/harness 的 LLM 调用处停住
   （provider 延迟，>10 分钟没有下一个 epoch），已 kill，无残留；因此本轮没有真实
   agent-round 产物，V1 的端到端证据来自 campaign-set 合成靶（真二进制/真 gate/真 triage）。
-- **smoke 闸门（第 3 步）**：未做 fast/full smoke；gate 目前只做结构/协议准入。
+- **smoke 默认未开启**：`FF_GATE_SMOKE` 未设置时 gate 只做结构/协议准入；开启 fast 会把
+  “空输入即崩”的 harness 直接隔离（包括真缺陷），需要第 4 步 attributor 才能安全默认开启。

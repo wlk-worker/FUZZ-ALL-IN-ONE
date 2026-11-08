@@ -1733,6 +1733,27 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 m.push((r.key.id.clone(), format!("{stage}({})", r.admit_reason)));
             }
         }
+        // P0-A 第 3 步：fast/full smoke（FF_GATE_SMOKE=fast|full 显式开启）。
+        // 失败槽位从白名单移除并降为 Quarantined，不占 campaign 预算。
+        let smoke_cfg = crate::gate::SmokeConfig::from_env();
+        let (admitted, smoke_failed) = crate::gate::smoke_admit(
+            &gate,
+            self.ctx.toolbox.runner.as_ref(),
+            admitted,
+            &smoke_cfg,
+        )
+        .await;
+        if !smoke_failed.is_empty() {
+            if let Ok(mut m) = self.gate_summary.lock() {
+                for rep in &smoke_failed {
+                    let label = format!("quarantined(smoke_failed: {})", rep.reason);
+                    match m.iter_mut().find(|(id, _)| id == &rep.harness_id) {
+                        Some(slot) => slot.1 = label,
+                        None => m.push((rep.harness_id.clone(), label)),
+                    }
+                }
+            }
+        }
         if admitted.is_empty() {
             self.measured_zero
                 .store(true, std::sync::atomic::Ordering::Relaxed);

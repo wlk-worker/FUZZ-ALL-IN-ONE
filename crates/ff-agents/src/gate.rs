@@ -70,6 +70,9 @@ pub struct GateReport {
     pub evidence_eligible: bool,
     pub legacy: bool,
     pub protocol: ProtocolVersion,
+    /// P0-A 第 3 步：fast/full smoke 结果（None = 未跑）。
+    #[serde(default)]
+    pub smoke: Option<SmokeReport>,
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
     pub recovered_from_corrupt: bool,
@@ -319,6 +322,7 @@ impl Gate {
             evidence_eligible: evidence,
             legacy,
             protocol,
+            smoke: None,
             created_at_unix: now,
             updated_at_unix: now,
             recovered_from_corrupt: false,
@@ -422,6 +426,7 @@ fn quarantined(gate: &Gate, id: &str, reason: &str, protocol: ProtocolVersion) -
         evidence_eligible: false,
         legacy: false,
         protocol,
+        smoke: None,
         created_at_unix: now,
         updated_at_unix: now,
         recovered_from_corrupt: false,
@@ -500,6 +505,273 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
+
+// ---------------------------------------------------------------------------
+// P0-A 第 3 步：smoke 闸门（fast = 空 corpus；full = seeded）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmokeMode {
+    Off,
+    Fast,
+    Full,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmokeConfig {
+    pub mode: SmokeMode,
+    pub fast_secs: u64,
+    pub full_secs: u64,
+    pub min_execs_fast: u64,
+    pub min_execs_full: u64,
+}
+
+impl Default for SmokeConfig {
+    fn default() -> Self {
+        Self {
+            mode: SmokeMode::Off,
+            fast_secs: 45,
+            full_secs: 300,
+            min_execs_fast: 100_000,
+            min_execs_full: 1_000_000,
+        }
+    }
+}
+
+impl SmokeConfig {
+    /// `FF_GATE_SMOKE=fast|full` 显式开启；默认 off（不改变现有 campaign 时长）。
+    pub fn from_env() -> Self {
+        let mut c = Self::default();
+        c.mode = match std::env::var("FF_GATE_SMOKE")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "fast" | "1" => SmokeMode::Fast,
+            "full" => SmokeMode::Full,
+            _ => SmokeMode::Off,
+        };
+        if let Ok(v) = std::env::var("FF_SMOKE_FAST_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 {
+                    c.fast_secs = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("FF_SMOKE_FULL_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 {
+                    c.full_secs = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("FF_SMOKE_MIN_EXECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 {
+                    c.min_execs_fast = n;
+                    c.min_execs_full = n;
+                }
+            }
+        }
+        c
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SmokeReport {
+    pub harness_id: String,
+    pub mode: String,
+    pub duration_s: u64,
+    pub execs: Option<u64>,
+    pub coverage: Option<u64>,
+    pub features: Option<u64>,
+    pub crashes: u64,
+    pub stats_present: bool,
+    pub timed_out: bool,
+    pub exit: i32,
+    pub passed: bool,
+    pub reason: String,
+}
+
+async fn run_smoke(
+    runner: &dyn crate::tool::CommandRunner,
+    binary: &Path,
+    work: &Path,
+    mode: SmokeMode,
+    secs: u64,
+    min_execs: u64,
+    seeds: &[PathBuf],
+) -> SmokeReport {
+    let dir = work.join(match mode {
+        SmokeMode::Full => "full",
+        _ => "fast",
+    });
+    let corpus = dir.join("corpus");
+    let artifacts = dir.join("artifacts");
+    let _ = std::fs::create_dir_all(&corpus);
+    let _ = std::fs::create_dir_all(&artifacts);
+    if !seeds.is_empty() {
+        for s in seeds {
+            if let Some(name) = s.file_name() {
+                let _ = std::fs::copy(s, corpus.join(name));
+            }
+        }
+    }
+    let mut report = SmokeReport {
+        mode: if matches!(mode, SmokeMode::Full) {
+            "seeded".to_string()
+        } else {
+            "empty".to_string()
+        },
+        duration_s: secs,
+        ..SmokeReport::default()
+    };
+    if !binary.is_file() {
+        report.reason = "missing_binary".to_string();
+        return report;
+    }
+    let spec = crate::tool::ShellSpec {
+        command: format!(
+            "'{}' -max_total_time={} -print_final_stats=1 -artifact_prefix={}/ '{}'",
+            binary.display(),
+            secs.max(1),
+            artifacts.display(),
+            corpus.display()
+        ),
+        cwd: binary.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        timeout: std::time::Duration::from_secs(secs.saturating_mul(2).saturating_add(60)),
+    };
+    match runner.run(&spec).await {
+        Ok(o) => {
+            let text = format!("{}\n{}", o.stdout, o.stderr);
+            let stats = ff_core::fuzzlog::final_stats(&text);
+            report.execs = stats.execs;
+            report.coverage = stats.coverage;
+            report.features = stats.features;
+            report.crashes = std::fs::read_dir(&artifacts)
+                .map(|it| it.flatten().filter(|e| e.path().is_file()).count() as u64)
+                .unwrap_or(0);
+            report.stats_present = stats.present();
+            report.timed_out = o.timed_out;
+            report.exit = o.status;
+            let enough = stats.execs.unwrap_or(0) >= min_execs;
+            report.passed = report.stats_present
+                && !report.timed_out
+                && report.exit == 0
+                && report.crashes == 0
+                && enough;
+            report.reason = if report.passed {
+                "ok".to_string()
+            } else if report.crashes > 0 {
+                format!("crashed ({} artifact(s))", report.crashes)
+            } else if !report.stats_present {
+                "no_final_stats".to_string()
+            } else if report.timed_out {
+                "timed_out".to_string()
+            } else if report.exit != 0 {
+                format!("exit={}", report.exit)
+            } else {
+                format!(
+                    "too_slow: execs={} < min={min_execs}",
+                    report.execs.unwrap_or(0)
+                )
+            };
+        }
+        Err(e) => {
+            report.timed_out = true;
+            report.reason = format!("runner_error: {e}");
+        }
+    }
+    report
+}
+
+impl Gate {
+    fn smoke_work(&self, id: &str) -> PathBuf {
+        self.out
+            .join("fuzzers")
+            .join(format!("fuzzer_{id}"))
+            .join("smoke")
+    }
+
+    /// 把 smoke 结论写回 gate 报告；失败则把报告降为 Quarantined。
+    pub fn record_smoke(&self, id: &str, report: &SmokeReport) -> Result<(), String> {
+        let store = self.store();
+        let mut r = match store.load(id) {
+            LoadResult::Ok(r) => r,
+            _ => return Err(format!("找不到 gate 报告: {id}")),
+        };
+        if !report.passed {
+            r.stage = GateStage::Quarantined;
+            r.admitted = false;
+            r.evidence_eligible = false;
+            r.admit_reason = format!("smoke_failed: {}", report.reason);
+        }
+        r.smoke = Some(report.clone());
+        r.updated_at_unix = now_unix();
+        store.save(&r)
+    }
+}
+
+/// 对已准入槽位跑 fast/full smoke；失败的槽位从白名单移除并把报告降为 Quarantined。
+/// 返回（通过的 `(id, key)`，失败的报告）。
+pub async fn smoke_admit(
+    gate: &Gate,
+    runner: &dyn crate::tool::CommandRunner,
+    admitted: Vec<(String, String)>,
+    cfg: &SmokeConfig,
+) -> (Vec<(String, String)>, Vec<SmokeReport>) {
+    if cfg.mode == SmokeMode::Off {
+        return (admitted, Vec::new());
+    }
+    let (secs, min_execs) = match cfg.mode {
+        SmokeMode::Full => (cfg.full_secs, cfg.min_execs_full),
+        _ => (cfg.fast_secs, cfg.min_execs_fast),
+    };
+    let accepted: std::collections::BTreeMap<String, Vec<String>> =
+        std::fs::read_to_string(gate.out.join("seeds/accepted.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut failed = Vec::new();
+    for (id, key) in admitted {
+        let seeds: Vec<PathBuf> = if matches!(cfg.mode, SmokeMode::Full) {
+            accepted
+                .get(&id)
+                .map(|names| names.iter().map(|n| gate.out.join("seeds").join(n)).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut report = run_smoke(
+            runner,
+            &gate.binary(&id),
+            &gate.smoke_work(&id),
+            cfg.mode,
+            secs,
+            min_execs,
+            &seeds,
+        )
+        .await;
+        report.harness_id = id.clone();
+        if let Err(e) = gate.record_smoke(&id, &report) {
+            tracing::warn!(harness = %id, error = %e, "写 smoke 结论失败（不阻塞）");
+        }
+        if report.passed {
+            kept.push((id, key));
+        } else {
+            tracing::warn!(
+                harness = %id,
+                reason = %report.reason,
+                execs = ?report.execs,
+                "smoke 未通过：隔离该槽位"
+            );
+            failed.push(report);
+        }
+    }
+    (kept, failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +827,7 @@ mod tests {
             evidence_eligible: true,
             legacy: false,
             protocol: ProtocolVersion::V1,
+            smoke: None,
             created_at_unix: 1,
             updated_at_unix: 1,
             recovered_from_corrupt: false,
@@ -609,6 +882,109 @@ mod tests {
         assert_ne!(r.key.hash(), r2.key.hash(), "协议变化必须换 key");
         assert!(!r2.soft_fails.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn smoke_off_is_noop() {
+        let gate = Gate::new(Path::new("/nonexistent"), Path::new("/nonexistent"));
+        let admitted = vec![("0001".to_string(), "k".to_string())];
+        let (kept, failed) = smoke_admit(
+            &gate,
+            &NoopRunner,
+            admitted.clone(),
+            &SmokeConfig::default(),
+        )
+        .await;
+        assert_eq!(kept, admitted);
+        assert!(failed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn smoke_quarantines_failing_harness_and_keeps_good_one() {
+        use crate::tool::{CommandRunner, ShellOutput, ShellSpec};
+        use async_trait::async_trait;
+
+        let base = std::env::temp_dir().join(format!("ff-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out = base.join("out");
+        let src = base.join("src");
+        std::fs::create_dir_all(out.join("harnesses")).unwrap();
+        std::fs::create_dir_all(src.join("fuzz/fuzz_targets")).unwrap();
+        std::fs::create_dir_all(src.join("fuzz/target/x86_64-unknown-linux-gnu/release")).unwrap();
+        let body = "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { let _ = u.arbitrary::<u8>(); }\n";
+        for id in ["0001", "0002"] {
+            std::fs::write(out.join(format!("harnesses/harness_{id}.rs")), body).unwrap();
+            std::fs::write(
+                src.join(format!("fuzz/fuzz_targets/harness_{id}.rs")),
+                crate::tool_rust::wrap_body(body),
+            )
+            .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        for id in ["0001", "0002"] {
+            std::fs::write(
+                src.join(format!("fuzz/target/x86_64-unknown-linux-gnu/release/harness_{id}")),
+                b"#!/bin/true\n",
+            )
+            .unwrap();
+        }
+        let gate = Gate::new(&out, &src);
+        let admitted = gate.admit_all(&["0001".to_string(), "0002".to_string()], &[]);
+        assert_eq!(admitted.0.len(), 2);
+
+        // 0001 健康、0002 崩：一次 smoke 同时验证放行与隔离
+        let cfg = SmokeConfig {
+            mode: SmokeMode::Fast,
+            fast_secs: 1,
+            min_execs_fast: 1,
+            ..SmokeConfig::default()
+        };
+        // 用一个按二进制路径区分行为的 runner
+        struct Split;
+        #[async_trait]
+        impl CommandRunner for Split {
+            async fn run(&self, spec: &ShellSpec) -> Result<ShellOutput, String> {
+                let bad = spec.command.contains("harness_0002");
+                Ok(ShellOutput {
+                    status: if bad { 77 } else { 0 },
+                    stdout: "Done 200000 runs in 5 second(s)\n#1\tDONE\tcov: 10 ft: 20\n"
+                        .to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    elapsed_ms: 5,
+                })
+            }
+        }
+        let (kept, failed) = smoke_admit(&gate, &Split, admitted.0, &cfg).await;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "0001");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].harness_id, "0002");
+        let r2 = match gate.store().load("0002") {
+            LoadResult::Ok(r) => r,
+            _ => panic!("0002 报告必须仍在"),
+        };
+        assert!(!r2.admitted);
+        assert!(r2.admit_reason.contains("smoke_failed"), "{}", r2.admit_reason);
+        let r1 = match gate.store().load("0001") {
+            LoadResult::Ok(r) => r,
+            _ => panic!("0001 报告必须仍在"),
+        };
+        assert!(r1.admitted);
+        assert!(r1.smoke.as_ref().map(|s| s.passed).unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct NoopRunner;
+
+    #[async_trait::async_trait]
+    impl crate::tool::CommandRunner for NoopRunner {
+        async fn run(
+            &self,
+            _spec: &crate::tool::ShellSpec,
+        ) -> Result<crate::tool::ShellOutput, String> {
+            Err("noop".to_string())
+        }
     }
 
 }
