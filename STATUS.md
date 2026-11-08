@@ -58,8 +58,12 @@
 - **`-fork` / deep preset / `-merge=1`**：未接入；跨轮 corpus 目前是 lineage 复制，不是 libFuzzer merge。
 - **真实第三方 crate 的 Confirmed finding**：仍为 0；triage 对“panic 落在 harness”仍判 harness-error，
   断言型 oracle 需要在 harness 顶部写 `// ORACLE:`（已有通道，但没有真实样本）。
-- **post-commit 真实 LLM 短跑**：`accept-head10` 在 manager/harness 的 LLM 调用处停住
-  （provider 延迟，>10 分钟没有下一个 epoch），已 kill，无残留；因此本轮没有真实
-  agent-round 产物，V1 的端到端证据来自 campaign-set 合成靶（真二进制/真 gate/真 triage）。
+- **post-commit 真实 LLM 短跑**：已完成 `accept-head12`（HEAD=`969752e` 的二进制，
+  manifest/round_report 可查）：manager_epochs=8、measured=1、tokens=744,981、llm_error=0，
+  harness 用新 body 协议（工具生成 `fuzz_target!`），gate=`V1`/`evidence_eligible=true`，
+  258,902 execs、cov 24/34、guidance 1 份、round_status=complete。
+  代价/教训：第一次 harness 会话烧满 16 epochs（只读+写 372 行）仍编译失败；编译重试会话
+  再用 10 epochs 才通过。已据此收紧 prompt（最多 4 个读动作、首版 ≤120 行、补 trait `use` 提示），
+  但“收紧后是否一次过”尚未再跑一次真实验证（预算约 75 万 tokens/轮）。
 - **smoke 默认未开启**：`FF_GATE_SMOKE` 未设置时 gate 只做结构/协议准入；开启 fast 会把
   “空输入即崩”的 harness 直接隔离（包括真缺陷），需要第 4 步 attributor 才能安全默认开启。

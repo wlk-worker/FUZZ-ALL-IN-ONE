@@ -106,6 +106,7 @@ pub fn harness_prompt(
    ```
    `Unstructured` 越界时返回 `Err` 而不是 panic；这是所有 harness 共用的输入协议。
 4. 操作种类至少 4 种；总循环次数要有上限（`n.min(64)` 即可）。
+   首次提交控制在 **≤120 行 / 4 种操作**；编译通过前不要扩展；最终不超过 180 行。
 5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
 6. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
    它会生成 `fuzz_target!` 入口、写进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
@@ -113,12 +114,16 @@ pub fn harness_prompt(
 7. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
    换 API 面、或重写整个文件。失败信息会原样回灌给你；改完立刻重新调用
    `compile_and_check_harness`。连续 2 次编译失败必须**缩小** harness（砍掉一半操作种类）。
+   如果错误是 `E0599: no method/associated function ... trait is not in scope`，按编译器建议
+   在文件顶部补 `use`（`std::iter::FromIterator` / `std::convert::TryFrom` /
+   `std::borrow::{{Borrow, BorrowMut}}` / `std::clone::Clone`），**不要**改 API 调用本身。
 8. 只能用「API 面清单」里出现的方法名；清单外的名字一律视为不存在。
 
 {constraint}
 
 ## 流程（照做，别跳；你只有 12 轮左右）
-0. **读源码最多 6 个动作**（find_file / open / search_file / goto），之后必须开始写文件。
+0. **读源码最多 4 个动作**（find_file / open / search_file / goto），第 5 个动作必须是
+   `write_file`：只写**第 1 版最小 harness（≤120 行、4 种操作）**，先编译通过再扩展。
    **bash 只用来编译或跑命令；不要用 bash 读代码、grep 源码、cat 文件**——
    实测这样会烧掉 20 万 tokens 还没写出第一行 harness。
 1. `find_file` / `open` 读源码，确认真实 API。
