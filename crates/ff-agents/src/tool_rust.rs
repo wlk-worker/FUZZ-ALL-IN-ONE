@@ -148,26 +148,46 @@ pub fn detect_shape(source: &str) -> SourceShape {
 pub fn wrap_body(body: &str) -> String {
     format!(
         "#![no_main]\n// 本文件由 ff 工具根据 harnesses/ 下的 body 生成；agent 不写这一层。\n\
-         use libfuzzer_sys::fuzz_target;\n\n{body}\n\n\
+         use libfuzzer_sys::fuzz_target;\n\n\
+         /// 统一输入协议 v1：每 3 字节一条记录（op, a, b），不足 3 字节的尾部忽略。\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct Op {{\n    pub code: u8,\n    pub a: u8,\n    pub b: u8,\n}}\n\n\
+         pub fn next_op(u: &mut arbitrary::Unstructured<'_>) -> Option<Op> {{\n    \
+         let rec: [u8; 3] = u.arbitrary().ok()?;\n    \
+         Some(Op {{ code: rec[0], a: rec[1], b: rec[2] }})\n}}\n\n\
+         {body}\n\n\
          fuzz_target!(|data: &[u8]| {{\n    \
          let mut u = arbitrary::Unstructured::new(data);\n    \
          harness(&mut u);\n}});\n"
     )
 }
 
+/// 是否使用了工具提供的 canonical 记录解码器（`next_op`）。
+///
+/// 只有 canonical body 才允许吃共享种子/共享 corpus；否则跨协议污染。
+pub fn is_canonical_body(source: &str) -> bool {
+    detect_shape(source) == SourceShape::Body
+        && crate::gate::strip_comments_and_strings(source).contains("next_op(")
+}
+
 /// 形态不合格时回灌给 agent 的契约（带最小示例，避免只报“找不到入口”）。
 pub fn body_contract() -> &'static str {
-    r#"harness 必须只写一个函数（工具会生成 fuzz_target! 入口）：
+    r#"harness 必须只写一个函数，并使用工具提供的 canonical 解码器（工具会生成 fuzz_target! 入口）：
 
-use arbitrary::Unstructured;
-
-pub fn harness(u: &mut Unstructured<'_>) {
-    let op: u8 = match u.arbitrary() { Ok(x) => x, Err(_) => return };
-    // 用 op 驱动 crate API；越界时 arbitrary() 返回 Err，不会 panic
+pub fn harness(u: &mut arbitrary::Unstructured<'_>) {
+    while let Some(op) = next_op(u) {
+        // 每 3 字节一条记录：op.code / op.a / op.b
+        match op.code % 16 {
+            0 => { /* push：先判 !is_full() */ }
+            // ...
+            _ => {}
+        }
+    }
 }
 
 不要写 `fuzz_target!`、`#![no_main]`、`fn main` 或 `use libfuzzer_sys`；
-不要用 `data[i]`——入口层由工具生成，body 里没有 `data`。"#
+不要用 `data[i]`——入口层由工具生成，body 里没有 `data`。
+不要自己按字节重新分帧；所有 harness 共用 `next_op` 的 3 字节记录格式。"#
 }
 
 /// 并发 harness 会话会同时 read-modify-write `fuzz/Cargo.toml`；
@@ -1530,4 +1550,17 @@ op 字节：0x00 push、0x01 insert
         assert!(out.contains("\"coverage\": 42"), "{out}");
         assert!(out.contains("[本轮缺口]"), "必须直接给结论: {out}");
     }
+    #[test]
+    fn wrapper_emits_canonical_decoder_and_detects_body() {
+        let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    while let Some(op) = next_op(u) { let _ = op.code; }\n}\n";
+        let wrapped = wrap_body(body);
+        assert!(wrapped.contains("pub fn next_op"), "{wrapped}");
+        assert!(wrapped.contains("pub struct Op"), "{wrapped}");
+        assert!(wrapped.contains("let rec: [u8; 3]"), "{wrapped}");
+        assert!(wrapped.contains("fuzz_target!(|data: &[u8]|"), "{wrapped}");
+        assert!(is_canonical_body(body));
+        let noncanonical = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) { let _ = u.arbitrary::<u8>(); }\n";
+        assert!(!is_canonical_body(noncanonical));
+    }
+
 }

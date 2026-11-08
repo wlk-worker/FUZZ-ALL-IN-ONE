@@ -77,39 +77,49 @@ pub fn harness_prompt(
 
 ## 硬性要求
 1. 源码是**工具入口层下的一个函数**（入口由 `compile_and_check_harness` 生成；
-   你的文件里不要出现 `fuzz_target!` / `#![no_main]` / `fn main` / `use libfuzzer_sys`）：
+   你的文件里不要出现 `fuzz_target!` / `#![no_main]` / `fn main` / `use libfuzzer_sys`）。
+   所有 harness 共用 **canonical 输入协议 v1**：每 3 字节一条记录 `(code, a, b)`，
+   工具提供 `next_op(u) -> Option<Op>`，**不要自己重新分帧**：
    ```rust
-   use arbitrary::Unstructured;
-
-   pub fn harness(u: &mut Unstructured<'_>) {{
-       // 只写解码 + 操作序列
+   pub fn harness(u: &mut arbitrary::Unstructured<'_>) {{
+       while let Some(op) = next_op(u) {{
+           match op.code % 16 {{
+               // 用 op.a / op.b 驱动 API
+               _ => {{}}
+           }}
+       }}
    }}
    ```
 2. **必须真的调用 crate 的 API**，不是空跑。先 `open('SRC/src/lib.rs')` 或
    `find_file('lib.rs')` 确认真实存在的类型与函数签名，再动手。
-3. **输入解码只用 `Unstructured`**（Rust Fuzzing Authority 的标准结构化解码；
-   `fuzz/Cargo.toml` 里已自动加依赖）。body 里**拿不到 `data`**，所以 `data[i]`
-   在类型层面就编译不过：
-   ```rust
-   use arbitrary::Unstructured;
+3. **canonical 操作表**（所有 harness 用同一套语义；不支持的 op 一律 no-op，不许 panic）：
 
-   pub fn harness(u: &mut Unstructured<'_>) {{
-       let n = u.arbitrary_len::<u8>().unwrap_or(0).min(64);
-       for _ in 0..n {{
-           let code: u8 = match u.arbitrary() {{ Ok(x) => x, Err(_) => break }};
-           let a: u8 = u.arbitrary().unwrap_or(0);
-           let b: u8 = u.arbitrary().unwrap_or(0);
-           // 需要字节序列时：let bytes: Vec<u8> = u.arbitrary().unwrap_or_default();
-           match code % 8 {{ /* 把 a/b 按当前 len/capacity 夹紧后再用 */ }}
-       }}
-   }}
-   ```
-   `Unstructured` 越界时返回 `Err` 而不是 panic；这是所有 harness 共用的输入协议。
-4. 操作种类至少 4 种；总循环次数要有上限（`n.min(64)` 即可）。
-   首次提交控制在 **≤120 行 / 4 种操作**；编译通过前不要扩展；最终不超过 180 行。
+   | code | 操作 | 安全前置（必须遵守） |
+   |---|---|---|
+   | 0 | push(b) | `!is_full()` |
+   | 1 | pop() | 无 |
+   | 2 | insert(a % (len+1), b) | `len < capacity && idx <= len` |
+   | 3 | remove(a % len) | `len > 0` |
+   | 4 | truncate(a % (len+1)) | 无 |
+   | 5 | clear() | 无 |
+   | 6 | extend_from_slice(&[a, b]) | `len + 2 <= capacity` |
+   | 7 | get(a % len) | `len > 0` |
+   | 8 | swap_remove(a % len) | `len > 0` |
+   | 9 | retain(|x| x != b) | 无 |
+   | 10 | drain(s..e) | `s,e` clamp 后 `s <= e <= len` |
+   | 11 | splice(s..e, [a, b]) | 同上，且 `len - (e-s) + 2 <= capacity` |
+   | 12 | reserve(a as usize % 32) | 无 |
+   | 13 | shrink_to_fit() | 无 |
+   | 14 | sort() | 无 |
+   | 15 | reverse() | 无 |
+
+   **这些 guard 是硬要求**：种子是所有 harness 公用的；踩到文档契约 panic 会把共享种子污染成
+   harness-error。不支持的 API（例如某些类型没有 splice）就写 `_ => {{}}` 跳过该 op。
+4. 首次提交控制在 **≤120 行 / 4 种操作**；编译通过前不要扩展；最终不超过 180 行。
+   循环自然由 `next_op` 结束，不要用 `arbitrary_len`、不要自己读长度前缀。
 5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
 6. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
-   它会生成 `fuzz_target!` 入口、写进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
+   它会生成 `fuzz_target!` 入口和 `next_op` 解码器、写进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
    没有 `pub fn harness` 会直接回传契约错误。
 7. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
    换 API 面、或重写整个文件。失败信息会原样回灌给你；改完立刻重新调用
@@ -197,18 +207,24 @@ pub fn seed_prompt(crate_name: &str, src_root: &str, out_root: &str) -> String {
   （每个字节/位如何映射到操作码、长度前缀、索引、终止条件）。
 - `SRC/` 的源码：找出能触发边界分支的 API 与期望参数（空、满、cap±1、UTF-8 边界、迭代器耗尽）。
 
-## 统一输入协议（所有 harness 共用）
-harness 用 `arbitrary::Unstructured` 读你的字节：先读长度，再读若干 `u8` 参数/字节序列。
-所以种子就是**普通原始字节**，不需要自己加帧头。注意 `arbitrary_len` **从末尾取长度字节**：
-最后一个字节是“操作条数”，前面的字节才是各操作的参数。想让长度为 n，就把最后一个字节设成 n；
-尽量覆盖 0 / 1 / 3 / 8 / 16 等不同长度，并给操作字节覆盖不同 `code % N` 与参数边界（0/255）。
+## 统一输入协议（所有 harness 共用，canonical v1）
+所有 harness 都调用工具生成的 `next_op`：输入按 **每 3 字节一条记录** 解码为
+`(code, a, b)`；不足 3 字节的尾部忽略。没有长度前缀，没有末尾长度字节。
+种子就是 3 字节记录的整数倍（可以是 0 字节 = 空输入）：
+- `code` 决定操作（0 push / 1 pop / 2 insert / 3 remove / 4 truncate / 5 clear /
+  6 extend / 7 get / 8 swap_remove / 9 retain / 10 drain / 11 splice /
+  12 reserve / 13 shrink_to_fit / 14 sort / 15 reverse）；
+- `a` 是索引/长度参数，`b` 是值；harness 会按 canonical 表做 clamp/guard。
+因为种子是**所有 harness 公用**的，不要针对某一个 harness 的私有编码写种子；
+按通用操作序列覆盖边界即可（空、1 条、满容量 push、insert 到 len、remove 0/len-1、
+drain 整段、retain 全删/全留、splice 边界）。
 
 ## 产物
+在 `seeds/` 写## 产物
 在 `seeds/` 写 **12–24 个**文件（文件名 `llm_<两位编号>`）。**用 `write_bin_to_file` 工具**，
 `hex` 参数就是原始输入字节的十六进制（如 `00ff10`）；`write_file` 只能写文本，写不了二进制。
-- 每个 ≤256 字节；
-- 每个种子必须**遵循至少一个 harness 的解码协议**，并指向一个具体分支目标
-  （例如：先 push 到 len==CAP，再 insert 触发容量检查；或 末尾条数字节 = 0 / cap / cap+1）；
+- 每个 ≤256 字节，且长度是 3 的整数倍；
+- 每个种子指向一个具体分支目标（例如：连续 9 条 code=0 把容量打满，再 code=2 插入）；
 - **不许让 harness 崩溃**：写完用 `bash` 跑
   `'{out_root}/fuzzers/fuzzer_<id>/harness_<id>' seeds/<file>`（或编译产物路径），
   exit 必须为 0；崩掉的种子立即删除或改写。

@@ -1344,6 +1344,8 @@ impl RoundDispatcher {
             } else {
                 binary
             };
+            let source_text = std::fs::read_to_string(&source).unwrap_or_default();
+            let canonical = crate::tool_rust::is_canonical_body(&source_text);
             let corpus = work.join("corpus");
             let corpus_existed = std::fs::read_dir(&corpus)
                 .map(|mut it| it.next().is_some())
@@ -1410,6 +1412,19 @@ impl RoundDispatcher {
                         "seeds/accepted.json 缺失或损坏：本轮不灌种子（不回退全量）"
                     ),
                 }
+                // canonical 协议下，所有 harness 共享同一份增长语料（跨轮/跨 harness）。
+                if canonical {
+                    let shared = crate::seed::shared_corpus_dir(root);
+                    let n = crate::seed::merge_corpus(&shared, &corpus);
+                    if n > 0 {
+                        tracing::info!(
+                            harness = %id,
+                            files = n,
+                            dir = %shared.display(),
+                            "灌入共享 corpus"
+                        );
+                    }
+                }
             }
             let lineage_id = if elite_match {
                 elite
@@ -1422,6 +1437,7 @@ impl RoundDispatcher {
             let lineage_body = serde_json::json!({
                 "harness_id": id,
                 "lineage": lineage_id,
+                "canonical": canonical,
                 "elite_slot": slot_match,
                 "parent_harness": elite.as_ref().map(|e| e.harness_id.clone()),
                 "inherited_corpus": inherited_from,
@@ -1658,35 +1674,62 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         if let Err(e) = self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
             tracing::warn!(error = %e, "SeedAgent 失败，继续用已有/确定性种子");
         }
-        let bins: Vec<(String, PathBuf)> = candidates
-            .iter()
-            .filter_map(|id| {
-                let b = self
-                    .ctx
-                    .src
-                    .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-                    .join(format!("harness_{id}"));
-                b.is_file().then_some((id.clone(), b))
-            })
-            .collect();
-        if bins.is_empty() {
+        let all_names = crate::seed::seed_names(&seeds);
+        if all_names.is_empty() {
             return;
         }
-        let acceptance = crate::seed::accept_seeds(
-            self.ctx.toolbox.runner.as_ref(),
-            &seeds,
-            &bins,
-        )
-        .await;
+        // canonical body 吃共享种子池（跳过 seed×harness 矩阵验证：这是效率来源）；
+        // 旧写法 / 非 canonical body 仍走逐个二进制验收，避免跨协议污染。
+        let mut canonical_ids: Vec<String> = Vec::new();
+        let mut legacy_bins: Vec<(String, PathBuf)> = Vec::new();
+        for id in candidates {
+            let src = root.join("harnesses").join(format!("harness_{id}.rs"));
+            let text = std::fs::read_to_string(&src).unwrap_or_default();
+            if crate::tool_rust::is_canonical_body(&text) {
+                canonical_ids.push(id.clone());
+                continue;
+            }
+            let b = self
+                .ctx
+                .src
+                .join("fuzz/target/x86_64-unknown-linux-gnu/release")
+                .join(format!("harness_{id}"));
+            if b.is_file() {
+                legacy_bins.push((id.clone(), b));
+            }
+        }
+        let mut matrix: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut total = all_names.len();
+        let mut usable = all_names.len();
+        if !legacy_bins.is_empty() {
+            let acc = crate::seed::accept_seeds(
+                self.ctx.toolbox.runner.as_ref(),
+                &seeds,
+                &legacy_bins,
+            )
+            .await;
+            total = acc.total;
+            usable = acc.usable;
+            matrix = acc.matrix;
+            for (id, _) in &legacy_bins {
+                matrix.entry(id.clone()).or_default();
+            }
+        }
+        for id in &canonical_ids {
+            matrix.insert(id.clone(), all_names.clone());
+        }
         let path = seeds.join("accepted.json");
-        if let Err(e) = crate::seed::write_accepted(&seeds, &acceptance.matrix) {
+        if let Err(e) = crate::seed::write_accepted(&seeds, &matrix) {
             tracing::warn!(error = %e, "写 seeds/accepted.json 失败（本轮不灌种子）");
         }
         tracing::info!(
-            total = acceptance.total,
-            usable = acceptance.usable,
+            total,
+            usable,
+            canonical = canonical_ids.len(),
+            legacy = legacy_bins.len(),
             path = %path.display(),
-            "种子已按 harness 逐个校验"
+            "种子池已就绪（canonical harness 共享全部种子）"
         );
     }
 
@@ -1765,6 +1808,25 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         }
         let k = plans.len();
         let mut results = runner.run_set(plans.clone()).await?;
+        // canonical harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
+        let shared = crate::seed::shared_corpus_dir(seed_root);
+        let mut shared_added = 0u64;
+        for plan in &plans {
+            let source = seed_root
+                .join("harnesses")
+                .join(format!("harness_{}.rs", plan.id));
+            let text = std::fs::read_to_string(&source).unwrap_or_default();
+            if crate::tool_rust::is_canonical_body(&text) {
+                shared_added += crate::seed::merge_corpus(&plan.corpus, &shared);
+            }
+        }
+        if shared_added > 0 {
+            tracing::info!(
+                files = shared_added,
+                dir = %shared.display(),
+                "canonical corpus 已并入共享池"
+            );
+        }
         let failed = sweep.failed.clone();
 
         // panic 站点表：静态扫描一次并落盘；崩溃按表分类，不再让 LLM 每轮猜契约。
@@ -2938,6 +3000,68 @@ mod tests {
         .expect("json");
         assert_ne!(meta2["lineage"], "L-0009");
         assert!(meta2["inherited_corpus"].is_null());
+    }
+
+    #[test]
+    fn build_plans_shares_canonical_seed_pool_and_corpus() {
+        let fx = fixture("sharedcanon", 2);
+        let body = "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { while let Some(op) = next_op(u) { let _ = op.code; } }\n";
+        for id in ["0001", "0002"] {
+            let src = fx.cfg.out.join("harnesses");
+            std::fs::create_dir_all(&src).expect("harnesses");
+            std::fs::write(src.join(format!("harness_{id}.rs")), body).expect("src");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let bin = fx
+                .cfg
+                .src
+                .join("fuzz/target/x86_64-unknown-linux-gnu/release");
+            std::fs::create_dir_all(&bin).expect("bin dir");
+            std::fs::write(bin.join(format!("harness_{id}")), b"#!/bin/true\n").expect("bin");
+        }
+        let seeds = fx.cfg.out.join("seeds");
+        std::fs::create_dir_all(&seeds).expect("seeds");
+        std::fs::write(seeds.join("seed_ops_mixed"), [0u8, 1, 2, 3, 4, 5]).expect("seed");
+        std::fs::write(
+            seeds.join("accepted.json"),
+            br#"{"0001":["seed_ops_mixed"],"0002":["seed_ops_mixed"]}"#,
+        )
+        .expect("accepted");
+        let shared = fx.cfg.out.join("corpus_shared");
+        std::fs::create_dir_all(&shared).expect("shared");
+        std::fs::write(shared.join("shared-corpus-file"), b"shared").expect("shared file");
+
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }),
+            None,
+        )
+        .expect("disp");
+        let plans = disp.build_plans(&[
+            ("0001".to_string(), "k1".to_string()),
+            ("0002".to_string(), "k2".to_string()),
+        ]);
+        assert_eq!(plans.len(), 2);
+        for p in &plans {
+            assert!(p.corpus.join("seed_ops_mixed").is_file(), "{} 没吃到共享种子", p.id);
+            assert!(
+                p.corpus.join("shared-corpus-file").is_file(),
+                "{} 没吃到共享 corpus",
+                p.id
+            );
+            let meta: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(
+                    fx.cfg
+                        .out
+                        .join("fuzzers")
+                        .join(format!("fuzzer_{}", p.id))
+                        .join("lineage.json"),
+                )
+                .expect("lineage"),
+            )
+            .expect("json");
+            assert_eq!(meta["canonical"], true, "{}", p.id);
+        }
     }
 
 }

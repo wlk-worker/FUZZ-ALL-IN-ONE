@@ -22,38 +22,61 @@ pub fn ensure(src: &Path, root: &Path) -> (usize, Option<PathBuf>) {
 fn ensure_seeds(root: &Path) -> usize {
     let dir = root.join("seeds");
     let _ = std::fs::create_dir_all(&dir);
-    let seeds: Vec<(&str, Vec<u8>)> = vec![
-        ("seed_empty", Vec::new()),
-        ("seed_nul", vec![0]),
-        ("seed_ff", vec![0xff]),
-        ("seed_00_ff", vec![0, 255]),
-        ("seed_zeros", vec![0; 16]),
-        ("seed_ffs", vec![255; 16]),
-        ("seed_ascii", b"0123456789".to_vec()),
-        ("seed_text", b"ArrayVec TinyVec SliceVec push pop insert remove".to_vec()),
-        ("seed_ramp", (0..=255u8).collect()),
-        (
-            "seed_alt",
-            (0..64)
-                .map(|i| if i % 2 == 0 { 0x00 } else { 0xff })
-                .collect(),
-        ),
-        // 统一输入协议 = arbitrary::Unstructured：`arbitrary_len` 从**末尾**取长度字节，
-        // 所以这里把长度放在最后（不是前缀）。
-        ("seed_u_len0", vec![0]),
-        ("seed_u_len1", vec![7, 1]),
-        ("seed_u_len3", vec![1, 2, 3, 4, 5, 6, 3]),
-        ("seed_u_len8", {
-            let mut v: Vec<u8> = (0..24).map(|i| (i * 11) as u8).collect();
-            v.push(8);
-            v
-        }),
-        ("seed_u_len16", {
-            let mut v: Vec<u8> = (0..48).map(|i| (i * 7) as u8).collect();
-            v.push(16);
-            v
-        }),
-    ];
+    // canonical 协议 v1：每 3 字节一条记录 (code, a, b)，所有 harness 共用。
+    fn rec(out: &mut Vec<u8>, code: u8, a: u8, b: u8) {
+        out.extend_from_slice(&[code, a, b]);
+    }
+    fn push_n(n: usize, b: u8) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            rec(&mut v, 0, 0, b.wrapping_add(i as u8));
+        }
+        v
+    }
+    let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();
+    // 每种 op 单独一条，先保证 code 全覆盖
+    for code in 0u8..16 {
+        let mut v = Vec::new();
+        rec(&mut v, code, 0, 1);
+        seeds.push((format!("seed_op_{code:02}"), v));
+    }
+    seeds.push(("seed_ops_empty".to_string(), Vec::new()));
+    seeds.push(("seed_ops_push8".to_string(), push_n(9, 1)));
+    seeds.push(("seed_ops_push32".to_string(), push_n(33, 7)));
+    let mut v = push_n(3, 1);
+    rec(&mut v, 2, 3, 9);
+    rec(&mut v, 2, 0, 5);
+    seeds.push(("seed_ops_insert".to_string(), v));
+    let mut v = push_n(3, 1);
+    rec(&mut v, 3, 0, 0);
+    rec(&mut v, 3, 2, 0);
+    seeds.push(("seed_ops_remove".to_string(), v));
+    let mut v = push_n(5, 1);
+    rec(&mut v, 10, 1, 4);
+    rec(&mut v, 10, 4, 2);
+    seeds.push(("seed_ops_drain".to_string(), v));
+    let mut v = push_n(4, 1);
+    rec(&mut v, 11, 0, 2);
+    rec(&mut v, 11, 3, 4);
+    seeds.push(("seed_ops_splice".to_string(), v));
+    let mut v = push_n(6, 1);
+    rec(&mut v, 9, 0, 0);
+    rec(&mut v, 9, 0, 7);
+    seeds.push(("seed_ops_retain".to_string(), v));
+    let mut v = push_n(5, 1);
+    rec(&mut v, 4, 1, 0);
+    rec(&mut v, 4, 4, 0);
+    seeds.push(("seed_ops_truncate".to_string(), v));
+    let mut v = push_n(4, 1);
+    rec(&mut v, 8, 0, 0);
+    rec(&mut v, 14, 0, 0);
+    rec(&mut v, 15, 0, 0);
+    seeds.push(("seed_ops_swap_sort_rev".to_string(), v));
+    let mut v = Vec::new();
+    for i in 0..24u8 {
+        rec(&mut v, i % 16, i, i.wrapping_mul(7));
+    }
+    seeds.push(("seed_ops_mixed".to_string(), v));
     let mut n = 0;
     for (name, bytes) in seeds {
         let p = dir.join(name);
@@ -62,6 +85,74 @@ fn ensure_seeds(root: &Path) -> usize {
         }
     }
     n
+}
+
+/// `seeds/` 下所有普通种子文件名（不含 accepted.json / 临时文件），按名字排序。
+pub fn seed_names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "accepted.json" || name.ends_with(".tmp") || !e.path().is_file() {
+                continue;
+            }
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 把指定的种子文件复制进 `dst`（同名已存在则跳过）。返回新复制数量。
+pub fn copy_seed_files(dir: &Path, names: &[String], dst: &Path) -> u64 {
+    let _ = std::fs::create_dir_all(dst);
+    let mut n = 0;
+    for name in names {
+        let src = dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let to = dst.join(name);
+        if to.exists() {
+            continue;
+        }
+        if std::fs::copy(&src, &to).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 把 `src` 目录里的语料并入 `dst`（按文件名去重）。返回新增数量。
+///
+/// canonical 协议下所有 harness 的输入语义一致，语料可以跨 harness 合并；
+/// 这取代了旧的全局 `corpus_merged`（那时协议不一致，并集是污染源）。
+pub fn merge_corpus(src: &Path, dst: &Path) -> u64 {
+    let _ = std::fs::create_dir_all(dst);
+    let mut n = 0;
+    if let Ok(it) = std::fs::read_dir(src) {
+        for e in it.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name() {
+                let to = dst.join(name);
+                if to.exists() {
+                    continue;
+                }
+                if std::fs::copy(&p, &to).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// 共享语料目录（跨 harness / 跨轮）。
+pub fn shared_corpus_dir(root: &Path) -> PathBuf {
+    root.join("corpus_shared")
 }
 
 fn ensure_dictionary(src: &Path, root: &Path) -> Option<PathBuf> {
@@ -240,4 +331,27 @@ mod tests {
         assert_eq!(n2, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn canonical_seeds_are_three_byte_records_and_merge_is_idempotent() {
+        let d = std::env::temp_dir().join(format!("ff-seed-canon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        ensure(&d, &d);
+        let seeds_dir = d.join("seeds");
+        let names = seed_names(&seeds_dir);
+        assert!(names.len() >= 16, "canonical 种子不足: {names:?}");
+        for n in &names {
+            let bytes = std::fs::read(seeds_dir.join(n)).expect("read seed");
+            assert_eq!(bytes.len() % 3, 0, "种子必须是 3 字节记录的整数倍: {n}");
+        }
+        for code in 0..16 {
+            assert!(names.iter().any(|n| n == &format!("seed_op_{code:02}")));
+        }
+        let src = &seeds_dir;
+        let dst = d.join("corpus_shared");
+        assert_eq!(merge_corpus(&src, &dst), names.len() as u64);
+        assert_eq!(merge_corpus(&src, &dst), 0, "重复合并必须幂等");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }
