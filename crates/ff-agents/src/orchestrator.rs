@@ -1923,15 +1923,34 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         if !harnesses_new {
             Stage::HarnessPending
         } else if measured == 0 {
-            let ran_campaign = self
-                .attribution
+            // 全槽崩溃但有 candidate/library-bug 时，本轮不是“失败”，而是“发现了候选缺陷”：
+            // 必须进入 RoundComplete 让 findings 落账本；否则 repair 拒绝改 candidate、
+            // measured_zero 止损，真实崩溃永远到不了 confirmed（验收 P0-3/P1-2）。
+            let has_candidate = self
+                .triaged
                 .lock()
-                .map(|g| !g.is_empty())
+                .map(|m| {
+                    m.values().any(|t| {
+                        matches!(
+                            t.verdict,
+                            crate::triage::Verdict::Candidate | crate::triage::Verdict::LibraryBug
+                        )
+                    })
+                })
                 .unwrap_or(false);
-            if ran_campaign {
-                Stage::RepairPending
+            if has_candidate {
+                Stage::RoundComplete
             } else {
-                Stage::CampaignPending
+                let ran_campaign = self
+                    .attribution
+                    .lock()
+                    .map(|g| !g.is_empty())
+                    .unwrap_or(false);
+                if ran_campaign {
+                    Stage::RepairPending
+                } else {
+                    Stage::CampaignPending
+                }
             }
         } else if !guidances_new {
             Stage::CoveragePending

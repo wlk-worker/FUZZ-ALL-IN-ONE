@@ -459,11 +459,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             cov.push("--denominator".to_string());
             cov.push(den.display().to_string());
         }
-        if !run_ff(&cov, round_deadline).await? {
-            let _ = write_report(&args);
-            return Err(FuzzForgeError::State(format!(
-                "R{n} 的 ff coverage 失败；已写 report.md（缺测记 null）；不写完成标记"
-            )));
+        // coverage 是“下一轮指导”，不是本轮 finding 的前置；失败/全槽崩溃时降级继续，
+        // 否则真实的 confirmed 会被 coverage 单点故障挡在 marker 之外（验收 P1-1）。
+        let cov_ok = run_ff(&cov, round_deadline).await.unwrap_or(false);
+        if !cov_ok {
+            tracing::warn!(round = n, "ff coverage 失败/无可用槽位：本轮继续做 findings，覆盖记 null");
         }
         if frozen_denominator.is_none() {
             let d = out.join("coverage/denominator.json");
