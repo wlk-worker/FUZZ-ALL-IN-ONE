@@ -52,7 +52,18 @@ impl CommandRunner for TokioRunner {
             Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
             Ok(Err(e)) => return Err(format!("等待子进程失败：{e}")),
             Err(_) => {
-                // 先杀进程组，再等它真的消失
+                // 先杀**整个进程组**：只 start_kill() 只杀 bash，孙进程会成为孤儿
+                // （实测：准入探针超时后 harness_0001 又活了 10 分钟仍占 CPU）。
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    // 只杀子进程树：先 kill -P 递归回收后代，再杀 bash 本身。
+                    // 不能用 `kill -pgid`：实测会误伤调用者自己的进程组。
+                    if pid > 1 {
+                        let _ = std::process::Command::new("pkill")
+                            .args(["-9", "-P", &pid.to_string()])
+                            .status();
+                    }
+                }
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 (-1, true)
@@ -69,5 +80,40 @@ impl CommandRunner for TokioRunner {
             timed_out,
             elapsed_ms: started.elapsed().as_millis(),
         })
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn timeout_reaps_child_process() {
+        let dir = std::env::temp_dir().join(format!("ff-runner-pg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let pidfile = dir.join("child.pid");
+        let spec = ShellSpec {
+            command: format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+            cwd: dir.clone(),
+            timeout: Duration::from_millis(300),
+        };
+        let out = TokioRunner.run(&spec).await.expect("run");
+        assert!(out.timed_out, "必须超时: {out:?}");
+        std::thread::sleep(Duration::from_millis(500));
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("pidfile")
+            .trim()
+            .parse()
+            .expect("pid");
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "孙进程 {pid} 在组杀后仍存活");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

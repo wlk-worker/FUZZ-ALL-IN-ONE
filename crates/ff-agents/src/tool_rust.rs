@@ -153,6 +153,7 @@ pub fn wrap_body(body: &str) -> String {
          #[derive(Clone, Copy)]\n\
          pub struct Op {{\n    pub code: u8,\n    pub a: u8,\n    pub b: u8,\n}}\n\n\
          pub fn next_op(u: &mut arbitrary::Unstructured<'_>) -> Option<Op> {{\n    \
+         if u.len() < 3 {{\n        return None;\n    }}\n    \
          let rec: [u8; 3] = u.arbitrary().ok()?;\n    \
          Some(Op {{ code: rec[0], a: rec[1], b: rec[2] }})\n}}\n\n\
          {body}\n\n\
@@ -1557,6 +1558,7 @@ op 字节：0x00 push、0x01 insert
         assert!(wrapped.contains("pub fn next_op"), "{wrapped}");
         assert!(wrapped.contains("pub struct Op"), "{wrapped}");
         assert!(wrapped.contains("let rec: [u8; 3]"), "{wrapped}");
+        assert!(wrapped.contains("u.len() < 3"), "空输入必须终止 next_op: {wrapped}");
         assert!(wrapped.contains("fuzz_target!(|data: &[u8]|"), "{wrapped}");
         assert!(is_canonical_body(body));
         let noncanonical = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) { let _ = u.arbitrary::<u8>(); }\n";

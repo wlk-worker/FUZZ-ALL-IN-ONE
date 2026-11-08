@@ -3,7 +3,7 @@
 ## 代码
 
 - 本轮基于 `14fbefe`（P0-A 第 1 步），完成第 2 步 wrapper / lineage / M4 / M9（见 `git log` 顶部提交）。
-- `cargo test --workspace` = **300 passed / 0 failed / 3 ignored**（ff-agents 143、ff-cli 44、ff-core 10、
+- `cargo test --workspace` = **309 passed / 0 failed / 4 ignored**（ff-agents 149、ff-cli 45、ff-core 12、ff-exec 30、ff-cov 28、ff-store 14、ff-llm 23、ff-testkit 7、doc 1）
   ff-exec 28、ff-cov 30、ff-store 23、ff-llm 14、ff-testkit 7、doc 1）。
 - `cargo clippy --workspace --all-targets` = **0 error**。
 - 备份：`rustfuzz-src-backup.tgz` 在 Windows 工作目录（不含 `target/`）。
@@ -51,12 +51,31 @@
 > 注意：这是**流程验收**（gate/wrapper/campaign/triage 真跑通），不是对某个真实 crate 的漏洞发现。
 > “novel”指第二条表外路径，不是第三方库的未知漏洞。
 
+
+## 本轮 watchdog / 进程回收 / T1（2026-11-08 晚）
+
+7. **watchdog**：LLM 单请求 90s（`FF_LLM_TIMEOUT_SECS`）、连续 3 次超时熔断；阶段硬超时
+   （harness 900s / seed 300s / coverage 480s，`FF_STAGE_*` 可覆盖）；30s 心跳 +
+   `state/agent_progress.jsonl` 每 epoch 进度；coverage 超时降级为 `_degraded.md` 并记
+   `coverage_degraded=true`；agent-round 失败也写 `round_report.md`（timeout/failed）。
+8. **进程树回收 + canonical 空输入 bug**：
+   - 实测准入探针 20s 超时只杀 bash、harness 孙进程存活 10 分钟；runner 改为 `pkill -9 -P` 子树回收
+     （`kill -pgid` 会误伤调用者进程组，已放弃）。
+   - `arbitrary 1.x` 对空输入返回 `Ok([0,0,0])`，`next_op` 会无限返回记录（OOM/hang）；
+     wrapper 增加 `if u.len() < 3 { return None; }`。
+9. **T1 stable-vec 0.4.2 已知 double-free 回放（known）**：
+   agent 生成 2 个 canonical harness；修复 next_op 后 campaign 19 execs 崩；
+   artifact `00 00 01 00 00 00 05 00 00`；3/3 重放 ASan `attempting double-free`；
+   triage=`candidate`。实验记录 `experiments/stable-vec-0.4.2/`（manifest/report/repro）。
+   **仍是 candidate**：需要人工对照 advisory 签字才升级 confirmed_known；ASan 栈未符号化到源码行。
+
 ## 仍未做（明确记录）
 
 - **2h 无人值守**：没有在本轮跑满 2 小时的 campaign；短跑与合成靶只证明链路。
 - **真实协议 400 补槽**：仍是离线单测，未按需触发真实 provider 400。
 - **`-fork` / deep preset / `-merge=1`**：未接入；跨轮 corpus 目前是 lineage 复制，不是 libFuzzer merge。
-- **真实第三方 crate 的 Confirmed finding**：仍为 0；triage 对“panic 落在 harness”仍判 harness-error，
+- **真实第三方 crate 的 Confirmed finding**：T1 已知 double-free 已到 `candidate`（3/3 ASan 重放），
+  待人工签字升级 `confirmed_known`；novel 仍为 0；triage 对“panic 落在 harness”仍判 harness-error，
   断言型 oracle 需要在 harness 顶部写 `// ORACLE:`（已有通道，但没有真实样本）。
 - **post-commit 真实 LLM 短跑**：
   · `accept-head12`（二进制 sha `df76bd95…`；源为 `969752e` + 当时未提交的 trait-hint prompt）：

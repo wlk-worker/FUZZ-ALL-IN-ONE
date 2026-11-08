@@ -1,0 +1,25 @@
+{
+  "target": "stable-vec",
+  "version": "0.4.2",
+  "advisory": "RUSTSEC-2026-0267",
+  "known": true,
+  "source_path": "/home/wlk/targets/stable-vec-0.4.2-pgate",
+  "source_archive_sha256": "6dac7bc0f7d0d44329b200020effbc25a534d89fa142af95e3ddf76113412a5e",
+  "binary_sha256": "9f16c3416eb3118ed372650e93cfb0f9e3204f2823b8f6df5120a78f39a6db27",
+  "binary_bytes": 22799736,
+  "harness_source_sha256": "4e76b3ada097c1724d2b85dd5dbdf8b7a3d6823b1faad2870d21b334afbf3bde",
+  "harness_id": "0001",
+  "artifact_sha256": "6390a28579138df5ad3c0ff6dfe2976c2eaa3d88def39fa44f35da692162ed62",
+  "artifact_bytes": 9,
+  "repro": "/home/wlk/runs/t1-stable-vec/r1/fuzzers/fuzzer_0001/harness_0001 /home/wlk/runs/t1-stable-vec/r1/fuzzers/fuzzer_0001/crashes/crash-c930f3c140e521ca77edf67da119f9368e99b60a",
+  "verdict": "candidate",
+  "replays": "3/3 exit=1, AddressSanitizer double-free (normalized pid/address)",
+  "profile": "release + panic=unwind + ASan (cargo fuzz)",
+  "hint_used": "fix-diff/advisory description (not PoC bytes)",
+  "cost": {
+    "wall_minutes_approx": 20,
+    "generation_tokens_approx": 230000,
+    "campaign_seconds": 60,
+    "execs_before_crash": 19
+  }
+}
