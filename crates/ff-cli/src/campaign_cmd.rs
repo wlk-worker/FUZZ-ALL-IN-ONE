@@ -42,6 +42,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
 
     let env = Environment::new(&args.out);
     env.ensure_layout()?;
+    crate::campaign_driver::require_free_space(&env.root(), "campaign-set")?;
     let runner: std::sync::Arc<dyn CommandRunner> = std::sync::Arc::new(TokioRunner);
 
     let ids = list_harness_ids(&env.root().join("harnesses"))?;

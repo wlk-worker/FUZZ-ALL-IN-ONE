@@ -325,6 +325,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     }
     let mut frozen_denominator: Option<PathBuf> = None;
 
+    require_free_space(&args.base, "campaign")?;
     for n in 1..=args.rounds {
         let out = args.base.join(format!("r{n}"));
         // D4：只有**完整成功**的轮次才写 campaign_round_complete.json；
@@ -878,6 +879,53 @@ fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64
     hit_set_from_structured(denom_path, profile_path).map(|s| s.len() as u64)
 }
 
+/// 磁盘可用 GB（`df -Pk` 的 Available/1024^2）。取不到返回 None。
+pub fn free_gb(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let avail = line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+    Some(avail / 1024 / 1024)
+}
+
+fn min_free_gb() -> u64 {
+    std::env::var("FF_MIN_FREE_GB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8)
+}
+
+/// 跑 campaign 前的最低磁盘闸。D 盘/根盘被 corpus、crash、target 填满后，
+/// WSL 会直接起不来（实测 2026-11-08）；宁可显式失败，不要跑到一半把宿主机写满。
+pub fn require_free_space(path: &Path, stage: &str) -> Result<(), FuzzForgeError> {
+    let need = min_free_gb();
+    // WSL 的 ext4 是稀疏 VHDX：`df /` 看到的是 VHDX 上限（可能 1TB），
+    // 看不到宿主机 D 盘真实余量。这里额外检查 /mnt/d（本机 WSL VHDX 的 junction 目标）。
+    let mut checks = vec![path.to_path_buf()];
+    if Path::new("/mnt/d").is_dir() {
+        checks.push(PathBuf::from("/mnt/d"));
+    }
+    for p in checks {
+        let Some(free) = free_gb(&p) else {
+            tracing::warn!(stage, path = %p.display(), "取不到磁盘可用空间，跳过该盘闸");
+            continue;
+        };
+        if free < need {
+            return Err(FuzzForgeError::State(format!(
+                "磁盘 {} 可用 {free}GB < 最低 {need}GB（FF_MIN_FREE_GB）；\
+                 先清理 /home/wlk/runs、fuzz target 与 WSL VHDX（D 盘），再跑 {stage}",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 所有已完成轮次的 tokens 合计（用于总预算）。
 fn sum_round_tokens(base: &Path) -> u64 {
     let mut total = 0u64;
@@ -1070,4 +1118,10 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+    #[test]
+    fn free_gb_reads_positive_for_tmp() {
+        let gb = free_gb(&std::env::temp_dir()).expect("df");
+        assert!(gb > 0, "df 解析失败: {gb}");
+    }
+
 }
