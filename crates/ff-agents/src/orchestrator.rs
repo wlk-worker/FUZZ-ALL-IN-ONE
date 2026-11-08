@@ -2314,8 +2314,15 @@ impl SubAgentRunner for RoundDispatcher {
                 self.run_campaign_set().await
             }
             "coverage" | "coverage_analyzer" | "coverageanalyzeragent" | "coverageagent" => {
-                // 先算六级覆盖（会写 coverage/denominator.json 与 digest.md），再派 agent
-                self.ensure_coverage_digest().await?;
+                // 先算六级覆盖（会写 coverage/denominator.json 与 digest.md），再派 agent。
+                // 覆盖计算失败也必须降级，不能 `?` 把整轮卡在 CoveragePending（实测 r2 12 epoch 耗尽）。
+                if let Err(e) = self.ensure_coverage_digest().await {
+                    self.coverage_degraded
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let note = self.write_degraded_guidance(&format!("coverage_digest_failed: {e}"));
+                    tracing::warn!(error = %e, "coverage 覆盖计算失败，降级：{note}");
+                    return Ok(note);
+                }
                 let id = self.current_harness_id();
                 match self.ctx.run_agent(AgentKind::Coverage, task, &id).await {
                     Ok(run) => {

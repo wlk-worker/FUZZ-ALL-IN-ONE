@@ -152,6 +152,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     let marker = format!("{}/", args.src.join("src").display());
 
     let mut collected: Vec<(String, PathBuf, ff_cov::profile::CoverageProfile)> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     for (id, corpus) in targets {
         let target = format!("harness_{id}");
         let cov_root = args.out.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
@@ -171,11 +172,15 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             .await
             .map_err(FuzzForgeError::Process)?;
         if !out.success() {
-            return Err(FuzzForgeError::Process(format!(
-                "{target} coverage 失败（exit={}）：\n{}",
-                out.status,
-                out.stderr.lines().rev().take(10).collect::<Vec<_>>().join("\n")
-            )));
+            // 某个槽位的 corpus 里可能已有崩溃输入（campaign SpawnFailed/Aborted）；
+            // coverage 是聚合步骤，不能因为一个坏槽位让整轮 marker 丢掉。
+            tracing::warn!(
+                harness = %id,
+                status = out.status,
+                "coverage 跳过该槽位（corpus 无法跑通）"
+            );
+            skipped.push(id.clone());
+            continue;
         }
 
         let profdata = args
@@ -188,11 +193,9 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             .join("fuzz/target/x86_64-unknown-linux-gnu/coverage/x86_64-unknown-linux-gnu/release")
             .join(&target);
         if !profdata.is_file() || !covbin.is_file() {
-            return Err(FuzzForgeError::Process(format!(
-                "{target} 缺 profdata 或插桩二进制：{} / {}",
-                profdata.display(),
-                covbin.display()
-            )));
+            tracing::warn!(harness = %id, "coverage 跳过：缺 profdata 或插桩二进制");
+            skipped.push(id.clone());
+            continue;
         }
 
         let export = runner
@@ -211,10 +214,9 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             .await
             .map_err(FuzzForgeError::Process)?;
         if !export.success() {
-            return Err(FuzzForgeError::Process(format!(
-                "llvm-cov export 失败：{}",
-                export.stderr.lines().rev().take(5).collect::<Vec<_>>().join("\n")
-            )));
+            tracing::warn!(harness = %id, "llvm-cov export 失败，跳过该槽位");
+            skipped.push(id.clone());
+            continue;
         }
 
         let profile = parse_export(&export.stdout, &marker)?;
@@ -223,6 +225,15 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
 
     // 固定 crate 级分母：所有已测 harness 的并集，冻结一次。
     // 不固定分母的话，一个"链接更少"的 harness 会拿到更高的百分比（100% 只是分母缩水）。
+    if collected.is_empty() {
+        return Err(FuzzForgeError::State(format!(
+            "所有槽位 coverage 都失败（跳过 {} 个），无法冻结分母",
+            skipped.len()
+        )));
+    }
+    if !skipped.is_empty() {
+        tracing::warn!(skipped = ?skipped, "coverage 有槽位被跳过（见各 fuzzer 日志）");
+    }
     let refs: Vec<&ff_cov::profile::CoverageProfile> =
         collected.iter().map(|(_, _, p)| p).collect();
     let ids: Vec<String> = collected.iter().map(|(id, _, _)| id.clone()).collect();
