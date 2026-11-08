@@ -166,6 +166,21 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
         });
     }
 
+    // 1.5) ASan 硬证据：double-free / UAF / OOB 没有 `panicked at`，但同样是确定性 crate 崩溃。
+    let lower = message.to_lowercase();
+    if lower.contains("addresssanitizer") {
+        return Ok(Triage {
+            verdict: Verdict::Candidate,
+            anchor: message.chars().take(120).collect(),
+            repro_command: Some(repro_command),
+            replay_summary: Some(replay_summary),
+            rationale: format!("确定性 ASan 内存错误（没有 panic 原文，按 ASan 报告判定）：{message}"),
+            hint: "ASan 报告是硬证据：先最小化输入，再核对分配/释放栈是否落在 crate 源码；不要加 guard 掩盖。"
+                .to_string(),
+            doc_mismatch: false,
+        });
+    }
+
     // 2) 确定性崩溃：按 panic 表分类。
     // 调用方没给 panic 位置时，从三次重放的栈顶里推导——不能让"没填参数"退化成 Candidate。
     let panic_at = ev
@@ -803,6 +818,21 @@ mod tests {
             wrong
         );
         assert!(wrong.is_empty(), "10 条标注样本必须全对；错例：{:?}", wrong);
+    }
+
+    #[test]
+    fn asan_double_free_is_candidate_not_unclassified() {
+        let asan = "==5732==ERROR: AddressSanitizer: attempting double-free on 0x1 in thread T0:";
+        let mut e = ev(
+            None,
+            vec![(1, Some(asan)), (1, Some(asan)), (1, Some(asan))],
+        );
+        for r in e.replays.iter_mut() {
+            r.message = Some(asan.to_string());
+        }
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Candidate, "{t:?}");
+        assert!(t.anchor.contains("AddressSanitizer"), "{}", t.anchor);
     }
 
 }

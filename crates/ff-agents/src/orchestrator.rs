@@ -304,6 +304,17 @@ impl Ctx {
             other => return Err(format!("本阶段 LLM 会话只挂了 seed/harness/coverage（executor 走 campaign_set），收到 {other:?}")),
         };
         let system = format!("{system}\n\n{}", prompt::RESPONSE_FORMAT);
+        // 已知洞回放/定向实验：把 fix-diff 线索（不是 PoC 输入）追加到 harness prompt。
+        let system = if matches!(kind, AgentKind::Harness) {
+            match std::env::var("FF_HARNESS_HINT") {
+                Ok(h) if !h.trim().is_empty() => format!(
+                    "{system}\n\n## 本轮专项提示（来自 fix diff / advisory，不是 PoC 输入）\n{h}"
+                ),
+                _ => system,
+            }
+        } else {
+            system
+        };
         let registry = self.toolbox.build(kind);
         let started = SystemTime::now();
         let mut session = AgentSession::new(kind, self.env.clone(), registry, cfg, started);
@@ -1292,7 +1303,11 @@ impl RoundDispatcher {
                         exit_code: o.status,
                         stack_top: text
                             .lines()
-                            .find(|l| l.contains("panicked at ") || l.starts_with("== ERROR:"))
+                            .find(|l| {
+                                l.contains("panicked at ")
+                                    || l.starts_with("== ERROR:")
+                                    || l.contains("ERROR: AddressSanitizer")
+                            })
                             .map(|s| s.trim().to_string()),
                         message: crate::triage::message_from_text(&text),
                     });

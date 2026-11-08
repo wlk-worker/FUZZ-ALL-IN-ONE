@@ -145,7 +145,19 @@ pub fn panic_location(text: &str) -> Option<String> {
         .and_then(|l| location_from_top(Some(l)))
 }
 
-/// 从重放输出里抽 panic 原文：`panicked at ...:` 之后的第一个非空行。
+/// ASan 的硬证据摘要：`ERROR: AddressSanitizer:` / `SUMMARY: AddressSanitizer:`。
+pub fn asan_summary(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| {
+            let t = l.trim();
+            t.contains("ERROR: AddressSanitizer")
+                || t.contains("SUMMARY: AddressSanitizer")
+        })
+        .map(|l| l.trim().chars().take(200).collect())
+}
+
+/// 从重放输出里抽 panic 原文：`panicked at ...:` 之后的第一个非空行；
+/// 没有 panic 行时回退到 ASan 摘要（double-free / UAF / OOB 没有 `panicked at`）。
 pub fn message_from_text(text: &str) -> Option<String> {
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -158,12 +170,44 @@ pub fn message_from_text(text: &str) -> Option<String> {
             }
         }
     }
-    None
+    asan_summary(text)
 }
 
 /// 归一化栈顶：去掉线程 id `(700)` 与地址 `0x7f...` 这类每次都变的部分。
 pub fn normalize_top(top: Option<&str>) -> String {
     let raw = top.unwrap_or("<no-stack>");
+    // ASan 行形如 `==5732==ERROR: ...`；pid 每次都变，先归一化掉。
+    let raw = {
+        let mut s = String::with_capacity(raw.len());
+        let mut it = raw.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '=' && it.peek() == Some(&'=') {
+                let mut probe = it.clone();
+                if probe.next() == Some('=') {
+                    let mut digits = String::new();
+                    while let Some(&d) = probe.peek() {
+                        if d.is_ascii_digit() {
+                            digits.push(d);
+                            probe.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if !digits.is_empty()
+                        && probe.next() == Some('=')
+                        && probe.next() == Some('=')
+                    {
+                        s.push_str("==<pid>==");
+                        it = probe;
+                        continue;
+                    }
+                }
+            }
+            s.push(c);
+        }
+        s
+    };
+    let raw = raw.as_str();
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
@@ -176,6 +220,18 @@ pub fn normalize_top(top: Option<&str>) -> String {
                 }
                 continue;
             }
+        }
+        if c == '0' && chars.peek() == Some(&'x') {
+            chars.next();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_hexdigit() {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push_str("<addr>");
+            continue;
         }
         out.push(c);
     }
@@ -229,4 +285,24 @@ mod tests {
         );
         assert!(normalize_top(Some("std::vec::Vec<u8> (slice)")).contains("(slice)"));
     }
+    #[test]
+    fn asan_summary_is_used_when_no_panic_line() {
+        let text = "==5732==ERROR: AddressSanitizer: attempting double-free on 0x1 in thread T0\n    #0 0x1\nSUMMARY: AddressSanitizer: double-free\n";
+        assert!(asan_summary(text).unwrap().contains("double-free"));
+        assert!(message_from_text(text).unwrap().contains("AddressSanitizer"));
+    }
+
+    #[test]
+    fn asan_pid_is_normalized_so_replays_are_not_flaky() {
+        let a = normalize_top(Some(
+            "==5732==ERROR: AddressSanitizer: attempting double-free on 0x1111 in thread T0:",
+        ));
+        let b = normalize_top(Some(
+            "==9783==ERROR: AddressSanitizer: attempting double-free on 0x2222 in thread T0:",
+        ));
+        assert_eq!(a, b, "{a} != {b}");
+        assert!(a.contains("==<pid>=="), "{a}");
+        assert!(a.contains("<addr>"), "{a}");
+    }
+
 }

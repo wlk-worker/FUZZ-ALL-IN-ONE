@@ -138,7 +138,12 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
 fn extract_stack_top(text: &str) -> Option<String> {
     for line in text.lines() {
         let t = line.trim();
-        if t.contains("panicked at ") || t.starts_with("== ERROR:") || t.starts_with("SUMMARY:") {
+        if t.contains("panicked at ")
+            || t.starts_with("== ERROR:")
+            || t.starts_with("SUMMARY:")
+            || t.contains("ERROR: AddressSanitizer")
+            || t.contains("SUMMARY: AddressSanitizer")
+        {
             return Some(t.chars().take(180).collect());
         }
     }
