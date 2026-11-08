@@ -144,6 +144,10 @@ pub struct RoundReport {
     /// 按 agent 汇总的 tokens 与未归属差额（账要平）
     pub tokens_attributed: u64,
     pub tokens_unattributed: u64,
+    /// 准入摘要：id -> `stage(reason)`；Dropped 槽也在里面（quarantined）。
+    pub gate: Vec<(String, String)>,
+    pub gate_disabled: bool,
+    pub gate_conflicts: usize,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -201,6 +205,12 @@ impl RoundReport {
         for (id, st) in &self.slot_status {
             out.push_str(&format!("slot_status: {id}={st}\n"));
         }
+        if !self.gate.is_empty() {
+            let g: Vec<String> = self.gate.iter().map(|(a, b)| format!("{a}={b}")).collect();
+            out.push_str(&format!("gate: {}\n", g.join(", ")));
+        }
+        out.push_str(&format!("gate_disabled={}\n", self.gate_disabled));
+        out.push_str(&format!("gate_conflicts={}\n", self.gate_conflicts));
         for (id, g) in &self.guidance_prompt {
             out.push_str(&format!("guidance_prompt: {id}={g}\n"));
         }
@@ -399,7 +409,38 @@ pub struct RoundDispatcher {
     k_plan: Mutex<(u32, u32, String)>,
     /// executor 跑完 0 measured 时置真（硬门：立即止损）。
     measured_zero: std::sync::atomic::AtomicBool,
+    /// 本轮准入摘要（id, `stage(reason)`），进 round_report 的 `gate:` 行。
+    gate_summary: Mutex<Vec<(String, String)>>,
+    /// 执行期探针与 gate 结论相反的次数。
+    gate_conflicts: std::sync::atomic::AtomicUsize,
     baseline: Baseline,
+}
+
+/// 一轮编译清扫的结果：ready / failed / dropped 必须显式区分。
+///
+/// Dropped 以前只 `warn+continue`，既不在 ready 也不在 failed，
+/// 导致 gate 看不见它、attribution 里也凭空消失（B1）。
+#[derive(Debug, Clone, Default)]
+pub struct SweepOutcome {
+    pub ready: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub dropped: Vec<String>,
+}
+
+/// 同槽 repair 连续失败上限；达到即 Dropped。
+pub const MAX_REPAIR_FAILURES: u32 = 3;
+
+/// repair 计数落盘到轮外（`<base>/state/repair_failures.json`）：
+/// `campaign_driver` 每轮 spawn 新进程，进程内 HashMap 跨轮永远是 0（M1）。
+fn repair_state_path(root: &Path) -> PathBuf {
+    root.parent().unwrap_or(root).join("state/repair_failures.json")
+}
+
+fn load_repair_failures(root: &Path) -> std::collections::BTreeMap<String, u32> {
+    std::fs::read_to_string(repair_state_path(root))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -422,6 +463,7 @@ impl RoundDispatcher {
             harnesses: count_ext(&env.root().join("harnesses"), "rs"),
             guidances: count_ext(&env.root().join("coverage_guidance"), "md"),
         };
+        let repair_failures = load_repair_failures(&cfg.out);
         let ctx = Ctx {
             env: env.clone(),
             toolbox,
@@ -443,12 +485,14 @@ impl RoundDispatcher {
             spent_tokens: std::sync::atomic::AtomicU64::new(0),
             slot_outcomes: Mutex::new(std::collections::BTreeMap::new()),
             triaged: Mutex::new(std::collections::BTreeMap::new()),
-            repair_failures: Mutex::new(std::collections::BTreeMap::new()),
+            repair_failures: Mutex::new(repair_failures),
             slot_status: Mutex::new(std::collections::BTreeMap::new()),
             llm_error: std::sync::atomic::AtomicUsize::new(0),
             guidance_prompt: Mutex::new(std::collections::BTreeMap::new()),
             k_plan: Mutex::new((0, 0, "未扇出".to_string())),
             measured_zero: std::sync::atomic::AtomicBool::new(false),
+            gate_summary: Mutex::new(Vec::new()),
+            gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
             baseline,
         })
     }
@@ -630,6 +674,13 @@ impl RoundDispatcher {
                 .unwrap_or_default(),
             started_at: Some(started_at),
             finished_at: Some(SystemTime::now()),
+            gate: self
+                .gate_summary
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            gate_disabled: false,
+            gate_conflicts: self.gate_conflicts.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -977,23 +1028,34 @@ impl RoundDispatcher {
         ))
     }
 
+    /// 把 repair 失败计数落盘（轮外状态，跨轮累计）。
+    fn save_repair_failures(&self) {
+        let path = repair_state_path(&self.ctx.env.root());
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(m) = self.repair_failures.lock() {
+            let _ = std::fs::write(&path, serde_json::to_vec_pretty(&*m).unwrap_or_default());
+        }
+    }
+
     /// 编译清扫：把缺二进制或二进制比源码旧的 harness 重新编译。
     ///
     /// 为什么必须做：K 路并行时，某一路可能在编译后又改了源码（或压根没编译成功），
     /// 直接跳过就是**静默降级**——我们会以为它"没跑"，其实是"没被允许跑"。
-    async fn compile_sweep(&self) -> (Vec<String>, Vec<(String, String)>) {
+    async fn compile_sweep(&self) -> SweepOutcome {
         let root = self.ctx.env.root();
-        let mut ready = Vec::new();
-        let mut failed = Vec::new();
+        let mut out = SweepOutcome::default();
         let failures = self
             .repair_failures
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
         for id in list_harness_ids(&root.join("harnesses")) {
-            // 同槽修复失败 3 次 -> Dropped：释放预算给别的槽（audit 规则）
-            if failures.get(&id).copied().unwrap_or(0) >= 3 {
-                tracing::warn!(harness = %id, "repair 失败 3 次，本槽 Dropped，不再占用预算");
+            // 同槽修复失败达到上限 -> Dropped：显式列出（gate 会写 quarantined）。
+            if failures.get(&id).copied().unwrap_or(0) >= MAX_REPAIR_FAILURES {
+                tracing::warn!(harness = %id, "repair 失败达到上限，本槽 Dropped");
+                out.dropped.push(id);
                 continue;
             }
             let source = root.join("harnesses").join(format!("harness_{id}.rs"));
@@ -1010,7 +1072,7 @@ impl RoundDispatcher {
                 _ => false,
             };
             if fresh {
-                ready.push(id);
+                out.ready.push(id);
                 continue;
             }
             let sandbox = crate::tool::FileSandbox::new(
@@ -1024,7 +1086,7 @@ impl RoundDispatcher {
             );
             let args = serde_json::json!({ "harness_id": id });
             match crate::tool::Tool::invoke(&tool, &args).await {
-                Ok(_) => ready.push(id),
+                Ok(_) => out.ready.push(id),
                 Err(e) => {
                     let detail: Vec<&str> = e.0.lines().take(3).collect();
                     let cause = self
@@ -1033,17 +1095,16 @@ impl RoundDispatcher {
                         .ok()
                         .and_then(|m| m.get(&id).cloned())
                         .unwrap_or_default();
-                    // 两种完全不同的失败：把"预算不够"当成"模型不行"会导致下一轮继续同样的预算
                     let label = if cause.contains("token 上限") || cause.contains("预算") {
                         "BudgetExhausted（该槽被预算打断，应提高预算而不是重生成）"
                     } else {
                         "CompileFailed（代码编译不过，应重生成）"
                     };
-                    failed.push((id, format!("{label}：{}", detail.join(" / "))));
+                    out.failed.push((id, format!("{label}：{}", detail.join(" / "))));
                 }
             }
         }
-        (ready, failed)
+        out
     }
 
     /// 同二进制、同输入重放 3 次（triage 硬要求）。
@@ -1183,11 +1244,15 @@ impl RoundDispatcher {
         Ok(t)
     }
 
-    /// 组装 K 路 campaign 计划（只挑已编译且新鲜的 harness）。
-    fn build_plans(&self) -> Vec<CampaignPlan> {
+    /// 组装 K 路 campaign 计划（**只遍历已准入的 id**）。
+    ///
+    /// `admitted` 来自 `Gate::admit_all`；这里不再自己遍历 `harnesses/`，
+    /// 否则 Dropped 槽会复活（B1）。corpus 只灌本 harness 自己接受的种子；
+    /// 全局 `corpus_merged` 默认不读（跨协议污染，B2）。
+    fn build_plans(&self, admitted: &[(String, String)]) -> Vec<CampaignPlan> {
         let root = self.ctx.env.root();
         let mut plans = Vec::new();
-        for id in list_harness_ids(&root.join("harnesses")) {
+        for (id, gate_key) in admitted {
             let source = root.join("harnesses").join(format!("harness_{id}.rs"));
             let binary = self
                 .ctx
@@ -1195,6 +1260,7 @@ impl RoundDispatcher {
                 .join("fuzz/target/x86_64-unknown-linux-gnu/release")
                 .join(format!("harness_{id}"));
             if !binary.is_file() {
+                tracing::warn!(harness = %id, "已准入但二进制消失，跳过");
                 continue;
             }
             let newer = match (
@@ -1205,6 +1271,7 @@ impl RoundDispatcher {
                 _ => false,
             };
             if !newer {
+                tracing::warn!(harness = %id, "已准入但二进制比源码旧，跳过");
                 continue;
             }
             let work = root.join("fuzzers").join(format!("fuzzer_{id}"));
@@ -1230,47 +1297,38 @@ impl RoundDispatcher {
                 binary
             };
             let corpus = work.join("corpus");
-            let merged = root.join("corpus_merged");
-            if merged.is_dir() {
-                let _ = copy_corpus(&merged, &corpus);
-            }
             // Seed 组件：corpus 为空时才灌（不覆盖 libFuzzer 已经攒下的语料）。
             // 只灌 **本 harness 自己接受** 的种子——不同 harness 协议不同，
             // 别人的合法种子可能就是自己的崩溃输入（实测 0001/0002 因此开局即崩）。
+            // accepted.json 缺失/损坏时**不**回退全量：宁可不灌，也不跨协议污染。
             let corpus_empty = std::fs::read_dir(&corpus)
                 .map(|mut it| it.next().is_none())
                 .unwrap_or(true);
             if corpus_empty {
-                let accepted: Option<std::collections::BTreeMap<String, Vec<String>>> =
-                    std::fs::read_to_string(root.join("seeds/accepted.json"))
-                        .ok()
-                        .and_then(|t| serde_json::from_str(&t).ok());
-                if let Some(map) = accepted {
-                    if let Some(list) = map.get(&id) {
-                        let _ = std::fs::create_dir_all(&corpus);
-                        for name in list {
-                            let p = root.join("seeds").join(name);
-                            if p.is_file() {
-                                let _ = std::fs::copy(&p, corpus.join(name));
+                match std::fs::read_to_string(root.join("seeds/accepted.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&t).ok())
+                {
+                    Some(map) => {
+                        if let Some(list) = map.get(id) {
+                            let _ = std::fs::create_dir_all(&corpus);
+                            for name in list {
+                                let p = root.join("seeds").join(name);
+                                if p.is_file() {
+                                    let _ = std::fs::copy(&p, corpus.join(name));
+                                }
                             }
                         }
                     }
-                } else if let Ok(seeds) = std::fs::read_dir(root.join("seeds")) {
-                    // 旧产物没有 accepted.json：退回全量（新流程不会走到这里）
-                    let _ = std::fs::create_dir_all(&corpus);
-                    for e in seeds.flatten() {
-                        let p = e.path();
-                        if p.is_file() {
-                            if let Some(name) = p.file_name() {
-                                let _ = std::fs::copy(&p, corpus.join(name));
-                            }
-                        }
-                    }
+                    None => tracing::warn!(
+                        harness = %id,
+                        "seeds/accepted.json 缺失或损坏：本轮不灌种子（不回退全量）"
+                    ),
                 }
             }
             let dict = root.join("dictionary/tokens.dict");
             plans.push(CampaignPlan {
-                id,
+                id: id.clone(),
                 binary,
                 cwd: self.ctx.src.join("fuzz"),
                 corpus,
@@ -1279,6 +1337,7 @@ impl RoundDispatcher {
                 duration_secs: self.cfg.campaign_budget_s,
                 slices: self.cfg.slices,
                 dictionary: dict.is_file().then_some(dict),
+                gate_key: gate_key.clone(),
             });
         }
         plans
@@ -1482,7 +1541,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     /// 不同 harness 的字节协议不同：一个种子对 0001 合法，对 0002 可能直接 panic。
     /// 所以校验必须是 **seed × harness** 的矩阵，结果写 `seeds/accepted.json`；
     /// build_plans 只把某个 harness 自己接受的那部分种子灌进它的 corpus。
-    async fn seed_pass(&self) {
+    async fn seed_pass(&self, candidates: &[String]) {
         let root = self.ctx.env.root();
         let seeds = root.join("seeds");
         let _ = std::fs::create_dir_all(&seeds);
@@ -1492,15 +1551,15 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         if let Err(e) = self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
             tracing::warn!(error = %e, "SeedAgent 失败，继续用已有/确定性种子");
         }
-        let bins: Vec<(String, PathBuf)> = list_harness_ids(&root.join("harnesses"))
-            .into_iter()
+        let bins: Vec<(String, PathBuf)> = candidates
+            .iter()
             .filter_map(|id| {
                 let b = self
                     .ctx
                     .src
                     .join("fuzz/target/x86_64-unknown-linux-gnu/release")
                     .join(format!("harness_{id}"));
-                b.is_file().then_some((id, b))
+                b.is_file().then_some((id.clone(), b))
             })
             .collect();
         if bins.is_empty() {
@@ -1539,7 +1598,17 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             }
         }
         let path = seeds.join("accepted.json");
-        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&accepted).unwrap_or_default());
+        // 原子写：进程被杀/磁盘满留下截断 JSON 时，下一轮会把它当"无种子"而不是
+        // 回退全量（M3）。tmp + rename。
+        let tmp = seeds.join("accepted.json.tmp");
+        match serde_json::to_vec_pretty(&accepted)
+            .map_err(|e| e.to_string())
+            .and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string()))
+            .and_then(|_| std::fs::rename(&tmp, &path).map_err(|e| e.to_string()))
+        {
+            Ok(()) => {}
+            Err(e) => tracing::warn!(error = %e, "写 seeds/accepted.json 失败（本轮不灌种子）"),
+        }
         tracing::info!(
             total,
             usable,
@@ -1562,21 +1631,47 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         // 通用边界输入 -> seeds/。全程无 LLM。
         let seed_root = self.ctx.env.root();
         crate::seed::ensure(&self.ctx.src, &seed_root);
-        let (ready, failed) = self.compile_sweep().await;
-        if ready.is_empty() {
+        let sweep = self.compile_sweep().await;
+        if sweep.ready.is_empty() {
+            // 终态：0 个可编译 harness 时置 measured_zero，避免 Manager 反复派 executor（B3）。
+            self.measured_zero
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::write(seed_root.join("attribution.md"), render_attribution(&[]));
             return Err(format!(
-                "没有任何可编译的 harness（编译淘汰 {} 个）",
-                failed.len()
+                "没有任何可编译的 harness（失败 {}，Dropped {}）",
+                sweep.failed.len(),
+                sweep.dropped.len()
             ));
         }
-        // SeedAgent：读 harness 解码协议，生成结构化种子并逐个验证（不崩才保留）。
-        self.seed_pass().await;
-        let plans = self.build_plans();
+        // SeedAgent：必须在 admit 之前——ArtifactKey.seeds_sha256 要记录本轮实际种子。
+        self.seed_pass(&sweep.ready).await;
+        // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
+        let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src);
+        let (admitted, reports) = gate.admit_all(&sweep.ready, &sweep.dropped);
+        if let Ok(mut m) = self.gate_summary.lock() {
+            m.clear();
+            for r in &reports {
+                let stage = match r.stage {
+                    crate::gate::GateStage::Admitted => "admitted",
+                    crate::gate::GateStage::Quarantined => "quarantined",
+                    crate::gate::GateStage::Ungated => "ungated",
+                    _ => "other",
+                };
+                m.push((r.key.id.clone(), format!("{stage}({})", r.admit_reason)));
+            }
+        }
+        if admitted.is_empty() {
+            self.measured_zero
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err("所有 harness 都被 gate 隔离（见 gate/ 报告）".to_string());
+        }
+        let plans = self.build_plans(&admitted);
         if plans.is_empty() {
-            return Err("编译清扫后仍没有可跑的 harness".to_string());
+            return Err("准入后仍没有可跑的 harness".to_string());
         }
         let k = plans.len();
         let mut results = runner.run_set(plans.clone()).await?;
+        let failed = sweep.failed.clone();
 
         // panic 站点表：静态扫描一次并落盘；崩溃按表分类，不再让 LLM 每轮猜契约。
         let root = self.ctx.env.root();
@@ -1593,11 +1688,6 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
             .count();
-        if let Ok(mut m) = self.repair_failures.lock() {
-            for r in results.iter().filter(|r| r.state != CampaignState::Measured) {
-                *m.entry(r.id.clone()).or_insert(0) += 1;
-            }
-        }
         // triage / repair 的共用上下文（repair 依赖 triage 报告，必须先建好）。
         let repair_dir = root.join("crash_reports");
         std::fs::create_dir_all(&repair_dir).map_err(|e| format!("建 crash_reports 失败: {e}"))?;
@@ -1638,28 +1728,60 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                             "repair 结果"
                         );
                         if rep.measured && rep.execs >= 10_000 {
-                            results.push(CampaignResult {
-                                id: rep.harness_id.clone(),
-                                state: CampaignState::Measured,
-                                execs: rep.execs,
-                                coverage: None,
-                                features: None,
-                                corpus_files: 0,
-                                crashes: Vec::new(),
-                                panic_at: None,
-                                class: None,
-                                plateau: None,
-                            });
-                            let attr = render_attribution(&results);
-                            std::fs::write(root.join("attribution.md"), attr.as_bytes()).ok();
-                            self.measured_zero
-                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            // repair 改了源码 -> 必须重新准入（新 key），否则 gate 凭据失效。
+                            let gate = crate::gate::Gate::new(root, &self.ctx.src);
+                            let readmit = gate.admit(&rep.harness_id);
+                            let ok = readmit.as_ref().map(|r| r.admitted).unwrap_or(false);
+                            if !ok {
+                                tracing::warn!(
+                                    harness = %rep.harness_id,
+                                    "repair 后重新准入失败，不把该槽计入 measured"
+                                );
+                            } else {
+                                let replacement = CampaignResult {
+                                    id: rep.harness_id.clone(),
+                                    state: CampaignState::Measured,
+                                    execs: rep.execs,
+                                    coverage: None,
+                                    features: None,
+                                    corpus_files: 0,
+                                    crashes: Vec::new(),
+                                    panic_at: None,
+                                    class: None,
+                                    plateau: None,
+                                    gate_reason: Some("repair_measured".to_string()),
+                                };
+                                // 同 id 替换，不追加（M2：否则单槽两行、K 口径错）。
+                                match results.iter_mut().find(|r| r.id == rep.harness_id) {
+                                    Some(slot) => *slot = replacement,
+                                    None => results.push(replacement),
+                                }
+                                if let Ok(mut m) = self.repair_failures.lock() {
+                                    m.remove(&rep.harness_id);
+                                }
+                                let attr = render_attribution(&results);
+                                std::fs::write(root.join("attribution.md"), attr.as_bytes()).ok();
+                                self.measured_zero
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "repair 失败，按规则 1 止损"),
                 }
             }
         }
+        // repair 语义修正：只对"仍然 Aborted（崩溃）"的槽计失败；Measured 清零；
+        // TimedOut/SpawnFailed 是 infra 问题，不计入 repair 失败（M1）。
+        if let Ok(mut m) = self.repair_failures.lock() {
+            for r in &results {
+                if r.state == CampaignState::Measured {
+                    m.remove(&r.id);
+                } else if r.state == CampaignState::Aborted {
+                    *m.entry(r.id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        self.save_repair_failures();
         let measured_after_repair = results
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
@@ -2137,6 +2259,7 @@ mod tests {
                                 kind: crate::panic_table::PanicKind::PanicOob,
                             }),
                             plateau: None,
+                            gate_reason: None,
                         }
                     } else {
                         CampaignResult {
@@ -2150,6 +2273,7 @@ mod tests {
                             panic_at: None,
                             class: None,
                             plateau: None,
+                            gate_reason: None,
                         }
                     }
                 })
@@ -2602,5 +2726,53 @@ mod tests {
         assert_eq!(report.manager_outcome, "轮次耗尽", "{}", report.render());
         assert_eq!(report.guidances.len(), 0);
         assert_eq!(report.measured, 1);
+    }
+
+    fn write_harness_pair(fx: &Fx, id: &str) {
+        let out = &fx.cfg.out;
+        std::fs::create_dir_all(out.join("harnesses")).expect("harnesses");
+        std::fs::write(
+            out.join(format!("harnesses/harness_{id}.rs")),
+            "// Unstructured\nfn main() {}\n",
+        )
+        .expect("harness");
+        let bin_dir = fx
+            .cfg
+            .src
+            .join("fuzz/target/x86_64-unknown-linux-gnu/release");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        std::fs::write(bin_dir.join(format!("harness_{id}")), b"#!/bin/true\n").expect("bin");
+    }
+
+    #[test]
+    fn build_plans_only_returns_admitted_ids() {
+        let fx = fixture("admitted", 2);
+        write_harness_pair(&fx, "0001");
+        write_harness_pair(&fx, "0002");
+        let llm = Arc::new(RoleLlm::new());
+        let disp =
+            RoundDispatcher::new(fx.cfg.clone(), llm, Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }), None).expect("disp");
+        let plans = disp.build_plans(&[("0001".to_string(), "key-1".to_string())]);
+        assert_eq!(plans.len(), 1, "未准入的 0002 不能出现");
+        assert_eq!(plans[0].id, "0001");
+        assert_eq!(plans[0].gate_key, "key-1");
+    }
+
+    #[test]
+    fn build_plans_ignores_global_corpus_merged() {
+        let fx = fixture("merged", 2);
+        write_harness_pair(&fx, "0001");
+        let dirty = fx.cfg.out.join("corpus_merged");
+        std::fs::create_dir_all(&dirty).expect("merged");
+        std::fs::write(dirty.join("dirty-seed"), b"xx").expect("seed");
+        let llm = Arc::new(RoleLlm::new());
+        let disp =
+            RoundDispatcher::new(fx.cfg.clone(), llm, Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }), None).expect("disp");
+        let plans = disp.build_plans(&[("0001".to_string(), "k".to_string())]);
+        assert_eq!(plans.len(), 1);
+        let n = std::fs::read_dir(&plans[0].corpus)
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(n, 0, "全局 corpus_merged 不得灌入单 harness corpus");
     }
 }

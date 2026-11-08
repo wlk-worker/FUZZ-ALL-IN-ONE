@@ -674,23 +674,31 @@ impl Tool for WriteBinTool {
     async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
         let path = self.sb.resolve_write(&str_arg(args, "path")?)?;
         let raw = str_arg(args, "hex")?;
-        let hex = raw.trim().trim_start_matches("0x");
-        if hex.len() % 2 != 0 {
+        let mut hex = raw.trim();
+        if let Some(rest) = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")) {
+            hex = rest;
+        }
+        if !hex.is_ascii() {
+            return Err(ToolError::new("hex 必须是 ASCII 十六进制字符串"));
+        }
+        let bytes = hex.as_bytes();
+        if bytes.len() % 2 != 0 {
             return Err(ToolError::new("hex 长度必须是偶数"));
         }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for i in (0..hex.len()).step_by(2) {
-            let b = u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|_| ToolError::new(format!("非法 hex：`{}`", &hex[i..i + 2])))?;
-            bytes.push(b);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let s = std::str::from_utf8(pair).map_err(|_| ToolError::new("hex 不是合法 UTF-8"))?;
+            let b = u8::from_str_radix(s, 16)
+                .map_err(|_| ToolError::new(format!("非法 hex：`{s}`")))?;
+            out.push(b);
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ToolError::new(format!("创建目录失败 `{}`: {e}", parent.display())))?;
         }
-        std::fs::write(&path, &bytes)
+        std::fs::write(&path, &out)
             .map_err(|e| ToolError::new(format!("写入失败 `{}`: {e}", path.display())))?;
-        Ok(format!("已写入 `{}`（{} 字节）。", path.display(), bytes.len()))
+        Ok(format!("已写入 `{}`（{} 字节）。", path.display(), out.len()))
     }
 }
 
@@ -1143,5 +1151,18 @@ mod tests {
         let reg = tb.build(AgentKind::Harness);
         let obs = call(&reg, "open", json!({ "path": "/etc/passwd" })).await;
         assert!(obs.contains("越界读取被拒绝"), "{obs}");
+    }
+
+    #[tokio::test]
+    async fn write_bin_rejects_non_ascii_hex_without_panicking() {
+        let (out, _src, tb) = fixture("hex");
+        let reg = tb.build(AgentKind::Seed);
+        // 偶数长度但含非 ASCII：旧实现 &hex[i..i+2] 会切在 UTF-8 中间 panic。
+        let obs = call(&reg, "write_bin_to_file", json!({"path": "seeds/x", "hex": "aéa"})).await;
+        assert!(obs.contains("ASCII"), "{obs}");
+        let obs = call(&reg, "write_bin_to_file", json!({"path": "seeds/ok", "hex": "00ff10"})).await;
+        assert!(obs.contains("3 字节"), "{obs}");
+        let bytes = std::fs::read(out.root().join("seeds/ok")).expect("read");
+        assert_eq!(bytes, vec![0x00, 0xff, 0x10]);
     }
 }

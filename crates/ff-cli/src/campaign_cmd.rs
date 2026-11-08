@@ -70,14 +70,33 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     if compiled.is_empty() {
         return Err(FuzzForgeError::config("全部 harness 编译失败，没有可跑的槽位"));
     }
+    // 与 agent-round 走同一个准入实现（不给 campaign-set 留第二个咽喉）。
+    let gate = ff_agents::gate::Gate::new(&env.root(), &args.src);
+    let (admitted_pairs, gate_reports) = gate.admit_all(&compiled, &[]);
+    let gate_rejected: Vec<String> = gate_reports
+        .iter()
+        .filter(|r| !r.admitted)
+        .map(|r| format!("{}={}", r.key.id, r.admit_reason))
+        .collect();
+    if !gate_rejected.is_empty() {
+        tracing::warn!(rejected = ?gate_rejected, "campaign-set 准入隔离（见 gate/）");
+    }
+    let compiled: Vec<String> = admitted_pairs.into_iter().map(|(id, _)| id).collect();
+    if compiled.is_empty() {
+        return Err(FuzzForgeError::config("所有 harness 都被 gate 隔离，没有可跑的槽位"));
+    }
 
     // 2) 每路独立 corpus 快照 + 目录
     let mut specs = Vec::new();
     for id in &compiled {
         let work = env.root().join("fuzzers").join(format!("fuzzer_{id}"));
         let corpus = work.join("corpus");
-        let base = args.base_corpus.clone().unwrap_or_else(|| env.root().join("corpus_base"));
-        let copied = snapshot_corpus(&base, &corpus)?;
+        std::fs::create_dir_all(&corpus).map_err(|e| FuzzForgeError::io(&corpus, e))?;
+        // 默认不读全局 corpus：显式 --base-corpus 才复制（跨 harness 并集是污染源）。
+        let copied = match &args.base_corpus {
+            Some(base) => snapshot_corpus(base, &corpus)?,
+            None => 0,
+        };
         tracing::info!(harness = %id, seeded = copied, "campaign 槽位就绪");
         // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，/target 里的会被下一轮覆盖，
         // 所以 campaign 一编译完就把产物复制到 fuzzer 目录并记 sha（finding 的必需字段）。
@@ -220,6 +239,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             panic_at: o.panic_at.clone(),
             class: None,
             plateau: None,
+            gate_reason: None,
         };
         let body = ff_agents::campaign::render_repair(&shared);
         std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
@@ -257,6 +277,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             } else {
                 None
             },
+            gate_reason: None,
         })
         .collect();
     let mut table = ff_agents::campaign::render_attribution(&shared);

@@ -212,9 +212,14 @@ fn build_prompt(
 
 fn window_of(source: &str, crash_line: usize, radius: usize) -> String {
     let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
     let lo = crash_line.saturating_sub(radius).max(1);
-    let hi = (crash_line + radius).min(lines.len());
-    lines[lo.saturating_sub(1)..hi]
+    let hi = (crash_line + radius).min(lines.len()).max(lo);
+    lines
+        .get(lo.saturating_sub(1)..hi)
+        .unwrap_or(&[])
         .iter()
         .enumerate()
         .map(|(i, l)| format!("{:>4}│ {}", lo + i, l))
@@ -235,8 +240,11 @@ fn capacity_guard_near(source_path: &Path, crash_line: usize) -> (bool, String) 
     let src = std::fs::read_to_string(source_path).unwrap_or_default();
     let lines: Vec<&str> = src.lines().collect();
     let lo = crash_line.saturating_sub(40).max(1);
-    let hi = (crash_line + 40).min(lines.len());
-    let window = lines[lo.saturating_sub(1)..hi].join("\n");
+    let hi = (crash_line + 40).min(lines.len()).max(lo);
+    let window = lines
+        .get(lo.saturating_sub(1)..hi)
+        .unwrap_or(&[])
+        .join("\n");
     let ok = window.contains("remaining_capacity")
         || window.contains("try_push_str")
         || window.contains("try_push")
@@ -341,5 +349,22 @@ async fn run_campaign(args: &RepairArgs) -> Result<String, FuzzForgeError> {
             o.coverage
         )),
         None => Ok("campaign: 没有产出".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_clamps_and_never_panics() {
+        let w = window_of("a\nb\nc", 3, 1);
+        assert!(w.contains("2│ b") && w.contains("3│ c"), "{w}");
+        // crash_line 远大于文件行数：旧实现 lo > hi 会 panic
+        assert_eq!(window_of("a\nb", 99, 10), "");
+        assert_eq!(window_of("", 1, 1), "");
+        // 不存在的源码也不能 panic
+        let (ok, _) = capacity_guard_near(std::path::Path::new("/nonexistent-ff"), 999);
+        assert!(!ok);
     }
 }

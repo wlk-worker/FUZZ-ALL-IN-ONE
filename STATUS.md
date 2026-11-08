@@ -56,3 +56,34 @@ target/debug/ff-cli campaign --crate tinyvec \
 #    report.md、transcripts/index.jsonl、campaign_round_complete.json
 #    并确认 fuzzer 日志出现 -dict=... 与 seeds 已灌入 corpus
 ```
+
+---
+
+## P0-A 第 1 步已实现（2026-11-08 下午）
+
+单一准入链：`compile_sweep -> seed_pass(ready) -> admit_all -> build_plans(admitted) -> run_set`。
+
+- 新增 `crates/ff-agents/src/gate.rs`：`ArtifactKey`（source/binary/seeds sha + protocol + policy）、
+  `GateStore`（tmp+rename、corrupt/future 隔离、history）、`admit`/`admit_all`/`verify_plan`。
+- `compile_sweep` 返回 `SweepOutcome{ready,failed,dropped}`；Dropped 槽写 `quarantined`，
+  不再从账本消失；`build_plans` 只接受 admitted（修 B1）。
+- `campaign_runner`：每个 plan 必产 `CampaignResult`（gate 拒绝 → SpawnFailed+gate_reason），
+  探针超时改为放行（slow-or-hang），不再静默丢槽（修 B3）。
+- gate 结构检查含：源码存在、二进制存在且新于源码、**编译源 == harnesses 源逐字节一致**、
+  去注释/去字符串后要求 `Unstructured::new(` 且无 `data[`（B4 最小口径；第 2 步 wrapper 才发 V1 证书）。
+- repair：成功后重新 admit 才计入 measured；同 id **替换**不追加；失败计数只统计 Aborted，
+  落盘 `<base>/state/repair_failures.json`（修 M1/M2）。
+- corpus：删除全局 `corpus_merged` 读取；accepted.json 缺失/损坏时不回退全量；
+  accepted.json 原子写（修 B2/M3）。
+- `campaign-set` 走同一个 `admit_all`，默认不再读全局 base corpus（M4 部分）。
+- `write_bin_to_file` hex 非 ASCII 不再 panic；manifest 加锁避免并发 lost-update；
+  repair 窗口切片越界不再 panic（M5/M6/M7）。
+- 种子方向修正：`arbitrary_len` 从**末尾**取长度，种子/prompt 已改（M10）。
+
+**仍未做（明确记录）**：
+- B5/M8：跨轮 corpus 回灌（要按 lineage key 随精英走，不能用 slot id）——第 1 步**有意不做**，避免喂错；
+- M4 完整版：`campaign-set` 尚未接 `seed::ensure`/`seed_pass`；
+- M9：三套 libFuzzer 日志解析未合并；ExecutorAgent prompt/白名单仍是死代码（已在 README 标注）；
+- 第 2 步 wrapper（工具生成 `fuzz_target!`，agent 只写 `fn harness(&mut Unstructured)`）；
+- P-gate（已知洞回放 / novel confirmed / triage precision≥80%）尚未开始。
+

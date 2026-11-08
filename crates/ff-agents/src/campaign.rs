@@ -21,6 +21,8 @@ pub struct CampaignPlan {
     pub duration_secs: u64,
     pub slices: u32,
     pub dictionary: Option<PathBuf>,
+    /// 准入报告 key 的 hash（P0-A gate）；执行器会用它做二次校验。
+    pub gate_key: String,
 }
 
 /// 一路的结局。
@@ -57,6 +59,8 @@ pub struct CampaignResult {
     pub class: Option<CrashClass>,
     /// 是否已经平台期（原文，例如 `plateau@3片`）。
     pub plateau: Option<String>,
+    /// 准入/探针侧的补充原因（gate 拒绝、慢 harness、早崩等）；成功路径为 None。
+    pub gate_reason: Option<String>,
 }
 
 impl CampaignResult {
@@ -245,6 +249,7 @@ mod tests {
             panic_at: None,
             class: None,
             plateau: None,
+            gate_reason: None,
         }
     }
 
@@ -264,6 +269,7 @@ mod tests {
                 kind: crate::panic_table::PanicKind::PanicOob,
             }),
             plateau: None,
+            gate_reason: None,
         }
     }
 

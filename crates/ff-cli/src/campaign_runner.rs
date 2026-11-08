@@ -24,11 +24,17 @@ fn state_of(status: CampaignStatus) -> CampaignState {
 #[async_trait]
 impl CampaignRunner for CliCampaignRunner {
     async fn run_set(&self, plans: Vec<CampaignPlan>) -> Result<Vec<CampaignResult>, String> {
-        // G1：产品路径也走准入（此前只有 campaign-set 有门，agent-round 没有）。
-        // 探针必须是**真空文件**：喂 `/proc/self/cmdline` 根本不是空输入（上一版）。
+        // G1：产品路径也走准入。gate 是权威前提；这里再做二次校验 + 空输入探针。
+        // 两种拒绝都必须产出 CampaignResult（B3：不能从账本里静默消失）。
         let mut admitted = Vec::new();
-        let mut rejected = Vec::new();
+        let mut gate_rejected: Vec<CampaignResult> = Vec::new();
         for plan in plans {
+            let (out, src) = gate_ctx(&plan);
+            let gate = ff_agents::gate::Gate::new(&out, &src);
+            if let Err(e) = gate.verify_plan(&plan) {
+                gate_rejected.push(failed_result(&plan.id, format!("gate-key-mismatch: {e}")));
+                continue;
+            }
             let empty = std::env::temp_dir().join(format!(
                 "ff-empty-{}-{}",
                 std::process::id(),
@@ -41,11 +47,7 @@ impl CampaignRunner for CliCampaignRunner {
                 .unwrap_or(std::path::Path::new("."))
                 .to_path_buf();
             let spec = ff_agents::tool::ShellSpec {
-                command: format!(
-                    "'{}' '{}' 2>&1",
-                    plan.binary.display(),
-                    empty.display()
-                ),
+                command: format!("'{}' '{}' 2>&1", plan.binary.display(), empty.display()),
                 cwd: plan
                     .binary
                     .parent()
@@ -58,8 +60,6 @@ impl CampaignRunner for CliCampaignRunner {
                 Ok(o) if o.status == 0 => admitted.push(plan),
                 Ok(o) => {
                     let text = format!("{}\n{}", o.stdout, o.stderr);
-                    // 空输入就崩，但崩在 crate 源码里 -> 是真实脆弱入口，放行；
-                    // 崩在 harness 自己（fuzz_targets/）-> harness 写错了，拒绝。
                     if crash_in_src(&text, &src_root) {
                         tracing::warn!(
                             harness = %plan.id,
@@ -68,23 +68,21 @@ impl CampaignRunner for CliCampaignRunner {
                         );
                         admitted.push(plan);
                     } else {
-                        rejected.push((plan.id.clone(), o.status));
+                        gate_rejected.push(failed_result(
+                            &plan.id,
+                            "early-crash-in-harness".to_string(),
+                        ));
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(harness = %plan.id, error = %e, "准入探测失败");
-                    rejected.push((plan.id.clone(), -1));
+                    // 慢/hang 不再硬拒：交给 libFuzzer 的 -timeout 变成 crash 进 triage。
+                    tracing::warn!(harness = %plan.id, error = %e, "探针超时/失败：放行（slow-or-hang）");
+                    admitted.push(plan);
                 }
             }
             let _ = std::fs::remove_file(&empty);
         }
-        for (id, code) in &rejected {
-            tracing::warn!(harness = %id, status = code, "准入被拒：空输入即崩（且不在 crate 源码内）");
-        }
         let plans = admitted;
-        if plans.is_empty() {
-            return Err("所有 harness 都没通过准入（空输入即崩）".to_string());
-        }
         let specs: Vec<CampaignSpec> = plans
             .into_iter()
             .map(|p| {
@@ -96,8 +94,12 @@ impl CampaignRunner for CliCampaignRunner {
                 spec
             })
             .collect();
-        let outcomes = run_campaign_set(specs).await.map_err(|e| e.to_string())?;
-        Ok(outcomes
+        let outcomes = if specs.is_empty() {
+            Vec::new()
+        } else {
+            run_campaign_set(specs).await.map_err(|e| e.to_string())?
+        };
+        let mut results: Vec<CampaignResult> = outcomes
             .into_iter()
             .map(|o| CampaignResult {
                 id: o.id,
@@ -114,9 +116,45 @@ impl CampaignRunner for CliCampaignRunner {
                 } else {
                     None
                 },
+                gate_reason: None,
             })
-            .collect())
+            .collect();
+        results.extend(gate_rejected);
+        Ok(results)
     }
+}
+
+fn failed_result(id: &str, reason: String) -> CampaignResult {
+    CampaignResult {
+        id: id.to_string(),
+        state: CampaignState::SpawnFailed,
+        execs: 0,
+        coverage: None,
+        features: None,
+        corpus_files: 0,
+        crashes: Vec::new(),
+        panic_at: None,
+        class: None,
+        plateau: None,
+        gate_reason: Some(reason),
+    }
+}
+
+/// 从 plan 推导 `<out>` 与 `<src>`：corpus = <out>/fuzzers/fuzzer_<id>/corpus。
+fn gate_ctx(plan: &CampaignPlan) -> (std::path::PathBuf, std::path::PathBuf) {
+    let out = plan
+        .corpus
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| plan.corpus.clone());
+    let src = plan
+        .cwd
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| plan.cwd.clone());
+    (out, src)
 }
 
 /// 崩溃是否落在 crate 源码内（排除 harness 自己的 fuzz_targets / fuzz 目录）。

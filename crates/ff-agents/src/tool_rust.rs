@@ -95,19 +95,56 @@ pub fn register_bin(manifest: &str, id: &str) -> String {
 /// 统一输入协议用 Rust Fuzzing Authority 的 `arbitrary`（cargo-fuzz 生态标准），
 /// 不自己发明帧格式；`libfuzzer-sys` 本身也依赖它。
 pub fn ensure_arbitrary_dep(manifest: &str) -> String {
-    if manifest.contains("arbitrary") {
+    let has = manifest.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("arbitrary") && t.contains('=')
+    });
+    if has {
         return manifest.to_string();
     }
-    if let Some(pos) = manifest.find("[dependencies]") {
-        let insert = pos + "[dependencies]".len();
-        let mut out = manifest[..insert].to_string();
-        out.push_str("\narbitrary = { version = \"1\", features = [\"derive\"] }");
-        out.push_str(&manifest[insert..]);
-        out
-    } else {
-        let mut out = manifest.to_string();
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in manifest.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && line.trim() == "[dependencies]" {
+            out.push_str("arbitrary = { version = \"1\", features = [\"derive\"] }\n");
+            inserted = true;
+        }
+    }
+    if !inserted {
         out.push_str("\n[dependencies]\narbitrary = { version = \"1\", features = [\"derive\"] }\n");
-        out
+    }
+    out
+}
+
+/// 并发 harness 会话会同时 read-modify-write `fuzz/Cargo.toml`；
+/// 用 `<manifest>.lock` 做互斥，避免 lost-update 丢 `[[bin]]`（M6）。
+struct ManifestLock {
+    path: std::path::PathBuf,
+}
+
+impl ManifestLock {
+    fn acquire(manifest: &std::path::Path) -> Self {
+        let path = manifest.with_extension("toml.lock");
+        for _ in 0..250 {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(_) => return Self { path },
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        tracing::warn!(lock = %path.display(), "manifest 锁等待超时：继续写（可能并发冲突）");
+        Self { path }
+    }
+}
+
+impl Drop for ManifestLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -177,6 +214,7 @@ impl Tool for CompileHarnessTool {
         std::fs::write(&target, body.as_bytes())
             .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", target.display())))?;
 
+        let _lock = ManifestLock::acquire(&manifest);
         let manifest_text = std::fs::read_to_string(&manifest)
             .map_err(|e| ToolError::new(format!("读 Cargo.toml 失败: {e}")))?;
         let with_arb = ensure_arbitrary_dep(&manifest_text);

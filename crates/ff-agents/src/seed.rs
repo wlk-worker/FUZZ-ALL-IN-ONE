@@ -38,19 +38,19 @@ fn ensure_seeds(root: &Path) -> usize {
                 .map(|i| if i % 2 == 0 { 0x00 } else { 0xff })
                 .collect(),
         ),
-        // 统一输入协议 = arbitrary::Unstructured：前缀字节控制“操作条数”，
-        // 后面是各操作的 u8 参数。这几组覆盖 0/1/3/8/16 条操作。
+        // 统一输入协议 = arbitrary::Unstructured：`arbitrary_len` 从**末尾**取长度字节，
+        // 所以这里把长度放在最后（不是前缀）。
         ("seed_u_len0", vec![0]),
-        ("seed_u_len1", vec![1, 0, 0, 0]),
-        ("seed_u_len3", vec![3, 1, 2, 3, 4, 5, 6]),
+        ("seed_u_len1", vec![7, 1]),
+        ("seed_u_len3", vec![1, 2, 3, 4, 5, 6, 3]),
         ("seed_u_len8", {
-            let mut v = vec![8u8];
-            v.extend((0..24).map(|i| (i * 11) as u8));
+            let mut v: Vec<u8> = (0..24).map(|i| (i * 11) as u8).collect();
+            v.push(8);
             v
         }),
         ("seed_u_len16", {
-            let mut v = vec![16u8];
-            v.extend((0..48).map(|i| (i * 7) as u8));
+            let mut v: Vec<u8> = (0..48).map(|i| (i * 7) as u8).collect();
+            v.push(16);
             v
         }),
     ];
