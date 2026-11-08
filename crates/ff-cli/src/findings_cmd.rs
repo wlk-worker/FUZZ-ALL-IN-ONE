@@ -229,15 +229,32 @@ fn build_finding(
             .len()
             == 1;
     let reproducible = anchor_in_src && bytes > 0 && replay_ok;
-    // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug -> confirmed；
-    // 其余（candidate）也可复现，但**不计入 headline**。
+    // 晋升规则（验收 P0-2）：candidate 只有在“硬证据 + 锚点在 crate 源码”时才可
+    // confirmed；ASan/算术溢出是硬证据，`unimplemented!`/harness 断言不是。
+    let crate_frame_in_src = match (crate_frame, src) {
+        (Some(f), Some(s)) => anchor_path_in_src(f, s),
+        _ => false,
+    };
+    let hard_evidence = triage_text.contains("AddressSanitizer")
+        || triage_text.contains("attempt to subtract with overflow")
+        || triage_text.contains("attempt to add with overflow")
+        || triage_text.contains("attempt to multiply with overflow")
+        || triage_text.contains("double-free")
+        || triage_text.contains("heap-use-after-free")
+        || triage_text.contains("heap-buffer-overflow");
+    let promotable_candidate = verdict == "candidate"
+        && reproducible
+        && crate_frame_in_src
+        && hard_evidence;
+    // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
+    // -> confirmed；其余 candidate 仍不计入 headline。
     let finding_triage = if injected {
         if reproducible {
             FindingTriage::ConfirmedInjected
         } else {
             FindingTriage::Candidate
         }
-    } else if verdict == "library-bug" && reproducible {
+    } else if (verdict == "library-bug" || promotable_candidate) && reproducible {
         FindingTriage::Confirmed
     } else {
         FindingTriage::Candidate

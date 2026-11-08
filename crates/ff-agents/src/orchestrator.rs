@@ -2324,10 +2324,22 @@ impl SubAgentRunner for RoundDispatcher {
                     return Ok(note);
                 }
                 let id = self.current_harness_id();
+                let gdir = self.ctx.env.root().join("coverage_guidance");
+                let before = count_ext(&gdir, "md");
                 match self.ctx.run_agent(AgentKind::Coverage, task, &id).await {
                     Ok(run) => {
                         let outcome = run.outcome.clone();
                         self.record(run);
+                        let after = count_ext(&gdir, "md");
+                        if after <= before {
+                            // agent 正常退出但没写 guidance：写 degraded 占位，
+                            // 否则 stage() 永远停在 CoveragePending（实测 12 epoch 耗尽）。
+                            self.coverage_degraded
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            let note = self.write_degraded_guidance("coverage_agent_no_output");
+                            tracing::warn!("coverage 无新 guidance，降级：{note}");
+                            return Ok(note);
+                        }
                         Ok(outcome)
                     }
                     Err(e) => {

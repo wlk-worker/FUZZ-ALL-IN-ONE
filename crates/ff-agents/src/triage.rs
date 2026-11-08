@@ -166,8 +166,26 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
         });
     }
 
-    // 1.5) ASan 硬证据：double-free / UAF / OOB 没有 `panicked at`，但同样是确定性 crate 崩溃。
+    // 1.4) `unimplemented!`/`not implemented`：crate 明确声明不支持该 API，
+    // 是 harness 选错了调用面，不是 crate 缺陷；隔离成 harness-error，避免污染 candidate。
     let lower = message.to_lowercase();
+    if lower.contains("not implemented") || lower.contains("unimplemented") {
+        let loc = ev.panic_at
+            .clone()
+            .or_else(|| ev.replays.iter().find_map(|r| location_from_top(r.stack_top.as_deref())))
+            .unwrap_or_else(|| "crate unimplemented".to_string());
+        return Ok(Triage {
+            verdict: Verdict::HarnessError,
+            anchor: loc,
+            repro_command: Some(repro_command),
+            replay_summary: Some(replay_summary),
+            rationale: format!("crate 明确未实现该 API（unimplemented），是 harness 选错调用面：{}", truncate(&message)),
+            hint: "换一个已实现的 API 或 no-op；不要把这个计入 crate 缺陷".to_string(),
+            doc_mismatch: false,
+        });
+    }
+
+    // 1.5) ASan 硬证据：double-free / UAF / OOB 没有 `panicked at`，但同样是确定性 crate 崩溃。
     if lower.contains("addresssanitizer") {
         return Ok(Triage {
             verdict: Verdict::Candidate,
@@ -833,6 +851,19 @@ mod tests {
         let t = triage(&e, &table()).expect("triage");
         assert_eq!(t.verdict, Verdict::Candidate, "{t:?}");
         assert!(t.anchor.contains("AddressSanitizer"), "{}", t.anchor);
+    }
+
+    #[test]
+    fn unimplemented_api_is_harness_error_not_candidate() {
+        let mut e = ev(
+            Some("/x/src/array_vec.rs:62:9"),
+            vec![(77, Some("harness_0002")), (77, Some("harness_0002")), (77, Some("harness_0002"))],
+        );
+        for r in &mut e.replays {
+            r.message = Some("not implemented".to_string());
+        }
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::HarnessError, "{t:?}");
     }
 
 }
