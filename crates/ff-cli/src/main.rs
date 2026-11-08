@@ -213,9 +213,12 @@ struct CampaignCliArgs {
     /// 运行根目录（每轮 r1..rN 建在下面；重复运行即断点续跑）
     #[arg(long, value_name = "PATH")]
     base: PathBuf,
-    /// 轮数（>= 1）
+    /// 轮数（>= 1）；给了 --total-secs 时忽略本参数
     #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     rounds: u32,
+    /// 总时长（秒）：按 --fuzz-secs 自动决定轮数，时间到就停；不再手动数轮
+    #[arg(long = "total-secs", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    total_secs: Option<u64>,
     /// 预设：smoke（验管道）或 campaign（真跑）
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
@@ -481,6 +484,7 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         crate_version: args.crate_version,
         commit: args.commit,
         total_budget: args.total_budget,
+        total_secs: args.total_secs,
     })
     .await
 }
@@ -1544,4 +1548,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+    #[test]
+    fn parses_campaign_total_secs_without_rounds() -> Result<(), String> {
+        let cli = Cli::try_parse_from([
+            "ff", "campaign", "--crate", "bumpalo", "--src", "/tmp/src",
+            "--base", "/tmp/base", "--fuzz-secs", "1200", "--total-secs", "7200",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Command::Campaign(args) = cli.command else {
+            return Err("expected campaign subcommand".to_string());
+        };
+        assert_eq!(args.total_secs, Some(7200));
+        assert_eq!(args.fuzz_secs, Some(1200));
+        Ok(())
+    }
+
 }
