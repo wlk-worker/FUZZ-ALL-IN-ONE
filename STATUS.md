@@ -58,12 +58,14 @@
 - **`-fork` / deep preset / `-merge=1`**：未接入；跨轮 corpus 目前是 lineage 复制，不是 libFuzzer merge。
 - **真实第三方 crate 的 Confirmed finding**：仍为 0；triage 对“panic 落在 harness”仍判 harness-error，
   断言型 oracle 需要在 harness 顶部写 `// ORACLE:`（已有通道，但没有真实样本）。
-- **post-commit 真实 LLM 短跑**：已完成 `accept-head12`（HEAD=`969752e` 的二进制，
-  manifest/round_report 可查）：manager_epochs=8、measured=1、tokens=744,981、llm_error=0，
-  harness 用新 body 协议（工具生成 `fuzz_target!`），gate=`V1`/`evidence_eligible=true`，
-  258,902 execs、cov 24/34、guidance 1 份、round_status=complete。
-  代价/教训：第一次 harness 会话烧满 16 epochs（只读+写 372 行）仍编译失败；编译重试会话
-  再用 10 epochs 才通过。已据此收紧 prompt（最多 4 个读动作、首版 ≤120 行、补 trait `use` 提示），
-  但“收紧后是否一次过”尚未再跑一次真实验证（预算约 75 万 tokens/轮）。
+- **post-commit 真实 LLM 短跑**：
+  · `accept-head12`（二进制 sha `df76bd95…`；源为 `969752e` + 当时未提交的 trait-hint prompt）：
+    measured=1、tokens=744,981、llm_error=0；body 协议、gate=`V1`、258,902 execs、cov 24/34、
+    guidance 1 份、round_status=complete。第一次 harness 会话烧满 16 epochs（372 行）仍编译失败，
+    编译重试会话再用 10 epochs 才通过。
+  · `accept-head13`（HEAD=`e41ecad` / 二进制 `beb5ba08…`，收紧 prompt 后）：首版 **126 行**，
+    单会话 14 epochs 编译通过（未触发第二次重试）；gate=`V1`、measured=1、120,924 execs、
+    2029 corpus 文件。coverage 阶段 LLM 调用再次长时间无进展（与 head10 同一现象），已 kill；
+    因此该轮没有 guidance/marker，round_status 未完成。
 - **smoke 默认未开启**：`FF_GATE_SMOKE` 未设置时 gate 只做结构/协议准入；开启 fast 会把
   “空输入即崩”的 harness 直接隔离（包括真缺陷），需要第 4 步 attributor 才能安全默认开启。
