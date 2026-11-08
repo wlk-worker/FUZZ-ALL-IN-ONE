@@ -152,7 +152,23 @@ pub fn merge_corpus(src: &Path, dst: &Path) -> u64 {
 
 /// 共享语料目录（跨 harness / 跨轮）。
 pub fn shared_corpus_dir(root: &Path) -> PathBuf {
-    root.join("corpus_shared")
+    // campaign 的轮目录是 <base>/rN：共享池必须放在 <base>/corpus_shared，
+    // 否则 build_plans（轮首）读的目录和 run_campaign_set（轮末）写的目录不是同一个，
+    // 跨轮共享就是死代码。
+    let is_round = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .map(|n| {
+            n.strip_prefix('r')
+                .map(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if is_round {
+        root.parent().unwrap_or(root).join("corpus_shared")
+    } else {
+        root.join("corpus_shared")
+    }
 }
 
 fn ensure_dictionary(src: &Path, root: &Path) -> Option<PathBuf> {
@@ -352,6 +368,19 @@ mod tests {
         assert_eq!(merge_corpus(&src, &dst), names.len() as u64);
         assert_eq!(merge_corpus(&src, &dst), 0, "重复合并必须幂等");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shared_corpus_lives_at_base_for_round_dirs() {
+        let base = std::path::Path::new("/tmp/ff-base");
+        assert_eq!(
+            shared_corpus_dir(&base.join("r2")),
+            base.join("corpus_shared")
+        );
+        assert_eq!(
+            shared_corpus_dir(&base.join("out")),
+            base.join("out").join("corpus_shared")
+        );
     }
 
 }

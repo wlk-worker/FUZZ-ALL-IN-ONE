@@ -152,6 +152,8 @@ pub fn asan_summary(text: &str) -> Option<String> {
             let t = l.trim();
             t.contains("ERROR: AddressSanitizer")
                 || t.contains("SUMMARY: AddressSanitizer")
+                || t.contains("ERROR: libFuzzer")
+                || t.contains("SUMMARY: libFuzzer")
         })
         .map(|l| l.trim().chars().take(200).collect())
 }

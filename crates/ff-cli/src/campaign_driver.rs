@@ -658,57 +658,102 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
 fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     let out = args.base.join(format!("r{round}"));
     let attr = std::fs::read_to_string(out.join("attribution.md")).unwrap_or_default();
-    let mut best: Option<(String, u64, u64)> = None; // (id, covered, execs)
+    let denom_path = out.join("coverage/denominator.json");
+    let old = read_elite_json(&args.base);
+    let old_hits: std::collections::BTreeSet<String> = old
+        .as_ref()
+        .and_then(|v| v.get("hit_set"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let old_covered = old
+        .as_ref()
+        .and_then(|v| v.get("covered_branches"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    struct Cand {
+        id: String,
+        covered: u64,
+        novelty: u64,
+        execs: u64,
+        hits: std::collections::BTreeSet<String>,
+    }
+    let mut best: Option<Cand> = None;
     for line in attr.lines() {
         let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
         if cells.len() < 6 || !cells[1].chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        if cells[2] != "Measured" { continue; }
+        if cells[2] != "Measured" {
+            continue;
+        }
         let id = cells[1].to_string();
         let execs: u64 = cells[3].replace(',', "").trim().parse().unwrap_or(0);
-        // D5：优先读结构化数据（denominator.json 的 branches + profile.json 的 count>0），
-        // 文本解析（全角冒号）只作兜底。
         let cov_dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
-        let covered_structured = covered_from_structured(
-            &out.join("coverage/denominator.json"),
-            &cov_dir.join("profile.json"),
-        );
-        let cr = cov_dir.join("coverage_report.md");
-        // 结构化结果只在 >0 时采信：0 可能是解析口径错（历史 bug：把数组当对象读，
-        // 32 条分支塌成一个 key、命中恒 0），也可能是真没覆盖——后者文本兜底同样是 0。
-        let covered = covered_structured
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| std::fs::read_to_string(&cr)
-            .ok()
-            .and_then(|t| {
-                t.lines().find(|l| l.contains("固定分母")).and_then(|l| {
-                    let rest = l.split("固定分母").nth(1)?;
-                    let digits: String = rest
-                        .chars()
-                        .skip_while(|c| !c.is_ascii_digit())
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    digits.parse::<u64>().ok()
-                })
-            })
-            .unwrap_or(0));
-        match &best {
-            Some((_, bc, be)) if (*bc, *be) >= (covered, execs) => {}
-            _ => best = Some((id, covered, execs)),
+        let hits = hit_set_from_structured(&denom_path, &cov_dir.join("profile.json"))
+            .unwrap_or_default();
+        let covered = if hits.is_empty() {
+            covered_from_text(&cov_dir.join("coverage_report.md")).unwrap_or(0)
+        } else {
+            hits.len() as u64
+        };
+        let novelty = if old_hits.is_empty() {
+            covered
+        } else {
+            hits.difference(&old_hits).count() as u64
+        };
+        let replace = match &best {
+            None => true,
+            // F3：先比新命中（novelty），再比总命中（covered）；execs 不再参与排序。
+            Some(b) => (novelty, covered) > (b.novelty, b.covered),
+        };
+        if replace {
+            best = Some(Cand {
+                id,
+                covered,
+                novelty,
+                execs,
+                hits,
+            });
         }
     }
-    let Some((id, covered, execs)) = best else {
+    let Some(cand) = best else {
         println!("[campaign] R{round}：没有可选的 measured 个体（跳过精英更新）");
         return Ok(());
     };
+    // F3b：ratchet——平局或退步时保留现任精英，不允许"平局换人"。
+    if let Some(old) = &old {
+        let keep = cand.novelty == 0 && cand.covered <= old_covered;
+        if keep {
+            let old_id = old
+                .get("harness_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("?");
+            println!(
+                "[campaign] R{round} 精英保持 harness_{old_id}（覆盖 {old_covered}；本轮最好 {} 无新增命中）",
+                cand.covered
+            );
+            append_lineage(
+                &args.base,
+                serde_json::json!({
+                    "round": round,
+                    "selected_harness": old_id,
+                    "kept_incumbent": true,
+                    "covered_branches": old_covered,
+                    "novelty": 0,
+                    "best_candidate": cand.id,
+                    "best_covered": cand.covered,
+                }),
+            )?;
+            return Ok(());
+        }
+    }
+    let id = &cand.id;
     let src = out.join("harnesses").join(format!("harness_{id}.rs"));
-    // B5/M8：corpus 必须按 lineage 跟着精英走，而不是按下一轮会变的 slot id 重建。
-    // 下一轮编排器读这两个字段，把同一 lineage 的 corpus 灌进精英保留槽。
     let corpus = out.join(format!("fuzzers/fuzzer_{id}")).join("corpus");
     let lineage = std::fs::read_to_string(
-        out.join(format!("fuzzers/fuzzer_{id}"))
-            .join("lineage.json"),
+        out.join(format!("fuzzers/fuzzer_{id}")).join("lineage.json"),
     )
     .ok()
     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -718,41 +763,72 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             .map(|x| x.to_string())
     })
     .unwrap_or_else(|| format!("r{round}#{id}"));
+    let hit_vec: Vec<&String> = cand.hits.iter().collect();
     let elite = serde_json::json!({
         "round": round,
         "harness_id": id,
         "source_path": src.display().to_string(),
         "corpus_path": corpus.display().to_string(),
         "lineage": lineage,
-        "covered_branches": covered,
-        "execs": execs,
+        "covered_branches": cand.covered,
+        "novelty": cand.novelty,
+        "execs": cand.execs,
+        "hit_set": hit_vec,
     });
     let elite_file = args.base.join("elite.json");
     std::fs::write(&elite_file, serde_json::to_vec_pretty(&elite).unwrap_or_default())
         .map_err(|e| FuzzForgeError::io(&elite_file, e))?;
-    let line = serde_json::json!({
-        "round": round,
-        "selected_harness": id,
-        "covered_branches": covered,
-        "execs": execs,
-    });
-    use std::io::Write;
-    let lineage = args.base.join("lineage.jsonl");
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&lineage)
-        .map_err(|e| FuzzForgeError::io(&lineage, e))?;
-    writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default())
-        .map_err(|e| FuzzForgeError::io(&lineage, e))?;
-    println!("[campaign] R{round} 精英：harness_{id}（覆盖 {covered}，execs {execs}）");
+    append_lineage(
+        &args.base,
+        serde_json::json!({
+            "round": round,
+            "selected_harness": id,
+            "kept_incumbent": false,
+            "covered_branches": cand.covered,
+            "novelty": cand.novelty,
+            "execs": cand.execs,
+        }),
+    )?;
+    println!(
+        "[campaign] R{round} 精英：harness_{id}（覆盖 {}，新增 {}，execs {}）",
+        cand.covered, cand.novelty, cand.execs
+    );
     Ok(())
 }
 
-/// 结构化覆盖：冻结分母（crate 级分支并集）与本次 profile（命中分支）取交集。
-///
-/// `denominator.json` 里 `Denominator.branches: Vec<(String,u32,u32)>` 被 serde 序列化成
-/// **数组** `[file, line, col]`；`profile.json` 里的分支是对象 `{file,line,col,count}`。
-/// 两种形状都要认——上一版只按对象读，32 条分母全塌成同一个 `::0:0`，命中恒 0，
-/// 精英选择退化成"只比 execs"（D5 的实际回归）。
-fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64> {
+fn read_elite_json(base: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(base.join("elite.json")).ok()?).ok()
+}
+
+fn append_lineage(base: &Path, line: serde_json::Value) -> Result<(), FuzzForgeError> {
+    use std::io::Write;
+    let path = base.join("lineage.jsonl");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| FuzzForgeError::io(&path, e))?;
+    writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default())
+        .map_err(|e| FuzzForgeError::io(&path, e))
+}
+
+fn covered_from_text(report: &Path) -> Option<u64> {
+    let t = std::fs::read_to_string(report).ok()?;
+    let l = t.lines().find(|l| l.contains("固定分母"))?;
+    let rest = l.split("固定分母").nth(1)?;
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+/// 命中集合：`denominator.json` 的 branches ∩ `profile.json` 中 count>0 的分支。
+fn hit_set_from_structured(
+    denom_path: &Path,
+    profile_path: &Path,
+) -> Option<std::collections::BTreeSet<String>> {
     fn key(v: &serde_json::Value) -> Option<String> {
         if let Some(a) = v.as_array() {
             return Some(format!(
@@ -771,8 +847,12 @@ fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64
     }
     let denom: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(denom_path).ok()?).ok()?;
-    let keys: std::collections::BTreeSet<String> =
-        denom.get("branches")?.as_array()?.iter().filter_map(key).collect();
+    let keys: std::collections::BTreeSet<String> = denom
+        .get("branches")?
+        .as_array()?
+        .iter()
+        .filter_map(key)
+        .collect();
     if keys.is_empty() {
         return None;
     }
@@ -785,7 +865,17 @@ fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64
         .filter(|b| b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0)
         .filter_map(key)
         .collect();
-    Some(keys.intersection(&hit).count() as u64)
+    Some(keys.intersection(&hit).cloned().collect())
+}
+
+/// 结构化覆盖：冻结分母（crate 级分支并集）与本次 profile（命中分支）取交集。
+///
+/// `denominator.json` 里 `Denominator.branches: Vec<(String,u32,u32)>` 被 serde 序列化成
+/// **数组** `[file, line, col]`；`profile.json` 里的分支是对象 `{file,line,col,count}`。
+/// 两种形状都要认——上一版只按对象读，32 条分母全塌成同一个 `::0:0`，命中恒 0，
+/// 精英选择退化成"只比 execs"（D5 的实际回归）。
+fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64> {
+    hit_set_from_structured(denom_path, profile_path).map(|s| s.len() as u64)
 }
 
 /// 所有已完成轮次的 tokens 合计（用于总预算）。

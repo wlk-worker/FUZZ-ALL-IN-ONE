@@ -491,6 +491,21 @@ struct Baseline {
     guidances: usize,
 }
 
+/// 去掉注释/字符串后是否语义相同（F2：只改注释不算变异）。
+fn semantic_source_equal(a: &str, b: &str) -> bool {
+    crate::gate::strip_comments_and_strings(a) == crate::gate::strip_comments_and_strings(b)
+}
+
+/// 没有 guidance 时按槽位给互斥方向，避免 K 路变成同一句"加深 +50%"。
+fn fallback_direction(slot: u32) -> String {
+    match slot % 4 {
+        0 => "加深状态序列（操作步数 +50%），其余部分原样保留".to_string(),
+        1 => "新增一个类型实例化（不同泛型/容量/容器类型），其余部分原样保留".to_string(),
+        2 => "增加一组边界操作对（满/空、len==cap、首尾索引往返），其余部分原样保留".to_string(),
+        _ => "新增一个此前未覆盖的 API 组（只加不删），其余部分原样保留".to_string(),
+    }
+}
+
 /// 每个 agent 会话的阶段硬超时（到点即杀，不让一轮卡到 90 分钟）。
 pub fn stage_budget(kind: AgentKind) -> Duration {
     let specific = match kind {
@@ -923,41 +938,67 @@ impl RoundDispatcher {
         let tasks: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         let mut retried: Vec<String> = Vec::new();
+        // id -> slot 索引：后面校验 slot0/变体时不能靠文件名后缀猜。
+        let slot_of: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, u32>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         let mut set = tokio::task::JoinSet::new();
         for slot in 0..k {
             let id = format!("{:04}", base + slot);
             if slot == 0 && elite_path.is_some() {
                 if let Ok(mut g) = self.elite_slot.lock() {
-                    *g = Some(id.clone());
+                    if g.is_none() {
+                        *g = Some(id.clone());
+                    }
                 }
             }
+            if let Ok(mut m) = slot_of.lock() {
+                m.insert(id.clone(), slot);
+            }
             let ctx = self.ctx.clone();
-            // 方向：slot 0 = 保留精英（只修编译）；其余槽各取一个 guidance 作为补丁方向，
-            // 没有 guidance 时退化为"加深状态序列"，不重复方向。
+            // 方向：slot 0 = 逐字节保留精英；其余槽按 guidance 打一个方向。
+            // 注意：guidance 不能按 slot 直接取（`guidances.get(slot)` 是 off-by-one，
+            // 会让 slot0 拿到指导、变体拿不到）。slot0 不参与分配，变体从 0 开始循环取。
+            let guidance_idx = if slot == 0 || guidances.is_empty() {
+                None
+            } else {
+                Some((slot - 1) as usize % guidances.len())
+            };
             let direction_note = if let Some(elite) = &elite_path {
-                let dir = if slot == 0 {
-                    "原样保留（只允许修编译错误，禁止改逻辑）".to_string()
-                } else if let Some((name, _)) = guidances.get(slot as usize) {
-                    format!("只针对 `{name}` 里列出的目标 API 组打补丁，其余部分原样保留")
+                let (dir, requirement) = if slot == 0 {
+                    (
+                        "逐字节保留精英（只允许修编译错误，禁止改逻辑、注释、文件头）".to_string(),
+                        "最终文件必须与精英源码**逐字节相同**（空 diff 才是正确结果）；\
+                         任何注释/头/空白差异都会被判定为未保留精英。",
+                    )
+                } else if let Some((name, _)) = guidance_idx.and_then(|i| guidances.get(i)) {
+                    (
+                        format!("只针对 `{name}` 里列出的目标 API 组打补丁，其余部分原样保留"),
+                        "最终文件与精英**去掉注释/空白后**必须至少有一处实质变化；\
+                         只改注释/文件头不算变异，会被判定 empty_mutation。",
+                    )
                 } else {
-                    "只加深状态序列（+50% 操作步数），其余部分原样保留".to_string()
+                    (
+                        fallback_direction(slot),
+                        "最终文件与精英**去掉注释/空白后**必须至少有一处实质变化；\
+                         只改注释/文件头不算变异，会被判定 empty_mutation。",
+                    )
                 };
                 format!(
                     "\n\n## 精英保留（本轮必须遵守）\n\
                      上一轮最优 harness 在 `{elite}`。**先用 bash `cp` 把它复制到 \n\
                      `harnesses/harness_{id}.rs`，然后只做下面这一个方向的补丁：\n\
                      方向：{dir}\n\
-                     禁止：重写整个文件、换一套操作、删掉已有 API 覆盖。
-                     硬要求：最终文件与精英源码**必须至少有一处不同**（空 diff 视为未完成）；
-                     但差异只允许落在你这一路的方向内。",
+                     禁止：重写整个文件、换一套操作、删掉已有 API 覆盖。\n\
+                     硬要求：{requirement}",
                     elite = elite,
                     id = id,
-                    dir = dir
+                    dir = dir,
+                    requirement = requirement
                 )
             } else {
                 String::new()
             };
-            let guidance_note = match guidances.get(slot as usize) {
+            let guidance_note = match guidance_idx.and_then(|i| guidances.get(i)) {
                 Some((name, text)) => {
                     if let Ok(mut m) = self.guidance_prompt.lock() {
                         m.insert(
@@ -1002,29 +1043,62 @@ impl RoundDispatcher {
                     if let Ok(mut m) = self.slot_outcomes.lock() {
                         m.insert(id.clone(), run.outcome.clone());
                     }
-                    // D11：非 slot 0 的变体必须与精英源码不同（空 diff 视为未变异）
+                    let slot = slot_of
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&id).copied())
+                        .unwrap_or(u32::MAX);
+                    let mine = self
+                        .ctx
+                        .env
+                        .root()
+                        .join("harnesses")
+                        .join(format!("harness_{id}.rs"));
+                    // D11/F1: slot0 必须逐字节等于精英；变体必须去掉注释后有实质差异。
                     let mut empty_mutation = false;
+                    let mut elite_status: Option<&str> = None;
                     if let Some(elite) = &elite_path {
-                        let mine = self
-                            .ctx
-                            .env
-                            .root()
-                            .join("harnesses")
-                            .join(format!("harness_{id}.rs"));
-                        let slot_is_elite = mine
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .map(|n| elite.ends_with(&n))
-                            .unwrap_or(false);
-                        if !slot_is_elite {
+                        if slot == 0 {
                             let same = std::fs::read(&mine)
                                 .ok()
                                 .zip(std::fs::read(elite).ok())
                                 .map(|(a, b)| a == b)
                                 .unwrap_or(false);
-                            if same {
+                            if !same {
+                                tracing::warn!(
+                                    harness = %id,
+                                    "slot0 未逐字节保留精英：强制恢复并重编译"
+                                );
+                                let restored = std::fs::copy(elite, &mine).is_ok();
+                                let mut recompiled = false;
+                                if restored {
+                                    let sandbox = crate::tool::FileSandbox::new(
+                                        self.ctx.env.clone(),
+                                        AgentKind::Harness,
+                                        self.ctx.src.clone(),
+                                    );
+                                    let tool = crate::tool_rust::CompileHarnessTool::new(
+                                        sandbox,
+                                        std::sync::Arc::clone(&self.ctx.toolbox.runner),
+                                    );
+                                    let args = serde_json::json!({ "harness_id": id });
+                                    recompiled = crate::tool::Tool::invoke(&tool, &args).await.is_ok();
+                                }
+                                elite_status = Some(if recompiled {
+                                    "elite_restored"
+                                } else {
+                                    "elite_compile_fail"
+                                });
+                            }
+                        } else {
+                            let a = std::fs::read_to_string(&mine).unwrap_or_default();
+                            let b = std::fs::read_to_string(elite).unwrap_or_default();
+                            if semantic_source_equal(&a, &b) {
                                 empty_mutation = true;
-                                tracing::warn!(harness = %id, "变体与精英逐字节相同：标记 empty_mutation");
+                                tracing::warn!(
+                                    harness = %id,
+                                    "变体只改注释/空白：标记 empty_mutation"
+                                );
                             }
                         }
                     }
@@ -1037,10 +1111,11 @@ impl RoundDispatcher {
                     } else {
                         "ok"
                     };
-                    // D11 的标记必须能活到最后：上一版先写 empty_mutation、紧接着被
-                    // 下面按 outcome 算出的状态无条件覆盖，等于没做。
                     if empty_mutation {
                         st = "empty_mutation";
+                    }
+                    if let Some(reason) = elite_status {
+                        st = reason;
                     }
                     if let Ok(mut m) = self.slot_status.lock() {
                         m.insert(id, st.to_string());
@@ -1148,20 +1223,72 @@ impl RoundDispatcher {
                 });
             }
         }
-        // 收第二次扇出的结果（编译重试）
+        // 收第二次扇出的结果（编译重试）：F2 要求重试后仍重新验 slot0/变体。
         while let Some(joined) = set.join_next().await {
             if let Ok((id, Ok(run))) = joined {
                 if let Ok(mut m) = self.slot_outcomes.lock() {
                     m.insert(id.clone(), run.outcome.clone());
                 }
-                if run.outcome.starts_with("exited") {
-                    if let Ok(mut m) = self.slot_status.lock() {
-                        m.insert(id, "ok".to_string());
+                let slot = slot_of
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&id).copied())
+                    .unwrap_or(u32::MAX);
+                let mine = self
+                    .ctx
+                    .env
+                    .root()
+                    .join("harnesses")
+                    .join(format!("harness_{id}.rs"));
+                let mut st = if run.outcome.starts_with("exited") {
+                    "ok"
+                } else {
+                    "retry_failed"
+                };
+                if let Some(elite) = &elite_path {
+                    if slot == 0 {
+                        let same = std::fs::read(&mine)
+                            .ok()
+                            .zip(std::fs::read(elite).ok())
+                            .map(|(a, b)| a == b)
+                            .unwrap_or(false);
+                        if !same {
+                            let restored = std::fs::copy(elite, &mine).is_ok();
+                            let mut recompiled = false;
+                            if restored {
+                                let sandbox = crate::tool::FileSandbox::new(
+                                    self.ctx.env.clone(),
+                                    AgentKind::Harness,
+                                    self.ctx.src.clone(),
+                                );
+                                let tool = crate::tool_rust::CompileHarnessTool::new(
+                                    sandbox,
+                                    std::sync::Arc::clone(&self.ctx.toolbox.runner),
+                                );
+                                let args = serde_json::json!({ "harness_id": id });
+                                recompiled = crate::tool::Tool::invoke(&tool, &args).await.is_ok();
+                            }
+                            st = if recompiled {
+                                "elite_restored"
+                            } else {
+                                "elite_compile_fail"
+                            };
+                        }
+                    } else {
+                        let a = std::fs::read_to_string(&mine).unwrap_or_default();
+                        let b = std::fs::read_to_string(elite).unwrap_or_default();
+                        if semantic_source_equal(&a, &b) {
+                            st = "empty_mutation";
+                        }
                     }
-                    self.record(run.clone());
+                }
+                if let Ok(mut m) = self.slot_status.lock() {
+                    m.insert(id, st.to_string());
+                }
+                self.record(run.clone());
+                if run.outcome.starts_with("exited") {
                     ok.push(run);
                 } else {
-                    self.record(run.clone());
                     bad.push(run);
                 }
             }
@@ -1307,6 +1434,7 @@ impl RoundDispatcher {
                                 l.contains("panicked at ")
                                     || l.starts_with("== ERROR:")
                                     || l.contains("ERROR: AddressSanitizer")
+                                    || l.contains("ERROR: libFuzzer")
                             })
                             .map(|s| s.trim().to_string()),
                         message: crate::triage::message_from_text(&text),
@@ -1473,9 +1601,11 @@ impl RoundDispatcher {
                         .map(|(a, b)| a == b)
                 })
                 .unwrap_or(false);
-            let elite_match = elite.is_some() && (slot_match || bytes_same);
+            // F8：lineage 只认内容证据（逐字节相同）。位置 slot 只用于报告，不用于授予 corpus。
+            let elite_match = elite.is_some() && bytes_same;
             let mut inherited_from: Option<String> = None;
             let mut copied = 0u64;
+            let mut shared_copied = 0u64;
             if !corpus_existed {
                 // 跨轮回灌：只从**同一 lineage** 的上一轮 corpus 复制，不做全局并集（B5/M8）。
                 if elite_match {
@@ -1523,6 +1653,7 @@ impl RoundDispatcher {
                 if canonical {
                     let shared = crate::seed::shared_corpus_dir(root);
                     let n = crate::seed::merge_corpus(&shared, &corpus);
+                    shared_copied = n;
                     if n > 0 {
                         tracing::info!(
                             harness = %id,
@@ -1549,6 +1680,7 @@ impl RoundDispatcher {
                 "parent_harness": elite.as_ref().map(|e| e.harness_id.clone()),
                 "inherited_corpus": inherited_from,
                 "copied_files": copied,
+                "shared_copied": shared_copied,
                 "corpus_existed": corpus_existed,
             });
             let _ = std::fs::create_dir_all(&work);
@@ -1637,33 +1769,42 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     let Ok(it) = std::fs::read_dir(&dir) else {
         return out;
     };
-    // 收集所有 profile 里的函数名与调用计数
-    let mut called: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if let Ok(fz) = std::fs::read_dir(root.join("fuzzers")) {
-        for e in fz.flatten() {
-            let prof = e.path().join("coverage/profile.json");
-            if let Ok(text) = std::fs::read_to_string(&prof) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
-                        for f in funcs {
-                            let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
-                            let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            if count > 0 && !name.is_empty() {
-                                // 只保留最后一段函数名，便于和 guidance 里的短名匹配
-                                let short = name.rsplit("::").next().unwrap_or(name).to_string();
-                                called.insert(short);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     let mut files: Vec<std::path::PathBuf> = it.flatten().map(|e| e.path()).collect();
     files.sort();
     for f in files {
         if f.extension().map(|x| x != "md").unwrap_or(true) {
             continue;
+        }
+        let name = f
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // 文件名形如 harness_0004_s2_guidance.md：只在该 harness 自己的 profile 里判命中，
+        // 不再拿 12 路并集冒充"指导被消费"。
+        let target_id = name
+            .strip_prefix("harness_")
+            .and_then(|r| r.split('_').next())
+            .map(|s| s.to_string());
+        let Some(id) = target_id else {
+            continue;
+        };
+        let prof = root
+            .join(format!("fuzzers/fuzzer_{id}"))
+            .join("coverage/profile.json");
+        let mut called: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Ok(text) = std::fs::read_to_string(&prof) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
+                    for f in funcs {
+                        let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                        let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        if count > 0 && !name.is_empty() {
+                            let short = name.rsplit("::").next().unwrap_or(name).to_string();
+                            called.insert(short);
+                        }
+                    }
+                }
+            }
         }
         let Ok(text) = std::fs::read_to_string(&f) else {
             continue;
@@ -1671,27 +1812,45 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let mut names: Vec<String> = Vec::new();
         for part in text.split('`').skip(1).step_by(2) {
             let t = part.trim();
-            if !t.is_empty()
-                && t.len() <= 80
-                && t.chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+            if t.len() < 2 || t.len() > 48 {
+                continue;
+            }
+            if !t.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) {
+                continue;
+            }
+            if !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
             {
-                let short = t.rsplit("::").next().unwrap_or(t).to_string();
-                if !names.contains(&short) {
-                    names.push(short);
-                }
+                continue;
+            }
+            if matches!(
+                t,
+                "cov" | "ft"
+                    | "next_op"
+                    | "main"
+                    | "catch_unwind"
+                    | "AssertUnwindSafe"
+                    | "Unknown"
+                    | "unclassified"
+                    | "libfuzzer"
+                    | "AddressSanitizer"
+            ) {
+                continue;
+            }
+            if t.starts_with("seed_") {
+                continue;
+            }
+            let short = t.rsplit("::").next().unwrap_or(t).to_string();
+            if !names.contains(&short) {
+                names.push(short);
             }
         }
         if names.is_empty() {
             continue;
         }
         let hit = names.iter().filter(|n| called.contains(*n)).count();
-        out.push((
-            f.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            format!("{hit}/{}", names.len()),
-        ));
+        out.push((name, format!("{hit}/{}", names.len())));
     }
     out
 }
@@ -1716,7 +1875,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    out.push((name, text.chars().take(3000).collect()));
+                    out.push((name, text.chars().take(8000).collect()));
                 }
             }
         }
@@ -3212,6 +3371,15 @@ mod tests {
         assert_eq!(stage_budget(AgentKind::Seed).as_secs(), 300);
         assert_eq!(stage_budget(AgentKind::Coverage).as_secs(), 480);
         assert_eq!(stage_budget(AgentKind::Builder).as_secs(), 600);
+    }
+
+    #[test]
+    fn semantic_source_equal_ignores_comments_only() {
+        assert!(semantic_source_equal(
+            "fn x() {}\n// old",
+            "fn x() {}\n// new"
+        ));
+        assert!(!semantic_source_equal("fn x() { 1 }", "fn x() { 2 }"));
     }
 
 }

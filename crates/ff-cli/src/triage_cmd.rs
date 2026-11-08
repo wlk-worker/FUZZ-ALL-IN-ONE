@@ -143,6 +143,8 @@ fn extract_stack_top(text: &str) -> Option<String> {
             || t.starts_with("SUMMARY:")
             || t.contains("ERROR: AddressSanitizer")
             || t.contains("SUMMARY: AddressSanitizer")
+            || t.contains("ERROR: libFuzzer")
+            || t.contains("SUMMARY: libFuzzer")
         {
             return Some(t.chars().take(180).collect());
         }

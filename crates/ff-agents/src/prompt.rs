@@ -106,8 +106,8 @@ pub fn harness_prompt(
    | 7 | get(a % len) | `len > 0` |
    | 8 | swap_remove(a % len) | `len > 0` |
    | 9 | retain(|x| x != b) | 无 |
-   | 10 | drain(s..e) | `s,e` clamp 后 `s <= e <= len` |
-   | 11 | splice(s..e, [a, b]) | 同上，且 `len - (e-s) + 2 <= capacity` |
+   | 10 | drain(s..e) | `s,e` clamp 后 `s <= e <= len`；若用 remove 模拟，每次删**同一 s 位置**，禁止删后递增索引 |
+   | 11 | splice(s..e, [a, b]) | 同上，且 `len - (e-s) + 2 <= capacity`；不确定就 no-op |
    | 12 | reserve(a as usize % 32) | 无 |
    | 13 | shrink_to_fit() | 无 |
    | 14 | sort() | 无 |
@@ -115,6 +115,9 @@ pub fn harness_prompt(
 
    **这些 guard 是硬要求**：种子是所有 harness 公用的；踩到文档契约 panic 会把共享种子污染成
    harness-error。不支持的 API（例如某些类型没有 splice）就写 `_ => {{}}` 跳过该 op。
+   特别禁止把 drain/splice 写成 `while k < e {{ remove(k); k += 1; }}`——删除后索引前移，
+   终会删到 len 触发 `assert!(index < len)`；要么用库自带 drain/splice，要么每次删同一位置，要么 no-op。
+   也**不要用 `std::panic::set_hook` 静音 panic**：panic 必须留下 `panicked at`，否则 triage 无法归因。
 4. 首次提交控制在 **≤120 行 / 4 种操作**；编译通过前不要扩展；最终不超过 180 行。
    循环自然由 `next_op` 结束，不要用 `arbitrary_len`、不要自己读长度前缀。
 5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
