@@ -413,7 +413,7 @@ fn qualified_call(src: &str, marker: &str, method: &str) -> bool {
 fn receiver_before(src: &str, marker_at: usize) -> Option<String> {
     let start = marker_at.saturating_sub(160);
     let head = &src[start..marker_at];
-    let sep = head.rfind(|c| c == '=' || c == ':')?;
+    let sep = head.rfind(['=', ':'])?;
     let before = head[..sep].trim_end();
     let ident: String = before
         .chars()
