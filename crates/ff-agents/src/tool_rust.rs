@@ -1050,6 +1050,12 @@ impl Tool for GuidanceReportTool {
         };
         let rel = format!("coverage_guidance/harness_{id}_s{slot}_guidance.md");
         let path = self.sb.resolve_write(&rel)?;
+        if !crate::session::guidance_text_ok(&content) {
+            return Err(ToolError::new(
+                "guidance 正文不合格：必须含 `## 目标 API 组`、`## 必需 helper`、`## 期望参数值` 三节，\
+                 且目标 API 组里至少有 3 个反引号包裹的真实 API 名。请先读源码确认签名后重写。",
+            ));
+        }
         std::fs::write(&path, content.as_bytes())
             .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", path.display())))?;
         let tail = if verdicts.is_empty() {
@@ -1442,7 +1448,7 @@ stat::number_of_executed_units: 900000
         let (fx, sandbox) = guidance_fixture("guide", "0001");
         let tool = GuidanceReportTool::new(sandbox, Arc::new(FakeRunner::ok()));
         let out = tool
-            .invoke(&json!({"harness_id": "0001", "slot": 1, "content": "# 下一轮\n- ArrayVec::try_push\n"}))
+            .invoke(&json!({"harness_id": "0001", "slot": 1, "content": "## 目标 API 组\n- `try_push`、`push`、`pop`\n## 必需 helper\n- x\n## 期望参数值\n- 1\n"}))
             .await
             .expect("guidance");
         assert!(out.contains("已写入"), "{out}");
@@ -1514,7 +1520,7 @@ op 字节：0x00 push、0x01 insert
         let tool = GuidanceReportTool::new(sandbox, runner);
         let out = tool
             .invoke(&json!({ "harness_id": "0001", "slot": 1,
-                "content": "`0a` 能复现 array_string.rs:374 的 panic"
+                "content": "## 目标 API 组\n- `remove`、`swap_remove`、`insert`\n## 必需 helper\n- push\n## 期望参数值\n- `0a` 能复现 array_string.rs:374 的 panic"
             }))
             .await
             .expect("应放行");
@@ -1529,7 +1535,7 @@ op 字节：0x00 push、0x01 insert
         let tool = GuidanceReportTool::new(sandbox, runner);
         let err = tool
             .invoke(&json!({ "harness_id": "0001", "slot": 1,
-                "content": "`0a` 到不了 remove"
+                "content": "## 目标 API 组\n- `remove`、`swap_remove`、`insert`\n## 必需 helper\n- push\n## 期望参数值\n- `0a` 到不了 remove"
             }))
             .await
             .expect_err("应拒绝");

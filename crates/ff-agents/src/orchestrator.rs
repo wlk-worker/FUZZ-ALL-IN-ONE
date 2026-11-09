@@ -2520,9 +2520,16 @@ impl SubAgentRunner for RoundDispatcher {
                     return Ok(note);
                 }
                 let id = self.current_harness_id();
+                // 覆盖会话最常见的失败不是“没看懂”，而是读太多后在写第一份时 token 到线。
+                // 强制先写 3 份短的互异 guidance，再扩展。
+                let coverage_task = format!(
+                    "{task}\n\n[硬要求] 在 token 预算内**先写至少 3 份**逐路 guidance（每份尽量 ≤1200 字）；\
+                     每份必须含 `## 目标 API 组`（≥3 个反引号 API 名）、`## 必需 helper`、`## 期望参数值`；\
+                     先写 3 份再补充第 4 份，不要先读完整源码才动笔。"
+                );
                 let gdir = self.ctx.env.root().join("coverage_guidance");
                 let before = count_guidance(&gdir);
-                match self.ctx.run_agent(AgentKind::Coverage, task, &id).await {
+                match self.ctx.run_agent(AgentKind::Coverage, &coverage_task, &id).await {
                     Ok(run) => {
                         let outcome = run.outcome.clone();
                         self.record(run);

@@ -634,9 +634,10 @@ impl AgentSession {
             // 否则历史会变成 assistant(tool_calls) -> user -> tool，服务端直接 400。
             let mut pending_user: Vec<String> = Vec::new();
             let total = self.stats.total_tokens();
-            if total >= self.cfg.max_token_len {
-                // 会话到此为止，但历史仍要合法：给所有未执行的 tool_call 补答复。
-                self.answer_unhandled(&resp.tool_calls, &std::collections::BTreeSet::new(), "未执行：token 预算到线，会话结束");
+            // 到线仍要让本批 tool 执行完（否则最后一份 guidance 永远写不出去）；
+            // 执行完再返回 TokenExceeded。
+            let hard_stop = total >= self.cfg.max_token_len;
+            if hard_stop && resp.tool_calls.is_empty() {
                 return Ok(SessionOutcome::TokenExceeded {
                     epochs: self.stats.epochs,
                     tokens: total,
@@ -749,6 +750,12 @@ impl AgentSession {
             }
             for note in pending_user.drain(..) {
                 self.history.push(ChatMessage::User { content: note });
+            }
+            if hard_stop {
+                return Ok(SessionOutcome::TokenExceeded {
+                    epochs: self.stats.epochs,
+                    tokens: total,
+                });
             }
         }
     }
@@ -1469,7 +1476,7 @@ mod tests {
                 vec![call(
                     "generate_coverage_guidance_report",
                     json!({"harness_id": "0001", "slot": 1,
-                           "content": "## 目标 API 组\n- `try_insert`\n- `pop`\n\n## 必需 helper\n- push 到满\n\n## 期望参数值或序列\n- index = len+1\n"}),
+                           "content": "## 目标 API 组\n- `try_insert`、`insert`、`pop`\n\n## 必需 helper\n- push 到满\n\n## 期望参数值或序列\n- index = len+1\n"}),
                 )],
                 (1, 1),
             ),
