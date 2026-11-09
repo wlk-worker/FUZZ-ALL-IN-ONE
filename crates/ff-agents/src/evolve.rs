@@ -34,6 +34,17 @@ pub struct ApiId {
     pub file: String,
     /// 是否还有未覆盖分支 / 从未被调用。
     pub uncovered: bool,
+    /// 该函数的 branch 总数（0 表示没有可观测缺口，不能做靶点）。
+    #[serde(default)]
+    pub branches_total: u32,
+    #[serde(default)]
+    pub branches_covered: u32,
+    /// 未覆盖分支的稳定 key（`src/...:line:col`）。
+    #[serde(default)]
+    pub branch_sites: Vec<String>,
+    /// Phase 2：Blocker 分类（入口未打通 / 深路径 / harness / oracle）。
+    #[serde(default)]
+    pub blocker: String,
 }
 
 impl ApiId {
@@ -51,6 +62,10 @@ impl ApiId {
             method: method.into(),
             file: file.into(),
             uncovered,
+            branches_total: 0,
+            branches_covered: 0,
+            branch_sites: Vec::new(),
+            blocker: String::new(),
         }
     }
 
@@ -131,8 +146,17 @@ impl DirectionSpec {
             format!("；禁止新增其它方向的目标（{list}）")
         };
         format!(
-            "只针对目标 API 组 {targets} 补操作：保留精英的其它所有操作与常量，\
-             新增的调用必须先满足前置条件（索引 clamp / 容量 guard / char boundary）{anti}"
+            "只针对目标 API 组 {targets} 补操作（blocker={blockers}）：保留精英的其它所有操作与常量，\
+             新增的调用必须先满足前置条件（索引 clamp / 容量 guard / char boundary）{anti}",
+            blockers = self
+                .targets
+                .iter()
+                .map(|t| t.blocker.as_str())
+                .filter(|b| !b.is_empty())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(",")
         )
     }
 }
@@ -595,7 +619,7 @@ pub fn render_guidance(spec: &DirectionSpec, harness_id: &str, seq: usize) -> St
     let mut out = format!("# coverage guidance {harness_id} s{seq}\n\n## 目标 API 组\n");
     for t in &spec.targets {
         out.push_str(&format!(
-            "- `{}`（{}，文件 `{}`，未覆盖={}）\n",
+            "- `{}`（{}，文件 `{}`，未覆盖分支 {}/{}，blocker={}）\n",
             t.key(),
             if t.owner_kind.is_empty() {
                 "unknown"
@@ -603,8 +627,13 @@ pub fn render_guidance(spec: &DirectionSpec, harness_id: &str, seq: usize) -> St
                 &t.owner_kind
             },
             t.file,
-            t.uncovered
+            t.branches_total.saturating_sub(t.branches_covered),
+            t.branches_total,
+            if t.blocker.is_empty() { "unknown" } else { &t.blocker }
         ));
+        if let Some(site) = t.branch_sites.first() {
+            out.push_str(&format!("  - branch: `{}`\n", site));
+        }
     }
     if spec.targets.is_empty() {
         out.push_str("- （本方向没有具体 API 目标）\n");

@@ -37,6 +37,7 @@ pub mod render;
 pub mod render_profile;
 pub mod report;
 pub mod seed;
+pub mod sp_lifecycle;
 
 pub use dispatch::{decide, Action, WorkspaceState};
 pub use manager::{drive, Deps, NullSink, ProgressSink, RunSummary};

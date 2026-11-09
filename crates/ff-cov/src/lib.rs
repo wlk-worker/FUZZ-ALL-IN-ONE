@@ -35,6 +35,7 @@ pub mod gaps;
 pub mod lcov;
 pub mod llvmcov;
 pub mod profile;
+pub mod scope;
 
 pub use analyzer::CoverageEngine;
 pub use gaps::{compute_gaps, MAX_REACHABLE_NEIGHBOURS};

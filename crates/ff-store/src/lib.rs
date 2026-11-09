@@ -24,6 +24,7 @@
 
 pub mod atomic;
 pub mod events;
+pub mod ledger;
 pub mod resume;
 pub mod store;
 

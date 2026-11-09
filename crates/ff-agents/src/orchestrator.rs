@@ -701,6 +701,46 @@ fn repair_state_path(root: &Path) -> PathBuf {
     root.parent().unwrap_or(root).join("state/repair_failures.json")
 }
 
+/// 读取 profile 里每个函数的 `branches_covered`（短名 → 覆盖数）。
+fn read_func_cov(path: &Path) -> std::collections::BTreeMap<String, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return out;
+    };
+    if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
+        for f in funcs {
+            let Some(name) = f.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let short = name.rsplit("::").next().unwrap_or(name).to_string();
+            let covered = f
+                .get("branches_covered")
+                .and_then(|c| c.as_u64())
+                .unwrap_or(0);
+            out.insert(short, covered);
+        }
+    }
+    out
+}
+
+/// 追加一行 JSONL（evidence/sp 共用；append-only）。
+fn append_jsonl(path: &Path, value: &serde_json::Value) {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{}", value);
+    }
+}
+
 /// 每路 harness 的实测成本（tokens）：读 `state/cost_ledger.jsonl` 最近样本取 p50。
 /// 样本不足 3 个时回退 350k 并返回 `assumed=true`（报告里不能假装精确）。
 fn per_slot_cost(root: &Path) -> (u64, bool) {
@@ -839,6 +879,14 @@ fn split_owner_method(label: &str) -> Option<(String, String, String)> {
         )),
         None => Some((String::new(), "module".to_string(), label.to_string())),
     }
+}
+
+/// 把绝对/构建路径归一化成 `src/...`，跨 run/续跑/搬目录仍可比。
+fn normalize_src_path(file: &str) -> String {
+    if let Some(i) = file.rfind("/src/") {
+        return format!("src/{}", &file[i + 5..]);
+    }
+    file.trim_start_matches("./").to_string()
 }
 
 /// 去掉泛型参数，保留 `a::b::Type` 这样的归属路径。
@@ -1347,6 +1395,11 @@ impl RoundDispatcher {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        let witness = self
+            .witness
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         let measured_variants = attribution
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
@@ -1360,7 +1413,12 @@ impl RoundDispatcher {
                     .get(&r.id)
                     .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
                     .unwrap_or(false);
-                is_variant && !rejected
+                // Phase 2：有 target_delta 就必须 >0 才算有效变体；首轮没有父 profile 时放行。
+                let cov_ok = witness
+                    .get(&r.id)
+                    .map(|v| !v.contains("target_delta=0"))
+                    .unwrap_or(true);
+                is_variant && !rejected && cov_ok
             })
             .count() as u32;
         let k_exited_ok = slot_status
@@ -2718,6 +2776,29 @@ impl RoundDispatcher {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
+            // Phase 2：branch site 证据（只取未覆盖的，归一化成 src/...:line:col）。
+            let mut sites_by_func: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            if let Some(branches) = v.get("branches").and_then(|b| b.as_array()) {
+                for b in branches {
+                    let count = b.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                    if count > 0 {
+                        continue;
+                    }
+                    let Some(func) = b.get("function").and_then(|f| f.as_str()) else {
+                        continue;
+                    };
+                    let Some(file) = b.get("file").and_then(|f| f.as_str()) else {
+                        continue;
+                    };
+                    let line = b.get("line").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let col = b.get("col").and_then(|x| x.as_u64()).unwrap_or(0);
+                    sites_by_func
+                        .entry(func.to_string())
+                        .or_default()
+                        .push(format!("{}:{line}:{col}", normalize_src_path(file)));
+                }
+            }
             let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) else {
                 continue;
             };
@@ -2746,6 +2827,14 @@ impl RoundDispatcher {
                 let uncovered = count == 0 || covered < total;
                 if let Some(mut id) = api_id_from_label(name, file) {
                     id.uncovered = uncovered;
+                    id.branches_total = total as u32;
+                    id.branches_covered = covered.min(total) as u32;
+                    id.branch_sites = sites_by_func.remove(name).unwrap_or_default();
+                    id.blocker = if count == 0 {
+                        "EntryNotSynthesized/SeedRelated".to_string()
+                    } else {
+                        "Unreached/HarnessRelated".to_string()
+                    };
                     api.entry(id.key()).or_insert(id);
                 }
             }
@@ -3562,6 +3651,108 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 self.gate_conflicts
                     .fetch_add(conflicts, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(conflicts, "witness 未通过但 campaign measured：记 gate_conflict");
+            }
+        }
+        // Phase 2：target-scoped 覆盖增量 + append-only evidence/SP。
+        {
+            let specs = self
+                .specs_by_slot
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let labels = self
+                .direction_prompt
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let elite = read_elite(self.ctx.env.root());
+            let cur_round: u32 = self
+                .ctx
+                .env
+                .root()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix('r'))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let mut deltas: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for r in results.iter().filter(|r| r.state == CampaignState::Measured) {
+                let Some(spec) = specs
+                    .iter()
+                    .filter(|(slot, _)| **slot > 0)
+                    .filter_map(|(_, s)| s.as_ref())
+                    .find(|s| labels.get(&r.id).map(|l| l == &s.label()).unwrap_or(false))
+                else {
+                    continue;
+                };
+                let cur = read_func_cov(
+                    &self
+                        .ctx
+                        .env
+                        .root()
+                        .join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id)),
+                );
+                let prev = elite
+                    .as_ref()
+                    .and_then(|e| {
+                        self.ctx.env.root().parent().map(|b| {
+                            b.join(format!(
+                                "r{}/fuzzers/fuzzer_{}/coverage/profile.json",
+                                cur_round.saturating_sub(1),
+                                e.harness_id
+                            ))
+                        })
+                    })
+                    .map(|p| read_func_cov(&p))
+                    .unwrap_or_default();
+                let mut gain = 0u64;
+                for t in &spec.targets {
+                    let now = cur.get(&t.method).copied().unwrap_or(0);
+                    let before = prev.get(&t.method).copied().unwrap_or(0);
+                    gain += now.saturating_sub(before);
+                }
+                deltas.insert(r.id.clone(), gain);
+                let ev = ff_core::evidence::Evidence::new(
+                    format!("cov:{}:r{cur_round}", r.id),
+                    ff_core::evidence::EvidenceKind::CoverageDelta,
+                    ff_core::evidence::EvidenceScope::Target(spec.label()),
+                    format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id),
+                    serde_json::json!({
+                        "gain": gain,
+                        "targets": spec.targets.iter().map(|t| t.key()).collect::<Vec<_>>()
+                    }),
+                    cur_round,
+                );
+                if let Ok(v) = serde_json::to_value(&ev) {
+                    append_jsonl(&self.ctx.env.root().join("state/evidence.jsonl"), &v);
+                }
+                let mut sp = ff_core::sp::Sp::new(
+                    format!("sp:{}:r{cur_round}", r.id),
+                    spec.label(),
+                    "target-delta",
+                    spec.direction.patch_instruction(),
+                    ff_core::sp::OracleSpec::Sanitizer,
+                );
+                sp.lifecycle = if !r.crashes.is_empty() {
+                    ff_core::sp::SpLifecycle::Reproduced
+                } else if gain == 0 {
+                    ff_core::sp::SpLifecycle::Refuted
+                } else {
+                    ff_core::sp::SpLifecycle::Fuzzed
+                };
+                if let Ok(v) = serde_json::to_value(&sp) {
+                    append_jsonl(&self.ctx.env.root().join("state/sp.jsonl"), &v);
+                }
+            }
+            let _ = std::fs::write(
+                self.ctx.env.root().join("state/target_delta.json"),
+                serde_json::to_vec_pretty(&deltas).unwrap_or_default(),
+            );
+            if let Ok(mut w) = self.witness.lock() {
+                for (id, g) in &deltas {
+                    w.insert(id.clone(), format!("target_delta={g}"));
+                }
             }
         }
         if let Ok(mut slot) = self.attribution.lock() {
