@@ -181,6 +181,10 @@ impl ReplayLlmClient {
 }
 
 impl LlmClient for ReplayLlmClient {
+    fn tokens_used(&self) -> u64 {
+        self.tokens.get()
+    }
+
     fn complete(
         &self,
         _req: LlmRequest,
@@ -279,6 +283,10 @@ impl<C> RecordLlmClient<C> {
 }
 
 impl<C: LlmClient> LlmClient for RecordLlmClient<C> {
+    fn tokens_used(&self) -> u64 {
+        self.inner.tokens_used()
+    }
+
     fn complete(
         &self,
         req: LlmRequest,

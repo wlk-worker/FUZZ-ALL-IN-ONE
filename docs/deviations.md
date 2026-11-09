@@ -313,3 +313,48 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
   本轮 4 个 harness、`k_admitted=4` 但 `k=2`；重试应先清理 round 目录或按 round id 隔离。
 - `complete` 仍允许 `measured_variants=0`（本轮 0004 `target_delta=0`），与专家 G1 要求不符；
 - 并集覆盖未计算；首轮 `want=k-1` 仍导致 `fallback-N`；consumption 三态未实现。
+
+## D18. 专家复审（ef45b20）后的 P0/P1 修复（2026-11-09）
+
+三位专家复审 `0752de9..ef45b20` 后指出：P0 只闭合了一半，假 confirmed 通道仍在、
+token 闸门与报告不同源、guidance 消费被高估、失败轮重试污染数据。本轮逐条修复：
+
+**证据/晋升（AppSec F1/F2/F3/F4）**
+- `findings_cmd` 删除 `hard_evidence` 的 md 文本兜底：晋升只由 `evidence_kind` 白名单决定；
+  `library-bug` 也必须带硬证据（它只是一个 md 字符串，不能直通 confirmed）。
+- `read_triage_meta` 删除 md 回退，只读结构化 JSON；campaign 的 triage JSON 补写
+  `attribution_kind` / `attribution_reason` / `oracle` / `source=orchestrator`，
+  `ff triage` 写 `source=triage-cmd`。
+- sanitizer 证据要求 `source` 为结构化产者；无签名 md 里的 ASan 文本降级为 `panic`。
+- `parse_harness_id` 白名单 `[A-Za-z0-9_-]{1,64}`，挡住 md 标题 `../` 穿越写盘。
+- `bash` 工具拒绝操作 `crash_reports` / `findings/` / `gate/`（证据目录只由工具写）。
+
+**token / 预算（架构 B2，AppSec B）**
+- `seed_pass` 的 `Ok(run)` 也 `record`（此前成功分支被丢弃，68k 消耗不进账）。
+- `round_budget_exhausted` 取 `max(spent_tokens, llm.tokens_used())`，闸门不再只看归属口径。
+- `ReplayLlmClient` / `RecordLlmClient` 转发 `tokens_used()`。
+
+**round 生命周期（架构 §2，验收 §3）**
+- 失败轮重试前把旧 `rN/` 整体移到 `attempts/rN-<unix>/`（一轮 = 空输出目录）；
+  从根上消除“旧 harness 被当成本轮产物”（smallvec R2 的 0001≡0003、k_admitted=4）。
+- `build_plans` 对同源码槽位去重：只跑第一个，其余记 `empty_mutation`。
+- `decide_round` 增加 `k_target/k_admitted/measured_variants`：`k_admitted>k` →
+  `degraded(k_overflow)`；`k>=2 且 measured_variants==0` → `degraded(no_measured_variant)`。
+  R2 那种 `measured_variants=0` 不再能 complete。
+
+**度量诚实（验收 §1/§3）**
+- `branch_gain` 基线改为“上一轮所有 profile 的逐函数最大值”；上一轮没有任何 profile →
+  `branches=unknown`（不再把缺失父级当 0 伪造 `+1`）；非函数 token（`MAX_LEN` 等）不计入分母。
+- guidance 消费三态：无 profile → `unmeasured`；target 无法解析 → `targets_unresolved`；
+  正常才输出 `branches=+n/m prose=x/y`。
+
+**gate（架构 F1/F3）**
+- `Gate::admit` 改用 `tool_rust::expected_compiled`（与 compile sweep 同一份实现）。
+- 新增 `Gate::persist`：覆盖前若 key 不同先 archive；admit_all/witness 的隔离报告都走它。
+
+**仍未修（下一批）**：首轮 `want=k-1` 与全有或全无的 fallback；`FF_GATE_SMOKE` 默认关闭；
+`catch_unwind` 挡不住 libFuzzer deadly signal；`#[track_caller]` panic 归属；replay/triage
+没有读端；并集覆盖未计算；`fuzz/Cargo.toml` 未纳入 gate key；report.md 仍未汇总 68k 差额；
+R1 是旧二进制产物，跨轮比较需标 baseline。
+
+**断言**：`cargo test --workspace` 424 passed / 0 failed / 4 ignored；clippy 0 error。

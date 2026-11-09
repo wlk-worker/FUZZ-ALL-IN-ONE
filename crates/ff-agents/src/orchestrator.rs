@@ -106,6 +106,12 @@ pub struct RoundInputs {
     pub guidances_new: usize,
     pub coverage_attempted: bool,
     pub coverage_degraded: bool,
+    /// 请求的 K（`--k`）。
+    pub k_target: u32,
+    /// 实际进入 campaign 的不同源码槽位数。
+    pub k_admitted: u32,
+    /// 真正有产出的变体数（排除精英、重复源码、target_delta=0）。
+    pub measured_variants: u32,
 }
 
 /// 一轮的最终判定：stage / status / 是否允许写完成标记。
@@ -160,6 +166,14 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
             return verdict(Stage::RepairPending, "failed", false, "zero_measured");
         }
         return verdict(Stage::CampaignPending, "failed", false, "no_campaign");
+    }
+    // 专家 G1：complete 不能只看“有 campaign + 3 份 guidance”。
+    // 槽位数超过 K（旧轮残留/重复源码）或没有任何有效变体，都不是完成。
+    if i.k_target > 0 && i.k_admitted > i.k_target {
+        return verdict(Stage::CampaignPending, "degraded", true, "k_overflow");
+    }
+    if i.k_target >= 2 && i.measured_variants == 0 {
+        return verdict(Stage::RepairPending, "degraded", true, "no_measured_variant");
     }
     if i.guidances_new >= 3 {
         return verdict(Stage::RoundComplete, "complete", true, "three_valid_guidances");
@@ -1467,27 +1481,7 @@ impl RoundDispatcher {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
-        let measured_variants = attribution
-            .iter()
-            .filter(|r| r.state == CampaignState::Measured)
-            .filter(|r| {
-                let is_variant = direction_prompt
-                    .get(&r.id)
-                    .map(|d| d.as_str() != "elite")
-                    .unwrap_or(false);
-                // 只排除被门控拒绝的变体；会话没 exit 但 campaign 测到了仍是有效变体。
-                let rejected = slot_status
-                    .get(&r.id)
-                    .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
-                    .unwrap_or(false);
-                // Phase 2：有 target_delta 就必须 >0 才算有效变体；首轮没有父 profile 时放行。
-                let cov_ok = witness
-                    .get(&r.id)
-                    .map(|v| !v.contains("target_delta=0"))
-                    .unwrap_or(true);
-                is_variant && !rejected && cov_ok
-            })
-            .count() as u32;
+        let measured_variants = self.measured_variants();
         let k_exited_ok = slot_status
             .values()
             .filter(|s| s.as_str() == "ok" || s.as_str() == "elite_restored")
@@ -2501,6 +2495,11 @@ impl RoundDispatcher {
             "doc_mismatch": t.doc_mismatch,
             "table_sha": table_sha,
             "crate_frame": crate_frame,
+            // 结构化归因：findings 只信这里的字段，不再从 md 文本反推。
+            "attribution_kind": t.attribution.kind.label(),
+            "attribution_reason": &t.attribution.reason,
+            "oracle": t.attribution.oracle.map(crate::oracle::kind_name),
+            "source": "orchestrator",
         });
         let _ = std::fs::write(&jp, serde_json::to_vec_pretty(&jb).unwrap_or_default());
         Ok(t)
@@ -2519,8 +2518,21 @@ impl RoundDispatcher {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "round".to_string());
         let mut plans = Vec::new();
+        // 同源码的槽位（精英字节复制 / build.sh 旁路）只跑一次：否则 K=2 会实际跑 4 路，
+        // measured/归因/k 全部被稀释（smallvec R2 的 0001≡0003）。
+        let mut seen_source: std::collections::HashMap<Vec<u8>, String> =
+            std::collections::HashMap::new();
         for (id, gate_key) in admitted {
             let source = root.join("harnesses").join(format!("harness_{id}.rs"));
+            let source_bytes = std::fs::read(&source).unwrap_or_default();
+            if let Some(first) = seen_source.get(&source_bytes) {
+                tracing::warn!(harness = %id, duplicate_of = %first, "同源码重复槽位，不参与 campaign");
+                if let Ok(mut m) = self.slot_status.lock() {
+                    m.insert(id.clone(), "empty_mutation".to_string());
+                }
+                continue;
+            }
+            seen_source.insert(source_bytes, id.clone());
             let binary = self
                 .ctx
                 .src
@@ -3142,21 +3154,44 @@ impl RoundDispatcher {
         let cur_path = root.join(format!("fuzzers/fuzzer_{id}/coverage/profile.json"));
         let cur = load(&cur_path)?;
         let n: u32 = root.file_name()?.to_str()?.strip_prefix('r')?.parse().ok()?;
-        let prev_path = root
+        // 基线不能按“同 id”找：id 是全局递增的，上一轮不可能有同 id 的 profile。
+        // 用上一轮**所有** profile 的逐函数最大值当“上一轮最好”，缺失则返回 None（unknown），
+        // 绝不把缺失父级当 0 伪造 +N 增量。
+        let prev_dir = root
             .parent()?
             .join(format!("r{}", n.saturating_sub(1)))
-            .join(format!("fuzzers/fuzzer_{id}/coverage/profile.json"));
-        let prev = load(&prev_path);
+            .join("fuzzers");
+        let mut prev: Option<std::collections::BTreeMap<String, u64>> = None;
+        if let Ok(entries) = std::fs::read_dir(&prev_dir) {
+            for entry in entries.flatten() {
+                let Some(map) = load(&entry.path().join("coverage/profile.json")) else {
+                    continue;
+                };
+                let agg = prev.get_or_insert_with(std::collections::BTreeMap::new);
+                for (name, covered) in map {
+                    let slot = agg.entry(name).or_insert(0);
+                    *slot = (*slot).max(covered);
+                }
+            }
+        }
+        let prev = prev?;
         let mut gain = 0u64;
         let mut total = 0u64;
         for name in names {
             let short = name.rsplit("::").next().unwrap_or(name);
+            if !cur.contains_key(short) && !prev.contains_key(short) {
+                // guidance 里不是函数的 token（MAX_LEN / checked_add 等）不计入分母。
+                continue;
+            }
             total += 1;
             let now = cur.get(short).copied().unwrap_or(0);
-            let before = prev.as_ref().and_then(|p| p.get(short)).copied().unwrap_or(0);
+            let before = prev.get(short).copied().unwrap_or(0);
             if now > before {
                 gain += now - before;
             }
+        }
+        if total == 0 {
+            return None;
         }
         Some((gain, total))
     }
@@ -3201,19 +3236,31 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             .join(format!("fuzzers/fuzzer_{id}"))
             .join("coverage/profile.json");
         let mut called: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut profile_ok = false;
         if let Ok(text) = std::fs::read_to_string(&prof) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
+                    profile_ok = true;
                     for f in funcs {
                         let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
                         let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        if count > 0 && !name.is_empty() {
-                            let short = name.rsplit("::").next().unwrap_or(name).to_string();
-                            called.insert(short);
+                        if name.is_empty() {
+                            continue;
                         }
+                        let short = name.rsplit("::").next().unwrap_or(name).to_string();
+                        if count > 0 {
+                            called.insert(short.clone());
+                        }
+                        known.insert(short);
                     }
                 }
             }
+        }
+        if !profile_ok {
+            // 三态：没有 profile 是“不可测”，不是“0 消费”。绝不渲染成 prose=0/N。
+            out.push((name, "unmeasured".to_string()));
+            continue;
         }
         let Ok(text) = std::fs::read_to_string(&f) else {
             continue;
@@ -3255,7 +3302,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 names.push(short);
             }
         }
+        // guidance 里的非函数 token（MAX_LEN / Unstructured 等）不计入分母。
+        names.retain(|n| known.contains(n));
         if names.is_empty() {
+            out.push((name, "targets_unresolved".to_string()));
             continue;
         }
         let hit = names.iter().filter(|n| called.contains(*n)).count();
@@ -3315,6 +3365,39 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     }
 
     /// 收集本轮判定输入（唯一事实源：产物目录 + 内存计数）。
+    /// 真正有产出的变体数（排除精英、重复源码、target_delta=0）。
+    fn measured_variants(&self) -> u32 {
+        let attribution = self.attribution.lock().map(|g| g.clone()).unwrap_or_default();
+        let direction_prompt = self
+            .direction_prompt
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let slot_status = self.slot_status.lock().map(|m| m.clone()).unwrap_or_default();
+        let witness = self.witness.lock().map(|m| m.clone()).unwrap_or_default();
+        attribution
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+            .filter(|r| {
+                let is_variant = direction_prompt
+                    .get(&r.id)
+                    .map(|d| d.as_str() != "elite")
+                    .unwrap_or(false);
+                // 只排除被门控拒绝的变体；会话没 exit 但 campaign 测到了仍是有效变体。
+                let rejected = slot_status
+                    .get(&r.id)
+                    .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
+                    .unwrap_or(false);
+                // Phase 2：有 target_delta 就必须 >0 才算有效变体；首轮没有父 profile 时放行。
+                let cov_ok = witness
+                    .get(&r.id)
+                    .map(|v| !v.contains("target_delta=0"))
+                    .unwrap_or(true);
+                is_variant && !rejected && cov_ok
+            })
+            .count() as u32
+    }
+
     fn round_inputs(&self) -> RoundInputs {
         let root = self.ctx.env.root();
         let harnesses_new = count_ext(&root.join("harnesses"), "rs") > self.baseline.harnesses;
@@ -3345,6 +3428,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             measured,
             ran_campaign,
             has_candidate,
+            k_target: self.cfg.k,
+            k_admitted: self.k_admitted.load(std::sync::atomic::Ordering::Relaxed),
+            measured_variants: self.measured_variants(),
             guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
             coverage_attempted: self
                 .coverage_attempted
@@ -3384,8 +3470,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let task = "读 harnesses/ 下所有 harness 的输入解码协议，在 seeds/ 写 12-24 个结构化种子\
                     （用 write_bin_to_file，hex 参数）；每个 ≤256 字节；用 bash 跑对应 harness 验证 exit=0，\
                     崩掉的删掉；不要改其它目录。";
-        if let Err(e) = self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
-            tracing::warn!(error = %e, "SeedAgent 失败，继续用已有/确定性种子");
+        match self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
+            Ok(run) => self.record(run),
+            Err(e) => tracing::warn!(error = %e, "SeedAgent 失败，继续用已有/确定性种子"),
         }
         let all_names = crate::seed::seed_names(&seeds);
         if all_names.is_empty() {
@@ -3644,7 +3731,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 if !rejected.is_empty() {
                     for id in &rejected {
                         let report = gate.quarantine_dropped(id, "witness_rejected");
-                        let _ = gate.store().save(&report);
+                        let _ = gate.persist(&report);
                     }
                     if let Ok(mut m) = self.gate_summary.lock() {
                         for id in &rejected {
@@ -4091,8 +4178,11 @@ impl SubAgentRunner for RoundDispatcher {
     }
 
     fn round_budget_exhausted(&self) -> bool {
-        self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed)
-            >= self.cfg.max_round_tokens
+        // 两本账取 max：spent_tokens 只覆盖被 record 的会话，Seed/Manager 的消耗
+        // 只有客户端计数器看得见。只查 spent 会让闸门在真实超限时仍放行。
+        let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
+        let client = self.ctx.llm.tokens_used();
+        spent.max(client) >= self.cfg.max_round_tokens
     }
 
     fn round_failed(&self) -> bool {
@@ -4589,7 +4679,7 @@ mod tests {
             resp(vec![tc(
                 "write_file",
                 json!({"path": format!("harnesses/harness_{id}.rs"),
-                       "content": "use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\npub fn harness(_u: &mut Unstructured) {}\n"}),
+                       "content": format!("use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\n// slot {id}\npub fn harness(_u: &mut Unstructured) {{}}\n")}),
             )]),
             resp(vec![tc("compile_and_check_harness", json!({"harness_id": id}))]),
             resp(vec![tc("exit", json!({"reason": format!("harness_{id} 覆盖 ArrayVec::push/truncate")}))]),
@@ -5115,7 +5205,9 @@ mod tests {
         for id in ["0001", "0002"] {
             let src = fx.cfg.out.join("harnesses");
             std::fs::create_dir_all(&src).expect("harnesses");
-            std::fs::write(src.join(format!("harness_{id}.rs")), body).expect("src");
+            // 两路源码必须不同：同源码槽位会被去重成 empty_mutation。
+            std::fs::write(src.join(format!("harness_{id}.rs")), format!("{body}// slot {id}\n"))
+                .expect("src");
             std::thread::sleep(std::time::Duration::from_millis(10));
             let bin = fx
                 .cfg
@@ -5526,10 +5618,41 @@ mod tests {
             ran_campaign: true,
             guidances_new: 3,
             coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 1,
             ..Default::default()
         });
         assert_eq!(three.status, "complete");
         assert_eq!(three.stage, Stage::RoundComplete);
+
+        // 零产出变体 / 槽位超 K 都不许 complete（smallvec R2 实测）。
+        let zero = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 3,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 0,
+            ..Default::default()
+        });
+        assert_eq!(zero.status, "degraded");
+        assert_eq!(zero.reason, "no_measured_variant");
+        let overflow = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 3,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 4,
+            measured_variants: 1,
+            ..Default::default()
+        });
+        assert_eq!(overflow.status, "degraded");
+        assert_eq!(overflow.reason, "k_overflow");
     }
 
     #[test]

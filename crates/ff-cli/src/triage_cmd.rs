@@ -130,6 +130,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         "attribution_kind": verdict.attribution.kind.label(),
         "attribution_reason": &verdict.attribution.reason,
         "oracle": verdict.attribution.oracle.map(ff_agents::oracle::kind_name),
+        "source": "triage-cmd",
     });
     let _ = std::fs::write(
         &json_path,

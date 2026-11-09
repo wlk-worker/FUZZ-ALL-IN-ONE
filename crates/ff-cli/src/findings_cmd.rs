@@ -240,14 +240,9 @@ fn build_finding(
     // Phase 3：证据种类先归一化，再看白名单（sanitizer / oracle-assert；
     // contract-panic 只留 candidate）。
     let evidence_kind = classify_evidence_kind(triage_text, triage_meta);
-    let hard_evidence = is_hard_evidence(evidence_kind)
-        || triage_text.contains("AddressSanitizer")
-        || triage_text.contains("attempt to subtract with overflow")
-        || triage_text.contains("attempt to add with overflow")
-        || triage_text.contains("attempt to multiply with overflow")
-        || triage_text.contains("double-free")
-        || triage_text.contains("heap-use-after-free")
-        || triage_text.contains("heap-buffer-overflow");
+    // 唯一权威：normalize 后的 evidence_kind 白名单。禁止再从 md 原文兜底——
+    // 那是 agent 可写目录里的文本，等于第二套白名单（专家复审 F1）。
+    let hard_evidence = is_hard_evidence(evidence_kind);
     let promotable_candidate = verdict == "candidate"
         && reproducible
         && crate_frame_in_src
@@ -260,7 +255,10 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
-    } else if (verdict == "library-bug" || promotable_candidate) && reproducible {
+    } else if (verdict == "library-bug" && hard_evidence || promotable_candidate)
+        && reproducible
+    {
+        // `library-bug` 文本同样来自 md；它不能绕过硬证据白名单（专家复审 F3）。
         FindingTriage::Confirmed
     } else {
         FindingTriage::Candidate
@@ -311,6 +309,8 @@ struct TriageMeta {
     crate_frame: Option<String>,
     attribution_kind: Option<String>,
     oracle: Option<String>,
+    /// 结构化产者：`orchestrator` / `triage-cmd`。缺省视为不可信文本。
+    source: Option<String>,
 }
 
 /// 读 `crash_reports/harness_<id>_triage.json`；老报告没有归因字段时回退读 markdown。
@@ -331,18 +331,14 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
                 .get("oracle")
                 .and_then(|x| x.as_str())
                 .map(|x| x.to_string());
+            meta.source = value
+                .get("source")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
         }
     }
-    if meta.attribution_kind.is_none() {
-        let md = dir.join(format!("harness_{harness_id}_triage.md"));
-        if let Ok(text) = std::fs::read_to_string(&md) {
-            meta.attribution_kind =
-                parse_field(&text, "- 语义归因：").map(|v| v.trim_matches('`').to_string());
-            meta.oracle = parse_field(&text, "- oracle：")
-                .map(|v| v.trim_matches('`').to_string())
-                .filter(|v| v != "无");
-        }
-    }
+    // 只信结构化 JSON：md 在 agent 可写目录里，不能当归因/oracle 的权威来源。
+    // 老报告缺字段时宁可为空（后续判为 contract-panic/panic），也不回退 md。
     meta
 }
 
@@ -354,14 +350,21 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
 /// - oracle-assert 只认结构化 `meta.oracle`，不从 md 文案反推；
 /// - contract-panic 仍可标注，但**不再进硬证据白名单**（见 findings::HARD_EVIDENCE_KINDS）。
 fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str {
+    // sanitizer 文本只有在结构化产者签名的报告里才算数：md 位于 agent 可写目录，
+    // 单靠文本无法区分真实 ASan 与伪造（专家复审 F3）。
+    let trusted = matches!(
+        meta.source.as_deref(),
+        Some("orchestrator") | Some("triage-cmd")
+    );
     let lowered = triage_text.to_lowercase();
-    if triage_text.contains("AddressSanitizer")
-        || lowered.contains("double-free")
-        || lowered.contains("use-after-free")
-        || lowered.contains("heap-buffer-overflow")
-        || lowered.contains("stack-buffer-overflow")
-        || lowered.contains("global-buffer-overflow")
-        || lowered.contains("use-after-poison")
+    if trusted
+        && (triage_text.contains("AddressSanitizer")
+            || lowered.contains("double-free")
+            || lowered.contains("use-after-free")
+            || lowered.contains("heap-buffer-overflow")
+            || lowered.contains("stack-buffer-overflow")
+            || lowered.contains("global-buffer-overflow")
+            || lowered.contains("use-after-poison"))
     {
         return "sanitizer";
     }
@@ -609,13 +612,29 @@ fn parse_replays(text: &str) -> Vec<FindingReplay> {
     out
 }
 
+fn valid_harness_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn parse_harness_id(text: &str, path: &Path) -> Option<String> {
-    if let Some(line) = text.lines().find(|l| l.starts_with("# Repair 指令：harness_")) {
-        return Some(line.trim_start_matches("# Repair 指令：harness_").trim().to_string());
+    let raw = if let Some(line) = text.lines().find(|l| l.starts_with("# Repair 指令：harness_")) {
+        line.trim_start_matches("# Repair 指令：harness_").trim().to_string()
+    } else {
+        let name = path.file_name()?.to_string_lossy().to_string();
+        name.strip_prefix("harness_")?
+            .strip_suffix("_triage.md")?
+            .to_string()
+    };
+    // md 标题是 agent 可写文本：`../` 会经 findings/{round}-{id}.json 穿越写盘。
+    if valid_harness_id(&raw) {
+        Some(raw)
+    } else {
+        None
     }
-    let name = path.file_name()?.to_string_lossy().to_string();
-    let rest = name.strip_prefix("harness_")?.strip_suffix("_triage.md")?;
-    Some(rest.to_string())
 }
 
 fn parse_field(text: &str, prefix: &str) -> Option<String> {
@@ -848,10 +867,22 @@ mod tests {
             classify_evidence_kind("panicked at capacity overflow", &TriageMeta::default()),
             "panic"
         );
+        // 未签名（source 缺失）的 ASan 文本不可信：agent 可写 md，不能以此晋升。
         assert_eq!(
             classify_evidence_kind(
                 "ERROR: AddressSanitizer: heap-use-after-free",
                 &TriageMeta::default()
+            ),
+            "panic"
+        );
+        let trusted_meta = TriageMeta {
+            source: Some("orchestrator".to_string()),
+            ..TriageMeta::default()
+        };
+        assert_eq!(
+            classify_evidence_kind(
+                "ERROR: AddressSanitizer: heap-use-after-free",
+                &trusted_meta
             ),
             "sanitizer"
         );

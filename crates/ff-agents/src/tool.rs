@@ -815,6 +815,23 @@ impl BashTool {
     }
 }
 
+impl BashTool {
+    /// 证据目录（crash_reports / findings / gate）由工具与编排器写，agent 不得经 shell
+    /// 篡改：否则可伪造 triage 文本/JSON 把 candidate 抬成 confirmed。
+    fn reject_evidence_write(command: &str) -> Option<String> {
+        const EVIDENCE: [&str; 3] = ["crash_reports", "findings/", "gate/"];
+        EVIDENCE
+            .iter()
+            .find(|needle| command.contains(**needle))
+            .map(|needle| {
+                format!(
+                    "bash 禁止操作证据目录（{}）：证据只能由 triage/findings 工具写入，                     不接受 agent 直接改写。",
+                    needle.trim_end_matches('/')
+                )
+            })
+    }
+}
+
 #[async_trait]
 impl Tool for BashTool {
     fn name(&self) -> &'static str {
@@ -840,6 +857,9 @@ impl Tool for BashTool {
 
     async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
         let command = str_arg(args, "command")?;
+        if let Some(message) = Self::reject_evidence_write(&command) {
+            return Err(ToolError::new(message));
+        }
         let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
             Some(c) if !c.trim().is_empty() => self.sb.resolve_read(c)?,
             _ => self.sb.out_root().to_path_buf(),
@@ -1029,6 +1049,15 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_rejects_evidence_directory_writes() {
+        assert!(BashTool::reject_evidence_write("echo x > crash_reports/a.md").is_some());
+        assert!(BashTool::reject_evidence_write("cp x findings/").is_some());
+        assert!(BashTool::reject_evidence_write("ls gate/").is_some());
+        assert!(BashTool::reject_evidence_write("ls fuzzers/fuzzer_0001").is_none());
+    }
+
     use std::time::SystemTime;
 
     struct EchoRunner;

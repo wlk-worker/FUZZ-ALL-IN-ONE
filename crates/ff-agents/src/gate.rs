@@ -259,17 +259,14 @@ impl Gate {
         // wrapper 协议下两者本来就不同，相同反而说明工具没生成入口。
         let source_text = std::fs::read_to_string(&src).unwrap_or_default();
         let shape = crate::tool_rust::detect_shape(&source_text);
-        if shape == crate::tool_rust::SourceShape::MissingEntry {
+        // 与 compile sweep 共用同一口径（tool_rust::expected_compiled），避免两份实现漂移。
+        let Some(expected) = crate::tool_rust::expected_compiled(&source_text) else {
             return Ok(quarantined(
                 self,
                 id,
                 "missing_harness_entry",
                 ProtocolVersion::Unknown,
             ));
-        }
-        let expected = match shape {
-            crate::tool_rust::SourceShape::Body => crate::tool_rust::wrap_body(&source_text),
-            _ => source_text.clone(),
         };
         let compiled = self.compiled_source(id);
         if !compiled.is_file() {
@@ -327,12 +324,19 @@ impl Gate {
             updated_at_unix: now,
             recovered_from_corrupt: false,
         };
-        let store = self.store();
-        if let LoadResult::Ok(old) = store.load(id) {
-            let _ = store.archive(&old);
-        }
-        store.save(&report)?;
+        self.persist(&report)?;
         Ok(report)
+    }
+
+    /// 落盘准入/隔离报告：覆盖前若旧 key 不同则归档，避免审计链丢证据。
+    pub fn persist(&self, report: &GateReport) -> Result<(), String> {
+        let store = self.store();
+        if let LoadResult::Ok(old) = store.load(&report.key.id) {
+            if old.key.hash() != report.key.hash() {
+                let _ = store.archive(&old);
+            }
+        }
+        store.save(report)
     }
 
     fn check_cache(&self, key: &ArtifactKey) -> Option<GateReport> {
@@ -365,7 +369,7 @@ impl Gate {
                     } else {
                         // 隔离决定必须落盘：没有 gate/<id>.json 就无法事后审计，
                         // 报告里的一句 quarantined 也不算证据。
-                        let _ = self.store().save(&r);
+                        let _ = self.persist(&r);
                     }
                     reports.push(r);
                 }

@@ -52,6 +52,30 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
 }
 
 /// 跑一条子命令并把输出接出去；返回是否成功。
+/// 未完成轮重试前，把上一 attempt 的产物整体移到 `<base>/attempts/r<n>-<unix>/`。
+///
+/// 一轮的不变式是“一个 attempt = 一个空输出目录”；移动而非删除，保留取证。
+fn archive_attempt(base: &Path, round: u32, out: &Path) -> Option<PathBuf> {
+    if !out.exists() {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dst = base.join("attempts").join(format!("r{round}-{stamp}"));
+    if std::fs::create_dir_all(dst.parent()?).is_err() {
+        return None;
+    }
+    match std::fs::rename(out, &dst) {
+        Ok(()) => Some(dst),
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(out);
+            None
+        }
+    }
+}
+
 async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, FuzzForgeError> {
     run_ff_env(args, &[], timeout).await
 }
@@ -439,7 +463,14 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 println!("[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮");
             }
             let _ = std::fs::remove_file(&marker);
+            // 一轮 = 一个 attempt = 一个空输出目录：把上一 attempt 的产物整体移走。
+            // 否则旧 harnesses/ 会被 list_harness_ids 当成本轮产物（smallvec R2 实测）。
+            if let Some(archived) = archive_attempt(&args.base, n, &out) {
+                println!("[campaign] R{n} 上一 attempt 已移到 {}", archived.display());
+            }
         }
+        std::fs::create_dir_all(&out)
+            .map_err(|e| FuzzForgeError::io(&out, e))?;
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
             .map_err(|e| FuzzForgeError::io(&out, e))?;
@@ -1134,6 +1165,21 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_attempt_moves_incomplete_round_dir() {
+        let base = std::env::temp_dir().join(format!("ff-attempt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out = base.join("r2");
+        std::fs::create_dir_all(out.join("harnesses")).unwrap();
+        std::fs::write(out.join("harnesses/harness_0001.rs"), b"x").unwrap();
+        let archived = archive_attempt(&base, 2, &out).expect("应归档");
+        assert!(!out.exists(), "旧轮目录必须被移走");
+        assert!(archived.join("harnesses/harness_0001.rs").is_file());
+        assert!(archived.starts_with(base.join("attempts")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 
     #[test]
     fn marker_gate_prefers_verdict_json_and_fails_closed() {
