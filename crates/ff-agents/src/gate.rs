@@ -538,17 +538,19 @@ pub struct SmokeConfig {
 impl Default for SmokeConfig {
     fn default() -> Self {
         Self {
-            mode: SmokeMode::Off,
-            fast_secs: 45,
+            // 默认 fast：每个 admitted 槽位跑一次空 corpus 冒烟，禁止 `smoke: null` 也能准入。
+            // 5s × 槽位是可控成本；要关闭显式设 FF_GATE_SMOKE=off。
+            mode: SmokeMode::Fast,
+            fast_secs: 5,
             full_secs: 300,
-            min_execs_fast: 100_000,
+            min_execs_fast: 1_000,
             min_execs_full: 1_000_000,
         }
     }
 }
 
 impl SmokeConfig {
-    /// `FF_GATE_SMOKE=fast|full` 显式开启；默认 off（不改变现有 campaign 时长）。
+    /// `FF_GATE_SMOKE=off|fast|full`；未设置默认 fast（不再允许 `smoke: null` 准入）。
     pub fn from_env() -> Self {
         let mut c = Self::default();
         c.mode = match std::env::var("FF_GATE_SMOKE")
@@ -556,9 +558,9 @@ impl SmokeConfig {
             .to_ascii_lowercase()
             .as_str()
         {
-            "fast" | "1" => SmokeMode::Fast,
+            "off" | "0" | "none" => SmokeMode::Off,
             "full" => SmokeMode::Full,
-            _ => SmokeMode::Off,
+            _ => SmokeMode::Fast,
         };
         if let Ok(v) = std::env::var("FF_SMOKE_FAST_SECS") {
             if let Ok(n) = v.parse::<u64>() {
@@ -660,7 +662,8 @@ async fn run_smoke(
             report.crashes = std::fs::read_dir(&artifacts)
                 .map(|it| it.flatten().filter(|e| e.path().is_file()).count() as u64)
                 .unwrap_or(0);
-            report.stats_present = stats.present();
+            // smoke 只要求“跑了 + 退出干净”；coverage 行在空 corpus 短跑里可能没有。
+            report.stats_present = stats.execs.is_some();
             report.timed_out = o.timed_out;
             report.exit = o.status;
             let enough = stats.execs.unwrap_or(0) >= min_execs;
@@ -928,7 +931,10 @@ mod tests {
             &gate,
             &NoopRunner,
             admitted.clone(),
-            &SmokeConfig::default(),
+            &SmokeConfig {
+                mode: SmokeMode::Off,
+                ..SmokeConfig::default()
+            },
         )
         .await;
         assert_eq!(kept, admitted);

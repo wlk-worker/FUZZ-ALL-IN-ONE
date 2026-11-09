@@ -358,3 +358,40 @@ token 闸门与报告不同源、guidance 消费被高估、失败轮重试污�
 R1 是旧二进制产物，跨轮比较需标 baseline。
 
 **断言**：`cargo test --workspace` 424 passed / 0 failed / 4 ignored；clippy 0 error。
+
+## D19. 专家 P1 清单收尾（2026-11-09）
+
+**首轮方向（架构 P1-2 / 验收 §1.4）**
+- `plan_direction_specs` 新增 `has_elite`：有精英时 slot 0 不占方向（want=k-1），
+  首轮 want=k，slot 0 也是新方向。
+- 首轮 no-elite 分支改为逐槽取方向（`dir_specs.get(slot).unwrap_or(fallback)`），
+  1 个真实方向 + 1 个 fallback 不再整体丢弃；测试断言首轮 k=2 全为 CoverageGap。
+
+**smoke 默认开启（架构 F3 / 验收 T7）**
+- `SmokeConfig` 默认 `Fast`（5s、min 1000 execs），`FF_GATE_SMOKE=off` 才关闭；
+  `smoke` 字段不再允许 null 准入。
+- `run_smoke` 的“测到了”判据改为 `execs.is_some()`（空 corpus 短跑没有 cov: 行），
+  fake runner 也输出 final stats。
+
+**并集覆盖与报告（验收 E6/E7）**
+- `campaign_driver::union_coverage`：汇总本轮所有 profile 的 count>0 分支，
+  与分母求交，写 `coverage/union.json`（inside/denominator_total/raw/out_of_denominator）。
+- report.md 每轮增加 `覆盖(并集/分母)`、`tokens(归属)`、`tokens(预算)` 三列；
+  合计增加预算列；“轮数”改读 manifest.rounds_completed（不再用计划轮数）。
+
+**track_caller 归属（验收 T5）**
+- 新增 `orchestrator::prefer_crate_frame`：panic 位置落在 `fuzz_targets/` 时优先用
+  backtrace 的 crate 帧做 panic_table 分类，库前置条件 assert 不再被判成 HarnessCode。
+
+**replay 读端（AppSec C1）**
+- `ff findings` 汇总 `replay/triage/*.json` 的 candidate 到
+  `findings/replay_candidates.json`，与 headline 完全隔离，不再产生孤儿证据。
+
+**仍未做（需要协议/产品决策）**
+- `catch_unwind` 在 fuzz 构建里无法吞掉 libFuzzer 的 deadly signal（smallvec 0002
+  实测 12 execs 后 abort）；要么改 harness 契约（禁止 catch_unwind 吸收），要么改
+  libFuzzer 驱动，不能只改文档。
+- `fuzz/Cargo.toml` 尚未纳入 `ArtifactKey`（agent 改写 manifest 仍可绕过 gate）。
+- R1 是旧二进制产物；跨轮比较需要显式 `baseline.binary_sha` 标注（未做）。
+
+**断言**：`cargo test --workspace` 428 passed / 0 failed / 4 ignored；clippy 0 error。

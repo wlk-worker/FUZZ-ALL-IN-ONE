@@ -52,6 +52,68 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
 }
 
 /// 跑一条子命令并把输出接出去；返回是否成功。
+/// 计算本轮所有 fuzzer profile 的分支并集（分母内 / 分母外分开报）。
+///
+/// “本轮最好”回答的是单个 harness 的覆盖；验收要的是并集，否则多路互补被抹掉。
+fn union_coverage(out: &Path) -> Option<(usize, usize, usize)> {
+    let text = std::fs::read_to_string(out.join("coverage/denominator.json")).ok()?;
+    let denom: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let denom_set: std::collections::BTreeSet<(String, u64, u64)> = denom
+        .get("branches")?
+        .as_array()?
+        .iter()
+        .filter_map(|b| {
+            let arr = b.as_array()?;
+            Some((
+                arr.first()?.as_str()?.to_string(),
+                arr.get(1)?.as_u64()?,
+                arr.get(2)?.as_u64()?,
+            ))
+        })
+        .collect();
+    let mut raw: std::collections::BTreeSet<(String, u64, u64)> =
+        std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(out.join("fuzzers")) {
+        for entry in entries.flatten() {
+            let path = entry.path().join("coverage/profile.json");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(profile) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(branches) = profile.get("branches").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            for b in branches {
+                if b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let (Some(file), Some(line), Some(col)) = (
+                    b.get("file").and_then(|x| x.as_str()),
+                    b.get("line").and_then(|x| x.as_u64()),
+                    b.get("col").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                raw.insert((file.to_string(), line, col));
+            }
+        }
+    }
+    if raw.is_empty() && denom_set.is_empty() {
+        return None;
+    }
+    let inside = raw.intersection(&denom_set).count();
+    let payload = serde_json::json!({
+        "union_in_denominator": inside,
+        "denominator_total": denom_set.len(),
+        "raw_union": raw.len(),
+        "out_of_denominator": raw.len().saturating_sub(inside),
+    });
+    let _ = ff_store::atomic_write_json(&out.join("coverage/union.json"), &payload);
+    Some((inside, denom_set.len(), raw.len()))
+}
+
 /// 未完成轮重试前，把上一 attempt 的产物整体移到 `<base>/attempts/r<n>-<unix>/`。
 ///
 /// 一轮的不变式是“一个 attempt = 一个空输出目录”；移动而非删除，保留取证。
@@ -676,6 +738,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut rows = Vec::new();
     let mut total_tokens: u64 = 0;
+    let mut total_budget_used: u64 = 0;
     let mut total_measured: u64 = 0;
     let mut total_llm_error: u64 = 0;
     let mut all_have_denominator = true;
@@ -718,6 +781,10 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
                 }
             }
         }
+        let budget_cell = get("tokens_budget_used");
+        if let Ok(v) = budget_cell.parse::<u64>() {
+            total_budget_used += v;
+        }
         if let Ok(v) = get("tokens").parse::<u64>() {
             total_tokens += v;
         } else {
@@ -750,17 +817,36 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             }
         }
         let cov_line = best_cov
-            .map(|(_, l)| format!("{l}（本轮最好）"))
+            .map(|(_, l)| l)
             .unwrap_or_else(|| "null".to_string());
-        rows.push((n, get("measured"), get("tokens"), get("llm_error"), denom, cov_line, triage, findings));
+        let union_cell = match union_coverage(&out) {
+            Some((inside, total, raw)) => format!("{inside}/{total}（raw={raw}）"),
+            None => "null".to_string(),
+        };
+        rows.push((
+            n,
+            get("measured"),
+            get("tokens"),
+            budget_cell,
+            get("llm_error"),
+            denom,
+            union_cell,
+            cov_line,
+            triage,
+            findings,
+        ));
     }
 
     let mut md = format!(
         "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n- 分母口径：**参与并集的 harness 链接进二进制的分支并集**，不是 crate 全量分支；冻结后跨轮/跨 harness 比较才成立。\n\n",
         args.crate_name,
         args.src.display(),
-        args.planned_rounds()
+        std::fs::read_to_string(args.base.join("manifest.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("rounds_completed").and_then(|x| x.as_u64()))
             .map(|x| x.to_string())
+            .or_else(|| args.planned_rounds().map(|x| x.to_string()))
             .unwrap_or_else(|| "auto（无限进化，手动停止）".into()),
         args.k,
         args.fuzz_secs,
@@ -771,9 +857,11 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "未冻结（有轮次缺分母，不可跨轮比较）"
         }
     );
-    md.push_str("| 轮 | measured | tokens | llm_error | 分母 | 覆盖(分支,本轮最好) | triage | findings |\n|---|---|---|---|---|---|---|---|\n");
-    for (n, m, t, e, d, c, tr, f) in &rows {
-        md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {c} | {tr} | {f} |\n"));
+    md.push_str("| 轮 | measured | tokens(归属) | tokens(预算) | llm_error | 分母 | 覆盖(并集/分母) | 覆盖(最好单路) | triage | findings |\n|---|---|---|---|---|---|---|---|---|---|\n");
+    for (n, m, t, b, e, d, u, c, tr, f) in &rows {
+        md.push_str(&format!(
+            "| r{n} | {m} | {t} | {b} | {e} | {d} | {u} | {c} | {tr} | {f} |\n"
+        ));
     }
     if empty_total > 0 {
         md.push_str(&format!(
@@ -786,7 +874,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         total_tokens.to_string()
     };
     md.push_str(&format!(
-        "\n**合计**：measured={total_measured}，tokens={tokens_cell}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
+        "\n**合计**：measured={total_measured}，tokens(归属)={tokens_cell}，tokens(预算)={total_budget_used}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
     ));
     md.push_str(&format!(
         "\n- 源树身份：`{}`\n- crate 版本：`{}`\n",
@@ -1165,6 +1253,38 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn union_coverage_counts_in_and_out_of_denominator() {
+        let base = std::env::temp_dir().join(format!("ff-union-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("coverage")).unwrap();
+        std::fs::write(
+            base.join("coverage/denominator.json"),
+            r#"{"branches":[["/src/a.rs",1,2],["/src/a.rs",3,4]]}"#,
+        )
+        .unwrap();
+        for (id, branches) in [
+            ("0001", r#"[{"file":"/src/a.rs","line":1,"col":2,"count":1}]"#),
+            ("0002", r#"[{"file":"/src/a.rs","line":3,"col":4,"count":5},{"file":"/src/b.rs","line":9,"col":1,"count":1}]"#),
+        ] {
+            let dir = base.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("profile.json"),
+                format!(r#"{{"functions":[],"branches":{branches}}}"#),
+            )
+            .unwrap();
+        }
+        let (inside, total, raw) = union_coverage(&base).expect("union");
+        assert_eq!((inside, total, raw), (2, 2, 3));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("coverage/union.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["out_of_denominator"], 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 
     #[test]
     fn archive_attempt_moves_incomplete_round_dir() {

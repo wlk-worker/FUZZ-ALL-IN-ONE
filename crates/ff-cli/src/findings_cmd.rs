@@ -164,6 +164,11 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
     // 维护性去重（幂等）：即使调用方没加 --dedupe，也保证 confirmed 账本里
     // 没有同一 crash_signature 的重复记录；`--dedupe` 复用的也是这个入口。
     run_dedupe(out)?;
+    // replay 证据有独立命名空间，但必须有读端：只汇总为候选，绝不进 headline。
+    let replay_candidates = surface_replay_candidates(out)?;
+    if replay_candidates > 0 {
+        println!("replay 候选 {replay_candidates} 条（findings/replay_candidates.json，不计入 headline）");
+    }
 
     let llm_error = read_round_llm_error(out);
     let index = render_index(out, unclassified, llm_error);
@@ -388,6 +393,47 @@ pub struct DedupeReport {
     pub kept: usize,
     /// 被移除（改名 `.json.deduped`）的 finding id，按确定性顺序。
     pub removed: Vec<String>,
+}
+
+/// 汇总 `replay/triage/*.json` 的候选证据（只读结构化 JSON，不写 confirmed）。
+///
+/// replay 命中不进 campaign 的 `crash_reports/`；没有读端时证据等于孤儿。
+/// 这里只产出 `findings/replay_candidates.json`，与 headline 完全隔离。
+pub fn surface_replay_candidates(out: &Path) -> Result<usize, FuzzForgeError> {
+    let dir = out.join("replay/triage");
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    if let Ok(read) = std::fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for path in files {
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if value.get("source").and_then(|x| x.as_str()) != Some("replay") {
+                continue;
+            }
+            if value.get("verdict").and_then(|x| x.as_str()) != Some("candidate") {
+                continue;
+            }
+            entries.push(serde_json::json!({
+                "harness_id": value.get("harness_id"),
+                "anchor": value.get("anchor"),
+                "pre_fix_commit": value.get("pre_fix_commit"),
+                "seed": value.get("seed"),
+                "triage": "candidate",
+            }));
+        }
+    }
+    let target = out.join("findings");
+    std::fs::create_dir_all(&target).map_err(|e| FuzzForgeError::io(&target, e))?;
+    ff_store::atomic_write_json(&target.join("replay_candidates.json"), &entries)?;
+    Ok(entries.len())
 }
 
 /// 按归一化 crash_signature 去重 confirmed finding。
@@ -732,6 +778,32 @@ fn finding_evidence_ok(f: &Finding) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_candidates_are_surfaced_without_confirmed() {
+        let d = std::env::temp_dir().join(format!("ff-replay-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("replay/triage")).unwrap();
+        std::fs::write(
+            d.join("replay/triage/harness_0001_seed_0001_triage.json"),
+            r#"{"harness_id":"0001","verdict":"candidate","anchor":"src/lib.rs:9:2",
+                "source":"replay","pre_fix_commit":"abc","seed":"seed_0001.bin"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("replay/triage/harness_0002_seed_0002_triage.json"),
+            r#"{"harness_id":"0002","verdict":"flaky","anchor":"x","source":"replay"}"#,
+        )
+        .unwrap();
+        assert_eq!(surface_replay_candidates(&d).unwrap(), 1);
+        let text = std::fs::read_to_string(d.join("findings/replay_candidates.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["triage"], "candidate");
+        assert!(!d.join("findings").join("r1-0001.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 
     fn parse(s: &str) -> Finding {
         serde_json::from_str(s).expect("finding json")

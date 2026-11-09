@@ -124,6 +124,17 @@ pub struct RoundVerdict {
     pub reason: &'static str,
 }
 
+/// 分类用 panic 位置：harness/fuzz_targets 里的位置不是库证据，优先 backtrace 的 crate 帧。
+pub fn prefer_crate_frame(recorded: Option<&str>, crate_frame: Option<&str>) -> Option<String> {
+    let in_harness = |p: &str| p.contains("fuzz_targets") || p.contains("/fuzz/");
+    match (recorded, crate_frame) {
+        (Some(p), Some(frame)) if in_harness(p) => Some(frame.to_string()),
+        (Some(p), _) => Some(p.to_string()),
+        (None, Some(frame)) => Some(frame.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn verdict(stage: Stage, status: &'static str, marker_eligible: bool, reason: &'static str) -> RoundVerdict {
     RoundVerdict {
         stage,
@@ -976,10 +987,16 @@ pub fn guidance_matches_spec(text: &str, spec: &DirectionSpec) -> bool {
 pub fn plan_direction_specs(
     guidances: &[(String, String)],
     k: u32,
+    has_elite: bool,
     blockers: &[Blocker],
     uncovered: &[ApiId],
 ) -> Vec<DirectionSpec> {
-    let want = k.saturating_sub(1) as usize;
+    // slot 0 只有在“有精英”时才是字节复制、不占方向；首轮 slot 0 也是新方向。
+    let want = if has_elite {
+        k.saturating_sub(1) as usize
+    } else {
+        k as usize
+    };
     let mut specs: Vec<DirectionSpec> = Vec::new();
     let mut used: Vec<std::collections::BTreeSet<String>> = Vec::new();
     // 1) 每份 guidance 恰好产生一个方向；第 1 节 <3 个 API 的 guidance 不参与。
@@ -1703,7 +1720,8 @@ impl RoundDispatcher {
         // guidance 的输入不再是裸 ApiId 列表：先抽 blocker（为什么没打到），
         // 再让 blocker 优先的 API 池决定方向；证据为空时 plan 内部显式降级。
         let blockers = self.round_blockers(&uncovered);
-        let dir_specs = plan_direction_specs(&guidances, k, &blockers, &uncovered);
+        let has_elite = elite_path.is_some();
+        let dir_specs = plan_direction_specs(&guidances, k, has_elite, &blockers, &uncovered);
         let (specs, planned_k, dir_reason) = if elite_path.is_some() {
             let (specs, actual, reason) = plan_variants("elite", dir_specs, k);
             (specs, actual, reason)
@@ -1711,12 +1729,12 @@ impl RoundDispatcher {
             // 首轮没有精英：slot 0..k 都是独立生成，但方向仍然互斥。
             let mut specs = Vec::new();
             for slot in 0..k {
-                let direction = if dir_specs.len() as u32 >= k {
-                    dir_specs.get(slot as usize).cloned()
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| fallback_spec(slot));
+                // 逐槽取方向：1 个真实方向 + 1 个 fallback 也要保留真实方向，
+                // 不能因为 dir_specs.len() < k 就把整批真实方向丢掉。
+                let direction = dir_specs
+                    .get(slot as usize)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_spec(slot));
                 specs.push(VariantSpec {
                     slot,
                     parent: String::new(),
@@ -2446,11 +2464,15 @@ impl RoundDispatcher {
         repair_dir: &Path,
     ) -> Result<crate::triage::Triage, String> {
         let (replays, crate_frame) = self.replay(binary, artifact).await;
+        // `#[track_caller]` 的库 assert 会把 panic 位置报在 harness 调用点；
+        // 此时优先用 backtrace 里的 crate 帧做机械分类，否则会把库前置条件 panic
+        // 误判成 HarnessCode（smallvec remove/insert_mut 实测）。
+        let effective_panic = prefer_crate_frame(panic_at, crate_frame.as_deref());
         let evidence = CrashEvidence {
             harness_id: harness_id.to_string(),
             artifact: artifact.to_path_buf(),
             binary: binary.to_path_buf(),
-            panic_at: panic_at.map(|s| s.to_string()),
+            panic_at: effective_panic,
             replays,
             table_sha: table_sha.to_string(),
             crate_src: Some(self.cfg.src.clone()),
@@ -4548,9 +4570,16 @@ mod tests {
                     }
                 }
             }
+            let stdout = if spec.command.contains("-max_total_time") {
+                // smoke 需要 final stats；fake 也给出足够 execs 才能 admitted。
+                "#1 DONE cov: 20 ft: 40\nstat::number_of_executed_units: 100000\nstat::average_exec_per_sec: 20000\n"
+                    .to_string()
+            } else {
+                "Finished".to_string()
+            };
             Ok(ShellOutput {
                 status: 0,
-                stdout: "Finished".to_string(),
+                stdout,
                 stderr: String::new(),
                 timed_out: false,
                 elapsed_ms: 5,
@@ -5407,7 +5436,7 @@ mod tests {
             ("harness_0001_s1_guidance.md".to_string(), guidance_md(&["push", "pop", "retain"])),
             ("harness_0001_s2_guidance.md".to_string(), guidance_md(&["truncate", "insert", "remove"])),
         ];
-        let specs = plan_direction_specs(&g, 4, &[], &[]);
+        let specs = plan_direction_specs(&g, 4, true, &[], &[]);
         assert_eq!(specs.len(), 3, "{specs:?}");
         assert_eq!(specs[0].guidance, Some(0));
         assert_eq!(specs[1].guidance, Some(1));
@@ -5420,7 +5449,7 @@ mod tests {
     #[test]
     fn elite_slot0_never_gets_guidance_and_map_is_exact() {
         let g = vec![("g1.md".to_string(), guidance_md(&["push", "pop", "retain"]))];
-        let specs = plan_direction_specs(&g, 2, &[], &[]);
+        let specs = plan_direction_specs(&g, 2, true, &[], &[]);
         let (plans, _, _) = plan_variants("elite", specs, 2);
         assert!(plans[0].direction.is_none(), "slot0 必须是精英本体，不拿 guidance");
         let d = plans[1].direction.as_ref().expect("variant");
@@ -5432,7 +5461,7 @@ mod tests {
     fn guidance_set_equality_rejects_extra_or_missing_api() {
         let text = guidance_md(&["push", "pop", "retain"]);
         let g = vec![("g.md".to_string(), text.clone())];
-        let specs = plan_direction_specs(&g, 2, &[], &[]);
+        let specs = plan_direction_specs(&g, 2, true, &[], &[]);
         let spec = &specs[0];
         assert!(guidance_matches_spec(&text, spec));
         let extra = text.replace("`retain`", "`retain`、`swap_remove`");
@@ -5505,7 +5534,7 @@ mod tests {
 
     #[test]
     fn empty_guidance_fallbacks_are_distinct_directions() {
-        let specs = plan_direction_specs(&[], 6, &[], &[]);
+        let specs = plan_direction_specs(&[], 6, true, &[], &[]);
         assert_eq!(specs.len(), 5, "{specs:?}");
         let fps: std::collections::BTreeSet<String> =
             specs.iter().map(|s| s.fingerprint.clone()).collect();
@@ -5582,6 +5611,25 @@ mod tests {
         .expect("valid");
         assert_eq!(count_valid_guidance(&dir), 1, "degraded 文件不算 guidance");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_caller_harness_location_prefers_crate_frame() {
+        assert_eq!(
+            prefer_crate_frame(
+                Some("/x/fuzz/fuzz_targets/harness_0002.rs:124:35"),
+                Some("/x/src/lib.rs:904:5")
+            )
+            .as_deref(),
+            Some("/x/src/lib.rs:904:5")
+        );
+        assert_eq!(
+            prefer_crate_frame(Some("/x/src/lib.rs:904:5"), Some("/x/src/lib.rs:904:5")).as_deref(),
+            Some("/x/src/lib.rs:904:5")
+        );
+        assert_eq!(prefer_crate_frame(None, Some("/x/src/a.rs:1:2")).as_deref(), Some("/x/src/a.rs:1:2"));
+        assert_eq!(prefer_crate_frame(Some("/x/src/a.rs:1:2"), None).as_deref(), Some("/x/src/a.rs:1:2"));
+        assert_eq!(prefer_crate_frame(None, None), None);
     }
 
     #[test]
@@ -5918,7 +5966,7 @@ mod tests {
         };
         let blockers = build_blockers(&events);
         assert!(!blockers.is_empty(), "未覆盖 API 必须产出 blocker");
-        let specs = plan_direction_specs(&[], 2, &blockers, &apis);
+        let specs = plan_direction_specs(&[], 2, true, &blockers, &apis);
         assert_eq!(specs.len(), 1, "k=2 -> 1 个新方向: {specs:?}");
         assert!(
             specs[0].targets.iter().all(|t| t.owner == "BufReader"),
@@ -5928,9 +5976,22 @@ mod tests {
     }
 
     #[test]
+    fn first_round_uses_coverage_directions_not_fallbacks() {
+        let apis = branch_apis();
+        let specs = plan_direction_specs(&[], 2, false, &[], &apis);
+        assert_eq!(specs.len(), 2, "首轮 k=2 需要 2 个新方向: {specs:?}");
+        assert!(
+            specs.iter().all(|s| {
+                matches!(s.direction, Direction::CoverageGap { .. })
+            }),
+            "首轮方向不能全是 fallback: {specs:?}"
+        );
+    }
+
+    #[test]
     fn empty_blockers_degrade_to_full_uncovered_grouping() {
         let apis = branch_apis();
-        let specs = plan_direction_specs(&[], 2, &[], &apis);
+        let specs = plan_direction_specs(&[], 2, true, &[], &apis);
         // 降级 = 今天的 uncovered_specs 行为：最大的 owner 组排第一。
         assert!(
             specs[0].targets.iter().all(|t| t.owner == "BufWriter"),
