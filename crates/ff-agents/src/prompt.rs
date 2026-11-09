@@ -182,9 +182,10 @@ pub fn coverage_prompt(
 只写「提高 file X 的覆盖率」是无效报告——那是现象，不是指导。
 
 ## 流程
-1. `open` 生产物目录里的 `fuzzers/fuzzer_{harness_id}/run.json`，读 cov/ft/execs/crashes。
+1. `open` 产物目录里的 `coverage/digest.md` 与该槽 `fuzzers/fuzzer_{harness_id}/binary.json`；
+   `run.json` 在 campaign-set 路径下不一定存在，不要把它当唯一数据源。
 2. `open` / `find_file` 读源码，找出哪些公开 API 明显还没被 harness 调用过
-   （对照 run.json 的 cov 与源码里的函数清单）。
+   （对照 digest.md 的覆盖与源码里的函数清单）。
 3. 用 `generate_coverage_guidance_report(harness_id=\"{harness_id}\", content=...)` 写报告。
 4. `exit`。
 "

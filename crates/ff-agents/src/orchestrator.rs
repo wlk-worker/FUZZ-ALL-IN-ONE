@@ -31,8 +31,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// 本轮处于哪个阶段。Manager 的合法动作由它决定——重复派活在结构上不可能。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
+    /// 有 measured campaign，但 coverage 失败/降级；本轮可收尾但不是 complete。
+    #[default]
     /// 还没有可跑的 harness。
     HarnessPending,
     /// 有 harness 但还没跑过任何 campaign。
@@ -41,6 +43,8 @@ pub enum Stage {
     RepairPending,
     /// 有 measured campaign 但还没有本轮 guidance。
     CoveragePending,
+    /// 有 measured，但 coverage 尝试过且降级：轮次可结束，状态不是 complete。
+    CoverageDegraded,
     /// 三件都齐了。
     RoundComplete,
 }
@@ -52,6 +56,7 @@ impl Stage {
             Stage::CampaignPending => "CampaignPending",
             Stage::RepairPending => "RepairPending",
             Stage::CoveragePending => "CoveragePending",
+            Stage::CoverageDegraded => "CoverageDegraded",
             Stage::RoundComplete => "RoundComplete",
         }
     }
@@ -63,7 +68,7 @@ impl Stage {
             Stage::CampaignPending => vec!["executor"],
             Stage::RepairPending => vec!["harness", "executor"],
             Stage::CoveragePending => vec!["coverage"],
-            Stage::RoundComplete => Vec::new(),
+            Stage::CoverageDegraded | Stage::RoundComplete => Vec::new(),
         }
     }
 }
@@ -123,6 +128,10 @@ pub struct RoundReport {
     pub measured: usize,
     pub attribution: Vec<CampaignResult>,
     pub guidances: Vec<PathBuf>,
+    /// 本轮实际阶段（由 dispatcher 唯一决定，render 不再重算）。
+    pub stage: Stage,
+    /// 不同方向数（非精英槽），是有效 K 的唯一口径。
+    pub k_effective: u32,
     pub tokens: u64,
     /// 本轮 triage 会用到的 panic 表 sha256（落盘在产物目录，可审计）。
     pub panic_table_sha: String,
@@ -162,19 +171,7 @@ impl RoundReport {
         let mut out = format!(
             "round: crate={} stage={:?} manager_epochs={} outcome={}\n",
             self.crate_name,
-            if self.measured > 0 && !self.guidances.is_empty() {
-                Stage::RoundComplete
-            } else if self.measured > 0 {
-                Stage::CoveragePending
-            } else if !self.harness_files.is_empty() {
-                if self.campaigns > 0 {
-                    Stage::RepairPending
-                } else {
-                    Stage::CampaignPending
-                }
-            } else {
-                Stage::HarnessPending
-            },
+            self.stage,
             self.manager_epochs,
             self.manager_outcome
         );
@@ -239,6 +236,7 @@ impl RoundReport {
             dir_uniq.len(),
             dir_total
         ));
+        out.push_str(&format!("k_effective={}\n", self.k_effective));
         for (name, sha) in &self.guidance_shas {
             out.push_str(&format!("guidance_sha: {name} {sha}\n"));
         }
@@ -596,7 +594,8 @@ fn plan_directions(guidances: &[(String, String)], k: u32) -> Vec<Direction> {
     let want = k.saturating_sub(1) as usize;
     let mut out: Vec<Direction> = Vec::new();
     for (_, text) in guidances {
-        for api in guidance_api_names(text) {
+        // 一份 guidance 只能产生一个方向；拆成多个 API=把同一文件分给多个槽。
+        if let Some(api) = guidance_api_names(text).into_iter().next() {
             let d = Direction::CoverageGap { api };
             if !out.contains(&d) {
                 out.push(d);
@@ -888,8 +887,21 @@ impl RoundDispatcher {
             .ok();
         }
 
+        let final_stage = self.stage();
+        let k_effective = self
+            .direction_prompt
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|d| d.as_str() != "elite")
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len() as u32
+            })
+            .unwrap_or(0);
         Ok(RoundReport {
             crate_name: self.cfg.crate_name.clone(),
+            stage: final_stage,
+            k_effective,
             manager_epochs: session.stats().epochs,
             manager_outcome: describe(&outcome),
             tokens_attributed: attributed,
@@ -901,10 +913,10 @@ impl RoundDispatcher {
             attribution,
             guidances: list_guidance(&self.ctx.env.root().join("coverage_guidance")),
             guidance_consumed: Self::check_guidance_consumption(self.ctx.env.root()),
-            round_status: if matches!(self.stage(), Stage::RoundComplete) {
-                "complete".to_string()
-            } else {
-                "failed".to_string()
+            round_status: match final_stage {
+                Stage::RoundComplete => "complete".to_string(),
+                Stage::CoverageDegraded => "degraded".to_string(),
+                _ => "failed".to_string(),
             },
             tokens,
             panic_table_sha,
@@ -1067,10 +1079,13 @@ impl RoundDispatcher {
                 .map(|slot| VariantSpec {
                     slot,
                     parent: String::new(),
-                    direction: None,
+                    direction: Some(Direction::Custom {
+                        label: format!("fallback-{slot}"),
+                        instruction: fallback_direction(slot),
+                    }),
                 })
                 .collect();
-            (specs, k, format!("首轮独立生成 {k} 路"))
+            (specs, k, format!("首轮独立生成 {k} 路（每路互斥 fallback 方向）"))
         };
         let k = planned_k;
         if let Ok(mut g) = self.k_plan.lock() {
@@ -1155,6 +1170,13 @@ impl RoundDispatcher {
                     id = id,
                     dir = dir,
                     requirement = requirement
+                )
+            } else if let Some(dir) = spec.direction.as_ref() {
+                format!(
+                    "\n\n## 本轮方向（必须遵守）\n方向：{}\n\
+                     只写这一路；不要与其它槽共享同一组 API。\n\
+                     硬要求：最终文件不能是上一轮的逐字节复制。",
+                    dir.patch_instruction()
                 )
             } else {
                 String::new()
@@ -2128,8 +2150,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             }
         } else if !guidances_new && !coverage_attempted {
             Stage::CoveragePending
+        } else if !guidances_new && coverage_attempted {
+            Stage::CoverageDegraded
         } else {
-            // 降级也算“已尝试”：本轮不再等 guidance，下一轮用 fallback 方向。
             Stage::RoundComplete
         }
     }

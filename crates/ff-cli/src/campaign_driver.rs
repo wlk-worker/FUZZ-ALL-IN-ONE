@@ -60,6 +60,16 @@ async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, F
 ///
 /// `FF_ROUND_TIMEOUT_SECS` 可显式覆盖——运维需要按机器调，验收也需要用短超时验证
 /// "超时真的杀进程"（90 分钟没法在测试里等）。
+/// coverage 是聚合步骤，必须有独立短超时；不能复用 agent-round 的 90 分钟下限。
+fn coverage_timeout() -> std::time::Duration {
+    let secs = std::env::var("FF_COVERAGE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(300);
+    std::time::Duration::from_secs(secs)
+}
+
 fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
     if let Ok(s) = std::env::var("FF_ROUND_TIMEOUT_SECS") {
         if let Ok(n) = s.parse::<u64>() {
@@ -505,7 +515,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
         // coverage 是“下一轮指导”，不是本轮 finding 的前置；失败/全槽崩溃时降级继续，
         // 否则真实的 confirmed 会被 coverage 单点故障挡在 marker 之外（验收 P1-1）。
-        let cov_ok = run_ff(&cov, round_deadline).await.unwrap_or(false);
+        let cov_ok = run_ff(&cov, coverage_timeout()).await.unwrap_or(false);
         if !cov_ok {
             tracing::warn!(round = n, "ff coverage 失败/无可用槽位：本轮继续做 findings，覆盖记 null");
         }
@@ -559,8 +569,14 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         // 全部成功才写完成标记
+        let marker_status = if rr.contains("round_status=degraded") {
+            "degraded"
+        } else {
+            "complete"
+        };
         let marker_body = serde_json::json!({
             "round": n,
+            "status": marker_status,
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
             "completed_at": chrono_now(),
