@@ -491,13 +491,13 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 "R{n} 的 agent-round 失败；已写 report.md（缺测记 null）；已完成的轮次保留，可重跑本命令续跑"
             )));
         }
-        // 失败轮（round_status=failed，典型是 0 measured）不许写完成标记：
+        // 失败轮（round_status=failed 或 marker_eligible=false）不许写完成标记：
         // 否则续跑会把它当成功跳过，永远没有修复机会。
         let rr = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
-        if rr.contains("round_status=failed") {
+        if rr.contains("round_status=failed") || rr.contains("marker_eligible=false") {
             let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
-                "R{n} 的 round_status=failed（0 measured）：已写 report.md，不写完成标记，重跑即重试本轮"
+                "R{n} 的 round_status/marker_eligible 判定为失败（见 round_report.md）：已写 report.md，不写完成标记，重跑即重试本轮"
             )));
         }
 

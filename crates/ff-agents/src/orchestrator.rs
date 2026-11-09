@@ -13,7 +13,9 @@ use crate::campaign::{
     render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner,
     CampaignState, RepairRequest, RepairRunner,
 };
-use crate::evolve::{plan_variants, Direction, VariantSpec};
+use crate::evolve::{
+    plan_variants, render_guidance, witness_gate, ApiId, Direction, DirectionSpec, VariantSpec,
+};
 use crate::panic_table::PanicTable;
 use crate::tool::ShellSpec;
 use crate::triage::{triage, CrashEvidence, Replay, Triage};
@@ -33,9 +35,8 @@ use std::time::{Duration, SystemTime};
 /// 本轮处于哪个阶段。Manager 的合法动作由它决定——重复派活在结构上不可能。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
-    /// 有 measured campaign，但 coverage 失败/降级；本轮可收尾但不是 complete。
-    #[default]
     /// 还没有可跑的 harness。
+    #[default]
     HarnessPending,
     /// 有 harness 但还没跑过任何 campaign。
     CampaignPending,
@@ -71,6 +72,97 @@ impl Stage {
             Stage::CoverageDegraded | Stage::RoundComplete => Vec::new(),
         }
     }
+}
+
+/// coverage 阶段的结果（只有这三种，禁止用 bool 拼出矛盾状态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageStatus {
+    NotAttempted,
+    Ok,
+    Degraded,
+}
+
+impl CoverageStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            CoverageStatus::NotAttempted => "not_attempted",
+            CoverageStatus::Ok => "ok",
+            CoverageStatus::Degraded => "degraded",
+        }
+    }
+}
+
+/// 判定一轮所需的全部输入（来自唯一事实源：产物目录 + 内存计数）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RoundInputs {
+    pub harnesses_new: bool,
+    pub measured: usize,
+    pub ran_campaign: bool,
+    pub has_candidate: bool,
+    /// 本轮**有效** guidance 文件数（三节齐全、目标 API ≥3），不是文件个数。
+    pub guidances_new: usize,
+    pub coverage_attempted: bool,
+    pub coverage_degraded: bool,
+}
+
+/// 一轮的最终判定：stage / status / 是否允许写完成标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundVerdict {
+    pub stage: Stage,
+    /// `complete` / `degraded` / `failed`（唯一词汇表）。
+    pub status: &'static str,
+    pub marker_eligible: bool,
+    pub reason: &'static str,
+}
+
+fn verdict(stage: Stage, status: &'static str, marker_eligible: bool, reason: &'static str) -> RoundVerdict {
+    RoundVerdict {
+        stage,
+        status,
+        marker_eligible,
+        reason,
+    }
+}
+
+/// **单点判定**：stage / round_status / marker_eligible 只在这里产生。
+///
+/// 三条硬规则（专家验收）：
+/// 1. `coverage_degraded=true && guidances_new=0` 永远是 degraded，绝不是 complete；
+/// 2. complete 必须至少有 3 份本轮有效 guidance；
+/// 3. failed 轮不许写完成标记（marker_eligible=false）。
+pub fn decide_round(i: RoundInputs) -> RoundVerdict {
+    if !i.harnesses_new {
+        return verdict(Stage::HarnessPending, "failed", false, "no_new_harness");
+    }
+    if i.coverage_degraded && i.guidances_new == 0 {
+        return verdict(
+            Stage::CoverageDegraded,
+            "degraded",
+            true,
+            "coverage_degraded_zero_guidance",
+        );
+    }
+    if i.measured == 0 {
+        if i.has_candidate {
+            return verdict(Stage::RoundComplete, "complete", true, "candidate_crash_recorded");
+        }
+        if i.ran_campaign {
+            return verdict(Stage::RepairPending, "failed", false, "zero_measured");
+        }
+        return verdict(Stage::CampaignPending, "failed", false, "no_campaign");
+    }
+    if i.guidances_new >= 3 {
+        return verdict(Stage::RoundComplete, "complete", true, "three_valid_guidances");
+    }
+    if !i.coverage_attempted {
+        return verdict(Stage::CoveragePending, "failed", false, "coverage_not_attempted");
+    }
+    let reason = if i.guidances_new == 0 {
+        "coverage_attempted_zero_guidance"
+    } else {
+        "coverage_guidance_below_three"
+    };
+    verdict(Stage::CoverageDegraded, "degraded", true, reason)
 }
 
 /// 一轮的配置。
@@ -153,6 +245,8 @@ pub struct RoundReport {
     pub guidance_consumed: Vec<(String, String)>,
     /// complete / failed（失败轮不许长得像完成）
     pub round_status: String,
+    /// 判定原因（decide_round 的唯一理由标签，审计用）。
+    pub round_reason: String,
     /// 按 agent 汇总的 tokens 与未归属差额（账要平）
     pub tokens_attributed: u64,
     pub tokens_unattributed: u64,
@@ -162,6 +256,25 @@ pub struct RoundReport {
     pub gate_conflicts: usize,
     /// coverage 会话超时/失败，本轮沿用上一轮 guidance（不是静默完成）。
     pub coverage_degraded: bool,
+    /// 是否允许写 campaign_round_complete.json（stage/status 同源）。
+    pub marker_eligible: bool,
+    /// `not_attempted` / `ok` / `degraded`（来自 coverage/attempt.json）。
+    pub coverage_status: String,
+    /// K 计数七件套：请求 / 启动 / 变体 / 准入 / 测量 / 有效 / 不同方向。
+    pub k_launched: u32,
+    pub k_variants: u32,
+    pub k_admitted: u32,
+    pub k_measured: u32,
+    pub measured_campaigns: usize,
+    pub measured_variants: u32,
+    pub distinct_directions: u32,
+    /// 每个 harness 实际绑定的 guidance（name#sha8 / none）——精确映射，无取模。
+    pub slot_guidance: Vec<(String, String)>,
+    /// 所有注入的 guidance 第 1 节是否与本方向 target 集合**相等**。
+    pub guidance_set_ok: bool,
+    /// 每个变体的源码 witness（targets=x/y anti=n diff=bool）。
+    pub witness: Vec<(String, String)>,
+    pub witness_fail: usize,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 }
@@ -195,6 +308,7 @@ impl RoundReport {
             out.push_str(&format!("guidance_consumed: {f}={v}\n"));
         }
         out.push_str(&format!("round_status={}\n", self.round_status));
+        out.push_str(&format!("round_reason={}\n", self.round_reason));
         out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
         out.push_str(&format!("tokens_unattributed={}\n", self.tokens_unattributed));
         // 这三个字段是 campaign_driver / findings / 验收脚本的读取口径，
@@ -204,6 +318,24 @@ impl RoundReport {
             "k_requested={} k_actual={} k_reason={}\n",
             self.k_plan.0, self.k_plan.1, self.k_plan.2
         ));
+        out.push_str(&format!(
+            "k_launched={} k_variants={} k_admitted={} k_measured={}\n",
+            self.k_launched, self.k_variants, self.k_admitted, self.k_measured
+        ));
+        out.push_str(&format!(
+            "measured_campaigns={} measured_variants={} distinct_directions={}\n",
+            self.measured_campaigns, self.measured_variants, self.distinct_directions
+        ));
+        out.push_str(&format!("marker_eligible={}\n", self.marker_eligible));
+        out.push_str(&format!("coverage_status={}\n", self.coverage_status));
+        out.push_str(&format!("guidance_set_ok={}\n", self.guidance_set_ok));
+        for (id, g) in &self.slot_guidance {
+            out.push_str(&format!("slot_guidance: {id}={g}\n"));
+        }
+        for (id, w) in &self.witness {
+            out.push_str(&format!("witness: {id}={w}\n"));
+        }
+        out.push_str(&format!("witness_fail={}\n", self.witness_fail));
         for (id, st) in &self.slot_status {
             out.push_str(&format!("slot_status: {id}={st}\n"));
         }
@@ -497,7 +629,35 @@ pub struct RoundDispatcher {
     coverage_attempted: std::sync::atomic::AtomicBool,
     /// 本轮精英保留槽（slot 0）。corpus 按 lineage 继承靠它，不靠会变的 slot id（B5/M8）。
     elite_slot: Mutex<Option<String>>,
+    /// 本轮开始的 unix 秒：coverage/attempt.json 只对本进程有效（同轮去重，不跨轮）。
+    round_started_unix: u64,
+    /// 本轮 coverage 尝试的最终状态（落盘 coverage/attempt.json）。
+    coverage_attempt: Mutex<Option<CoverageAttempt>>,
+    /// slot → 方向规格（源码 witness / guidance 精确映射的唯一来源）。
+    specs_by_slot: Mutex<std::collections::BTreeMap<u32, Option<DirectionSpec>>>,
+    /// harness id → 实际注入的 guidance（name#sha8 / none）。
+    slot_guidance: Mutex<std::collections::BTreeMap<String, String>>,
+    /// harness id → witness 摘要。
+    witness: Mutex<std::collections::BTreeMap<String, String>>,
+    /// witness 未通过的 harness id（campaign measured 时记 gate_conflict）。
+    witness_failed_ids: Mutex<std::collections::BTreeSet<String>>,
+    witness_fail: std::sync::atomic::AtomicUsize,
+    /// 所有注入 guidance 的第 1 节集合相等校验是否全过。
+    guidance_set_ok: std::sync::atomic::AtomicBool,
+    /// executor 实际准入并跑了多少路。
+    k_admitted: std::sync::atomic::AtomicU32,
     baseline: Baseline,
+}
+
+/// `coverage/attempt.json`：本轮 coverage 是否尝试过、最终状态、证据。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CoverageAttempt {
+    pub round_started_unix: u64,
+    pub status: String,
+    pub reason: String,
+    pub guidances: usize,
+    pub elapsed_ms: u64,
+    pub denominator_sha: String,
 }
 
 /// 一轮编译清扫的结果：ready / failed / dropped 必须显式区分。
@@ -530,12 +690,17 @@ fn load_repair_failures(root: &Path) -> std::collections::BTreeMap<String, u32> 
 #[derive(Debug, Clone, Copy, Default)]
 struct Baseline {
     harnesses: usize,
-    guidances: usize,
 }
 
-/// 去掉注释/字符串后是否语义相同（F2：只改注释不算变异）。
+/// 去掉注释/字符串后再归一化空白，是否语义相同（F2：只改注释/空白不算变异）。
 fn semantic_source_equal(a: &str, b: &str) -> bool {
-    crate::gate::strip_comments_and_strings(a) == crate::gate::strip_comments_and_strings(b)
+    fn norm(s: &str) -> String {
+        crate::gate::strip_comments_and_strings(s)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    norm(a) == norm(b)
 }
 
 /// 没有 guidance 时按槽位给互斥方向，避免 K 路变成同一句"加深 +50%"。
@@ -560,61 +725,164 @@ fn fallback_direction(slot: u32) -> String {
 }
 
 
-/// 从 guidance 的“目标 API 组”提取反引号 API 名（用于方向银行）。
-fn guidance_api_names(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_section = false;
-    for line in text.lines() {
-        let tr = line.trim();
-        if tr.starts_with("## ") {
-            in_section = tr.contains("目标 API");
+/// 一个 API 标签 → ApiId。支持 `owner::method` 与裸 `method`（历史 guidance）。
+fn api_id_from_label(label: &str, file: &str) -> Option<ApiId> {
+    let label = label.trim();
+    if label.is_empty() || label.len() > 120 {
+        return None;
+    }
+    let (owner, method) = match label.rfind("::") {
+        Some(i) => (sanitize_owner(&label[..i]), label[i + 2..].to_string()),
+        None => (String::new(), label.to_string()),
+    };
+    if method.is_empty() || method.contains('<') || method.contains(' ') {
+        return None;
+    }
+    let module_path = file
+        .rsplit_once('/')
+        .map(|(d, _)| d.trim_start_matches("src/").to_string())
+        .unwrap_or_default();
+    let mut id = ApiId::new(module_path, owner, method, file.to_string(), true);
+    id.owner_kind = if id.owner.is_empty() {
+        "module".to_string()
+    } else {
+        "inherent".to_string()
+    };
+    Some(id)
+}
+
+/// 去掉泛型参数，保留 `a::b::Type` 这样的归属路径。
+fn sanitize_owner(owner: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for c in owner.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = (depth - 1).max(0),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim_matches(':').to_string()
+}
+
+fn guidance_set(text: &str) -> std::collections::BTreeSet<String> {
+    crate::session::guidance_api_names(text).into_iter().collect()
+}
+
+/// 一份 guidance 的第 1 节是否与本方向 targets **集合相等**（多一个少一个都不行）。
+pub fn guidance_matches_spec(text: &str, spec: &DirectionSpec) -> bool {
+    let want: std::collections::BTreeSet<String> = spec.targets.iter().map(|t| t.key()).collect();
+    !want.is_empty() && guidance_set(text) == want
+}
+
+/// 方向银行：优先使用真 guidance 的 API 组（精确一一对应），
+/// 再用本轮未覆盖 API 按 owner 分组补齐，最后才是互斥 fallback。
+pub fn plan_direction_specs(
+    guidances: &[(String, String)],
+    k: u32,
+    uncovered: &[ApiId],
+) -> Vec<DirectionSpec> {
+    let want = k.saturating_sub(1) as usize;
+    let mut specs: Vec<DirectionSpec> = Vec::new();
+    // 1) 每份 guidance 恰好产生一个方向；第 1 节 <3 个 API 的 guidance 不参与。
+    for (i, (_, text)) in guidances.iter().enumerate() {
+        if specs.len() >= want {
+            break;
+        }
+        let names = crate::session::guidance_api_names(text);
+        if names.len() < 3 {
             continue;
         }
-        if !in_section {
+        let targets: Vec<ApiId> = names.iter().filter_map(|n| api_id_from_label(n, "")).collect();
+        if targets.len() < 3 {
             continue;
         }
-        for part in line.split('`').skip(1).step_by(2) {
-            let tok = part.trim();
-            if !tok.is_empty()
-                && tok.len() <= 80
-                && tok
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == ':' || c == '_')
-                && !out.iter().any(|x: &String| x == tok)
-            {
-                out.push(tok.to_string());
+        let d = Direction::CoverageGap {
+            api: targets[0].key(),
+        };
+        specs.push(DirectionSpec::new(d, targets, Vec::new()).with_guidance(i));
+    }
+    // 2) 未覆盖 API 按 owner 分组（组内同一 owner 且 ≥3 个 target；targets 互不重叠）。
+    if specs.len() < want {
+        for s in uncovered_specs(uncovered) {
+            if specs.len() >= want {
+                break;
             }
+            if specs.iter().any(|x| x.fingerprint == s.fingerprint) {
+                continue;
+            }
+            let clash = s
+                .targets
+                .iter()
+                .any(|t| specs.iter().any(|x| x.targets.iter().any(|y| y.key() == t.key())));
+            if clash {
+                continue;
+            }
+            specs.push(s);
         }
+    }
+    // 3) anti-targets：其它方向的目标（跨组新增 = 抢别人的方向）。
+    for i in 0..specs.len() {
+        let anti: Vec<ApiId> = specs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .flat_map(|(_, s)| s.targets.clone())
+            .collect();
+        specs[i].anti_targets = anti;
+    }
+    // 4) 还不够就显式 fallback（每路互斥、带参数），绝不重复方向。
+    let mut slot = 1u32;
+    while specs.len() < want {
+        specs.push(fallback_spec(slot));
+        slot += 1;
+    }
+    specs
+}
+
+/// 按 owner 分组未覆盖 API：每组同一 owner、≥3 个 target、组间不重叠。
+pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
+    use std::collections::BTreeMap;
+    let mut by_owner: BTreeMap<String, Vec<ApiId>> = BTreeMap::new();
+    for a in uncovered.iter().filter(|a| a.uncovered) {
+        by_owner.entry(a.owner.clone()).or_default().push(a.clone());
+    }
+    let mut groups: Vec<(String, Vec<ApiId>)> = by_owner.into_iter().collect();
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    for (owner, mut apis) in groups {
+        apis.sort_by(|a, b| a.method.cmp(&b.method));
+        apis.dedup_by(|a, b| a.method == b.method);
+        if apis.len() < 3 {
+            continue;
+        }
+        let targets: Vec<ApiId> = apis.into_iter().take(3).collect();
+        let label = if owner.is_empty() {
+            targets[0].key()
+        } else {
+            owner
+        };
+        out.push(DirectionSpec::new(
+            Direction::CoverageGap { api: label },
+            targets,
+            Vec::new(),
+        ));
     }
     out
 }
 
-/// 方向银行：优先使用真 guidance 的 API 组，不足用互斥 fallback 补齐。
-fn plan_directions(guidances: &[(String, String)], k: u32) -> Vec<Direction> {
-    let want = k.saturating_sub(1) as usize;
-    let mut out: Vec<Direction> = Vec::new();
-    for (_, text) in guidances {
-        // 一份 guidance 只能产生一个方向；拆成多个 API=把同一文件分给多个槽。
-        if let Some(api) = guidance_api_names(text).into_iter().next() {
-            let d = Direction::CoverageGap { api };
-            if !out.contains(&d) {
-                out.push(d);
-                if out.len() >= want {
-                    return out;
-                }
-            }
-        }
-    }
-    let mut slot = 1u32;
-    while out.len() < want {
-        out.push(Direction::Custom {
+fn fallback_spec(slot: u32) -> DirectionSpec {
+    DirectionSpec::new(
+        Direction::Custom {
             label: format!("fallback-{slot}"),
             instruction: fallback_direction(slot),
-        });
-        slot += 1;
-    }
-    out
+        },
+        Vec::new(),
+        Vec::new(),
+    )
 }
+
 /// 每个 agent 会话的阶段硬超时（到点即杀，不让一轮卡到 90 分钟）。
 pub fn stage_budget(kind: AgentKind) -> Duration {
     let specific = match kind {
@@ -721,7 +989,6 @@ impl RoundDispatcher {
         let toolbox = Toolbox::new(env.clone(), cfg.src.clone(), command_runner);
         let baseline = Baseline {
             harnesses: count_ext(&env.root().join("harnesses"), "rs"),
-            guidances: count_guidance(&env.root().join("coverage_guidance")),
         };
         let repair_failures = load_repair_failures(&cfg.out);
         let ctx = Ctx {
@@ -757,6 +1024,18 @@ impl RoundDispatcher {
             coverage_degraded: std::sync::atomic::AtomicBool::new(false),
             coverage_attempted: std::sync::atomic::AtomicBool::new(false),
             elite_slot: Mutex::new(None),
+            round_started_unix: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            coverage_attempt: Mutex::new(None),
+            specs_by_slot: Mutex::new(std::collections::BTreeMap::new()),
+            slot_guidance: Mutex::new(std::collections::BTreeMap::new()),
+            witness: Mutex::new(std::collections::BTreeMap::new()),
+            witness_failed_ids: Mutex::new(std::collections::BTreeSet::new()),
+            witness_fail: std::sync::atomic::AtomicUsize::new(0),
+            guidance_set_ok: std::sync::atomic::AtomicBool::new(true),
+            k_admitted: std::sync::atomic::AtomicU32::new(0),
             baseline,
         })
     }
@@ -887,17 +1166,53 @@ impl RoundDispatcher {
             .ok();
         }
 
-        let final_stage = self.stage();
-        let k_effective = self
+        let verdict = self.evaluate_round();
+        let final_stage = verdict.stage;
+        let specs = self
+            .specs_by_slot
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let k_launched = specs.len() as u32;
+        let k_variants = specs.values().flatten().count() as u32;
+        let distinct_directions = specs
+            .values()
+            .flatten()
+            .map(|d| d.fingerprint.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u32;
+        let k_effective = distinct_directions;
+        let k_admitted = self.k_admitted.load(std::sync::atomic::Ordering::Relaxed);
+        let direction_prompt = self
             .direction_prompt
             .lock()
-            .map(|m| {
-                m.values()
-                    .filter(|d| d.as_str() != "elite")
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len() as u32
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let measured_variants = attribution
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+            .filter(|r| {
+                direction_prompt
+                    .get(&r.id)
+                    .map(|d| d.as_str() != "elite")
+                    .unwrap_or(false)
             })
-            .unwrap_or(0);
+            .count() as u32;
+        let coverage_status = self
+            .coverage_attempt
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.status.clone()))
+            .unwrap_or_else(|| {
+                if self
+                    .coverage_attempted
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    "degraded".to_string()
+                } else {
+                    "not_attempted".to_string()
+                }
+            });
         Ok(RoundReport {
             crate_name: self.cfg.crate_name.clone(),
             stage: final_stage,
@@ -913,11 +1228,8 @@ impl RoundDispatcher {
             attribution,
             guidances: list_guidance(&self.ctx.env.root().join("coverage_guidance")),
             guidance_consumed: Self::check_guidance_consumption(self.ctx.env.root()),
-            round_status: match final_stage {
-                Stage::RoundComplete => "complete".to_string(),
-                Stage::CoverageDegraded => "degraded".to_string(),
-                _ => "failed".to_string(),
-            },
+            round_status: verdict.status.to_string(),
+            round_reason: verdict.reason.to_string(),
             tokens,
             panic_table_sha,
             slot_status: self
@@ -966,6 +1278,27 @@ impl RoundDispatcher {
             coverage_degraded: self
                 .coverage_degraded
                 .load(std::sync::atomic::Ordering::Relaxed),
+            marker_eligible: verdict.marker_eligible,
+            coverage_status,
+            k_launched,
+            k_variants,
+            k_admitted,
+            k_measured: measured as u32,
+            measured_campaigns: measured,
+            measured_variants,
+            distinct_directions,
+            slot_guidance: self
+                .slot_guidance
+                .lock()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            guidance_set_ok: self.guidance_set_ok.load(std::sync::atomic::Ordering::Relaxed),
+            witness: self
+                .witness
+                .lock()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            witness_fail: self.witness_fail.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -1063,29 +1396,29 @@ impl RoundDispatcher {
         // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
         // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
         let guidances: Vec<(String, String)> = self.load_prev_guidance();
-        // 每份真 guidance 最多用一次；不够的槽走 fallback，绝不循环复用。
-        let mut guidance_slots: Vec<Option<usize>> = vec![None; k as usize];
-        for i in 0..guidances.len().min(k.saturating_sub(1) as usize) {
-            guidance_slots[i + 1] = Some(i);
-        }
-        // P1：方向银行 → plan_variants。K 的上限由“可分区方向数”决定，
-        // 不再让 11 个变体共享同一个 fallback/guidance。
+        // 方向规格：每份 guidance 一一对应一个 spec（精确映射，无取模、无拆分）。
+        let uncovered = self.load_uncovered_apis();
+        let dir_specs = plan_direction_specs(&guidances, k, &uncovered);
         let (specs, planned_k, dir_reason) = if elite_path.is_some() {
-            let dirs = plan_directions(&guidances, k);
-            let (specs, actual, reason) = plan_variants("elite", dirs, k);
+            let (specs, actual, reason) = plan_variants("elite", dir_specs, k);
             (specs, actual, reason)
         } else {
-            let specs = (0..k)
-                .map(|slot| VariantSpec {
+            // 首轮没有精英：slot 0..k 都是独立生成，但方向仍然互斥。
+            let mut specs = Vec::new();
+            for slot in 0..k {
+                let direction = if dir_specs.len() as u32 >= k {
+                    dir_specs.get(slot as usize).cloned()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| fallback_spec(slot));
+                specs.push(VariantSpec {
                     slot,
                     parent: String::new(),
-                    direction: Some(Direction::Custom {
-                        label: format!("fallback-{slot}"),
-                        instruction: fallback_direction(slot),
-                    }),
-                })
-                .collect();
-            (specs, k, format!("首轮独立生成 {k} 路（每路互斥 fallback 方向）"))
+                    direction: Some(direction),
+                });
+            }
+            (specs, k, format!("首轮独立生成 {k} 路（每路互斥方向）"))
         };
         let k = planned_k;
         if let Ok(mut g) = self.k_plan.lock() {
@@ -1113,15 +1446,28 @@ impl RoundDispatcher {
             if let Ok(mut m) = slot_of.lock() {
                 m.insert(id.clone(), slot);
             }
+            if let Ok(mut m) = self.specs_by_slot.lock() {
+                m.insert(slot, spec.direction.clone());
+            }
             let ctx = self.ctx.clone();
-            // 方向：slot 0 = 逐字节保留精英；其余槽按 guidance 打一个方向。
-            // 注意：guidance 不能按 slot 直接取（`guidances.get(slot)` 是 off-by-one，
-            // 会让 slot0 拿到指导、变体拿不到）。slot0 不参与分配，变体从 0 开始循环取。
-            let guidance_idx = if matches!(spec.direction, Some(Direction::CoverageGap { .. })) {
-                guidance_slots.get(slot as usize).copied().flatten()
-            } else {
-                None
-            };
+            // guidance 与方向的映射来自 spec.guidance（确定性 A+B 写入时记录），
+            // 不再按 slot 猜；并且必须通过“第 1 节集合相等”校验，否则不注入。
+            let guidance_idx = spec.direction.as_ref().and_then(|d| d.guidance).filter(|i| {
+                let ok = guidances
+                    .get(*i)
+                    .map(|(_, text)| {
+                        spec.direction
+                            .as_ref()
+                            .map(|d| guidance_matches_spec(text, d))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !ok {
+                    self.guidance_set_ok
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                ok
+            });
             let direction_label = if slot == 0 && elite_path.is_some() {
                 "elite".to_string()
             } else {
@@ -1183,11 +1529,12 @@ impl RoundDispatcher {
             };
             let guidance_note = match guidance_idx.and_then(|i| guidances.get(i)) {
                 Some((name, text)) => {
+                    let tag = format!("{name}#{}", &sha256(text.as_bytes())[..8]);
                     if let Ok(mut m) = self.guidance_prompt.lock() {
-                        m.insert(
-                            id.clone(),
-                            format!("{name}#{}", &sha256(text.as_bytes())[..8]),
-                        );
+                        m.insert(id.clone(), tag.clone());
+                    }
+                    if let Ok(mut m) = self.slot_guidance.lock() {
+                        m.insert(id.clone(), tag);
                     }
                     format!(
                         "\n\n[上一轮 guidance：{name}]（照着它选 API 与参数，不要另起一套）\n{text}"
@@ -1195,6 +1542,9 @@ impl RoundDispatcher {
                 }
                 None => {
                     if let Ok(mut m) = self.guidance_prompt.lock() {
+                        m.insert(id.clone(), "none".to_string());
+                    }
+                    if let Ok(mut m) = self.slot_guidance.lock() {
                         m.insert(id.clone(), "none".to_string());
                     }
                     String::new()
@@ -1322,6 +1672,32 @@ impl RoundDispatcher {
                     }
                     if let Some(reason) = elite_status {
                         st = reason;
+                    }
+                    // 源码级 witness：变体必须真的新增目标 API、不新增别的方向、且有语义差异。
+                    if slot > 0 {
+                        let spec = self
+                            .specs_by_slot
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&slot).cloned().flatten());
+                        if let (Some(dir), Some(elite)) = (spec, elite_path.as_ref()) {
+                            let parent_src = std::fs::read_to_string(elite).unwrap_or_default();
+                            let variant_src = std::fs::read_to_string(&mine).unwrap_or_default();
+                            let g = witness_gate(&parent_src, &variant_src, &dir);
+                            if let Ok(mut m) = self.witness.lock() {
+                                m.insert(id.clone(), g.summary());
+                            }
+                            if !g.passed() {
+                                self.witness_fail
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if let Ok(mut m) = self.witness_failed_ids.lock() {
+                                    m.insert(id.clone());
+                                }
+                                if st == "ok" {
+                                    st = "witness_fail";
+                                }
+                            }
+                        }
                     }
                     if let Ok(mut m) = self.slot_status.lock() {
                         m.insert(id, st.to_string());
@@ -1485,6 +1861,33 @@ impl RoundDispatcher {
                         let b = std::fs::read_to_string(elite).unwrap_or_default();
                         if semantic_source_equal(&a, &b) {
                             st = "empty_mutation";
+                        }
+                    }
+                }
+                if slot > 0 {
+                    let spec = self
+                        .specs_by_slot
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&slot).cloned().flatten());
+                    if let (Some(dir), Some(elite)) = (spec, elite_path.as_ref()) {
+                        let parent_src = std::fs::read_to_string(elite).unwrap_or_default();
+                        let variant_src = std::fs::read_to_string(&mine).unwrap_or_default();
+                        let g = witness_gate(&parent_src, &variant_src, &dir);
+                        if let Ok(mut m) = self.witness.lock() {
+                            m.insert(id.clone(), g.summary());
+                        }
+                        if !g.passed() {
+                            self.witness_fail
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(mut m) = self.witness_failed_ids.lock() {
+                                m.insert(id.clone());
+                            }
+                            if st == "ok" || st == "retry_failed" {
+                                st = "witness_fail";
+                            }
+                        } else if st == "witness_fail" {
+                            st = "ok";
                         }
                     }
                 }
@@ -1936,6 +2339,23 @@ impl RoundDispatcher {
             tracing::warn!("非 ff-cli 进程：跳过 coverage digest 前置（测试/嵌入）");
             return Ok(());
         }
+        // 显式缺路径：没有 fuzzer 产物时，错误必须带路径，不能只报 "No such file or directory"。
+        let fuzzers = out.join("fuzzers");
+        if !fuzzers.is_dir() {
+            return Err(format!(
+                "缺少 {}（本轮没有任何 fuzzer 产物，coverage 无法计算）",
+                fuzzers.display()
+            ));
+        }
+        let has_corpus = std::fs::read_dir(&fuzzers)
+            .map(|it| it.flatten().any(|e| e.path().join("corpus").is_dir()))
+            .unwrap_or(false);
+        if !has_corpus {
+            return Err(format!(
+                "{} 下没有任何 fuzzer_*/corpus/（先跑 executor 再算 coverage）",
+                fuzzers.display()
+            ));
+        }
         let mut cmd = tokio::process::Command::new(exe);
         cmd.arg("coverage")
             .arg("--src")
@@ -1949,10 +2369,23 @@ impl RoundDispatcher {
                 cmd.arg("--denominator").arg(frozen);
             }
         }
-        let output = cmd
-            .output()
-            .await
-            .map_err(|e| format!("跑 coverage 失败: {e}"))?;
+        let output = {
+            // 覆盖计算必须有独立超时：它跑的是 llvm-cov，卡住会把整轮拖到 90 分钟（实测）。
+            let timeout_s = std::env::var("FF_COVERAGE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(300);
+            match tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output()).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return Err(format!("跑 coverage 失败: {e}")),
+                Err(_) => {
+                    return Err(format!(
+                        "coverage 超时（>{timeout_s}s，FF_COVERAGE_TIMEOUT_SECS）"
+                    ))
+                }
+            }
+        };
         if !output.status.success() {
             return Err(format!(
                 "coverage 失败（{}）：{}",
@@ -1964,6 +2397,249 @@ impl RoundDispatcher {
             ));
         }
         Ok(())
+    }
+
+    /// 本轮 coverage 尝试是否已经完成（只认本进程这一轮，跨轮必然重算）。
+    fn coverage_done_this_round(&self) -> Option<CoverageAttempt> {
+        let a = self.coverage_attempt.lock().ok()?.clone()?;
+        if a.round_started_unix == self.round_started_unix && a.status != "running" {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    /// 落盘 `coverage/attempt.json`（并同步内存里的唯一状态）。
+    fn write_coverage_attempt(
+        &self,
+        status: &str,
+        reason: &str,
+        guidances: usize,
+        started: std::time::Instant,
+    ) {
+        let root = self.ctx.env.root();
+        let denominator_sha = std::fs::read(root.join("coverage/denominator.json"))
+            .map(|b| sha256(&b))
+            .unwrap_or_default();
+        let a = CoverageAttempt {
+            round_started_unix: self.round_started_unix,
+            status: status.to_string(),
+            reason: reason.to_string(),
+            guidances,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            denominator_sha,
+        };
+        let path = root.join("coverage/attempt.json");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&a).unwrap_or_default());
+        if let Ok(mut g) = self.coverage_attempt.lock() {
+            *g = Some(a);
+        }
+    }
+
+    fn degrade_coverage(&self, reason: &str, started: std::time::Instant) -> String {
+        self.coverage_degraded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.coverage_attempted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let note = self.write_degraded_guidance(reason);
+        self.write_coverage_attempt("degraded", reason, 0, started);
+        tracing::warn!(reason, "coverage 降级：{note}");
+        note
+    }
+
+    /// 从本轮覆盖档案读未覆盖 API（只读 profile.json，不依赖 LLM）。
+    fn load_uncovered_apis(&self) -> Vec<ApiId> {
+        let root = self.ctx.env.root();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if root.join("coverage/profile.json").is_file() {
+            paths.push(root.join("coverage/profile.json"));
+        }
+        if let Ok(it) = std::fs::read_dir(root.join("fuzzers")) {
+            let mut fuzzers: Vec<PathBuf> = it.flatten().map(|e| e.path()).collect();
+            fuzzers.sort();
+            for d in fuzzers {
+                let p = d.join("coverage/profile.json");
+                if p.is_file() {
+                    paths.push(p);
+                }
+            }
+        }
+        let mut api: std::collections::BTreeMap<String, ApiId> = std::collections::BTreeMap::new();
+        for p in paths {
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) else {
+                continue;
+            };
+            for f in funcs {
+                let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let file = f.get("file").and_then(|n| n.as_str()).unwrap_or("");
+                if name.is_empty() || file.is_empty() {
+                    continue;
+                }
+                if name.contains("harness") || !file.contains("/src/") {
+                    continue;
+                }
+                let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                let total = f
+                    .get("branches_total")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0);
+                let covered = f
+                    .get("branches_covered")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0);
+                let uncovered = count == 0 || covered < total;
+                if !uncovered {
+                    continue;
+                }
+                if let Some(id) = api_id_from_label(name, file) {
+                    api.entry(id.key()).or_insert(id);
+                }
+            }
+        }
+        api.into_values().collect()
+    }
+
+    /// coverage 阶段：算六级覆盖 → **确定性**写 3 份 guidance → LLM 只补第 2/3 节。
+    async fn run_coverage(&self, task: &str) -> Result<String, String> {
+        // 同轮去重：本轮已经尝试过就不再重复算（coverage 不是免费操作）。
+        if let Some(a) = self.coverage_done_this_round() {
+            return Ok(format!(
+                "coverage: 本轮已尝试过（status={}，guidances={}），不重复计算",
+                a.status, a.guidances
+            ));
+        }
+        let started = std::time::Instant::now();
+        self.write_coverage_attempt("running", "start", 0, started);
+        if let Err(e) = self.ensure_coverage_digest().await {
+            return Ok(self.degrade_coverage(&format!("coverage_digest_failed: {e}"), started));
+        }
+        let id = self.current_harness_id();
+        let gdir = self.ctx.env.root().join("coverage_guidance");
+        if let Err(e) = std::fs::create_dir_all(&gdir) {
+            return Ok(self.degrade_coverage(&format!("guidance_dir_failed: {e}"), started));
+        }
+        // A 段：方向规格来自覆盖档案，按 owner 分组、targets 不重叠。
+        let uncovered = self.load_uncovered_apis();
+        let mut specs: Vec<DirectionSpec> = uncovered_specs(&uncovered).into_iter().take(3).collect();
+        if specs.len() < 3 {
+            // 覆盖档案不足以确定性分组：退回 LLM 生成（A+B 不可用，但 guidance 仍可消费）。
+            let fallback_task = format!(
+                "{task}\n\n[硬要求] 覆盖档案里可确定性分组的 API 只有 {} 组。\
+                 请在 token 预算内**先写至少 3 份**逐路 guidance（每份尽量 ≤1200 字）；\
+                 每份必须含 `## 目标 API 组`（≥3 个反引号 API 名）、`## 必需 helper`、`## 期望参数值`；\
+                 先写 3 份再补充第 4 份，不要先读完整源码才动笔。",
+                specs.len()
+            );
+            let outcome = self.ctx.run_agent(AgentKind::Coverage, &fallback_task, &id).await;
+            self.coverage_attempted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let note = match &outcome {
+                Ok(run) => run.outcome.clone(),
+                Err(e) => format!("LLM 失败：{e}"),
+            };
+            if let Ok(run) = outcome {
+                self.record(run);
+            }
+            let valid = count_valid_guidance(&gdir);
+            if valid == 0 {
+                let reason = format!(
+                    "guidance_llm_empty: deterministic_groups={} ({note})",
+                    specs.len()
+                );
+                return Ok(self.degrade_coverage(&reason, started));
+            }
+            self.write_coverage_attempt(
+                if valid >= 3 { "ok" } else { "degraded" },
+                "llm_guidance_fallback",
+                valid,
+                started,
+            );
+            return Ok(format!(
+                "coverage: LLM fallback 写入 {valid} 份 guidance（确定性分组不足：{}）",
+                specs.len()
+            ));
+        }
+        for i in 0..specs.len() {
+            let anti: Vec<ApiId> = specs
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, s)| s.targets.clone())
+                .collect();
+            specs[i].anti_targets = anti;
+        }
+        let directions = serde_json::json!({ "harness_id": id, "specs": specs });
+        let _ = std::fs::write(
+            gdir.join("directions.json"),
+            serde_json::to_vec_pretty(&directions).unwrap_or_default(),
+        );
+        // B 段：确定性渲染（不依赖 LLM）。
+        let mut rendered: Vec<(String, String, DirectionSpec)> = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let name = format!("harness_{id}_s{}_guidance.md", i + 1);
+            let text = render_guidance(spec, &id, i + 1);
+            if let Err(e) = std::fs::write(gdir.join(&name), text.as_bytes()) {
+                return Ok(self.degrade_coverage(&format!("guidance_write_failed: {e}"), started));
+            }
+            rendered.push((name, text, spec.clone()));
+        }
+        // LLM 只允许增强第 2/3 节；第 1 节集合不相等就恢复确定性版本。
+        let files = rendered
+            .iter()
+            .map(|(n, _, _)| n.clone())
+            .collect::<Vec<_>>()
+            .join("、");
+        let enrich_task = format!(
+            "{task}\n\n[硬约束] 本轮 guidance 已由确定性渲染写好：{files}。\n\
+             你只能修改这三个文件的第 2、3 节（`## 必需 helper` / `## 期望参数值`），\
+             **禁止修改第 1 节 `## 目标 API 组`、禁止新增/删除/改名文件**。\n\
+             每份补一条本 crate 特有的调用顺序与参数边界；没有把握就原样保留。"
+        );
+        let outcome = self.ctx.run_agent(AgentKind::Coverage, &enrich_task, &id).await;
+        let mut valid = 0usize;
+        let mut all_match = true;
+        for (name, expected, spec) in &rendered {
+            let path = gdir.join(name);
+            let got = std::fs::read_to_string(&path).unwrap_or_default();
+            let ok_set = guidance_matches_spec(&got, spec);
+            if !ok_set {
+                all_match = false;
+                let _ = std::fs::write(&path, expected.as_bytes());
+            }
+            let final_text = std::fs::read_to_string(&path).unwrap_or_default();
+            if crate::session::guidance_text_ok(&final_text) {
+                valid += 1;
+            }
+        }
+        self.coverage_attempted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.guidance_set_ok
+            .store(all_match, std::sync::atomic::Ordering::Relaxed);
+        if valid < 3 {
+            let reason = format!(
+                "deterministic_guidance_below_three: {valid}/3 valid, set_ok={all_match}"
+            );
+            return Ok(self.degrade_coverage(&reason, started));
+        }
+        let llm_note = match outcome {
+            Ok(run) => {
+                let o = run.outcome.clone();
+                self.record(run);
+                format!("LLM 增强：{o}")
+            }
+            Err(e) => format!("LLM 增强失败（确定性 guidance 不受影响）：{e}"),
+        };
+        self.write_coverage_attempt("ok", "deterministic_guidance", valid, started);
+        Ok(format!("coverage: 写入 {valid} 份确定性 guidance；{llm_note}"))
     }
 
 
@@ -2102,8 +2778,13 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         format!("coverage_degraded: {reason}（state/coverage_degraded.md）")
     }
 
-    /// 当前阶段。**这是 Manager 合法动作的唯一来源。**
+    /// 当前阶段。**这是 Manager 合法动作的唯一来源**（内部只调 evaluate_round）。
     fn stage(&self) -> Stage {
+        self.evaluate_round().stage
+    }
+
+    /// 收集本轮判定输入（唯一事实源：产物目录 + 内存计数）。
+    fn round_inputs(&self) -> RoundInputs {
         let root = self.ctx.env.root();
         let harnesses_new = count_ext(&root.join("harnesses"), "rs") > self.baseline.harnesses;
         let measured = self
@@ -2111,50 +2792,41 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             .lock()
             .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
             .unwrap_or(0);
-        let guidances_new =
-            count_guidance(&root.join("coverage_guidance")) > self.baseline.guidances;
-        let coverage_attempted = self
-            .coverage_attempted
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if !harnesses_new {
-            Stage::HarnessPending
-        } else if measured == 0 {
-            // 全槽崩溃但有 candidate/library-bug 时，本轮不是“失败”，而是“发现了候选缺陷”：
-            // 必须进入 RoundComplete 让 findings 落账本；否则 repair 拒绝改 candidate、
-            // measured_zero 止损，真实崩溃永远到不了 confirmed（验收 P0-3/P1-2）。
-            let has_candidate = self
-                .triaged
-                .lock()
-                .map(|m| {
-                    m.values().any(|t| {
-                        matches!(
-                            t.verdict,
-                            crate::triage::Verdict::Candidate | crate::triage::Verdict::LibraryBug
-                        )
-                    })
+        let ran_campaign = self
+            .attribution
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        let has_candidate = self
+            .triaged
+            .lock()
+            .map(|m| {
+                m.values().any(|t| {
+                    matches!(
+                        t.verdict,
+                        crate::triage::Verdict::Candidate | crate::triage::Verdict::LibraryBug
+                    )
                 })
-                .unwrap_or(false);
-            if has_candidate {
-                Stage::RoundComplete
-            } else {
-                let ran_campaign = self
-                    .attribution
-                    .lock()
-                    .map(|g| !g.is_empty())
-                    .unwrap_or(false);
-                if ran_campaign {
-                    Stage::RepairPending
-                } else {
-                    Stage::CampaignPending
-                }
-            }
-        } else if !guidances_new && !coverage_attempted {
-            Stage::CoveragePending
-        } else if !guidances_new && coverage_attempted {
-            Stage::CoverageDegraded
-        } else {
-            Stage::RoundComplete
+            })
+            .unwrap_or(false);
+        RoundInputs {
+            harnesses_new,
+            measured,
+            ran_campaign,
+            has_candidate,
+            guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
+            coverage_attempted: self
+                .coverage_attempted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            coverage_degraded: self
+                .coverage_degraded
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// **单点判定**：stage / status / marker_eligible 都来自 decide_round。
+    fn evaluate_round(&self) -> RoundVerdict {
+        decide_round(self.round_inputs())
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -2317,6 +2989,8 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             return Err("准入后仍没有可跑的 harness".to_string());
         }
         let k = plans.len();
+        self.k_admitted
+            .store(k as u32, std::sync::atomic::Ordering::Relaxed);
         let mut results = runner.run_set(plans.clone()).await?;
         // canonical harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
         let shared = crate::seed::shared_corpus_dir(seed_root);
@@ -2500,6 +3174,25 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 .map_err(|e| format!("写 Repair 指令失败: {e}"))?;
             repairs += 1;
         }
+        // witness 失败但 campaign 仍然 measured：执行期与源码门控结论相反 -> gate_conflicts++。
+        {
+            let failed = self
+                .witness_failed_ids
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let mut conflicts = 0usize;
+            for r in results.iter().filter(|r| r.state == CampaignState::Measured) {
+                if failed.contains(&r.id) {
+                    conflicts += 1;
+                }
+            }
+            if conflicts > 0 {
+                self.gate_conflicts
+                    .fetch_add(conflicts, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(conflicts, "witness 未通过但 campaign measured：记 gate_conflict");
+            }
+        }
         if let Ok(mut slot) = self.attribution.lock() {
             *slot = results.clone();
         }
@@ -2531,56 +3224,7 @@ impl SubAgentRunner for RoundDispatcher {
                 self.run_campaign_set().await
             }
             "coverage" | "coverage_analyzer" | "coverageanalyzeragent" | "coverageagent" => {
-                // 先算六级覆盖（会写 coverage/denominator.json 与 digest.md），再派 agent。
-                // 覆盖计算失败也必须降级，不能 `?` 把整轮卡在 CoveragePending（实测 r2 12 epoch 耗尽）。
-                if let Err(e) = self.ensure_coverage_digest().await {
-                    self.coverage_degraded
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.coverage_attempted
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    let note = self.write_degraded_guidance(&format!("coverage_digest_failed: {e}"));
-                    tracing::warn!(error = %e, "coverage 覆盖计算失败，降级：{note}");
-                    return Ok(note);
-                }
-                let id = self.current_harness_id();
-                // 覆盖会话最常见的失败不是“没看懂”，而是读太多后在写第一份时 token 到线。
-                // 强制先写 3 份短的互异 guidance，再扩展。
-                let coverage_task = format!(
-                    "{task}\n\n[硬要求] 在 token 预算内**先写至少 3 份**逐路 guidance（每份尽量 ≤1200 字）；\
-                     每份必须含 `## 目标 API 组`（≥3 个反引号 API 名）、`## 必需 helper`、`## 期望参数值`；\
-                     先写 3 份再补充第 4 份，不要先读完整源码才动笔。"
-                );
-                let gdir = self.ctx.env.root().join("coverage_guidance");
-                let before = count_guidance(&gdir);
-                match self.ctx.run_agent(AgentKind::Coverage, &coverage_task, &id).await {
-                    Ok(run) => {
-                        let outcome = run.outcome.clone();
-                        self.record(run);
-                        let after = count_guidance(&gdir);
-                        self.coverage_attempted
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        if after <= before {
-                            // agent 正常退出但没写 guidance：写 degraded 占位，
-                            // 否则 stage() 永远停在 CoveragePending（实测 12 epoch 耗尽）。
-                            self.coverage_degraded
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            let note = self.write_degraded_guidance("coverage_agent_no_output");
-                            tracing::warn!("coverage 无新 guidance，降级：{note}");
-                            return Ok(note);
-                        }
-                        Ok(outcome)
-                    }
-                    Err(e) => {
-                        // coverage 是"下一轮的指导"，不是本轮成败：超时/失败降级，沿用上一轮。
-                        self.coverage_degraded
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.coverage_attempted
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        let note = self.write_degraded_guidance(&e);
-                        tracing::warn!(error = %e, "coverage 降级：{note}");
-                        Ok(note)
-                    }
-                }
+                self.run_coverage(task).await
             }
             other => Err(format!(
                 "未知 agent `{other}`。LLM 会话可派：harness / executor / coverage；\
@@ -2639,7 +3283,8 @@ impl SubAgentRunner for RoundDispatcher {
     }
 
     fn round_complete(&self) -> bool {
-        self.stage() == Stage::RoundComplete
+        // 终态 = complete 或 degraded（degraded 也结束本轮，但状态绝不是 complete）。
+        matches!(self.stage(), Stage::RoundComplete | Stage::CoverageDegraded)
     }
 }
 
@@ -2743,6 +3388,18 @@ fn list_guidance(dir: &Path) -> Vec<PathBuf> {
 
 fn count_guidance(dir: &Path) -> usize {
     list_guidance(dir).len()
+}
+
+/// 有效 guidance 数：三节齐全、目标 API ≥3，且不是 `_degraded.md`。
+fn count_valid_guidance(dir: &Path) -> usize {
+    list_guidance(dir)
+        .into_iter()
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .map(|t| crate::session::guidance_text_ok(&t))
+                .unwrap_or(false)
+        })
+        .count()
 }
 
 fn count_ext(dir: &Path, ext: &str) -> usize {
@@ -3649,20 +4306,174 @@ mod tests {
         assert_eq!(dirs.len(), 12, "{dirs:?}");
     }
 
+    fn guidance_md(names: &[&str]) -> String {
+        let list = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、");
+        format!("## 目标 API 组\n- {list}\n## 必需 helper\n- x\n## 期望参数值\n- 1\n")
+    }
+
     #[test]
-    fn plan_directions_uses_guidance_then_distinct_fallbacks() {
-        let g = vec![(
-            "g.md".to_string(),
-            "## 目标 API 组\n- `push`、`pop`、`retain`\n## 必需 helper\n- x\n## 期望参数值\n- 1\n"
-                .to_string(),
-        )];
-        let dirs = plan_directions(&g, 5);
-        assert!(dirs.len() >= 4, "{dirs:?}");
-        let (specs, k, _) = plan_variants("elite", dirs, 5);
-        assert_eq!(k, 5);
-        let labels: Vec<String> = specs.iter().filter_map(|s| s.direction.as_ref().map(|d| d.label())).collect();
-        let uniq: std::collections::BTreeSet<&String> = labels.iter().collect();
-        assert_eq!(uniq.len(), labels.len(), "{labels:?}");
+    fn guidance_specs_map_one_to_one_and_set_equals() {
+        let g = vec![
+            ("harness_0001_s1_guidance.md".to_string(), guidance_md(&["push", "pop", "retain"])),
+            ("harness_0001_s2_guidance.md".to_string(), guidance_md(&["truncate", "insert", "remove"])),
+        ];
+        let specs = plan_direction_specs(&g, 4, &[]);
+        assert_eq!(specs.len(), 3, "{specs:?}");
+        assert_eq!(specs[0].guidance, Some(0));
+        assert_eq!(specs[1].guidance, Some(1));
+        assert!(guidance_matches_spec(&g[0].1, &specs[0]));
+        assert!(guidance_matches_spec(&g[1].1, &specs[1]));
+        assert!(!specs[0].anti_targets.is_empty(), "anti-targets 必须来自其它方向");
+        assert_ne!(specs[0].fingerprint, specs[1].fingerprint);
+    }
+
+    #[test]
+    fn elite_slot0_never_gets_guidance_and_map_is_exact() {
+        let g = vec![("g1.md".to_string(), guidance_md(&["push", "pop", "retain"]))];
+        let specs = plan_direction_specs(&g, 2, &[]);
+        let (plans, _, _) = plan_variants("elite", specs, 2);
+        assert!(plans[0].direction.is_none(), "slot0 必须是精英本体，不拿 guidance");
+        let d = plans[1].direction.as_ref().expect("variant");
+        assert_eq!(d.guidance, Some(0), "变体必须精确绑定 guidance 0");
+        assert!(guidance_matches_spec(&g[0].1, d));
+    }
+
+    #[test]
+    fn guidance_set_equality_rejects_extra_or_missing_api() {
+        let text = guidance_md(&["push", "pop", "retain"]);
+        let g = vec![("g.md".to_string(), text.clone())];
+        let specs = plan_direction_specs(&g, 2, &[]);
+        let spec = &specs[0];
+        assert!(guidance_matches_spec(&text, spec));
+        let extra = text.replace("`retain`", "`retain`、`swap_remove`");
+        assert!(!guidance_matches_spec(&extra, spec), "多一个 API 必须拒绝");
+        let missing = text.replace("、`retain`", "");
+        assert!(!guidance_matches_spec(&missing, spec), "少一个 API 必须拒绝");
+    }
+
+    #[test]
+    fn uncovered_specs_group_by_owner_and_do_not_overlap() {
+        let mut apis = Vec::new();
+        for m in ["fill_buf", "consume", "capacity"] {
+            apis.push(ApiId::new("io", "BufReader", m, "src/io/buf_reader.rs", true));
+        }
+        for m in ["flush", "write", "buffer"] {
+            apis.push(ApiId::new("io", "BufWriter", m, "src/io/buf_writer.rs", true));
+        }
+        for m in ["poll_read", "poll_write"] {
+            apis.push(ApiId::new("io", "Tiny", m, "src/io/tiny.rs", true));
+        }
+        let specs = uncovered_specs(&apis);
+        assert_eq!(specs.len(), 2, "{specs:?}");
+        for s in &specs {
+            let owners: std::collections::BTreeSet<&str> =
+                s.targets.iter().map(|t| t.owner.as_str()).collect();
+            assert_eq!(owners.len(), 1, "一个方向不许跨 owner: {owners:?}");
+        }
+        let all: Vec<String> = specs
+            .iter()
+            .flat_map(|s| s.targets.iter().map(|t| t.key()))
+            .collect();
+        let uniq: std::collections::BTreeSet<&String> = all.iter().collect();
+        assert_eq!(uniq.len(), all.len(), "targets 必须两两不交: {all:?}");
+    }
+
+    #[test]
+    fn guidance_count_ignores_degraded_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "ff-count-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("_degraded.md"),
+            guidance_md(&["push", "pop", "retain"]),
+        )
+        .expect("degraded");
+        std::fs::write(
+            dir.join("harness_0001_s1_guidance.md"),
+            guidance_md(&["push", "pop", "retain"]),
+        )
+        .expect("valid");
+        assert_eq!(count_valid_guidance(&dir), 1, "degraded 文件不算 guidance");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn degraded_round_is_never_complete() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 3,
+            ran_campaign: true,
+            guidances_new: 0,
+            coverage_attempted: true,
+            coverage_degraded: true,
+            ..Default::default()
+        });
+        assert_eq!(v.stage, Stage::CoverageDegraded);
+        assert_eq!(v.status, "degraded");
+        assert!(v.marker_eligible, "degraded 可以收尾，但绝不是 complete");
+    }
+
+    #[test]
+    fn complete_requires_three_valid_guidances() {
+        let two = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 1,
+            ran_campaign: true,
+            guidances_new: 2,
+            coverage_attempted: true,
+            ..Default::default()
+        });
+        assert_eq!(two.status, "degraded");
+        assert_ne!(two.stage, Stage::RoundComplete);
+        let three = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 1,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            ..Default::default()
+        });
+        assert_eq!(three.status, "complete");
+        assert_eq!(three.stage, Stage::RoundComplete);
+    }
+
+    #[test]
+    fn failed_round_is_not_marker_eligible() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 0,
+            ran_campaign: true,
+            ..Default::default()
+        });
+        assert_eq!(v.stage, Stage::RepairPending);
+        assert!(!v.marker_eligible);
+        assert_eq!(v.status, "failed");
+    }
+
+    #[test]
+    fn k_effective_excludes_elite_and_duplicates() {
+        let targets = vec![ApiId::new("io", "BufReader", "fill_buf", "src/io/buf_reader.rs", true)];
+        let a = DirectionSpec::new(
+            Direction::CoverageGap { api: "BufReader::fill_buf".into() },
+            targets.clone(),
+            Vec::new(),
+        );
+        let b = a.clone();
+        let c = DirectionSpec::new(
+            Direction::CoverageGap { api: "BufWriter::flush".into() },
+            vec![ApiId::new("io", "BufWriter", "flush", "src/io/buf_writer.rs", true)],
+            Vec::new(),
+        );
+        let (plans, k, _) = plan_variants("elite", vec![a, b, c], 4);
+        assert!(plans[0].direction.is_none(), "精英槽不算方向");
+        let fps: std::collections::BTreeSet<String> = plans[1..]
+            .iter()
+            .filter_map(|p| p.direction.as_ref().map(|d| d.fingerprint.clone()))
+            .collect();
+        assert_eq!(fps.len() as u32, k - 1, "k_effective = 去重后的变体方向数");
     }
 
 }

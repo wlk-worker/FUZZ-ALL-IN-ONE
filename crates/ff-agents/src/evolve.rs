@@ -7,10 +7,156 @@
 //! 4. **SELECT**：按（覆盖分支数, execs）选最优，成为下一轮精英；
 //! 5. **CARRY**：写入 lineage，下一轮继续。
 //!
-//! 这里只放**纯决策**（不含 IO）：方向规划、去重、钳制、选择、lineage 行。
-//! 真正的文件读写与派活由 orchestrator / campaign_driver 调用这些函数。
+//! 这里只放**纯决策**（不含 IO）：方向规划、去重、钳制、选择、lineage 行、
+//! 源码级 witness gate 与确定性 guidance 渲染。真正的文件读写与派活由
+//! orchestrator / campaign_driver 调用这些函数。
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// 一个可定向的 API 身份。
+///
+/// 约束（来自专家评审）：
+/// - `owner` 是**归属边界**，一个方向里的 targets 不能跨 owner；
+/// - `targets` 两两不交，否则 K 路会互相抢同一组 API；
+/// - `uncovered` 记录"这个 API 在当前覆盖里确实还有没打到的分支"。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+pub struct ApiId {
+    /// 源码文件所属的模块路径（例如 `io/buf_reader`）。
+    pub module_path: String,
+    /// 归属者（类型 / 模块），例如 `tokio::io::BufReader`。
+    pub owner: String,
+    /// `inherent` / `trait` / `module` / `unknown`。
+    pub owner_kind: String,
+    /// 方法名（不含 owner），例如 `fill_buf`。
+    pub method: String,
+    /// 源码文件（相对 crate 根）。
+    pub file: String,
+    /// 是否还有未覆盖分支 / 从未被调用。
+    pub uncovered: bool,
+}
+
+impl ApiId {
+    pub fn new(
+        module_path: impl Into<String>,
+        owner: impl Into<String>,
+        method: impl Into<String>,
+        file: impl Into<String>,
+        uncovered: bool,
+    ) -> Self {
+        Self {
+            module_path: module_path.into(),
+            owner: owner.into(),
+            owner_kind: "unknown".to_string(),
+            method: method.into(),
+            file: file.into(),
+            uncovered,
+        }
+    }
+
+    /// 稳定的身份键：owner + method（不带泛型参数）。
+    /// 没有 owner 的裸方法名（历史 guidance 只有 `push` 这种写法）就只用 method，
+    /// 保证"渲染 → 反解"的集合相等校验可往返。
+    pub fn key(&self) -> String {
+        if self.owner.is_empty() {
+            self.method.clone()
+        } else {
+            format!("{}::{}", self.owner, self.method)
+        }
+    }
+
+    /// 写进 guidance / prompt 的形式。
+    pub fn label(&self) -> String {
+        self.key()
+    }
+}
+
+/// 一个方向的完整规格。`plan_variants` 只接受规格，不再接受裸标签。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectionSpec {
+    pub direction: Direction,
+    /// 本方向必须调到的 API（同一 owner）。
+    pub targets: Vec<ApiId>,
+    /// 本方向**不许**新增的 API（来自其它方向的目标）。
+    pub anti_targets: Vec<ApiId>,
+    /// 内容指纹：方向标签 + 排序后的 target key。重复指纹 = 重复方向。
+    pub fingerprint: String,
+    /// 该方向对应的上一轮 guidance 下标（确定性 A+B 的精确映射）。
+    #[serde(default)]
+    pub guidance: Option<usize>,
+}
+
+impl DirectionSpec {
+    pub fn new(direction: Direction, targets: Vec<ApiId>, anti_targets: Vec<ApiId>) -> Self {
+        let fingerprint = direction_fingerprint(&direction, &targets);
+        Self {
+            direction,
+            targets,
+            anti_targets,
+            fingerprint,
+            guidance: None,
+        }
+    }
+
+    pub fn with_guidance(mut self, idx: usize) -> Self {
+        self.guidance = Some(idx);
+        self
+    }
+
+    pub fn label(&self) -> String {
+        self.direction.label()
+    }
+
+    pub fn target_methods(&self) -> Vec<String> {
+        self.targets.iter().map(|t| t.method.clone()).collect()
+    }
+
+    pub fn anti_methods(&self) -> Vec<String> {
+        self.anti_targets.iter().map(|t| t.method.clone()).collect()
+    }
+
+    /// 给 Harness agent 的补丁指令（可执行、带目标清单）。
+    pub fn patch_instruction(&self) -> String {
+        if self.targets.is_empty() {
+            return self.direction.patch_instruction();
+        }
+        let targets = self
+            .targets
+            .iter()
+            .map(|t| format!("`{}`", t.key()))
+            .collect::<Vec<_>>()
+            .join("、");
+        let anti = if self.anti_targets.is_empty() {
+            String::new()
+        } else {
+            let list = self
+                .anti_targets
+                .iter()
+                .take(6)
+                .map(|t| format!("`{}`", t.key()))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("；禁止新增其它方向的目标（{list}）")
+        };
+        format!(
+            "只针对目标 API 组 {targets} 补操作：保留精英的其它所有操作与常量，\
+             新增的调用必须先满足前置条件（索引 clamp / 容量 guard / char boundary）{anti}"
+        )
+    }
+}
+
+fn direction_fingerprint(direction: &Direction, targets: &[ApiId]) -> String {
+    let mut keys: Vec<String> = targets.iter().map(|t| t.key()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut h = String::new();
+    for k in &keys {
+        h.push_str(k);
+        h.push('\u{1f}');
+    }
+    h.push_str(&direction.label());
+    crate::gate::sha256_hex(h.as_bytes())
+}
 
 /// 定向补丁的方向。**必须两两不同**，否则"多样性"是假的。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,14 +216,18 @@ pub struct VariantSpec {
     /// 这是第几路（0 = 精英本体，原样保留；1.. = 定向补丁）。
     pub slot: u32,
     pub parent: String,
-    pub direction: Option<Direction>,
+    pub direction: Option<DirectionSpec>,
 }
 
-/// 规划本轮变体：
+/// 规划本轮变体（只接受规格）：
 /// - slot 0 永远保留精英（原样，只允许修编译）；
-/// - slot 1..k-1 各拿一个**不同**方向；
-/// - 方向不够时**显式降 K** 并给出原因（不静默重复方向）。
-pub fn plan_variants(parent: &str, directions: Vec<Direction>, k: u32) -> (Vec<VariantSpec>, u32, String) {
+/// - slot 1..k-1 各拿一个**指纹不同**的方向；
+/// - 重复指纹直接拒绝；有效方向不足时**显式降 K** 并给出原因。
+pub fn plan_variants(
+    parent: &str,
+    specs: Vec<DirectionSpec>,
+    k: u32,
+) -> (Vec<VariantSpec>, u32, String) {
     let k = k.max(1);
     if k == 1 {
         return (
@@ -90,23 +240,33 @@ pub fn plan_variants(parent: &str, directions: Vec<Direction>, k: u32) -> (Vec<V
             "K=1：只保留精英，不做补丁".to_string(),
         );
     }
-    // 去重（同样的方向重复出现没有意义）
-    let mut uniq: Vec<Direction> = Vec::new();
-    for d in directions {
-        if !uniq.contains(&d) {
-            uniq.push(d);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut uniq: Vec<DirectionSpec> = Vec::new();
+    let mut rejected_dup = 0usize;
+    let mut rejected_empty = 0usize;
+    for s in specs {
+        if matches!(s.direction, Direction::CoverageGap { .. }) && s.targets.is_empty() {
+            rejected_empty += 1;
+            continue;
         }
+        if !seen.insert(s.fingerprint.clone()) {
+            rejected_dup += 1;
+            continue;
+        }
+        uniq.push(s);
     }
     let wanted = (k - 1) as usize;
     let mut reason = String::new();
-    let used: Vec<Direction> = if uniq.len() >= wanted {
+    let used: Vec<DirectionSpec> = if uniq.len() >= wanted {
         uniq.into_iter().take(wanted).collect()
     } else {
         reason = format!(
-            "方向只有 {} 个 < 需要的 {} 个：显式降 K 到 {}（不重复方向）",
+            "有效方向只有 {} 个 < 需要的 {} 个：显式降 K 到 {}（重复指纹 {} 个、空目标 {} 个，均不重复使用）",
             uniq.len(),
             wanted,
-            uniq.len() + 1
+            uniq.len() + 1,
+            rejected_dup,
+            rejected_empty
         );
         uniq
     };
@@ -124,7 +284,131 @@ pub fn plan_variants(parent: &str, directions: Vec<Direction>, k: u32) -> (Vec<V
         });
     }
     let actual = specs.len() as u32;
+    if reason.is_empty() && (rejected_dup > 0 || rejected_empty > 0) {
+        reason = format!(
+            "填入 {} 个方向（拒绝重复指纹 {} 个、空目标 {} 个）",
+            used.len(),
+            rejected_dup,
+            rejected_empty
+        );
+    }
     (specs, actual, reason)
+}
+
+/// 源码级 witness gate 的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessGate {
+    pub targets_hit: u32,
+    pub targets_total: u32,
+    pub anti_hits: u32,
+    /// 变体与精英去掉注释/字符串后是否仍有实质差异。
+    pub semantic_diff: bool,
+    /// 命中的 target key（审计用）。
+    pub hit: Vec<String>,
+    /// 被新增的 anti target key（审计用）。
+    pub anti: Vec<String>,
+}
+
+impl WitnessGate {
+    pub fn passed(&self) -> bool {
+        self.anti_hits == 0
+            && self.semantic_diff
+            && (self.targets_total == 0 || self.targets_hit >= 1)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "targets={}/{} anti={} diff={}",
+            self.targets_hit, self.targets_total, self.anti_hits, self.semantic_diff
+        )
+    }
+}
+
+fn count_occurrences(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    hay.match_indices(needle).count()
+}
+
+/// 去掉注释/字符串后再归一化空白：行内注释只会留下空格差异，不能算语义变化。
+fn semantic_normalized(src: &str) -> String {
+    crate::gate::strip_comments_and_strings(src)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 源码级 witness：变体是否真的调了新目标、没碰别的方向、且与精英有语义差异。
+///
+/// 判据是源码调用点（不是"guidance 进了 prompt"）：target 在变体里的出现次数
+/// 必须大于精英；anti target 只统计**新增**的出现，避免把精英本来就用的 API 算成违规。
+pub fn witness_gate(parent_src: &str, variant_src: &str, spec: &DirectionSpec) -> WitnessGate {
+    let mut hit = Vec::new();
+    let mut targets_hit = 0u32;
+    for t in &spec.targets {
+        let now = count_occurrences(variant_src, &t.method);
+        let before = count_occurrences(parent_src, &t.method);
+        if now > before {
+            targets_hit += 1;
+            hit.push(t.key());
+        }
+    }
+    let mut anti = Vec::new();
+    let mut anti_hits = 0u32;
+    for a in &spec.anti_targets {
+        if a.method == a.owner || a.method.is_empty() {
+            continue;
+        }
+        let now = count_occurrences(variant_src, &a.method);
+        let before = count_occurrences(parent_src, &a.method);
+        if now > before {
+            anti_hits += 1;
+            anti.push(a.key());
+        }
+    }
+    let semantic_diff = semantic_normalized(parent_src) != semantic_normalized(variant_src);
+    WitnessGate {
+        targets_hit,
+        targets_total: spec.targets.len() as u32,
+        anti_hits,
+        semantic_diff,
+        hit,
+        anti,
+    }
+}
+
+/// 确定性 guidance 渲染（A+B 的 B 段）。
+///
+/// 第 1 节必须**恰好**是本方向的 target 集合：调用方渲染后再用
+/// `guidance_api_names` 反解做集合相等校验，任何增删都视为作弊。
+pub fn render_guidance(spec: &DirectionSpec, harness_id: &str, seq: usize) -> String {
+    let mut out = format!("# coverage guidance {harness_id} s{seq}\n\n## 目标 API 组\n");
+    for t in &spec.targets {
+        out.push_str(&format!(
+            "- `{}`（{}，文件 `{}`，未覆盖={}）\n",
+            t.key(),
+            if t.owner_kind.is_empty() {
+                "unknown"
+            } else {
+                &t.owner_kind
+            },
+            t.file,
+            t.uncovered
+        ));
+    }
+    if spec.targets.is_empty() {
+        out.push_str("- （本方向没有具体 API 目标）\n");
+    }
+    out.push_str("\n## 必需 helper\n");
+    out.push_str("- 统一输入协议：`Unstructured`；每一步用 `next_op` 取操作码，禁止手写随机数。\n");
+    out.push_str("- 状态准备：构造对象后先做 0/1/2 次预置操作，再调用目标 API；失败路径用 `try_*`/空输入。\n");
+    out.push_str("- 每个目标至少保留一条**成功路径**和一条**边界路径**，不要只测 panic。\n");
+    out.push_str("\n## 期望参数值\n");
+    out.push_str("- 容量/长度：0、1、2、cap-1、cap；越界索引先 clamp 到合法范围再调用。\n");
+    out.push_str("- 字符串：按 char boundary 切分（`is_char_boundary`），混合 ASCII 与多字节字符。\n");
+    out.push_str("- 每个目标固定两组参数：空/最小输入、满容量/最大输入；两组都必须被调用。\n");
+    out
 }
 
 /// 一个变体的评测结果（选择用）。
@@ -171,28 +455,114 @@ pub fn lineage_line(
 mod tests {
     use super::*;
 
+    fn api(owner: &str, method: &str) -> ApiId {
+        ApiId::new("io", owner, method, format!("src/{method}.rs"), true)
+    }
+
+    fn spec(owner: &str, methods: &[&str]) -> DirectionSpec {
+        let targets = methods.iter().map(|m| api(owner, m)).collect();
+        DirectionSpec::new(
+            Direction::CoverageGap {
+                api: format!("{owner}::{}", methods[0]),
+            },
+            targets,
+            Vec::new(),
+        )
+    }
+
     #[test]
-    fn slots_keep_elite_and_directions_are_distinct() {
-        let dirs = vec![
-            Direction::CoverageGap { api: "ArrayVec::try_insert".into() },
-            Direction::DeeperSequence,
-            Direction::AddOracle { invariant: "capacity()==16".into() },
+    fn slots_keep_elite_and_fingerprints_are_distinct() {
+        let specs = vec![
+            spec("BufReader", &["fill_buf", "consume"]),
+            spec("BufReader", &["fill_buf", "consume"]),
+            spec("BufWriter", &["flush", "write"]),
         ];
-        let (specs, k, reason) = plan_variants("0002", dirs, 4);
-        assert_eq!(k, 4, "{reason}");
-        assert_eq!(specs[0].slot, 0);
-        assert!(specs[0].direction.is_none(), "slot 0 必须是精英本体");
-        let dirs: Vec<String> = specs[1..].iter().map(|s| s.direction.clone().unwrap().label()).collect();
-        let uniq: std::collections::BTreeSet<_> = dirs.iter().collect();
-        assert_eq!(uniq.len(), dirs.len(), "方向不许重复: {dirs:?}");
+        let (plans, k, reason) = plan_variants("0002", specs, 4);
+        assert_eq!(k, 3, "{reason}");
+        assert_eq!(plans[0].slot, 0);
+        assert!(plans[0].direction.is_none(), "slot 0 必须是精英本体");
+        let fps: BTreeSet<&str> = plans[1..]
+            .iter()
+            .map(|s| s.direction.as_ref().unwrap().fingerprint.as_str())
+            .collect();
+        assert_eq!(fps.len(), plans.len() - 1, "指纹不许重复: {reason}");
+        assert!(reason.contains("重复指纹"), "{reason}");
     }
 
     #[test]
     fn insufficient_directions_lower_k_explicitly() {
-        let dirs = vec![Direction::DeeperSequence];
-        let (specs, k, reason) = plan_variants("0002", dirs, 4);
+        let specs = vec![spec("BufReader", &["fill_buf"])];
+        let (_plans, k, reason) = plan_variants("0002", specs, 4);
         assert_eq!(k, 2, "{reason}");
         assert!(reason.contains("显式降 K"), "{reason}");
+    }
+
+    #[test]
+    fn empty_target_coverage_gap_is_rejected() {
+        let empty = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "nothing".into(),
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let (_, k, reason) = plan_variants("0002", vec![empty], 4);
+        assert_eq!(k, 1, "{reason}");
+        assert!(reason.contains("空目标"), "{reason}");
+    }
+
+    #[test]
+    fn witness_gate_requires_new_target_and_no_anti_and_diff() {
+        let s = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "BufReader::fill_buf".into(),
+            },
+            vec![api("BufReader", "fill_buf")],
+            vec![api("BufWriter", "flush")],
+        );
+        let parent = "fn f() { let r = BufReader::new(); }";
+        let same = witness_gate(parent, parent, &s);
+        assert_eq!(same.targets_hit, 0);
+        assert!(!same.semantic_diff);
+        assert!(!same.passed());
+        let good = "fn f() { let r = BufReader::new(); r.fill_buf(); }";
+        let g = witness_gate(parent, good, &s);
+        assert_eq!(g.targets_hit, 1);
+        assert_eq!(g.anti_hits, 0);
+        assert!(g.semantic_diff);
+        assert!(g.passed(), "{}", g.summary());
+        let bad = "fn f() { let r = BufReader::new(); r.fill_buf(); BufWriter::flush(); }";
+        let b = witness_gate(parent, bad, &s);
+        assert_eq!(b.anti_hits, 1);
+        assert!(!b.passed(), "{}", b.summary());
+    }
+
+    #[test]
+    fn witness_gate_ignores_comment_only_changes() {
+        let s = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "BufReader::fill_buf".into(),
+            },
+            vec![api("BufReader", "fill_buf")],
+            Vec::new(),
+        );
+        let parent = "fn f() { r.fill_buf(); }";
+        let commented = "fn f() { r.fill_buf(); } // new comment";
+        let g = witness_gate(parent, commented, &s);
+        assert_eq!(g.targets_hit, 0, "只改注释不算新增调用");
+        assert!(!g.semantic_diff);
+        assert!(!g.passed());
+    }
+
+    #[test]
+    fn rendered_guidance_section_one_equals_target_set() {
+        let s = spec("BufReader", &["fill_buf", "consume", "capacity"]);
+        let text = render_guidance(&s, "0003", 1);
+        let parsed = crate::session::guidance_api_names(&text);
+        let want: BTreeSet<String> = s.targets.iter().map(|t| t.key()).collect();
+        let got: BTreeSet<String> = parsed.into_iter().collect();
+        assert_eq!(got, want, "{text}");
+        assert!(crate::session::guidance_text_ok(&text), "{text}");
     }
 
     #[test]
@@ -204,7 +574,6 @@ mod tests {
         ];
         let best = select_best(&results).expect("best");
         assert_eq!(best.harness_id, "0002", "崩溃的不能当精英");
-        // 覆盖相同再比 execs
         let mut r2 = results.clone();
         r2[0].covered_branches = Some(17);
         let best = select_best(&r2).expect("best");

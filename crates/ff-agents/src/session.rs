@@ -68,6 +68,35 @@ pub fn guidance_text_ok(text: &str) -> bool {
     names >= 3
 }
 
+/// 从 guidance 的“目标 API 组”提取反引号 API 名（用于方向银行与集合相等校验）。
+pub fn guidance_api_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        let tr = line.trim();
+        if tr.starts_with("## ") {
+            in_section = tr.contains("目标 API");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        for part in line.split('`').skip(1).step_by(2) {
+            let tok = part.trim();
+            if !tok.is_empty()
+                && tok.len() <= 80
+                && tok
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == ':' || c == '_')
+                && !out.iter().any(|x: &String| x == tok)
+            {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub fn is_guidance_file(path: &std::path::Path) -> bool {
     if path.extension().map(|x| x != "md").unwrap_or(true) {
         return false;
