@@ -187,8 +187,10 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
   hit 必须"crash 日志 + 可抽栈"，`evidence_kind="replay"`，**不写 confirmed**。
 
 **诚实边界**：
-- 生产 findings 是 `findings/<id>.json`，没有 `findings/index.json`；replay 只在 index.json
-  存在时合并，所以当前命中不会自动进 triage→findings 管线（报告在 `replay/report.json`）。
+- replay 命中会**额外**写 `<base>/crash_reports/harness_<id>_triage.{md,json}`（同一二进制、
+  同一输入重放 3 次后才判定），因此 `ff findings --out <base> --dedupe` 能把它当正常 crash
+  证据收录；report 里 `triage_written` 记实际落盘数。`findings/index.json` 的合并仍只在文件
+  存在时发生（生产没有该文件，正常路径走 triage 落盘）。
 - replay 的执行段（pre-fix 构建 + seed 重放）尚未端到端实跑；跑不起来会写 `runs=0` 与 reasons，
   不伪造命中。scenario 依赖 harness 打印 op 名，纯 libFuzzer 日志得到 0 个 scenario。
 - oracle 契约没有回接 `render.rs`（渲染端仍用原字符串），因此"同一份契约"目前是解析侧单点，

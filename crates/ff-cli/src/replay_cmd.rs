@@ -21,6 +21,8 @@
 //! - 没有 crash 栈的输入**不算 hit**，也不写 findings；
 //! - 本命令只产出 `candidate` 级证据（`evidence_kind:"replay"`），不标 confirmed。
 
+use ff_agents::panic_table::PanicTable;
+use ff_agents::triage::{render_repair, triage, CrashEvidence, Replay, Triage};
 use ff_core::fuzzlog;
 use ff_core::{CommandSpec, FuzzForgeError, ProcessKind};
 use serde::Serialize;
@@ -151,6 +153,7 @@ pub async fn run(args: ReplayCliArgs) -> Result<(), FuzzForgeError> {
 
     // 6. 写 report。
     let hits = execution.hits;
+    let triage_written = execution.triage_written;
     let report = ReplayReport {
         crate_name: args.crate_name.clone(),
         fix_commit: fix_commit.clone(),
@@ -160,6 +163,7 @@ pub async fn run(args: ReplayCliArgs) -> Result<(), FuzzForgeError> {
         scenarios: scenarios.len(),
         runs: execution.runs,
         hits,
+        triage_written,
         evidence_kind: if hits > 0 { "replay" } else { "none" }.to_string(),
         reasons,
         hit_details: execution.details.clone(),
@@ -771,6 +775,8 @@ fn normalize_op_name(name: &str) -> String {
 struct ExecutionResult {
     runs: u64,
     hits: u64,
+    /// 已写成 `crash_reports/harness_*_triage.{md,json}` 的命中数（供 `ff findings` 收录）。
+    triage_written: u64,
     details: Vec<HitDetail>,
     reasons: Vec<String>,
     scenarios: BTreeSet<String>,
@@ -918,9 +924,161 @@ async fn execute(
                     .unwrap_or_else(|_| log_path.to_string_lossy().to_string()),
                 exit: process_status_text(&outcome.kind),
             });
+            // 命中后立刻推进 triage 管线：同一二进制、同一输入再重放 3 次，
+            // 判定后写 crash_reports/，否则 `ff findings` 永远看不到 replay 命中。
+            if let Some(md) =
+                emit_triage_artifacts(base, &prefix, target, seed, binary, &text).await
+            {
+                result.triage_written += 1;
+                println!("triage 证据：{}", md.display());
+            }
         }
     }
     result
+}
+
+/// replay 命中 → triage 管线：同一二进制、同一输入重放 3 次，机械判定后写
+/// `<base>/crash_reports/harness_<id>_triage.{md,json}`，这样 `ff findings --out <base>`
+/// 能把它当成正常 crash 证据收录。证据不足（启动失败/栈缺失/非确定性）返回 None，绝不硬造判定。
+async fn emit_triage_artifacts(
+    base: &Path,
+    prefix: &Path,
+    target: &str,
+    seed: &Path,
+    binary: &Path,
+    first_log: &str,
+) -> Option<PathBuf> {
+    let mut texts = Vec::with_capacity(3);
+    let mut replays = Vec::with_capacity(3);
+    for i in 0..3 {
+        let stdout = base
+            .join("replay/logs")
+            .join(format!("{target}_triage_{i}.out.log"));
+        let stderr = base
+            .join("replay/logs")
+            .join(format!("{target}_triage_{i}.err.log"));
+        let spec = CommandSpec::new(binary.to_string_lossy().to_string(), prefix.join("fuzz"))
+            .timeout(PER_SEED_TIMEOUT)
+            .env("RUST_BACKTRACE", "1")
+            .arg(seed.to_string_lossy().to_string());
+        let outcome = ff_exec::run_command(&spec, Some(&stdout), Some(&stderr))
+            .await
+            .ok()?;
+        let text = format!(
+            "{}\n{}",
+            read_capped_str(&stdout, CAPTURE_LIMIT).unwrap_or_default(),
+            read_capped_str(&stderr, CAPTURE_LIMIT).unwrap_or_default()
+        );
+        texts.push(text.clone());
+        replays.push(Replay {
+            exit_code: replay_exit_code(outcome.kind),
+            stack_top: crate::triage_cmd::extract_stack_top(&text),
+            message: ff_agents::triage::message_from_text(&text),
+        });
+    }
+    let harness_id = harness_id_from_target(target);
+    let table_sha = read_table_sha(base);
+    let evidence = CrashEvidence {
+        harness_id: harness_id.clone(),
+        artifact: seed.to_path_buf(),
+        binary: binary.to_path_buf(),
+        panic_at: fuzzlog::panic_location(first_log),
+        replays,
+        table_sha: table_sha.clone(),
+        crate_src: Some(prefix.to_path_buf()),
+        harness_src: Some(prefix.join("fuzz/fuzz_targets").join(format!("{target}.rs"))),
+    };
+    let table = PanicTable::scan(prefix);
+    let verdict = triage(&evidence, &table).ok()?;
+    write_triage_files(
+        base,
+        &harness_id,
+        seed,
+        binary,
+        &texts,
+        &table_sha,
+        evidence.crate_src.as_deref(),
+        &verdict,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_triage_files(
+    base: &Path,
+    harness_id: &str,
+    seed: &Path,
+    binary: &Path,
+    texts: &[String],
+    table_sha: &str,
+    crate_src: Option<&Path>,
+    verdict: &Triage,
+) -> Option<PathBuf> {
+    let dir = base.join("crash_reports");
+    std::fs::create_dir_all(&dir).ok()?;
+    let md_path = dir.join(format!("harness_{harness_id}_triage.md"));
+    let body = format!(
+        "{}\n\n## 证据\n\n- panic 表 sha256：`{table_sha}`\n- 二进制：`{}`\n- 输入：`{}`\n- 来源：`replay`\n",
+        render_repair(verdict, harness_id, &seed.display().to_string()),
+        binary.display(),
+        seed.display(),
+    );
+    std::fs::write(&md_path, body.as_bytes()).ok()?;
+    let json_path = dir.join(format!("harness_{harness_id}_triage.json"));
+    let body = serde_json::json!({
+        "harness_id": harness_id,
+        "verdict": verdict.verdict.label(),
+        "anchor": verdict.anchor,
+        "repro_command": verdict.repro_command,
+        "doc_mismatch": verdict.doc_mismatch,
+        "table_sha": table_sha,
+        "crate_frame": crate_frame_from_texts(texts, crate_src),
+        "attribution_kind": verdict.attribution.kind.label(),
+        "attribution_reason": &verdict.attribution.reason,
+        "oracle": verdict.attribution.oracle.map(ff_agents::oracle::kind_name),
+        "source": "replay",
+    });
+    std::fs::write(&json_path, serde_json::to_vec_pretty(&body).ok()?).ok()?;
+    Some(md_path)
+}
+
+fn replay_exit_code(kind: ProcessKind) -> i32 {
+    match kind {
+        ProcessKind::Exited(code) => code,
+        ProcessKind::Signaled(signal) => 128 + signal,
+        ProcessKind::TimedOut => -1,
+        ProcessKind::SpawnFailed => -2,
+    }
+}
+
+fn harness_id_from_target(target: &str) -> String {
+    target.strip_prefix("harness_").unwrap_or(target).to_string()
+}
+
+fn read_table_sha(base: &Path) -> String {
+    std::fs::read_to_string(base.join("panic_sites.meta.md"))
+        .ok()
+        .and_then(|meta| {
+            meta.lines()
+                .find_map(|line| line.strip_prefix("- sha256：").map(|s| s.trim().to_string()))
+        })
+        .unwrap_or_else(|| "<未记录>".to_string())
+}
+
+fn crate_frame_from_texts(texts: &[String], src: Option<&Path>) -> Option<String> {
+    let prefix = src?.display().to_string();
+    texts
+        .iter()
+        .flat_map(|text| text.split(" at ").skip(1))
+        .filter_map(|loc| loc.split_whitespace().next())
+        .map(|loc| loc.trim_end_matches(',').to_string())
+        .find(|loc| {
+            loc.starts_with(&prefix)
+                && !loc.contains("fuzz_targets")
+                && !loc.contains("/fuzz/")
+                && !loc.contains("/rustc/")
+                && !loc.contains("/library/core/")
+                && !loc.contains("/library/std/")
+        })
 }
 
 /// 找现有 harness：优先 `<base>/harnesses/`，回退到源码树 `fuzz/fuzz_targets/`。
@@ -1172,6 +1330,8 @@ struct ReplayReport {
     scenarios: usize,
     runs: u64,
     hits: u64,
+    /// 已落盘 triage 证据的命中数（>0 时可直接 `ff findings --dedupe`）。
+    triage_written: u64,
     evidence_kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reasons: Vec<String>,
@@ -1542,6 +1702,47 @@ mod tests {
         assert!(!dir.path().join("findings/index.json").exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replay_hit_feeds_triage_pipeline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("triage");
+        let base = dir.path().join("out");
+        let prefix = base.join("replay/prefix");
+        fs::create_dir_all(prefix.join("fuzz")).expect("fuzz");
+        fs::create_dir_all(base.join("replay/logs")).expect("logs");
+        let binary = prefix.join("fuzz/fake_target");
+        fs::write(
+            &binary,
+            "#!/bin/sh\necho \"thread 'main' panicked at src/lib.rs:7:5: boom\" >&2\nexit 101\n",
+        )
+        .expect("写假二进制");
+        let mut perm = fs::metadata(&binary).expect("meta").permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&binary, perm).expect("chmod");
+        let seed = base.join("replay/seeds/seed_0001.bin");
+        fs::create_dir_all(seed.parent().expect("parent")).expect("seeds");
+        fs::write(&seed, b"\x01").expect("写 seed");
+        let log = "thread 'main' panicked at src/lib.rs:7:5: boom\n";
+
+        let md = emit_triage_artifacts(&base, &prefix, "harness_0001", &seed, &binary, log)
+            .await
+            .expect("应写 triage 证据");
+        assert!(md.ends_with("harness_0001_triage.md"), "{}", md.display());
+        let body = fs::read_to_string(&md).expect("读 md");
+        assert!(body.contains("判定：`candidate`"), "{body}");
+        let json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base.join("crash_reports/harness_0001_triage.json")).expect("读 json"),
+        )
+        .expect("解析 json");
+        assert_eq!(
+            json.get("verdict").and_then(|v| v.as_str()),
+            Some("candidate")
+        );
+        assert_eq!(json.get("source").and_then(|v| v.as_str()), Some("replay"));
+    }
+
     #[test]
     fn report_serializes_required_fields() {
         let dir = TestDir::new("report");
@@ -1554,6 +1755,7 @@ mod tests {
             scenarios: 2,
             runs: 0,
             hits: 0,
+            triage_written: 0,
             evidence_kind: "none".to_string(),
             reasons: vec!["test".to_string()],
             hit_details: Vec::new(),

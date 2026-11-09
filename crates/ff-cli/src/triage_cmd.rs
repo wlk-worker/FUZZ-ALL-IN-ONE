@@ -145,7 +145,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
     Ok(())
 }
 
-fn extract_stack_top(text: &str) -> Option<String> {
+pub(crate) fn extract_stack_top(text: &str) -> Option<String> {
     for line in text.lines() {
         let t = line.trim();
         if t.contains("panicked at ")
