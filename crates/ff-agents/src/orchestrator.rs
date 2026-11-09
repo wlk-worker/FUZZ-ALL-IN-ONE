@@ -453,6 +453,8 @@ pub struct RoundDispatcher {
     gate_conflicts: std::sync::atomic::AtomicUsize,
     /// coverage 会话超时/失败时置真（本轮沿用上一轮 guidance，不阻塞下一轮）。
     coverage_degraded: std::sync::atomic::AtomicBool,
+    /// coverage 阶段已经尝试过（成功或降级），避免 Stage 永远卡 CoveragePending。
+    coverage_attempted: std::sync::atomic::AtomicBool,
     /// 本轮精英保留槽（slot 0）。corpus 按 lineage 继承靠它，不靠会变的 slot id（B5/M8）。
     elite_slot: Mutex<Option<String>>,
     baseline: Baseline,
@@ -498,12 +500,23 @@ fn semantic_source_equal(a: &str, b: &str) -> bool {
 
 /// 没有 guidance 时按槽位给互斥方向，避免 K 路变成同一句"加深 +50%"。
 fn fallback_direction(slot: u32) -> String {
-    match slot % 4 {
-        0 => "加深状态序列（操作步数 +50%），其余部分原样保留".to_string(),
-        1 => "新增一个类型实例化（不同泛型/容量/容器类型），其余部分原样保留".to_string(),
-        2 => "增加一组边界操作对（满/空、len==cap、首尾索引往返），其余部分原样保留".to_string(),
-        _ => "新增一个此前未覆盖的 API 组（只加不删），其余部分原样保留".to_string(),
-    }
+    let axis = match slot % 12 {
+        0 => "加深状态序列（操作步数 +25%）",
+        1 => "加深状态序列（操作步数 +50%）",
+        2 => "互相交叉的两个对象（A 的输入由 B 的状态决定）",
+        3 => "新增一个类型实例化（不同泛型/容量/容器类型）",
+        4 => "增加一组满/空边界操作对（len==cap、首尾索引往返）",
+        5 => "新增一个此前未覆盖的 API 组（只加不删）",
+        6 => "构造一个长生命周期对象并跨 reset/clear 复用",
+        7 => "增加大对象与对齐组合（不同尺寸、不同对齐）",
+        8 => "只测构造/失败路径（try_*、空输入、容量不足）",
+        9 => "增加 drop/析构顺序与多对象交叉释放",
+        10 => "把单步操作改成短序列（3–5 步一组）",
+        _ => "换一个 trait/迭代器入口（只加不删）",
+    };
+    let cap = 1u32 << (slot % 8);
+    let steps = 8 + slot * 4;
+    format!("{axis}；本槽参数：容量={cap}，步数={steps}，其余部分原样保留")
 }
 
 /// 每个 agent 会话的阶段硬超时（到点即杀，不让一轮卡到 90 分钟）。
@@ -612,7 +625,7 @@ impl RoundDispatcher {
         let toolbox = Toolbox::new(env.clone(), cfg.src.clone(), command_runner);
         let baseline = Baseline {
             harnesses: count_ext(&env.root().join("harnesses"), "rs"),
-            guidances: count_ext(&env.root().join("coverage_guidance"), "md"),
+            guidances: count_guidance(&env.root().join("coverage_guidance")),
         };
         let repair_failures = load_repair_failures(&cfg.out);
         let ctx = Ctx {
@@ -645,6 +658,7 @@ impl RoundDispatcher {
             gate_summary: Mutex::new(Vec::new()),
             gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
             coverage_degraded: std::sync::atomic::AtomicBool::new(false),
+            coverage_attempted: std::sync::atomic::AtomicBool::new(false),
             elite_slot: Mutex::new(None),
             baseline,
         })
@@ -690,7 +704,7 @@ impl RoundDispatcher {
                 .map(|it| {
                     it.flatten()
                         .map(|e| e.path())
-                        .filter(|p| p.extension().map(|x| x == "md").unwrap_or(false))
+                        .filter(|p| crate::session::is_guidance_file(p))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -787,7 +801,7 @@ impl RoundDispatcher {
             campaigns: attribution.len(),
             measured,
             attribution,
-            guidances: list_ext(&self.ctx.env.root().join("coverage_guidance"), "md"),
+            guidances: list_guidance(&self.ctx.env.root().join("coverage_guidance")),
             guidance_consumed: Self::check_guidance_consumption(self.ctx.env.root()),
             round_status: if matches!(self.stage(), Stage::RoundComplete) {
                 "complete".to_string()
@@ -934,6 +948,11 @@ impl RoundDispatcher {
         // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
         // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
         let guidances: Vec<(String, String)> = self.load_prev_guidance();
+        // 每份真 guidance 最多用一次；不够的槽走 fallback，绝不循环复用。
+        let mut guidance_slots: Vec<Option<usize>> = vec![None; k as usize];
+        for i in 0..guidances.len().min(k.saturating_sub(1) as usize) {
+            guidance_slots[i + 1] = Some(i);
+        }
         // D2：协议级失败（function.arguments 非 JSON）时补槽，而不是把槽丢掉。
         let tasks: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -958,11 +977,10 @@ impl RoundDispatcher {
             // 方向：slot 0 = 逐字节保留精英；其余槽按 guidance 打一个方向。
             // 注意：guidance 不能按 slot 直接取（`guidances.get(slot)` 是 off-by-one，
             // 会让 slot0 拿到指导、变体拿不到）。slot0 不参与分配，变体从 0 开始循环取。
-            let guidance_idx = if slot == 0 || guidances.is_empty() {
-                None
-            } else {
-                Some((slot - 1) as usize % guidances.len())
-            };
+            let guidance_idx = guidance_slots
+                .get(slot as usize)
+                .copied()
+                .flatten();
             let direction_note = if let Some(elite) = &elite_path {
                 let (dir, requirement) = if slot == 0 {
                     (
@@ -1885,28 +1903,15 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     /// coverage 失败时写一份带 `degraded` 标记的 guidance（并复制上一轮），
     /// 让 RoundComplete 可继续，同时在报告里留下 `coverage_degraded=true`。
     fn write_degraded_guidance(&self, reason: &str) -> String {
-        let root = self.ctx.env.root();
-        let dir = root.join("coverage_guidance");
-        let _ = std::fs::create_dir_all(&dir);
-        let prev = root.join("inputs/prev_guidance");
-        let mut copied = 0usize;
-        if let Ok(it) = std::fs::read_dir(&prev) {
-            for e in it.flatten() {
-                let p = e.path();
-                if p.extension().map(|x| x == "md").unwrap_or(false) {
-                    if let Some(name) = p.file_name() {
-                        if std::fs::copy(&p, dir.join(name)).is_ok() {
-                            copied += 1;
-                        }
-                    }
-                }
-            }
-        }
+        // 降级不是 guidance：不复制上一轮文件、不写 coverage_guidance/*.md。
+        // 只留一个可观测的 state 标记，避免被 count 成“本轮有产出”。
+        let state = self.ctx.env.root().join("state");
+        let _ = std::fs::create_dir_all(&state);
         let body = format!(
-            "# coverage degraded\n\n- reason: {reason}\n- reused_previous: {copied}\n             - 本轮 coverage 会话超时/失败；沿用上一轮 guidance，不阻塞下一轮。\n"
+            "# coverage degraded\n\n- reason: {reason}\n- 本轮没有有效 guidance；下一轮使用 fallback 方向。\n"
         );
-        let _ = std::fs::write(dir.join("_degraded.md"), body.as_bytes());
-        format!("coverage_degraded: {reason}（reused_previous={copied}）")
+        let _ = std::fs::write(state.join("coverage_degraded.md"), body.as_bytes());
+        format!("coverage_degraded: {reason}（state/coverage_degraded.md）")
     }
 
     /// 当前阶段。**这是 Manager 合法动作的唯一来源。**
@@ -1919,7 +1924,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
             .unwrap_or(0);
         let guidances_new =
-            count_ext(&root.join("coverage_guidance"), "md") > self.baseline.guidances;
+            count_guidance(&root.join("coverage_guidance")) > self.baseline.guidances;
+        let coverage_attempted = self
+            .coverage_attempted
+            .load(std::sync::atomic::Ordering::Relaxed);
         if !harnesses_new {
             Stage::HarnessPending
         } else if measured == 0 {
@@ -1952,9 +1960,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     Stage::CampaignPending
                 }
             }
-        } else if !guidances_new {
+        } else if !guidances_new && !coverage_attempted {
             Stage::CoveragePending
         } else {
+            // 降级也算“已尝试”：本轮不再等 guidance，下一轮用 fallback 方向。
             Stage::RoundComplete
         }
     }
@@ -1967,7 +1976,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             .lock()
             .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
             .unwrap_or(0);
-        let guidances = count_ext(&root.join("coverage_guidance"), "md");
+        let guidances = count_guidance(&root.join("coverage_guidance"));
         (harnesses, measured, guidances)
     }
 
@@ -2338,18 +2347,22 @@ impl SubAgentRunner for RoundDispatcher {
                 if let Err(e) = self.ensure_coverage_digest().await {
                     self.coverage_degraded
                         .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.coverage_attempted
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     let note = self.write_degraded_guidance(&format!("coverage_digest_failed: {e}"));
                     tracing::warn!(error = %e, "coverage 覆盖计算失败，降级：{note}");
                     return Ok(note);
                 }
                 let id = self.current_harness_id();
                 let gdir = self.ctx.env.root().join("coverage_guidance");
-                let before = count_ext(&gdir, "md");
+                let before = count_guidance(&gdir);
                 match self.ctx.run_agent(AgentKind::Coverage, task, &id).await {
                     Ok(run) => {
                         let outcome = run.outcome.clone();
                         self.record(run);
-                        let after = count_ext(&gdir, "md");
+                        let after = count_guidance(&gdir);
+                        self.coverage_attempted
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         if after <= before {
                             // agent 正常退出但没写 guidance：写 degraded 占位，
                             // 否则 stage() 永远停在 CoveragePending（实测 12 epoch 耗尽）。
@@ -2364,6 +2377,8 @@ impl SubAgentRunner for RoundDispatcher {
                     Err(e) => {
                         // coverage 是"下一轮的指导"，不是本轮成败：超时/失败降级，沿用上一轮。
                         self.coverage_degraded
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.coverage_attempted
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         let note = self.write_degraded_guidance(&e);
                         tracing::warn!(error = %e, "coverage 降级：{note}");
@@ -2521,6 +2536,17 @@ fn copy_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
         }
     }
     Ok(n)
+}
+
+fn list_guidance(dir: &Path) -> Vec<PathBuf> {
+    list_ext(dir, "md")
+        .into_iter()
+        .filter(|p| crate::session::is_guidance_file(p))
+        .collect()
+}
+
+fn count_guidance(dir: &Path) -> usize {
+    list_guidance(dir).len()
 }
 
 fn count_ext(dir: &Path, ext: &str) -> usize {
@@ -2858,7 +2884,7 @@ mod tests {
                     vec![
                         resp(vec![tc(
                             "generate_coverage_guidance_report",
-                            json!({"harness_id": "0001", "slot": 1, "content": "# 下一轮\n- 目标 API: ArrayVec::retain\n- helper: push 到满\n- 参数: 隔一个 false\n"}),
+                            json!({"harness_id": "0001", "slot": 1, "content": "## 目标 API 组\n- `retain`、`push`、`pop`\n## 必需 helper\n- push 到满\n## 期望参数值\n- 隔一个 false\n"}),
                         )]),
                         resp(vec![tc("exit", json!({"reason": "guidance 已落盘"}))]),
                     ],
@@ -2912,7 +2938,7 @@ mod tests {
         let fx = fixture("prev-guidance", 1);
         let root = fx.cfg.out.clone();
         std::fs::create_dir_all(root.join("inputs/prev_guidance")).expect("dir");
-        std::fs::write(root.join("inputs/prev_guidance/g1.md"), "## 目标 API 组\n- `pop`\n").expect("w");
+        std::fs::write(root.join("inputs/prev_guidance/g1.md"), "## 目标 API 组\n- `push`、`pop`、`retain`\n## 必需 helper\n- push\n## 期望参数值\n- 1\n").expect("w");
         // 输出目录里也放一份旧文件：它绝不该被当成"上一轮输入"
         std::fs::create_dir_all(root.join("coverage_guidance")).expect("dir2");
         std::fs::write(root.join("coverage_guidance/old.md"), "## 目标 API 组\n- 待核对\n").expect("w2");
@@ -3418,6 +3444,13 @@ mod tests {
             "fn x() {}\n// new"
         ));
         assert!(!semantic_source_equal("fn x() { 1 }", "fn x() { 2 }"));
+    }
+
+    #[test]
+    fn fallback_directions_are_distinct_for_k12() {
+        let dirs: std::collections::BTreeSet<String> =
+            (1..=12u32).map(fallback_direction).collect();
+        assert_eq!(dirs.len(), 12, "{dirs:?}");
     }
 
 }

@@ -28,6 +28,62 @@ pub const NO_ACTION_REMINDER: &str =
 /// guidance 是否可执行：本轮新文件里，三节齐全且目标 API 组有具体名字。
 ///
 /// 返回 `(是否就绪, 提醒文本)`；读目录失败也算未就绪（不静默放行）。
+
+/// 真 guidance 的判据：三节齐全、目标 API 组里至少 3 个反引号 API 名、
+/// 且不是“待核对/待补”的占位。`_degraded.md` 永远不是 guidance。
+pub fn guidance_text_ok(text: &str) -> bool {
+    const SECTIONS: [&str; 3] = ["目标 API 组", "必需 helper", "期望参数值"];
+    if SECTIONS.iter().any(|s| !text.contains(s)) {
+        return false;
+    }
+    if text.contains("待核对") || text.contains("待补") {
+        return false;
+    }
+    let mut in_section = false;
+    let mut names = 0usize;
+    for line in text.lines() {
+        let tr = line.trim();
+        if tr.starts_with("## ") {
+            in_section = tr.contains("目标 API");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('`').collect();
+        let mut i = 1;
+        while i < parts.len() {
+            let tok = parts[i].trim();
+            if !tok.is_empty()
+                && tok.len() <= 80
+                && tok
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == ':' || c == '_')
+            {
+                names += 1;
+            }
+            i += 2;
+        }
+    }
+    names >= 3
+}
+
+pub fn is_guidance_file(path: &std::path::Path) -> bool {
+    if path.extension().map(|x| x != "md").unwrap_or(true) {
+        return false;
+    }
+    if path
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with('_'))
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .map(|t| guidance_text_ok(&t))
+        .unwrap_or(false)
+}
+
 fn guidance_ready(
     dir: &std::path::Path,
     baseline: &std::collections::BTreeMap<std::path::PathBuf, (SystemTime, u64)>,
@@ -50,7 +106,12 @@ fn guidance_ready(
                 None => true,
                 Some(old) => *old != now,
             };
-            if !fresh || p.extension().map(|x| x != "md").unwrap_or(true) {
+            if !fresh
+                || p.extension().map(|x| x != "md").unwrap_or(true)
+                || p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with('_'))
+                    .unwrap_or(true)
+            {
                 continue;
             }
             checked += 1;
@@ -523,6 +584,7 @@ impl AgentSession {
             epoch += 1;
             self.stats.epochs = epoch;
 
+            repair_tool_pairing(&mut self.history);
             let req = ToolRequest {
                 messages: self.history.clone(),
                 tools: {
@@ -568,9 +630,13 @@ impl AgentSession {
                 tool_calls: resp.tool_calls.clone(),
             });
 
-            // token 两级处理
+            // 提醒先入缓冲，等本批 tool 结果全部写回后再插入；
+            // 否则历史会变成 assistant(tool_calls) -> user -> tool，服务端直接 400。
+            let mut pending_user: Vec<String> = Vec::new();
             let total = self.stats.total_tokens();
             if total >= self.cfg.max_token_len {
+                // 会话到此为止，但历史仍要合法：给所有未执行的 tool_call 补答复。
+                self.answer_unhandled(&resp.tool_calls, &std::collections::BTreeSet::new(), "未执行：token 预算到线，会话结束");
                 return Ok(SessionOutcome::TokenExceeded {
                     epochs: self.stats.epochs,
                     tokens: total,
@@ -579,15 +645,13 @@ impl AgentSession {
             let threshold = (self.cfg.max_token_len as f64 * self.cfg.reminder_ratio as f64) as u64;
             if !self.token_reminded && total >= threshold {
                 self.token_reminded = true;
-                self.history.push(ChatMessage::User {
-                    content: format!(
-                        "【紧急】你的上下文已用掉 {total}/{} tokens（超过 {:.0}%）。\
-                         立刻把你已经确认的事实压缩成结论，不要开启新的探索；\
-                         如果任务已经完成就调用 exit，否则把当前进度写成文件再 exit。",
-                        self.cfg.max_token_len,
-                        self.cfg.reminder_ratio * 100.0
-                    ),
-                });
+                pending_user.push(format!(
+                    "【紧急】你的上下文已用掉 {total}/{} tokens（超过 {:.0}%）。\
+                     立刻把你已经确认的事实压缩成结论，不要开启新的探索；\
+                     如果任务已经完成就调用 exit，否则把当前进度写成文件再 exit。",
+                    self.cfg.max_token_len,
+                    self.cfg.reminder_ratio * 100.0
+                ));
             }
 
             // 轮次预算提醒：到 60% 还没收尾，就明确要求模型收尾，避免烧完整个预算
@@ -596,14 +660,12 @@ impl AgentSession {
                 && epoch * 5 >= self.cfg.max_epochs * 3
             {
                 self.epoch_nudged = true;
-                self.history.push(ChatMessage::User {
-                    content: format!(
-                        "【收尾】你已经用了 {epoch}/{} 轮。\
-                         如果产物已经落盘，立刻调用 exit 并写清结果；\
-                         如果卡住，直接说明卡在哪一步，不要继续盲试。",
-                        self.cfg.max_epochs
-                    ),
-                });
+                pending_user.push(format!(
+                    "【收尾】你已经用了 {epoch}/{} 轮。\
+                     如果产物已经落盘，立刻调用 exit 并写清结果；\
+                     如果卡住，直接说明卡在哪一步，不要继续盲试。",
+                    self.cfg.max_epochs
+                ));
             }
 
             tracing::info!(
@@ -621,6 +683,7 @@ impl AgentSession {
                 if self.rejection_reason().is_none() && !called_exit {
                     self.ignored_invites += 1;
                     if self.ignored_invites >= 3 {
+                        self.answer_unhandled(&resp.tool_calls, &std::collections::BTreeSet::new(), "未执行：会话被强制收尾");
                         return Ok(SessionOutcome::CompletedForced {
                             epochs: self.stats.epochs,
                         });
@@ -631,29 +694,37 @@ impl AgentSession {
             }
 
             if resp.tool_calls.is_empty() {
+                for note in pending_user.drain(..) {
+                    self.history.push(ChatMessage::User { content: note });
+                }
                 self.history.push(ChatMessage::User {
                     content: NO_ACTION_REMINDER.to_string(),
                 });
                 continue;
             }
 
+            let mut handled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             for call in resp.tool_calls.clone() {
                 if call.name == "send_agent_task" {
                     self.handle_dispatch(&call).await;
+                    handled.insert(call.id.clone());
                     if let Some(runner) = &self.runner {
                         if runner.round_failed() {
+                            self.answer_unhandled(&resp.tool_calls, &handled, "未执行：本轮 0 measured 止损");
                             return Ok(SessionOutcome::Stopped {
                                 reason: "本轮 0 measured，按硬门止损（继续重生成只会烧预算）".to_string(),
                                 epochs: self.stats.epochs,
                             });
                         }
                         if runner.round_budget_exhausted() {
+                            self.answer_unhandled(&resp.tool_calls, &handled, "未执行：本轮 token 预算用尽");
                             return Ok(SessionOutcome::Stopped {
                                 reason: "本轮 token 预算用尽，按上限停止（不是完成）".to_string(),
                                 epochs: self.stats.epochs,
                             });
                         }
                         if runner.round_complete() {
+                            self.answer_unhandled(&resp.tool_calls, &handled, "未执行：本轮已完成");
                             return Ok(SessionOutcome::GoalReached {
                                 epochs: self.stats.epochs,
                             });
@@ -662,13 +733,35 @@ impl AgentSession {
                     continue;
                 }
                 if call.name == "exit" {
+                    handled.insert(call.id.clone());
                     match self.handle_exit(&call, epoch) {
-                        Ok(Some(outcome)) => return Ok(outcome),
+                        Ok(Some(outcome)) => {
+                            self.push_tool_result(&call, "exit 已接受，会话结束。");
+                            self.answer_unhandled(&resp.tool_calls, &handled, "未执行：会话已 exit");
+                            return Ok(outcome);
+                        }
                         Ok(None) => continue,
                         Err(e) => return Err(e),
                     }
                 }
                 self.execute_and_record(&call, epoch).await;
+                handled.insert(call.id.clone());
+            }
+            for note in pending_user.drain(..) {
+                self.history.push(ChatMessage::User { content: note });
+            }
+        }
+    }
+
+    fn answer_unhandled(
+        &mut self,
+        calls: &[ToolCall],
+        handled: &std::collections::BTreeSet<String>,
+        reason: &str,
+    ) {
+        for call in calls {
+            if !handled.contains(&call.id) {
+                self.push_tool_result(call, reason);
             }
         }
     }
@@ -960,6 +1053,51 @@ impl AgentSession {
 }
 
 use std::sync::Arc;
+
+
+/// 兜底：任何 `assistant(tool_calls)` 后缺少的 tool 回复都补占位，
+/// 保证请求永远不会因为历史结构不合法被服务端 400 拒绝。
+fn repair_tool_pairing(history: &mut Vec<ChatMessage>) {
+    let mut i = 0usize;
+    while i < history.len() {
+        let calls = match &history[i] {
+            ChatMessage::Assistant { tool_calls, .. } => tool_calls.clone(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if calls.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut answered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut j = i + 1;
+        while j < history.len() {
+            match &history[j] {
+                ChatMessage::Tool { tool_call_id, .. } => {
+                    answered.insert(tool_call_id.clone());
+                    j += 1;
+                }
+                _ => break,
+            }
+        }
+        let mut insert_at = j;
+        for call in calls {
+            if !answered.contains(&call.id) {
+                history.insert(
+                    insert_at,
+                    ChatMessage::Tool {
+                        tool_call_id: call.id,
+                        content: "[placeholder] 工具未执行：会话提前结束。".to_string(),
+                    },
+                );
+                insert_at += 1;
+            }
+        }
+        i = insert_at;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1584,6 +1722,68 @@ mod tests {
             .expect_err("连续超时必须熔断");
         assert!(err.to_string().contains("llm_timeout"), "{err}");
         assert_eq!(*llm.calls.lock().expect("calls"), 3, "必须在第 3 次超时终止");
+    }
+
+    #[tokio::test]
+    async fn token_reminder_never_splits_tool_pairing() {
+        let fx = fixture("pairing");
+        let llm = Scripted::new(vec![
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/a.rs", "content": "v1"}),
+                )],
+                (500, 300),
+            ),
+            response(Vec::new(), (1, 1)),
+        ]);
+        let reg = fx.toolbox.build(AgentKind::Harness);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                max_epochs: 2,
+                max_token_len: 1000,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let _ = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        let seen = llm.seen.lock().expect("seen");
+        assert!(seen.len() >= 2, "应当发出第二次请求");
+        let msgs = &seen[1].messages;
+        let ai = msgs
+            .iter()
+            .position(|m| matches!(m, ChatMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()))
+            .expect("assistant with tool_calls");
+        let id = match &msgs[ai] {
+            ChatMessage::Assistant { tool_calls, .. } => tool_calls[0].id.clone(),
+            _ => unreachable!(),
+        };
+        match &msgs[ai + 1] {
+            ChatMessage::Tool { tool_call_id, .. } => assert_eq!(tool_call_id, &id),
+            other => panic!("tool_calls 后必须紧跟 tool，实际 {other:?}"),
+        }
+        let history = format!("{:?}", s.history());
+        assert!(history.contains("紧急"), "提醒必须存在: {history}");
+    }
+
+    #[test]
+    fn degraded_marker_is_not_guidance() {
+        let d = std::env::temp_dir().join(format!("ff-guidance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        let real = d.join("harness_0001_s1_guidance.md");
+        std::fs::write(
+            &real,
+            "## 目标 API 组\n- `a`、`b`、`c`\n## 必需 helper\n- helper\n## 期望参数值\n- 1\n",
+        )
+        .expect("real");
+        let degraded = d.join("_degraded.md");
+        std::fs::write(&degraded, "# coverage degraded\n").expect("deg");
+        assert!(is_guidance_file(&real));
+        assert!(!is_guidance_file(&degraded));
     }
 
 }

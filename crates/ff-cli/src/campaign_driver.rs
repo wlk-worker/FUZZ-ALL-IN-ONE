@@ -403,7 +403,14 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                         .file_name()
                         .map(|n| n.to_string_lossy() == "provenance.json")
                         .unwrap_or(false);
-                    if is_md || is_meta {
+                    if is_md
+                        && p.file_name()
+                            .map(|n| n.to_string_lossy().starts_with('_'))
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    if (is_md && ff_agents::session::is_guidance_file(&p)) || is_meta {
                         if let Some(name) = p.file_name() {
                             let _ = std::fs::copy(&p, out.join("inputs/prev_guidance").join(name));
                         }
