@@ -43,15 +43,15 @@ pub mod tail;
 mod test_support;
 
 pub use campaign_set::{
-    run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus, Plateau,
-    MAX_CAMPAIGNS,
+    fuzz_argv, run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus,
+    Plateau, MAX_CAMPAIGNS,
 };
 pub use corpus::{
     collect_artifacts, corpus_hashes, new_hashes_since, ArtifactKind, InstanceArtifacts,
 };
 pub use executor::{
-    apply_instance_flags, enforce_min_timeout, instance_seed, ProcessExecutor, LOG_TAIL_LIMIT,
-    MIN_TIMEOUT_MARGIN,
+    apply_fork_flag, apply_independent_corpus, apply_instance_flags, enforce_min_timeout,
+    instance_seed, ProcessExecutor, LOG_TAIL_LIMIT, MIN_TIMEOUT_MARGIN,
 };
 pub use process::{run_command, STDERR_TAIL_LIMIT, TERM_GRACE};
 pub use tail::read_tail;

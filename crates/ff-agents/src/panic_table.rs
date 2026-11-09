@@ -52,9 +52,13 @@ pub struct PanicSite {
 }
 
 /// 全库的 panic 站点表。
+///
+/// `sites` 只吸收**文档承诺 `# Panics`** 的站点（契约）；`undocumented` 单独保存，
+/// 用于把"未文档化 panic"判定成 contract-panic 候选，而不是静默吸收成契约。
 #[derive(Debug, Clone, Default)]
 pub struct PanicTable {
     pub sites: Vec<PanicSite>,
+    pub undocumented: Vec<PanicSite>,
 }
 
 /// 崩溃分类。**只基于位置**，不基于推理。
@@ -68,6 +72,9 @@ pub enum CrashClass {
         line: usize,
         kind: PanicKind,
     },
+    /// panic 落在 crate 源码的 panic 站点上，但该函数文档没有 `# Panics` 承诺。
+    /// **不吸收为契约**：是 contract-panic 候选（真缺陷概率高于普通 candidate）。
+    UndocumentedPanic { file: String, line: usize },
     /// 表外位置 → 值得深挖的候选。
     Candidate { file: String, line: usize },
     /// 没有 panic 行（超时 / 被杀 / 没输出）。
@@ -81,6 +88,9 @@ impl CrashClass {
             CrashClass::ContractPanic { file, line, kind } => {
                 format!("ContractPanic({file}:{line} {})", kind.label())
             }
+            CrashClass::UndocumentedPanic { file, line } => {
+                format!("UndocumentedPanic({file}:{line})")
+            }
             CrashClass::Candidate { file, line } => format!("Candidate({file}:{line})"),
             CrashClass::Unknown => "Unknown".to_string(),
         }
@@ -88,6 +98,11 @@ impl CrashClass {
 
     pub fn is_contract_panic(&self) -> bool {
         matches!(self, CrashClass::ContractPanic { .. })
+    }
+
+    /// 未文档化 panic：crate 源码里的真 panic，但文档没承诺。
+    pub fn is_undocumented(&self) -> bool {
+        matches!(self, CrashClass::UndocumentedPanic { .. })
     }
 }
 
@@ -140,15 +155,26 @@ impl PanicTable {
             }
         }
         sites.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
-        Self { sites }
+        let (documented, undocumented): (Vec<PanicSite>, Vec<PanicSite>) =
+            sites.into_iter().partition(|site| site.doc_promises);
+        Self {
+            sites: documented,
+            undocumented,
+        }
     }
 
+    /// 已吸收的契约站点数（只算文档承诺 # Panics 的）。
     pub fn len(&self) -> usize {
         self.sites.len()
     }
 
+    /// 未文档化的 panic 站点数（**不吸收为契约**，只作为 contract-panic 候选）。
+    pub fn undocumented_len(&self) -> usize {
+        self.undocumented.len()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.sites.is_empty()
+        self.sites.is_empty() && self.undocumented.is_empty()
     }
 
     /// 按崩溃位置分类。
@@ -165,17 +191,28 @@ impl PanicTable {
             return CrashClass::HarnessCode { file, line };
         }
         let base = file.rsplit('/').next().unwrap_or(&file).to_string();
-        for site in &self.sites {
+        let matches_site = |site: &PanicSite| {
             let site_base = site
                 .file
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if site_base == base && site.line == line {
+            site_base == base && site.line == line
+        };
+        for site in &self.sites {
+            if matches_site(site) {
                 return CrashClass::ContractPanic {
                     file,
                     line,
                     kind: site.kind,
+                };
+            }
+        }
+        for site in &self.undocumented {
+            if matches_site(site) {
+                return CrashClass::UndocumentedPanic {
+                    file: file.clone(),
+                    line,
                 };
             }
         }
@@ -201,6 +238,12 @@ impl PanicTable {
                 if site.doc_promises { "是" } else { "未标注" }
             ));
         }
+        if !self.undocumented.is_empty() {
+            s.push_str(&format!(
+                "\n另有 {} 个未文档化 panic 站点（没有 `# Panics`，**不是契约**，不在此约束内）。\n",
+                self.undocumented.len()
+            ));
+        }
         s.push_str(
             "\n**通用陷阱**：`try_*` 系列（`try_push` / `try_insert` / `try_extend_from_slice`）\n\
              只对**容量**返回 `Err`；**索引越界照样 panic**。调用前必须 `index <= len` 守卫。\n",
@@ -222,6 +265,22 @@ impl PanicTable {
                 site.function.clone().unwrap_or_else(|| "?".to_string()),
                 if site.doc_promises { "是" } else { "未标注" }
             ));
+        }
+        if !self.undocumented.is_empty() {
+            s.push_str(&format!(
+                "\n## 未吸收（未文档化 panic，{} 条）\n\n",
+                self.undocumented.len()
+            ));
+            s.push_str("| 文件 | 行 | 宏 | 函数 |\n|---|---|---|---|\n");
+            for site in &self.undocumented {
+                s.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    site.file.display(),
+                    site.line,
+                    site.kind.label(),
+                    site.function.clone().unwrap_or_else(|| "?".to_string())
+                ));
+            }
         }
         s
     }
@@ -544,11 +603,37 @@ mod tests {
             "/// Push.\n/// # Panics\n/// Panics if full.\npub fn push(&mut self, x: u8) {\n    if self.full() {\n        panic!(\"full\");\n    }\n}\n\nfn helper() {\n    unreachable!();\n}\n",
         );
         let table = PanicTable::scan(&root);
-        assert_eq!(table.len(), 2, "{:?}", table.sites);
+        assert_eq!(table.len(), 1, "只吸收文档承诺的 push: {:?}", table.sites);
+        assert_eq!(table.undocumented_len(), 1, "{:?}", table.undocumented);
         assert_eq!(table.sites[0].function.as_deref(), Some("push"));
         assert!(table.sites[0].doc_promises, "push 的文档有 Panics 节");
-        assert_eq!(table.sites[1].function.as_deref(), Some("helper"));
-        assert!(!table.sites[1].doc_promises);
+        // 同文件里没有 # Panics 的 helper 不被吸收
+        assert_eq!(table.undocumented[0].function.as_deref(), Some("helper"));
+        assert!(!table.undocumented[0].doc_promises);
+    }
+
+    #[test]
+    fn documented_site_is_absorbed_undocumented_same_file_is_not() {
+        let root = scratch("absorb");
+        write(
+            root.join("src/lib.rs"),
+            "/// Documented.\n/// # Panics\n/// Panics if full.\npub fn documented() {\n    panic!(\"full\");\n}\n\nfn undocumented_same_file() {\n    panic!(\"boom\");\n}\n",
+        );
+        let table = PanicTable::scan(&root);
+        assert_eq!(table.len(), 1, "只有 documented 被吸收: {:?}", table.sites);
+        assert_eq!(table.sites[0].function.as_deref(), Some("documented"));
+        assert_eq!(table.undocumented_len(), 1);
+        assert_eq!(
+            table.undocumented[0].function.as_deref(),
+            Some("undocumented_same_file")
+        );
+        // 同文件两个位置分类不同：documented -> 契约；undocumented -> 未文档化候选
+        assert!(table
+            .classify(Some("/x/src/lib.rs:5:5"))
+            .is_contract_panic());
+        assert!(table
+            .classify(Some("/x/src/lib.rs:9:5"))
+            .is_undocumented());
     }
 
     #[test]
@@ -566,16 +651,21 @@ mod tests {
         let root = scratch("classify");
         write(
             root.join("src/arrayvec.rs"),
-            "fn try_insert(&mut self) {\n    panic_oob!(\"try_insert\");\n}\n",
+            "/// Try insert.\n/// ***Panics*** if the index is out of bounds.\nfn try_insert(&mut self) {\n    panic_oob!(\"try_insert\");\n}\nfn raw_panic() {\n    panic!(\"raw\");\n}\n",
         );
         let table = PanicTable::scan(&root);
 
-        let c = table.classify(Some("/x/arrayvec/src/arrayvec.rs:2:5"));
+        let c = table.classify(Some("/x/arrayvec/src/arrayvec.rs:4:5"));
         assert!(c.is_contract_panic(), "{c:?}");
-        assert!(c.label().contains("arrayvec.rs:2"));
+        assert!(c.label().contains("arrayvec.rs:4"), "{}", c.label());
 
         let cand = table.classify(Some("/x/arrayvec/src/arrayvec.rs:999:1"));
         assert!(matches!(cand, CrashClass::Candidate { .. }), "{cand:?}");
+
+        // 同文件里未文档化的 panic 不吸收，单独判 UndocumentedPanic。
+        let undoc = table.classify(Some("/x/arrayvec/src/arrayvec.rs:7:5"));
+        assert!(undoc.is_undocumented(), "{undoc:?}");
+        assert!(!undoc.is_contract_panic());
 
         let h = table.classify(Some(
             "/home/wlk/targets/arrayvec/fuzz/fuzz_targets/harness_0008.rs:6:9",
@@ -650,11 +740,15 @@ mod tests {
             "k2b 的 try_insert 越界输入必须是 ContractPanic，实际 {k2b:?}"
         );
 
-        // 4) 总数应落在合理区间（实测 14 上下；收紧到 10..=20，避免扫描器悄悄坏掉）
+        // 4) documented 契约站点点数合理（只吸收有 # Panics 的）；未文档化必须被单列。
         assert!(
-            (10..=20).contains(&table.len()),
-            "站点数 {} 不在预期区间",
+            (1..=20).contains(&table.len()),
+            "documented 站点数 {} 不在预期区间",
             table.len()
+        );
+        assert!(
+            table.undocumented_len() > 0,
+            "真实 crate 里存在未文档化 panic 站点，必须单独归集"
         );
     }
 
@@ -663,7 +757,7 @@ mod tests {
         let root = scratch("md");
         write(
             root.join("src/lib.rs"),
-            "fn a() {\n    panic!(\"x\");\n}\nfn b() {\n    assert!(false);\n}\n",
+            "/// A.\n/// # Panics\n/// Panics always.\nfn a() {\n    panic!(\"x\");\n}\nfn b() {\n    assert!(false);\n}\n",
         );
         let md = PanicTable::scan(&root).render_md();
         assert!(md.contains("| 文件 | 行 |"), "{md}");

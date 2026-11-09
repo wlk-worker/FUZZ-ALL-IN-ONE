@@ -23,6 +23,13 @@ pub struct CampaignPlan {
     pub dictionary: Option<PathBuf>,
     /// 准入报告 key 的 hash（P0-A gate）；执行器会用它做二次校验。
     pub gate_key: String,
+    /// libFuzzer `-fork=N`；0/1 = 关闭。**只有全局共享 corpus 层允许 >1**。
+    /// 默认 0，保持单层行为逐字节不变。
+    pub fork: u32,
+    /// true = SP/独立 corpus（默认）：该路独占自己的 corpus，永不追加 `-fork`。
+    pub independent_corpus: bool,
+    /// 可选 execs 上限（SP 的短预算）；None = 只按 duration 收口。
+    pub max_execs: Option<u64>,
 }
 
 /// 一路的结局。

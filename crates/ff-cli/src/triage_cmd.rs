@@ -126,12 +126,22 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         "doc_mismatch": verdict.doc_mismatch,
         "table_sha": table_sha,
         "crate_frame": crate_frame,
+        // Phase 3：机械 Verdict 与语义 Attribution 分开落盘，供 findings 证据分类使用。
+        "attribution_kind": verdict.attribution.kind.label(),
+        "attribution_reason": &verdict.attribution.reason,
+        "oracle": verdict.attribution.oracle.map(ff_agents::oracle::kind_name),
     });
     let _ = std::fs::write(
         &json_path,
         serde_json::to_vec_pretty(&json_body).unwrap_or_default(),
     );
-    println!("判定：{}（锚点 {}）→ {}", verdict.verdict.label(), verdict.anchor, path.display());
+    println!(
+        "判定：{}（锚点 {}，归因 {}）→ {}",
+        verdict.verdict.label(),
+        verdict.anchor,
+        verdict.attribution.kind.label(),
+        path.display()
+    );
     Ok(())
 }
 

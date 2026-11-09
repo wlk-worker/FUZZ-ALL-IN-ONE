@@ -12,9 +12,11 @@
 //! round_id       ← 目录名
 
 use ff_agents::findings::{
-    record, render_index, sha256_file, Finding, FindingReplay, FindingTriage, TriggerInput,
+    is_hard_evidence, record, render_index, sha256_file, Finding, FindingReplay, FindingTriage,
+    TriggerInput,
 };
 use ff_core::FuzzForgeError;
+use ff_store::ledger::crash_signature;
 use std::path::{Path, PathBuf};
 
 pub struct FindingsArgs {
@@ -87,12 +89,7 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                     skipped += 1;
                     continue;
                 }
-                let crate_frame = std::fs::read_to_string(
-                    dir.join(format!("harness_{harness_id}_triage.json")),
-                )
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("crate_frame").and_then(|x| x.as_str()).map(|x| x.to_string()));
+                let triage_meta = read_triage_meta(&dir, &harness_id);
                 let finding = build_finding(
                     out,
                     &round_id,
@@ -104,7 +101,7 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                     &text,
                     args.src.as_deref(),
                     args.injected,
-                    crate_frame.as_deref(),
+                    &triage_meta,
                 );
                 let artifact = finding.trigger_input.path.clone();
                 let res = record(out, finding, Some(&artifact));
@@ -164,6 +161,10 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         }
     }
 
+    // 维护性去重（幂等）：即使调用方没加 --dedupe，也保证 confirmed 账本里
+    // 没有同一 crash_signature 的重复记录；`--dedupe` 复用的也是这个入口。
+    run_dedupe(out)?;
+
     let llm_error = read_round_llm_error(out);
     let index = render_index(out, unclassified, llm_error);
     let md = out.join("findings.md");
@@ -194,8 +195,9 @@ fn build_finding(
     triage_text: &str,
     src: Option<&Path>,
     injected: bool,
-    crate_frame: Option<&str>,
+    triage_meta: &TriageMeta,
 ) -> Finding {
+    let crate_frame = triage_meta.crate_frame.as_deref();
     let anchor = parse_field(triage_text, "- 机械锚点：").unwrap_or_default();
     let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
     let artifact = parse_field(triage_text, "- crash artifact：").unwrap_or_default();
@@ -235,7 +237,10 @@ fn build_finding(
         (Some(f), Some(s)) => anchor_path_in_src(f, s),
         _ => false,
     };
-    let hard_evidence = triage_text.contains("AddressSanitizer")
+    // Phase 3：证据种类先归一化，再看白名单（sanitizer / contract-panic / oracle-assert）。
+    let evidence_kind = classify_evidence_kind(triage_text, triage_meta);
+    let hard_evidence = is_hard_evidence(evidence_kind)
+        || triage_text.contains("AddressSanitizer")
         || triage_text.contains("attempt to subtract with overflow")
         || triage_text.contains("attempt to add with overflow")
         || triage_text.contains("attempt to multiply with overflow")
@@ -270,17 +275,6 @@ fn build_finding(
     };
     let (api_impl, api_public) = resolve_api(&api_anchor, src);
 
-    let evidence_kind = if triage_text.contains("AddressSanitizer")
-        || triage_text.contains("overflow")
-        || triage_text.contains("double-free")
-        || triage_text.contains("use-after-free")
-    {
-        "sanitizer"
-    } else if triage_text.contains("ORACLE") || triage_text.contains("oracle 断言") {
-        "oracle-assert"
-    } else {
-        "contract-panic"
-    };
     Finding {
         crate_name: crate_name.to_string(),
         crate_version: crate_version.to_string(),
@@ -295,7 +289,7 @@ fn build_finding(
         repro_command: repro,
         replays,
         triage: finding_triage,
-        oracle_type: if triage_text.contains("ORACLE") || triage_text.contains("oracle 断言") {
+        oracle_type: if evidence_kind == "oracle-assert" {
             "invariant".to_string()
         } else {
             "panic/asan".to_string()
@@ -308,6 +302,171 @@ fn build_finding(
         round_id: round_id.to_string(),
         harness_id: harness_id.to_string(),
     }
+}
+
+/// triage 报告里与 finding 证据相关的结构化字段。
+#[derive(Debug, Default, Clone)]
+struct TriageMeta {
+    crate_frame: Option<String>,
+    attribution_kind: Option<String>,
+    oracle: Option<String>,
+}
+
+/// 读 `crash_reports/harness_<id>_triage.json`；老报告没有归因字段时回退读 markdown。
+fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
+    let mut meta = TriageMeta::default();
+    let path = dir.join(format!("harness_{harness_id}_triage.json"));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            meta.crate_frame = value
+                .get("crate_frame")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
+            meta.attribution_kind = value
+                .get("attribution_kind")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
+            meta.oracle = value
+                .get("oracle")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
+        }
+    }
+    if meta.attribution_kind.is_none() {
+        let md = dir.join(format!("harness_{harness_id}_triage.md"));
+        if let Ok(text) = std::fs::read_to_string(&md) {
+            meta.attribution_kind =
+                parse_field(&text, "- 语义归因：").map(|v| v.trim_matches('`').to_string());
+            meta.oracle = parse_field(&text, "- oracle：")
+                .map(|v| v.trim_matches('`').to_string())
+                .filter(|v| v != "无");
+        }
+    }
+    meta
+}
+
+/// 证据种类归一化：sanitizer / oracle-assert / contract-panic / panic。
+///
+/// `contract-panic` 只给"库帧里没有文档承诺 # Panics"的证据（triage 的归因或
+/// md 里的未文档化标记），不能把所有普通 panic 都当成硬证据。
+fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str {
+    let lowered = triage_text.to_lowercase();
+    if triage_text.contains("AddressSanitizer")
+        || lowered.contains("double-free")
+        || lowered.contains("use-after-free")
+        || lowered.contains("heap-buffer-overflow")
+        || lowered.contains("overflow")
+    {
+        return "sanitizer";
+    }
+    if meta.oracle.is_some() || triage_text.contains("ORACLE:") || lowered.contains("oracle 断言") {
+        return "oracle-assert";
+    }
+    if meta.attribution_kind.as_deref() == Some("library-contract")
+        || triage_text.contains("未文档化")
+    {
+        return "contract-panic";
+    }
+    "panic"
+}
+
+/// `ff findings --dedupe` 的结果。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DedupeReport {
+    /// 参与检查的 confirmed finding 数。
+    pub examined: usize,
+    /// 去重后保留的数量。
+    pub kept: usize,
+    /// 被移除（改名 `.json.deduped`）的 finding id，按确定性顺序。
+    pub removed: Vec<String>,
+}
+
+/// 按归一化 crash_signature 去重 confirmed finding。
+///
+/// 规则：
+/// - 只处理 `confirmed` / `confirmed-injected` 且字段完整的记录；
+/// - 排序后保留**第一个**（文件名最小，确定性），重复项改名为 `<id>.json.deduped`；
+/// - 幂等：第二次运行 `removed` 为空。
+pub fn dedupe_confirmed(out: &Path) -> Result<DedupeReport, FuzzForgeError> {
+    let dir = out.join("findings");
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) == Some("json") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+
+    let mut report = DedupeReport::default();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for path in paths {
+        let text = std::fs::read_to_string(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
+        let finding: Finding = match serde_json::from_str(&text) {
+            Ok(finding) => finding,
+            Err(_) => continue,
+        };
+        if !finding.triage.counted() || !finding.missing_fields().is_empty() {
+            continue;
+        }
+        report.examined += 1;
+        let signature = normalized_finding_signature(&finding);
+        if seen.insert(signature) {
+            report.kept += 1;
+            continue;
+        }
+        let deduped = path.with_extension("json.deduped");
+        std::fs::rename(&path, &deduped).map_err(|e| FuzzForgeError::io(&path, e))?;
+        report.removed.push(finding.id());
+    }
+    Ok(report)
+}
+
+/// `ff findings --dedupe` 的入口（main.rs 接线调用这个；保持 out 参数简单）。
+pub fn run_dedupe(out: &Path) -> Result<(), FuzzForgeError> {
+    let report = dedupe_confirmed(out)?;
+    println!(
+        "dedupe: examined={} kept={} removed={}",
+        report.examined,
+        report.kept,
+        report.removed.len()
+    );
+    for id in &report.removed {
+        println!("  deduped {id}");
+    }
+    Ok(())
+}
+
+/// confirmed finding 的归一化 signature：api_impl + 第一次重放的归一化栈顶。
+fn normalized_finding_signature(finding: &Finding) -> String {
+    let api = normalize_signature_part(&finding.api_impl);
+    let top = finding
+        .replays
+        .first()
+        .map(|replay| normalize_signature_part(&replay.stack_top))
+        .unwrap_or_default();
+    crash_signature(&[api.as_str(), top.as_str()])
+}
+
+/// 归一化 signature 片段：去地址、去括号/逗号、小写、合并空白。
+fn normalize_signature_part(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for token in raw.split_whitespace() {
+        if token.starts_with("0x") || token.starts_with("0X") {
+            continue;
+        }
+        let cleaned: String = token
+            .chars()
+            .filter(|c| !matches!(c, '(' | ')' | ',' | ';'))
+            .collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        parts.push(cleaned.to_lowercase());
+    }
+    parts.join(" ")
 }
 
 /// 三次重放的栈顶对比：去掉 `thread '<unnamed>' (<tid>)` 前缀（tid 每次都变）。
@@ -581,6 +740,108 @@ mod tests {
         let ok = base.replace("fuzz_targets/harness_0001.rs:11", "/src/src/lib.rs:5");
         assert!(finding_evidence_ok(&parse(&ok)), "crate 内锚点 + 非空输入应通过");
         let _ = std::fs::remove_file(&p);
+    }
+
+    fn write_finding(out: &Path, id: &str, api: &str, top: &str) -> Result<(), String> {
+        let findings = out.join("findings");
+        std::fs::create_dir_all(&findings).map_err(|e| e.to_string())?;
+        let artifact = out.join(format!("{id}.bin"));
+        std::fs::write(&artifact, [1u8]).map_err(|e| e.to_string())?;
+        let finding = Finding {
+            crate_name: "c".to_string(),
+            crate_version: "1".to_string(),
+            api_impl: api.to_string(),
+            api_public: None,
+            trigger_input: TriggerInput {
+                path: artifact,
+                sha256: "aa".to_string(),
+                bytes: 1,
+            },
+            expected_vs_actual: "e".to_string(),
+            repro_command: "r".to_string(),
+            replays: (0..3)
+                .map(|_| FindingReplay {
+                    exit_code: 77,
+                    stack_top: top.to_string(),
+                })
+                .collect(),
+            triage: FindingTriage::Confirmed,
+            oracle_type: "panic/asan".to_string(),
+            evidence_kind: "contract-panic".to_string(),
+            cost_tokens: Some(1),
+            commit: "abc".to_string(),
+            harness_sha256: "h".to_string(),
+            binary_sha256: "b".to_string(),
+            round_id: "r1".to_string(),
+            harness_id: id.to_string(),
+        };
+        let text = serde_json::to_string_pretty(&finding).map_err(|e| e.to_string())?;
+        std::fs::write(findings.join(format!("{id}.json")), text).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn dedupe_collapses_same_signature_deterministically_and_is_idempotent() -> Result<(), String> {
+        let d = std::env::temp_dir().join(format!("ff-dedupe-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        write_finding(&d, "r1-0001", "ArrayVec::truncate", "src/lib.rs:10:5")?;
+        write_finding(&d, "r1-0002", "ArrayVec::truncate", "src/lib.rs:10:5")?;
+
+        let first = dedupe_confirmed(&d).map_err(|e| e.to_string())?;
+        assert_eq!(first.examined, 2, "{first:?}");
+        assert_eq!(first.kept, 1, "{first:?}");
+        assert_eq!(first.removed, vec!["r1-r1-0002".to_string()], "确定性：保留更小 id");
+        assert!(d.join("findings/r1-0001.json").is_file());
+        assert!(d.join("findings/r1-0002.json.deduped").is_file());
+
+        let second = dedupe_confirmed(&d).map_err(|e| e.to_string())?;
+        assert_eq!(second.removed.len(), 0, "第二次必须 0 移除：{second:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        Ok(())
+    }
+
+    #[test]
+    fn dedupe_keeps_distinct_signatures() -> Result<(), String> {
+        let d = std::env::temp_dir().join(format!("ff-dedupe-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        write_finding(&d, "r1-0001", "ArrayVec::truncate", "src/lib.rs:10:5")?;
+        write_finding(&d, "r1-0002", "ArrayVec::insert", "src/lib.rs:20:5")?;
+        let report = dedupe_confirmed(&d).map_err(|e| e.to_string())?;
+        assert_eq!(report.examined, 2, "{report:?}");
+        assert_eq!(report.kept, 2, "{report:?}");
+        assert_eq!(report.removed.len(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_kind_whitelist_recognizes_contract_panic_and_oracle_assert() {
+        let oracle_meta = TriageMeta {
+            attribution_kind: Some("library-contract".to_string()),
+            oracle: Some("Invariant".to_string()),
+            ..TriageMeta::default()
+        };
+        assert_eq!(
+            classify_evidence_kind("panic 落在 crate 帧", &oracle_meta),
+            "oracle-assert"
+        );
+
+        let contract_meta = TriageMeta {
+            attribution_kind: Some("library-contract".to_string()),
+            ..TriageMeta::default()
+        };
+        assert_eq!(
+            classify_evidence_kind("panic 落在库帧，未文档化", &contract_meta),
+            "contract-panic"
+        );
+        assert!(is_hard_evidence("contract-panic"));
+        assert!(is_hard_evidence("oracle-assert"));
+
+        let unknown_meta = TriageMeta::default();
+        assert_eq!(
+            classify_evidence_kind("普通 panic", &unknown_meta),
+            "panic"
+        );
     }
 
     #[test]

@@ -138,3 +138,61 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 断言：`cargo test --workspace` 0 failed；复跑后 `k_actual==k_effective`；
 `attribution.md` 表头为 `edges`；guidance target 的 `branches_total>0`。
 
+## D12. Phase 2 补齐：预算 / 双层执行 / NoProgress / blocker 驱动 guidance（2026-11-09）
+
+**本实现**：
+- `ff-core/budget.rs`：`BudgetPlan` 纯算术（零 I/O）。全局层拿本轮 60%，SP 池 40%；
+  `GLOBAL_FORK=8`；SP 上限 `2000 execs/s`、硬顶 20M；`is_enabled/sp_enabled` 显式。
+  不变量：两层 corpus 绝不混用、SP 预算随 k 单调不增、切片秒数之和受本轮/剩余总预算约束、
+  零预算零轮次返回禁用计划。断言：`cargo test -p ff-core`（8 条 budget 测试）。
+- `ff-exec`：`CampaignSpec.fork/independent_corpus/max_execs`；`fuzz_argv` 是唯一 argv 构造点
+  （`-fork=N` 只给共享全局层且 N>1；SP/独立 corpus 永不 `-fork`；`max_execs` 写成 `-runs=N`）。
+  `ff-cli/campaign_runner.rs` 把 `CampaignPlan` 的三个字段原样转给执行层。
+- 产品接线：`ff agent-round` 在 `--fuzz-secs >= 60` 时启用 `RoundConfig::with_budget(plan_budget(..))`，
+  于是 `ff campaign` 每轮的全局层真用 `-fork=8`、SP 层用短预算；`<60s` 与所有单测仍走旧单层路径
+  逐字节不变（`budget=None`）。
+- `CompletionRule::NoProgress { epochs }`：progress = 本 agent 产物快照 `(mtime,len)` 变化
+  或验证类工具成功；连续 N 个 epoch 无进展 → `SessionOutcome::NoProgress`（正常终止，不是失败/耗尽）。
+- guidance 输入从裸 `ApiId` 列表改为 `Vec<Blocker>`：编译/早崩的 variant 携带具体原因，
+  dedupe 按 `(target,kind)`、上限 50、`HarnessRejected` 优先；prompt 明写"上一轮为什么没打到"；
+  确定性 3 文件契约（section-1 集合相等，2/3 只增补）不变。空 blocker 显式降级为全未覆盖池。
+
+**诚实边界**：
+- SP 的"独立 binary"目前复用各槽已有的 variant harness + 各自 corpus，没有为每个 SP 重新生成
+  单独 harness；预算比例 60/40 与 2000 execs/s 是可调启发式，测试只断言不变量，不做机器标定。
+- `ff campaign-set`/`repair` 直接构造 `CampaignSpec` 的地方仍用默认 `fork=0`；双层只在
+  `ff campaign`→`agent-round` 路径生效。
+- NoProgress 的进展判据继承 `ExitGate` 的 `(mtime,len)` 限制：同一 mtime tick 内等长重写可能漏判。
+
+## D13. Phase 3 补齐：oracle 契约 / 归因分离 / 文档化 panic / 去重 / replay（2026-11-09）
+
+**本实现**：
+- `ff-agents/oracle.rs`：单一契约 `// ORACLE:<kind>` + canonical 断言消息；`OracleFailure`、
+  `parse_oracle_failures`、`is_oracle_failure`、`markers_in_source`；兼容 Rust "panicked at 上一行、
+  消息在下一行" 的位置继承。`render.rs` 仍用既有断言字符串，未跨界回接。
+- `triage.rs`：`Verdict` 保持纯机械（3 次同栈 / anchor）；新增
+  `Attribution{HarnessViolation|LibraryContract|Unknown}`（`serde(default)`，旧 JSON 可解析），
+  oracle-assert → LibraryContract + OracleKind。
+- `panic_table.rs`：只吸收 rustdoc `# Panics` 明确记载的站点；未文档化 → `UndocumentedPanic`
+  （不吸收，作 contract-panic 候选）。真实 arrayvec 扫描：documented 1 条、undocumented 9 条
+  （含 unsafe `set_len` 的 `assert!`）。**边界**：unsafe 前置条件不属于 `# Panics`，所以部分
+  "调用方违约"的 panic 会落在 undocumented；verdict 仍机械，归因只作语义提示，不直接晋升。
+- `findings`：硬证据白名单 = `sanitizer | contract-panic | oracle-assert`；`evidence_kind`
+  兜底从旧 `contract-panic` 改为 `panic`（普通 panic 不再一律当硬证据）。
+- 去重：复用 `ff_store::ledger::crash_signature`；`ff findings --dedupe` 幂等，重复项改名
+  `.json.deduped` 保留审计；`ff findings` 每次也做维护性去重。
+- `ff replay --crate --src --base --fix-commit --hours`：git 取 fix commit 的新增测试行 →
+  字面量种子（启发式，≤128 个，按内容去重）→ `git archive` 父提交只读快照 → `cargo fuzz build`
+  → 逐 seed `-runs=1` → `scenario_fingerprint`（有序 op 名归一）去重 → `replay/report.json`。
+  hit 必须"crash 日志 + 可抽栈"，`evidence_kind="replay"`，**不写 confirmed**。
+
+**诚实边界**：
+- 生产 findings 是 `findings/<id>.json`，没有 `findings/index.json`；replay 只在 index.json
+  存在时合并，所以当前命中不会自动进 triage→findings 管线（报告在 `replay/report.json`）。
+- replay 的执行段（pre-fix 构建 + seed 重放）尚未端到端实跑；跑不起来会写 `runs=0` 与 reasons，
+  不伪造命中。scenario 依赖 harness 打印 op 名，纯 libFuzzer 日志得到 0 个 scenario。
+- oracle 契约没有回接 `render.rs`（渲染端仍用原字符串），因此"同一份契约"目前是解析侧单点，
+  渲染侧是第二份字面量；后续改 render 时应对齐 `oracle::canonical_message`。
+
+**断言**：`cargo test --workspace` 0 failed（本次 417 passed / 4 ignored），
+`cargo clippy --workspace --all-targets` 0 error。

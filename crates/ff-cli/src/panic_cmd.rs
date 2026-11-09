@@ -21,14 +21,20 @@ pub fn run(src: &Path, out: &Path) -> Result<(), FuzzForgeError> {
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
     let sha = sha256(md.as_bytes());
     let meta = format!(
-        "# panic 表元信息\n\n- 站点数：{}\n- sha256：{}\n- 来源：`{}`\n",
+        "# panic 表元信息\n\n- 契约站点数（文档承诺 # Panics）：{}\n- 未文档化站点数（不吸收）：{}\n- sha256：{}\n- 来源：`{}`\n",
         table.len(),
+        table.undocumented_len(),
         sha,
         src.display()
     );
     let meta_path = out.join("panic_sites.meta.md");
     std::fs::write(&meta_path, meta.as_bytes()).map_err(|e| FuzzForgeError::io(&meta_path, e))?;
-    println!("panic 站点 {} 条 → {}（sha256={sha}）", table.len(), path.display());
+    println!(
+        "panic 契约站点 {} 条，未文档化 {} 条 → {}（sha256={sha}）",
+        table.len(),
+        table.undocumented_len(),
+        path.display()
+    );
     Ok(())
 }
 

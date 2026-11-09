@@ -42,6 +42,20 @@ pub enum FindingTriage {
     Candidate,
 }
 
+/// 硬证据白名单：只有这些 evidence_kind 允许把 candidate 晋升成 confirmed。
+///
+/// - `sanitizer`：ASan / 算术溢出等硬证据；
+/// - `contract-panic`：库帧里没有文档承诺 `# Panics` 的 panic（未文档化契约）；
+/// - `oracle-assert`：语义 oracle 断言失败（值/不变量被破坏）。
+///
+/// 其余（`panic`、空字符串等）只能留在 candidate，不进 headline。
+pub const HARD_EVIDENCE_KINDS: [&str; 3] = ["sanitizer", "contract-panic", "oracle-assert"];
+
+/// `evidence_kind` 是否属于硬证据。
+pub fn is_hard_evidence(kind: &str) -> bool {
+    HARD_EVIDENCE_KINDS.contains(&kind.trim())
+}
+
 impl FindingTriage {
     pub fn label(self) -> &'static str {
         match self {
@@ -394,6 +408,16 @@ mod tests {
             round_id: "r1".to_string(),
             harness_id: "0001".to_string(),
         }
+    }
+
+    #[test]
+    fn hard_evidence_whitelist_covers_contract_panic_and_oracle_assert() {
+        assert!(is_hard_evidence("sanitizer"));
+        assert!(is_hard_evidence("contract-panic"));
+        assert!(is_hard_evidence("oracle-assert"));
+        assert!(!is_hard_evidence("panic"));
+        assert!(!is_hard_evidence(""));
+        assert_eq!(HARD_EVIDENCE_KINDS.len(), 3);
     }
 
     #[test]

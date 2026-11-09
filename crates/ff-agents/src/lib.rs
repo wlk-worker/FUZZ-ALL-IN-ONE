@@ -26,6 +26,7 @@ pub mod campaign;
 pub mod dispatch;
 pub mod entry;
 pub mod manager;
+pub mod oracle;
 pub mod orchestrator;
 pub mod panic_table;
 pub mod prompt;
@@ -42,8 +43,15 @@ pub mod sp_lifecycle;
 pub use dispatch::{decide, Action, WorkspaceState};
 pub use manager::{drive, Deps, NullSink, ProgressSink, RunSummary};
 pub use session::{AgentSession, CompletionRule, SessionConfig, SessionOutcome, SessionStats, SubAgentRunner, ToolLlm};
+pub use oracle::{
+    canonical_message as oracle_canonical_message, is_oracle_failure, marker as oracle_marker,
+    markers_in_source as oracle_markers_in_source, parse_oracle_failures, OracleFailure,
+};
 pub use panic_table::{CrashClass, PanicKind, PanicSite, PanicTable};
-pub use triage::{render_repair as render_triage_repair, triage, verify_fixed, CrashEvidence, Replay, Triage, TriageError, Verdict};
+pub use triage::{
+    render_repair as render_triage_repair, triage, verify_fixed, Attribution, AttributionKind,
+    CrashEvidence, Replay, Triage, TriageError, Verdict,
+};
 pub use campaign::{render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner, CampaignState};
 pub use orchestrator::{AgentRun, RoundConfig, RoundDispatcher, RoundReport};
 pub use tool::{CommandRunner, FileSandbox, ShellOutput, ShellSpec, Tool, ToolError, ToolRegistry, Toolbox};

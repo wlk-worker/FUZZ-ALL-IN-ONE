@@ -33,6 +33,7 @@ mod guidance_cmd;
 mod panic_cmd;
 mod repair_cmd;
 mod repair_runner;
+mod replay_cmd;
 mod triage_cmd;
 mod guidance_prompt;
 mod generator;
@@ -97,6 +98,8 @@ enum Command {
     Triage(TriageCliArgs),
     /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
     Repair(RepairCliArgs),
+    /// 已知 bug 重放：从 fix commit 的测试提取 seed，在修复前源码上重放 harness
+    Replay(replay_cmd::ReplayCliArgs),
 }
 
 /// `ff run` 的参数。
@@ -199,6 +202,9 @@ struct FindingsCliArgs {
     /// 源码 commit（缺省尝试从 out 往上读 .git）
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
+    /// 只做账本去重：按归一化 crash signature 折叠重复 confirmed（幂等）
+    #[arg(long, default_value_t = false)]
+    dedupe: bool,
 }
 
 /// `ff campaign` 的参数（产品主入口）。
@@ -394,15 +400,22 @@ async fn main() -> ExitCode {
             input: args.input,
         })
         .await,
-        Command::Findings(args) => findings_cmd::run(findings_cmd::FindingsArgs {
-            out: args.out,
-            src: args.src,
-            injected: args.injected,
-            crate_name: args.crate_name,
-            crate_version: args.crate_version,
-            commit: args.commit,
-        }),
+        Command::Findings(args) => {
+            if args.dedupe {
+                findings_cmd::run_dedupe(&args.out)
+            } else {
+                findings_cmd::run(findings_cmd::FindingsArgs {
+                    out: args.out,
+                    src: args.src,
+                    injected: args.injected,
+                    crate_name: args.crate_name,
+                    crate_version: args.crate_version,
+                    commit: args.commit,
+                })
+            }
+        }
         Command::Repair(args) => repair_command(args).await,
+        Command::Replay(args) => replay_cmd::run(args).await,
         Command::Triage(args) => {
             triage_cmd::run(
                 triage_cmd::TriageArgs {
@@ -666,6 +679,11 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         agent_epochs: args.agent_epochs,
         manager_epochs: args.manager_epochs,
         max_round_tokens: args.max_round_tokens,
+        budget: if args.fuzz_secs >= 60 {
+            Some(ff_core::budget::plan_budget(args.fuzz_secs, 1, args.k))
+        } else {
+            None
+        },
     };
     let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
     let command_runner: std::sync::Arc<dyn ff_agents::tool::CommandRunner> =

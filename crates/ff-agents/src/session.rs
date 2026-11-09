@@ -15,6 +15,8 @@ use crate::environment::{AgentKind, Environment, ExitGate};
 use crate::tool::{ToolError, ToolRegistry};
 use async_trait::async_trait;
 use ff_core::{ChatMessage, FuzzForgeError, LlmClient, ToolCall, ToolChoice, ToolRequest, ToolResponse};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// 注入给 agent 的"下一步必须给出三段式推理"提醒。
@@ -356,6 +358,12 @@ pub enum CompletionRule {
     /// 动因（M5.5 实测）：退出邀请 + 只查"有没有新文件"，会让 coverage agent 交一份
     /// 「待核对：公开方法清单」的骨架就下班——下游 harness 拿不到任何 API，进化链条断掉。
     GuidanceReady,
+    /// SBFT 式 agent 引导终止：连续 `epochs` 个 epoch **没有任何进展**（没有新产物、
+    /// 也没有验证状态变化）就正常停止。
+    ///
+    /// 与 `max_epochs` 的区别：这是"模型在空转"的语义停止，不是预算用尽；
+    /// 任何一次进展（新产物 / 验证成功）都会把连续计数清零。
+    NoProgress { epochs: u32 },
 }
 
 /// 会话结局。
@@ -374,6 +382,10 @@ pub enum SessionOutcome {
     /// 产物已齐、连续 N 次无视"请 exit"的邀请 -> 强制收工。
     /// 这与"失败"不同：产物是齐全的，只是模型不肯下班。
     CompletedForced { epochs: u32 },
+    /// SBFT 式空转终止：连续 `limit` 个 epoch 没有新产物/验证变化，**正常停止**。
+    ///
+    /// 这不是失败，也不是轮次耗尽：继续跑只会烧 token，不会产生新信息。
+    NoProgress { epochs: u32, limit: u32 },
     /// token 上限打断。
     TokenExceeded { epochs: u32, tokens: u64 },
     /// 轮次耗尽（模型一直在动作但没收尾）。
@@ -391,6 +403,7 @@ impl SessionOutcome {
             | SessionOutcome::GoalReached { epochs }
             | SessionOutcome::Stopped { epochs, .. }
             | SessionOutcome::CompletedForced { epochs }
+            | SessionOutcome::NoProgress { epochs, .. }
             | SessionOutcome::TokenExceeded { epochs, .. }
             | SessionOutcome::EpochsExhausted { epochs } => *epochs,
         }
@@ -413,6 +426,10 @@ pub struct SessionStats {
     pub tool_calls: u64,
     pub rejected_exits: u32,
     pub tool_errors: u64,
+    /// NoProgress 规则下终止时的连续无进展 epoch 数（其它规则恒 0）。
+    pub no_progress_epochs: u32,
+    /// 最近一次被判定为"有进展"的 epoch（0 = 从未）。
+    pub last_progress_epoch: u32,
 }
 
 impl SessionStats {
@@ -459,6 +476,13 @@ pub struct AgentSession {
     /// GuidanceReady 的基线：会话开始时 coverage_guidance 的快照
     /// （WSL 上 mtime 可能比 now() 早几毫秒，不能拿 started 比）。
     guidance_baseline: Option<std::collections::BTreeMap<std::path::PathBuf, (SystemTime, u64)>>,
+    /// NoProgress 的基线：上一 epoch 结束时本 agent 产物目录的快照。
+    /// None = 未启用该规则（其它规则零开销）。
+    progress_snapshot: Option<BTreeMap<PathBuf, (SystemTime, u64)>>,
+    /// NoProgress：上一次观察到的验证 epoch（Option 区分"从未验证"）。
+    progress_verified: Option<u32>,
+    /// NoProgress：连续无进展 epoch 数；任何进展清零。
+    no_progress_streak: u32,
     /// 挂载的子 agent 运行器（只有 Manager 会挂）。
     runner: Option<Arc<dyn SubAgentRunner>>,
     /// 由运行器注入的额外工具声明（`send_agent_task`）。
@@ -481,6 +505,12 @@ impl AgentSession {
         } else {
             None
         };
+        // NoProgress：只在启用时建快照，其它规则保持零 I/O 开销。
+        let progress_snapshot = if matches!(cfg.completion, CompletionRule::NoProgress { .. }) {
+            Some(snapshot_progress_dir(&env.dir(kind)))
+        } else {
+            None
+        };
         let mut me = Self {
             kind: Some(kind),
             env,
@@ -496,6 +526,9 @@ impl AgentSession {
             epoch_nudged: false,
             ignored_invites: 0,
             guidance_baseline,
+            progress_snapshot,
+            progress_verified: None,
+            no_progress_streak: 0,
             runner: None,
             extra_schemas: Vec::new(),
         };
@@ -527,6 +560,9 @@ impl AgentSession {
             epoch_nudged: false,
             ignored_invites: 0,
             guidance_baseline: None,
+            progress_snapshot: None,
+            progress_verified: None,
+            no_progress_streak: 0,
             runner: None,
             extra_schemas: Vec::new(),
         }
@@ -724,6 +760,10 @@ impl AgentSession {
             }
 
             if resp.tool_calls.is_empty() {
+                // NoProgress：只说话/不动作的 epoch 一定没有产物进展，必须计数。
+                if let Some(outcome) = self.note_epoch_progress(epoch) {
+                    return Ok(outcome);
+                }
                 for note in pending_user.drain(..) {
                     self.history.push(ChatMessage::User { content: note });
                 }
@@ -780,11 +820,16 @@ impl AgentSession {
             for note in pending_user.drain(..) {
                 self.history.push(ChatMessage::User { content: note });
             }
+            // NoProgress：本 epoch 的工具都执行完了，现在才可判定进展。
+            let no_progress = self.note_epoch_progress(epoch);
             if hard_stop {
                 return Ok(SessionOutcome::TokenExceeded {
                     epochs: self.stats.epochs,
                     tokens: total,
                 });
+            }
+            if let Some(outcome) = no_progress {
+                return Ok(outcome);
             }
         }
     }
@@ -924,6 +969,44 @@ impl AgentSession {
         None
     }
 
+    /// NoProgress 规则的每 epoch 判定：`Some` = 达到阈值，应立即正常停止。
+    ///
+    /// 进展 = 本 agent 产物目录新增/内容变化（复用 ExitGate 的目录快照判据），
+    /// 或验证类工具成功（复用 `last_verified_epoch` 路径）。任何进展都清零连续计数。
+    fn note_epoch_progress(&mut self, epoch: u32) -> Option<SessionOutcome> {
+        let limit = match &self.cfg.completion {
+            CompletionRule::NoProgress { epochs } => (*epochs).max(1),
+            _ => return None,
+        };
+        let mut progressed = false;
+        if let (Some(before), Some(kind)) = (self.progress_snapshot.as_ref(), self.kind) {
+            let now = snapshot_progress_dir(&self.env.dir(kind));
+            if now != *before {
+                progressed = true;
+                self.progress_snapshot = Some(now);
+            }
+        }
+        if self.last_verified_epoch != self.progress_verified {
+            progressed = true;
+            self.progress_verified = self.last_verified_epoch;
+        }
+        if progressed {
+            self.no_progress_streak = 0;
+            self.stats.no_progress_epochs = 0;
+            self.stats.last_progress_epoch = epoch;
+            return None;
+        }
+        self.no_progress_streak = self.no_progress_streak.saturating_add(1);
+        self.stats.no_progress_epochs = self.no_progress_streak;
+        if self.no_progress_streak >= limit {
+            return Some(SessionOutcome::NoProgress {
+                epochs: self.stats.epochs,
+                limit,
+            });
+        }
+        None
+    }
+
     /// 处理 `send_agent_task`：同步跑完子 agent，把结论作为 observation 回灌。
     async fn handle_dispatch(&mut self, call: &ToolCall) {
         self.stats.tool_calls += 1;
@@ -1043,6 +1126,13 @@ impl AgentSession {
                 self.last_verified_epoch = Some(epoch);
             }
         }
+        // NoProgress：验证类工具成功就是一次"验证状态变化"，复用同一字段。
+        if matches!(self.cfg.completion, CompletionRule::NoProgress { .. })
+            && ok
+            && is_verification_tool(&call.name)
+        {
+            self.last_verified_epoch = Some(epoch);
+        }
         if !ok {
             self.stats.tool_errors += 1;
         }
@@ -1090,6 +1180,43 @@ impl AgentSession {
 
 use std::sync::Arc;
 
+
+/// 哪些工具的成功表示"验证状态变化"（NoProgress 的第二种进展来源）。
+///
+/// 与 `ArtifactAndVerified` 的检测路径一致：编译/构建/真实跑 fuzz 都算验证；
+/// 纯读取（open/find_file）不算。
+fn is_verification_tool(name: &str) -> bool {
+    name.starts_with("compile_and_check")
+        || name.starts_with("run_and_check")
+        || name == "run_fuzz_target"
+}
+
+/// NoProgress 的产物快照：与 `ExitGate` 同一判据（新增文件 / mtime 变 / 长度变）。
+///
+/// 只看本 agent 自己的产物目录（`env.dir(kind)`），不越界读别的 agent 目录。
+fn snapshot_progress_dir(dir: &Path) -> BTreeMap<PathBuf, (SystemTime, u64)> {
+    let mut map = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(it) => it,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(meta) = entry.metadata() {
+                let now = (
+                    meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    meta.len(),
+                );
+                map.insert(p, now);
+            }
+        }
+    }
+    map
+}
 
 /// 兜底：任何 `assistant(tool_calls)` 后缺少的 tool 回复都补占位，
 /// 保证请求永远不会因为历史结构不合法被服务端 400 拒绝。
@@ -1822,4 +1949,134 @@ mod tests {
         assert!(!is_guidance_file(&degraded));
     }
 
+    // ---- NoProgress（SBFT 式空转终止）----
+
+    #[tokio::test]
+    async fn no_progress_stops_after_n_epochs_without_progress() {
+        let fx = fixture("noprogress-stop");
+        let llm = Scripted::new(vec![
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            response(vec![call("find_file", json!({"pattern": "lib"}))], (1, 1)),
+            // 用不到：如果真跑到这里说明终止阈值没生效。
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+        ]);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            fx.toolbox.build(AgentKind::Harness),
+            SessionConfig {
+                completion: CompletionRule::NoProgress { epochs: 2 },
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(
+            outcome,
+            SessionOutcome::NoProgress { epochs: 2, limit: 2 },
+            "连续 2 个无进展 epoch 必须正常停止"
+        );
+        assert_eq!(s.stats().epochs, 2);
+        assert_eq!(s.stats().no_progress_epochs, 2, "终止原因必须落账");
+    }
+
+    #[tokio::test]
+    async fn progress_resets_no_progress_counter() {
+        let fx = fixture("noprogress-reset");
+        let llm = Scripted::new(vec![
+            // 1：只读，无进展 -> streak=1
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            // 2：写出新产物 -> 进展，清零
+            response(
+                vec![call(
+                    "write_file",
+                    json!({"path": "harnesses/a.rs", "content": "fn main() {}\n"}),
+                )],
+                (1, 1),
+            ),
+            // 3：无进展 -> streak=1
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            // 4：无进展 -> streak=2 -> 停
+            response(vec![call("find_file", json!({"pattern": "lib"}))], (1, 1)),
+        ]);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            fx.toolbox.build(AgentKind::Harness),
+            SessionConfig {
+                completion: CompletionRule::NoProgress { epochs: 2 },
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(
+            outcome,
+            SessionOutcome::NoProgress { epochs: 4, limit: 2 },
+            "有进展时必须重置计数，不能在第 2 个 epoch 就停"
+        );
+        assert_eq!(s.stats().last_progress_epoch, 2, "进展 epoch 要落账");
+        assert!(
+            fx.env.dir(AgentKind::Harness).join("a.rs").is_file(),
+            "进展确实来自新产物"
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_state_change_also_counts_as_progress() {
+        let fx = fixture("noprogress-verified");
+        let mut reg = fx.toolbox.build(AgentKind::Harness);
+        reg.insert(Arc::new(FakeCompile {
+            fail_first: Mutex::new(false),
+        }));
+        let llm = Scripted::new(vec![
+            // 1：无进展 -> streak=1
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            // 2：编译成功 = 验证状态变化 -> 进展，清零（没有新产物也算）
+            response(vec![call("compile_and_check_harness", json!({}))], (1, 1)),
+            // 3/4：无进展 -> 停
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            response(vec![call("find_file", json!({"pattern": "lib"}))], (1, 1)),
+        ]);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            reg,
+            SessionConfig {
+                completion: CompletionRule::NoProgress { epochs: 2 },
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(
+            outcome,
+            SessionOutcome::NoProgress { epochs: 4, limit: 2 },
+            "验证成功也必须算进展"
+        );
+        assert_eq!(s.stats().last_progress_epoch, 2);
+    }
+
+    #[tokio::test]
+    async fn existing_artifact_rule_still_ignores_no_progress_state() {
+        // 回归：没有显式配置 NoProgress 时，空转仍然走原来的 Artifact/轮次耗尽路径。
+        let fx = fixture("noprogress-off");
+        let llm = Scripted::new(vec![
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+            response(vec![call("open", json!({"path": "SRC/src/lib.rs"}))], (1, 1)),
+        ]);
+        let mut s = AgentSession::new(
+            AgentKind::Harness,
+            fx.env.clone(),
+            fx.toolbox.build(AgentKind::Harness),
+            SessionConfig {
+                max_epochs: 2,
+                ..SessionConfig::default()
+            },
+            SystemTime::now(),
+        );
+        let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
+        assert_eq!(outcome, SessionOutcome::EpochsExhausted { epochs: 2 });
+        assert_eq!(s.stats().no_progress_epochs, 0);
+    }
 }

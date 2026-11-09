@@ -14,7 +14,8 @@ use crate::campaign::{
     CampaignState, RepairRequest, RepairRunner,
 };
 use crate::evolve::{
-    plan_variants, render_guidance, witness_gate, ApiId, Direction, DirectionSpec, VariantSpec,
+    blocked_api_pool, build_blockers, plan_variants, render_blocker_prompt, render_guidance,
+    witness_gate, ApiId, BlockedVariant, Direction, DirectionSpec, GuidanceEvidence, VariantSpec,
 };
 use crate::panic_table::PanicTable;
 use crate::tool::ShellSpec;
@@ -27,6 +28,8 @@ use crate::session::{
 };
 use crate::tool::Toolbox;
 use async_trait::async_trait;
+use ff_core::blocker::Blocker;
+use ff_core::budget::BudgetPlan;
 use ff_core::FuzzForgeError;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -188,6 +191,9 @@ pub struct RoundConfig {
     pub manager_epochs: u32,
     /// 一轮的 token 硬上限。到线就**显式停止**并记录原因，不静默降级 K。
     pub max_round_tokens: u64,
+    /// 双层执行预算。`None` = 保持今天的行为（K 路独立 campaign，逐字节不变）；
+    /// `Some` = 先跑一层全局共享 corpus（`-fork`），再跑每个 SP 的独立 corpus 短预算。
+    pub budget: Option<BudgetPlan>,
 }
 
 impl RoundConfig {
@@ -202,7 +208,14 @@ impl RoundConfig {
             agent_epochs: 16,
             manager_epochs: 12,
             max_round_tokens: 1_500_000,
+            budget: None,
         }
+    }
+
+    /// 打开双层执行预算（默认关闭）。
+    pub fn with_budget(mut self, plan: BudgetPlan) -> Self {
+        self.budget = Some(plan);
+        self
     }
 }
 
@@ -648,6 +661,9 @@ pub struct RoundDispatcher {
     round_started_unix: u64,
     /// 本轮 coverage 尝试的最终状态（落盘 coverage/attempt.json）。
     coverage_attempt: Mutex<Option<CoverageAttempt>>,
+    /// 本轮失败变体的 live 证据（编译淘汰 / 早崩 / gate 拒绝），供 guidance 的
+    /// "上一轮为什么没打到" 使用。只追加；同轮去重在 `build_blockers` 里做。
+    blocked_variants: Mutex<Vec<BlockedVariant>>,
     /// slot → 方向规格（源码 witness / guidance 精确映射的唯一来源）。
     specs_by_slot: Mutex<std::collections::BTreeMap<u32, Option<DirectionSpec>>>,
     /// harness id → 实际注入的 guidance（name#sha8 / none）。
@@ -928,10 +944,15 @@ pub fn guidance_matches_spec(text: &str, spec: &DirectionSpec) -> bool {
 }
 
 /// 方向银行：优先使用真 guidance 的 API 组（精确一一对应），
-/// 再用本轮未覆盖 API 按 owner 分组补齐，最后才是互斥 fallback。
+/// 再用本轮 **blocker 证据**（"上一轮为什么没打到"）优先的 API 池补齐，
+/// 最后才是互斥 fallback。
+///
+/// `blockers` 为空（或对不上 live API）时显式**降级**为全量 `uncovered` 分组——
+/// 即保留今天的确定性分组行为，而不是让 guidance 停摆。
 pub fn plan_direction_specs(
     guidances: &[(String, String)],
     k: u32,
+    blockers: &[Blocker],
     uncovered: &[ApiId],
 ) -> Vec<DirectionSpec> {
     let want = k.saturating_sub(1) as usize;
@@ -970,9 +991,10 @@ pub fn plan_direction_specs(
         };
         specs.push(DirectionSpec::new(d, targets, Vec::new()).with_guidance(i));
     }
-    // 2) 未覆盖 API 按 owner 分组（组内同一 owner 且 ≥3 个 target；targets 互不重叠）。
+    // 2) blocker 决定优先池（未覆盖/入口未打通/从未调用的 API 在前）；
+    //    blocker 为空时 blocked_direction_specs 会降级回全量 uncovered。
     if specs.len() < want {
-        for s in uncovered_specs(uncovered) {
+        for s in blocked_direction_specs(blockers, uncovered) {
             if specs.len() >= want {
                 break;
             }
@@ -1002,6 +1024,16 @@ pub fn plan_direction_specs(
         specs[i].anti_targets = anti;
     }
     specs
+}
+
+/// 用 blocker 优先级决定要补的 API 池；空 blocker / 对不上 live API 时**降级**
+/// 回全量 uncovered（保持今天的确定性分组行为）。
+pub fn blocked_direction_specs(blockers: &[Blocker], uncovered: &[ApiId]) -> Vec<DirectionSpec> {
+    let pool = blocked_api_pool(blockers, uncovered);
+    if pool.is_empty() {
+        return uncovered_specs(uncovered);
+    }
+    uncovered_specs(&pool)
 }
 
 /// 按 owner 分组并切成互不重叠的方向：组内同一 owner、每组 3 个 target。
@@ -1228,6 +1260,7 @@ impl RoundDispatcher {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             coverage_attempt: Mutex::new(None),
+            blocked_variants: Mutex::new(Vec::new()),
             specs_by_slot: Mutex::new(std::collections::BTreeMap::new()),
             slot_guidance: Mutex::new(std::collections::BTreeMap::new()),
             witness: Mutex::new(std::collections::BTreeMap::new()),
@@ -1637,7 +1670,10 @@ impl RoundDispatcher {
         let guidances: Vec<(String, String)> = self.load_prev_guidance();
         // 方向规格：每份 guidance 一一对应一个 spec（精确映射，无取模、无拆分）。
         let uncovered = self.load_uncovered_apis();
-        let dir_specs = plan_direction_specs(&guidances, k, &uncovered);
+        // guidance 的输入不再是裸 ApiId 列表：先抽 blocker（为什么没打到），
+        // 再让 blocker 优先的 API 池决定方向；证据为空时 plan 内部显式降级。
+        let blockers = self.round_blockers(&uncovered);
+        let dir_specs = plan_direction_specs(&guidances, k, &blockers, &uncovered);
         let (specs, planned_k, dir_reason) = if elite_path.is_some() {
             let (specs, actual, reason) = plan_variants("elite", dir_specs, k);
             (specs, actual, reason)
@@ -2606,6 +2642,10 @@ impl RoundDispatcher {
                 slices: self.cfg.slices,
                 dictionary: dict.is_file().then_some(dict),
                 gate_key: gate_key.clone(),
+                // 默认就是今天的单层行为：每路独立 corpus、不 fork。
+                fork: 0,
+                independent_corpus: true,
+                max_execs: None,
             });
         }
         plans
@@ -2861,18 +2901,25 @@ impl RoundDispatcher {
         if let Err(e) = std::fs::create_dir_all(&gdir) {
             return Ok(self.degrade_coverage(&format!("guidance_dir_failed: {e}"), started));
         }
-        // A 段：方向规格来自覆盖档案，按 owner 分组、targets 不重叠。
+        // A 段：方向规格来自覆盖档案 + 本轮 blocker 证据（"上一轮为什么没打到"）。
         let uncovered = self.load_uncovered_apis();
+        let blockers = self.round_blockers(&uncovered);
+        let blocker_note = render_blocker_prompt(&blockers);
+        // 证据落盘，便于审计/复现（写失败不阻塞 guidance）。
+        let _ = std::fs::write(
+            self.ctx.env.root().join("blockers.json"),
+            serde_json::to_vec_pretty(&blockers).unwrap_or_default(),
+        );
         // Phase 1：方向数跟 K 走（至少保留 3 份以维持 complete 门槛）；不再硬编码 3。
         let want_specs = (self.cfg.k as usize).max(3);
-        let mut specs: Vec<DirectionSpec> = uncovered_specs(&uncovered)
+        let mut specs: Vec<DirectionSpec> = blocked_direction_specs(&blockers, &uncovered)
             .into_iter()
             .take(want_specs)
             .collect();
         if specs.len() < 3 {
             // 覆盖档案不足以确定性分组：退回 LLM 生成（A+B 不可用，但 guidance 仍可消费）。
             let fallback_task = format!(
-                "{task}\n\n[硬要求] 覆盖档案里可确定性分组的 API 只有 {} 组。\
+                "{task}{blocker_note}\n\n[硬要求] 覆盖档案里可确定性分组的 API 只有 {} 组。\
                  请在 token 预算内**先写至少 3 份**逐路 guidance（每份尽量 ≤1200 字）；\
                  每份必须含 `## 目标 API 组`（≥3 个反引号 API 名）、`## 必需 helper`、`## 期望参数值`；\
                  先写 3 份再补充第 4 份，不要先读完整源码才动笔。",
@@ -2950,7 +2997,11 @@ impl RoundDispatcher {
                 .collect();
             specs[i].anti_targets = anti;
         }
-        let directions = serde_json::json!({ "harness_id": id, "specs": specs });
+        let directions = serde_json::json!({
+            "harness_id": id,
+            "specs": specs,
+            "blockers": &blockers,
+        });
         let _ = std::fs::write(
             gdir.join("directions.json"),
             serde_json::to_vec_pretty(&directions).unwrap_or_default(),
@@ -2972,7 +3023,7 @@ impl RoundDispatcher {
             .collect::<Vec<_>>()
             .join("、");
         let enrich_task = format!(
-            "{task}\n\n[硬约束] 本轮 guidance 已由确定性渲染写好：{files}。\n\
+            "{task}{blocker_note}\n\n[硬约束] 本轮 guidance 已由确定性渲染写好：{files}。\n\
              你只能修改这三个文件的第 2、3 节（`## 必需 helper` / `## 期望参数值`），\
              **禁止修改第 1 节 `## 目标 API 组`、禁止新增/删除/改名文件**。\n\
              每份补一条本 crate 特有的调用顺序与参数边界；没有把握就原样保留。"
@@ -3348,6 +3399,160 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         );
     }
 
+    /// 本轮轮号（从 out 目录名 `rN` 解析；测试/嵌入场景没有就 0）。
+    fn round_number(&self) -> u32 {
+        let name = self
+            .ctx
+            .env
+            .root()
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        name.strip_prefix('r')
+            .and_then(|rest| rest.parse::<u32>().ok())
+            .unwrap_or(0)
+    }
+
+    /// 本轮是否有可用 corpus（共享语料池或任一路 corpus 非空）。
+    fn corpus_any(&self) -> bool {
+        fn has_file(dir: &Path) -> bool {
+            std::fs::read_dir(dir)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false)
+        }
+        let root = self.ctx.env.root();
+        if has_file(&crate::seed::shared_corpus_dir(root)) {
+            return true;
+        }
+        if let Ok(it) = std::fs::read_dir(root.join("fuzzers")) {
+            for entry in it.flatten() {
+                if has_file(&entry.path().join("corpus")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 追加一个失败变体证据（去重/封顶在 `build_blockers` 里统一做）。
+    fn record_blocked_variant(&self, variant: BlockedVariant) {
+        if let Ok(mut variants) = self.blocked_variants.lock() {
+            variants.push(variant);
+        }
+    }
+
+    /// 为本轮 guidance 构造 live evidence 并抽取 blocker。
+    fn round_blockers(&self, uncovered: &[ApiId]) -> Vec<Blocker> {
+        let failures = self
+            .blocked_variants
+            .lock()
+            .map(|variants| variants.clone())
+            .unwrap_or_default();
+        let evidence = GuidanceEvidence {
+            round: self.round_number(),
+            uncovered: uncovered.to_vec(),
+            failures,
+            corpus_present: self.corpus_any(),
+        };
+        build_blockers(&evidence)
+    }
+
+    /// 双层执行：先全局共享 corpus（`-fork`），再每个 SP 独立 corpus（短预算）。
+    ///
+    /// - 全局层只跑**一个**目标（本轮第一个准入 harness），corpus 固定在
+    ///   `<out>/fuzzers/global/corpus`，与 SP 的每路 corpus 物理隔离；
+    /// - SP 层沿用 `build_plans` 的每路独立 corpus，只改 duration/max_execs/fork；
+    /// - 全局层结果**不并入 K 路归因**（否则同一 harness 出两行），单独落
+    ///   `global_layer.json` 账本。
+    async fn run_double_layer(
+        &self,
+        runner: &dyn CampaignRunner,
+        budget: &BudgetPlan,
+        plans: &[CampaignPlan],
+    ) -> Result<Vec<CampaignResult>, String> {
+        let Some(base) = plans.first() else {
+            return Ok(Vec::new());
+        };
+        let root = self.ctx.env.root();
+        let work = root.join("fuzzers").join("global");
+        let corpus = work.join("corpus");
+        std::fs::create_dir_all(&corpus).map_err(|e| format!("建全局 corpus 失败: {e}"))?;
+        // 用共享语料池灌全局 corpus；SP 的独立 corpus 绝不读这份。
+        let seeded = crate::seed::merge_corpus(&crate::seed::shared_corpus_dir(root), &corpus);
+        tracing::info!(
+            seeded,
+            fork = budget.global_fork,
+            secs = budget.global_secs,
+            "双层执行：全局层（共享 corpus）"
+        );
+        let global = CampaignPlan {
+            id: base.id.clone(),
+            binary: base.binary.clone(),
+            cwd: base.cwd.clone(),
+            corpus: corpus.clone(),
+            artifacts: work.join("crashes"),
+            log_dir: work.join("logs"),
+            duration_secs: budget.global_secs,
+            slices: 1,
+            dictionary: base.dictionary.clone(),
+            gate_key: base.gate_key.clone(),
+            fork: budget.global_fork,
+            independent_corpus: false,
+            max_execs: None,
+        };
+        let global_results = runner.run_set(vec![global]).await?;
+        let ledger = serde_json::json!({
+            "layer": "global",
+            "fork": budget.global_fork,
+            "secs": budget.global_secs,
+            "corpus": corpus.display().to_string(),
+            "results": global_results
+                .iter()
+                .map(|r| serde_json::json!({
+                    "id": r.id,
+                    "state": format!("{:?}", r.state),
+                    "execs": r.execs,
+                    "coverage": r.coverage,
+                    "features": r.features,
+                    "corpus_files": r.corpus_files,
+                    "crashes": r.crashes.len(),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let _ = std::fs::write(
+            root.join("global_layer.json"),
+            serde_json::to_vec_pretty(&ledger).unwrap_or_default(),
+        );
+        // 预算太小、分不出任何一个 SP 的 1 秒时，计划会显式关闭 SP 层：
+        // 此时全局层就是唯一一层，直接返回它的结果，绝不凭空跑 0 秒 SP。
+        if !budget.sp_enabled() {
+            return Ok(global_results);
+        }
+        // SP 层：每路独立 corpus + 短预算 + 可选 execs 上限；永不 fork。
+        let sp_plans: Vec<CampaignPlan> = plans
+            .iter()
+            .map(|plan| {
+                let mut sp = plan.clone();
+                sp.duration_secs = budget.sp_secs;
+                sp.slices = 1;
+                sp.fork = 0;
+                sp.independent_corpus = true;
+                sp.max_execs = Some(budget.sp_max_execs);
+                sp
+            })
+            .collect();
+        if sp_plans.is_empty() {
+            return Ok(Vec::new());
+        }
+        tracing::info!(
+            k = sp_plans.len(),
+            secs = budget.sp_secs,
+            max_execs = budget.sp_max_execs,
+            "双层执行：SP 层（独立 corpus）"
+        );
+        runner.run_set(sp_plans).await
+    }
+
     async fn run_campaign_set(&self) -> Result<String, String> {
         let runner = match &self.campaign {
             Some(r) => Arc::clone(r),
@@ -3363,6 +3568,13 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let seed_root = self.ctx.env.root();
         crate::seed::ensure(&self.ctx.src, &seed_root);
         let mut sweep = self.compile_sweep().await;
+        // 编译淘汰也是 guidance 的 blocker 证据：必须带具体编译错误原文。
+        for (id, error) in &sweep.failed {
+            self.record_blocked_variant(BlockedVariant::compile_failed(
+                id.clone(),
+                error.clone(),
+            ));
+        }
         // 源码 witness 未通过的变体不进 campaign：门控必须真的挡住测量，而不是只改标签。
         {
             let failed = self
@@ -3418,6 +3630,16 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 m.push((r.key.id.clone(), format!("{stage}({})", r.admit_reason)));
             }
         }
+        for report in &reports {
+            if !report.admitted {
+                self.record_blocked_variant(BlockedVariant::execution_failed(
+                    report.key.id.clone(),
+                    "gate-rejected",
+                    report.admit_reason.clone(),
+                    None,
+                ));
+            }
+        }
         // P0-A 第 3 步：fast/full smoke（FF_GATE_SMOKE=fast|full 显式开启）。
         // 失败槽位从白名单移除并降为 Quarantined，不占 campaign 预算。
         let smoke_cfg = crate::gate::SmokeConfig::from_env();
@@ -3439,6 +3661,14 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 }
             }
         }
+        for report in &smoke_failed {
+            self.record_blocked_variant(BlockedVariant::execution_failed(
+                report.harness_id.clone(),
+                "smoke-failed",
+                report.reason.clone(),
+                None,
+            ));
+        }
         if admitted.is_empty() {
             self.measured_zero
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3451,7 +3681,16 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let k = plans.len();
         self.k_admitted
             .store(k as u32, std::sync::atomic::Ordering::Relaxed);
-        let mut results = runner.run_set(plans.clone()).await?;
+        let mut results = match self.cfg.budget.filter(|b| b.is_enabled()) {
+            Some(budget) => self.run_double_layer(runner.as_ref(), &budget, &plans).await?,
+            None => runner.run_set(plans.clone()).await?,
+        };
+        // campaign 失败变体（早崩/超时/spawn 失败）也是 guidance 的证据。
+        for result in &results {
+            if let Some(variant) = BlockedVariant::from_campaign(result) {
+                self.record_blocked_variant(variant);
+            }
+        }
         // canonical harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
         let shared = crate::seed::shared_corpus_dir(seed_root);
         let mut shared_added = 0u64;
@@ -3900,6 +4139,9 @@ fn describe(outcome: &SessionOutcome) -> String {
         SessionOutcome::GoalReached { .. } => "本轮目标达成".to_string(),
         SessionOutcome::Stopped { reason, .. } => format!("预算停止：{reason}"),
         SessionOutcome::CompletedForced { .. } => "产物已齐，强制收工（模型无视 3 次 exit 邀请）".to_string(),
+        SessionOutcome::NoProgress { epochs, limit } => format!(
+            "无进展终止（连续 {limit} 个 epoch 没有新产物/验证变化，epochs={epochs}）"
+        ),
     }
 }
 
@@ -3990,6 +4232,7 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ff_core::budget::plan_budget;
     use crate::campaign::{CampaignResult, CampaignState};
     use crate::tool::{ShellOutput, ShellSpec};
     use ff_core::{FuzzForgeError, ToolCall, ToolRequest, ToolResponse};
@@ -4173,6 +4416,8 @@ mod tests {
     /// 假 campaign runner：0002 号必定崩，其余测到覆盖。
     struct FakeCampaign {
         calls: Mutex<Vec<usize>>,
+        /// 每次 run_set 的完整计划（验证双层顺序与字段）。
+        plans: Mutex<Vec<Vec<CampaignPlan>>>,
         panic_at: String,
         abort_all: bool,
     }
@@ -4181,6 +4426,7 @@ mod tests {
         fn new(panic_at: &str) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                plans: Mutex::new(Vec::new()),
                 panic_at: panic_at.to_string(),
                 abort_all: false,
             }
@@ -4189,6 +4435,7 @@ mod tests {
         fn all_abort(panic_at: &str) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                plans: Mutex::new(Vec::new()),
                 panic_at: panic_at.to_string(),
                 abort_all: true,
             }
@@ -4198,6 +4445,7 @@ mod tests {
     #[async_trait]
     impl CampaignRunner for FakeCampaign {
         async fn run_set(&self, plans: Vec<CampaignPlan>) -> Result<Vec<CampaignResult>, String> {
+            self.plans.lock().expect("plans").push(plans.clone());
             self.calls.lock().expect("calls").push(plans.len());
             Ok(plans
                 .iter()
@@ -4958,7 +5206,7 @@ mod tests {
             ("harness_0001_s1_guidance.md".to_string(), guidance_md(&["push", "pop", "retain"])),
             ("harness_0001_s2_guidance.md".to_string(), guidance_md(&["truncate", "insert", "remove"])),
         ];
-        let specs = plan_direction_specs(&g, 4, &[]);
+        let specs = plan_direction_specs(&g, 4, &[], &[]);
         assert_eq!(specs.len(), 3, "{specs:?}");
         assert_eq!(specs[0].guidance, Some(0));
         assert_eq!(specs[1].guidance, Some(1));
@@ -4971,7 +5219,7 @@ mod tests {
     #[test]
     fn elite_slot0_never_gets_guidance_and_map_is_exact() {
         let g = vec![("g1.md".to_string(), guidance_md(&["push", "pop", "retain"]))];
-        let specs = plan_direction_specs(&g, 2, &[]);
+        let specs = plan_direction_specs(&g, 2, &[], &[]);
         let (plans, _, _) = plan_variants("elite", specs, 2);
         assert!(plans[0].direction.is_none(), "slot0 必须是精英本体，不拿 guidance");
         let d = plans[1].direction.as_ref().expect("variant");
@@ -4983,7 +5231,7 @@ mod tests {
     fn guidance_set_equality_rejects_extra_or_missing_api() {
         let text = guidance_md(&["push", "pop", "retain"]);
         let g = vec![("g.md".to_string(), text.clone())];
-        let specs = plan_direction_specs(&g, 2, &[]);
+        let specs = plan_direction_specs(&g, 2, &[], &[]);
         let spec = &specs[0];
         assert!(guidance_matches_spec(&text, spec));
         let extra = text.replace("`retain`", "`retain`、`swap_remove`");
@@ -5049,7 +5297,7 @@ mod tests {
 
     #[test]
     fn empty_guidance_fallbacks_are_distinct_directions() {
-        let specs = plan_direction_specs(&[], 6, &[]);
+        let specs = plan_direction_specs(&[], 6, &[], &[]);
         assert_eq!(specs.len(), 5, "{specs:?}");
         let fps: std::collections::BTreeSet<String> =
             specs.iter().map(|s| s.fingerprint.clone()).collect();
@@ -5400,6 +5648,132 @@ mod tests {
             .filter_map(|p| p.direction.as_ref().map(|d| d.fingerprint.clone()))
             .collect();
         assert_eq!(fps.len() as u32, k - 1, "k_effective = 去重后的变体方向数");
+    }
+
+
+    // ---- Phase 2：blocker 驱动的 guidance 方向池 ----
+
+    fn branch_apis() -> Vec<ApiId> {
+        let mut apis = Vec::new();
+        for m in ["fill_buf", "consume", "capacity"] {
+            apis.push(ApiId::new("io", "BufReader", m, "src/io/buf_reader.rs", true));
+        }
+        // 已覆盖的 BufWriter：组更大，但不在 blocker 池里，不能抢第一路。
+        for m in ["flush", "write", "buffer", "into_inner", "get_ref", "get_mut"] {
+            let mut api = ApiId::new("io", "BufWriter", m, "src/io/buf_writer.rs", false);
+            api.branches_total = 4;
+            api.branches_covered = 4;
+            apis.push(api);
+        }
+        apis
+    }
+
+    #[test]
+    fn plan_direction_specs_prefers_blocker_api_pool() {
+        let apis = branch_apis();
+        let events = GuidanceEvidence {
+            round: 1,
+            uncovered: apis.clone(),
+            failures: Vec::new(),
+            corpus_present: true,
+        };
+        let blockers = build_blockers(&events);
+        assert!(!blockers.is_empty(), "未覆盖 API 必须产出 blocker");
+        let specs = plan_direction_specs(&[], 2, &blockers, &apis);
+        assert_eq!(specs.len(), 1, "k=2 -> 1 个新方向: {specs:?}");
+        assert!(
+            specs[0].targets.iter().all(|t| t.owner == "BufReader"),
+            "blocker 池必须优先于更大的已覆盖组: {:?}",
+            specs[0]
+        );
+    }
+
+    #[test]
+    fn empty_blockers_degrade_to_full_uncovered_grouping() {
+        let apis = branch_apis();
+        let specs = plan_direction_specs(&[], 2, &[], &apis);
+        // 降级 = 今天的 uncovered_specs 行为：最大的 owner 组排第一。
+        assert!(
+            specs[0].targets.iter().all(|t| t.owner == "BufWriter"),
+            "空 blocker 必须降级到全量 uncovered 分组: {:?}",
+            specs[0]
+        );
+    }
+
+    // ---- Phase 2：可选双层执行 ----
+
+    #[test]
+    fn round_config_budget_defaults_off() {
+        let fx = fixture("budget-default", 1);
+        assert!(fx.cfg.budget.is_none(), "默认必须关闭双层执行");
+        let plan = plan_budget(600, 1, 1);
+        let cfg = fx.cfg.clone().with_budget(plan);
+        assert_eq!(cfg.budget, Some(plan));
+    }
+
+    #[tokio::test]
+    async fn double_layer_budget_runs_global_then_sp() {
+        let fx = fixture("dual-layer", 1);
+        let campaign = Arc::new(FakeCampaign::new("/src/array_string.rs:374:21"));
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            Some(campaign.clone()),
+        )
+        .expect("dispatcher");
+        let root = fx.cfg.out.clone();
+        let corpus = root.join("fuzzers/fuzzer_0001/corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus");
+        let plans = vec![CampaignPlan {
+            id: "0001".to_string(),
+            binary: root.join("bin"),
+            cwd: fx.base.join("arrayvec/fuzz"),
+            corpus: corpus.clone(),
+            artifacts: root.join("fuzzers/fuzzer_0001/crashes"),
+            log_dir: root.join("fuzzers/fuzzer_0001/logs"),
+            duration_secs: fx.cfg.campaign_budget_s,
+            slices: fx.cfg.slices,
+            dictionary: None,
+            gate_key: "gate".to_string(),
+            fork: 0,
+            independent_corpus: true,
+            max_execs: None,
+        }];
+        let budget = plan_budget(600, 1, 1);
+        assert!(budget.is_enabled() && budget.sp_enabled());
+
+        let results = disp
+            .run_double_layer(campaign.as_ref(), &budget, &plans)
+            .await
+            .expect("double layer");
+
+        assert_eq!(results.len(), 1, "只有 SP 层进 K 路归因");
+        let seen = campaign.plans.lock().expect("plans");
+        assert_eq!(seen.len(), 2, "先全局层、后 SP 层，各一次 run_set");
+        assert_eq!(seen[0].len(), 1, "全局层只跑一个目标");
+        let global = &seen[0][0];
+        assert_eq!(global.fork, budget.global_fork);
+        assert!(!global.independent_corpus, "全局层是共享 corpus");
+        assert_eq!(global.duration_secs, budget.global_secs);
+        assert!(
+            global.corpus.ends_with("fuzzers/global/corpus"),
+            "全局 corpus 必须独立目录: {:?}",
+            global.corpus
+        );
+        assert_eq!(seen[1].len(), 1, "SP 层每个变体一路");
+        let sp = &seen[1][0];
+        assert_eq!(sp.fork, 0, "SP 绝不 fork");
+        assert!(sp.independent_corpus);
+        assert_eq!(sp.duration_secs, budget.sp_secs);
+        assert_eq!(sp.max_execs, Some(budget.sp_max_execs));
+        assert_eq!(sp.corpus, plans[0].corpus, "SP 用回自己的独立 corpus");
+        assert!(
+            root.join("global_layer.json").is_file(),
+            "全局层必须单独落账本，不能污染 K 路归因"
+        );
     }
 
 }

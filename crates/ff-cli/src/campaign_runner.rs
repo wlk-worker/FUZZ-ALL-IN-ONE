@@ -91,6 +91,11 @@ impl CampaignRunner for CliCampaignRunner {
                     .slices(p.slices.max(1))
                     .log_dir(p.log_dir);
                 spec.dictionary = p.dictionary;
+                // Phase 2：把计划里的双层执行字段原样转给执行层。
+                // 全局层 fork>1（共享 corpus），SP 层 independent_corpus=true 且 fork=0。
+                spec.fork = p.fork;
+                spec.independent_corpus = p.independent_corpus;
+                spec.max_execs = p.max_execs;
                 spec
             })
             .collect();

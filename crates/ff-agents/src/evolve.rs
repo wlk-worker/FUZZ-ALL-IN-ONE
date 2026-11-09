@@ -11,8 +11,10 @@
 //! 源码级 witness gate 与确定性 guidance 渲染。真正的文件读写与派活由
 //! orchestrator / campaign_driver 调用这些函数。
 
+use crate::campaign::{CampaignResult, CampaignState};
+use ff_core::blocker::{Blocker, BlockerKind, BlockerState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 一个可定向的 API 身份。
 ///
@@ -84,6 +86,335 @@ impl ApiId {
     pub fn label(&self) -> String {
         self.key()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Blocker：把"上一轮为什么没打到"变成 guidance 的一等输入
+// ---------------------------------------------------------------------------
+
+/// 一轮 guidance 输入里最多保留多少个 open blocker（防止 prompt 被日志淹没）。
+pub const MAX_OPEN_BLOCKERS: usize = 50;
+
+/// 单个 blocker 保留的证据条数上限。
+pub const MAX_BLOCKER_EVIDENCE: usize = 4;
+
+/// 一个失败变体的 live 证据（编译淘汰 / 早崩 / gate 拒绝 / 超时）。
+///
+/// 刻意与 [`CampaignResult`] 解耦：编排层既能把"编译失败"（根本没有
+/// `CampaignResult`）也能把"campaign 跑挂"塞进同一套 blocker 输入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedVariant {
+    pub harness_id: String,
+    /// **具体原因原文**（编译错误 / panic 位置 / gate 拒绝理由），不许只写标签。
+    pub reason: String,
+    /// true = 编译失败（campaign 还没开始），false = 跑挂/超时/被 gate 拒绝。
+    pub compile_error: bool,
+    /// 崩溃锚点（有就带上）。
+    pub panic_at: Option<String>,
+    /// campaign 状态标签（compile / aborted / timed-out / spawn-failed / gate-rejected）。
+    pub state: String,
+}
+
+impl BlockedVariant {
+    pub fn compile_failed(harness_id: impl Into<String>, error: impl Into<String>) -> Self {
+        let error = error.into();
+        Self {
+            harness_id: harness_id.into(),
+            reason: format!("编译失败: {error}"),
+            compile_error: true,
+            panic_at: None,
+            state: "compile".to_string(),
+        }
+    }
+
+    pub fn execution_failed(
+        harness_id: impl Into<String>,
+        state: impl Into<String>,
+        reason: impl Into<String>,
+        panic_at: Option<String>,
+    ) -> Self {
+        let state = state.into();
+        let reason = reason.into();
+        Self {
+            harness_id: harness_id.into(),
+            reason: if reason.is_empty() {
+                format!("campaign 状态 {state}")
+            } else {
+                reason
+            },
+            compile_error: false,
+            panic_at,
+            state,
+        }
+    }
+
+    /// 从 campaign 结果抽取；`Measured` 不是失败，返回 None。
+    pub fn from_campaign(result: &CampaignResult) -> Option<Self> {
+        if result.state == CampaignState::Measured {
+            return None;
+        }
+        let state = format!("{:?}", result.state).to_ascii_lowercase();
+        let reason = result
+            .gate_reason
+            .clone()
+            .or_else(|| result.panic_at.clone())
+            .unwrap_or_else(|| format!("campaign 状态 {:?}", result.state));
+        Some(Self::execution_failed(
+            result.id.clone(),
+            state,
+            reason,
+            result.panic_at.clone(),
+        ))
+    }
+}
+
+/// 本轮 guidance 的全部 live 证据。
+#[derive(Debug, Clone, Default)]
+pub struct GuidanceEvidence {
+    pub round: u32,
+    /// 覆盖档案里"有分支且未覆盖"的 API（live evidence 的 API 面）。
+    pub uncovered: Vec<ApiId>,
+    /// 本轮失败变体（编译淘汰 + campaign 失败 + gate 拒绝）。
+    pub failures: Vec<BlockedVariant>,
+    /// 本轮是否有可用 corpus（共享池或任一路 corpus 非空）。
+    pub corpus_present: bool,
+}
+
+/// `ApiId.blocker` 字符串 -> 核心 `BlockerKind`/`BlockerState`。
+fn classify_api_blocker(raw: &str, uncovered: bool) -> (BlockerKind, BlockerState) {
+    let kind = if raw.starts_with("HarnessRejected") {
+        BlockerKind::HarnessRejected
+    } else if raw.starts_with("EntryNotSynthesized") {
+        BlockerKind::EntryNotSynthesized
+    } else if raw.starts_with("SanitizerSilent") {
+        BlockerKind::SanitizerSilent
+    } else if raw.starts_with("OracleMissing") {
+        BlockerKind::OracleMissing
+    } else {
+        BlockerKind::Unreached
+    };
+    let state = match kind {
+        BlockerKind::EntryNotSynthesized => BlockerState::SeedRelated,
+        BlockerKind::HarnessRejected => BlockerState::HarnessRelated,
+        BlockerKind::SanitizerSilent => BlockerState::LibraryRelated,
+        BlockerKind::Unreached => BlockerState::HarnessRelated,
+        BlockerKind::OracleMissing => BlockerState::Open,
+    };
+    // 已经有覆盖增量的 API 不是开放 blocker：显式 Closed，dedupe 时丢掉。
+    if uncovered {
+        (kind, state)
+    } else {
+        (kind, BlockerState::Closed)
+    }
+}
+
+/// 一个未覆盖、有分支的 API -> 一个 Blocker。
+pub fn blocker_for_uncovered_api(api: &ApiId, round: u32) -> Blocker {
+    let (kind, state) = classify_api_blocker(&api.blocker, api.uncovered);
+    let mut evidence: Vec<String> = api
+        .branch_sites
+        .iter()
+        .take(MAX_BLOCKER_EVIDENCE)
+        .cloned()
+        .collect();
+    if !api.file.is_empty() {
+        evidence.push(format!("file={}", api.file));
+    }
+    let uncovered_branches = api
+        .branches_total
+        .saturating_sub(api.branches_covered);
+    let detail = if api.branches_covered == 0 {
+        format!(
+            "从未被调用（0/{} 分支未覆盖，file {}）",
+            api.branches_total, api.file
+        )
+    } else {
+        format!(
+            "未覆盖分支 {uncovered_branches}/{}（file {}）",
+            api.branches_total, api.file
+        )
+    };
+    Blocker {
+        id: format!("{}#r{round}", api.key()),
+        target: api.key(),
+        kind,
+        state,
+        evidence,
+        attempts: 1,
+        last_attempt_round: round,
+        detail,
+    }
+}
+
+/// 一个失败变体 -> `HarnessRejected` blocker，`detail` 必须带**原文原因**。
+pub fn blocker_for_failed_variant(variant: &BlockedVariant, round: u32) -> Blocker {
+    let mut evidence = vec![format!("state={}", variant.state)];
+    if let Some(anchor) = &variant.panic_at {
+        evidence.push(format!("panic_at={anchor}"));
+    }
+    if !variant.reason.is_empty() {
+        evidence.push(variant.reason.clone());
+    }
+    Blocker {
+        id: format!("{}#r{round}", variant.harness_id),
+        target: format!("harness_{}", variant.harness_id),
+        kind: BlockerKind::HarnessRejected,
+        state: BlockerState::HarnessRelated,
+        detail: variant.reason.clone(),
+        evidence,
+        attempts: 1,
+        last_attempt_round: round,
+    }
+}
+
+/// 没有 corpus 也是 blocker：入口只能从空输入起步，长路径不可能被走到。
+pub fn blocker_for_missing_corpus(round: u32) -> Blocker {
+    Blocker {
+        id: format!("corpus#r{round}"),
+        target: "corpus".to_string(),
+        kind: BlockerKind::EntryNotSynthesized,
+        state: BlockerState::SeedRelated,
+        evidence: vec!["本轮没有可用 corpus 文件".to_string()],
+        attempts: 1,
+        last_attempt_round: round,
+        detail: "corpus 缺失/为空：入口只能从空输入起步，长路径不可能被走到".to_string(),
+    }
+}
+
+fn kind_rank(kind: BlockerKind) -> u8 {
+    match kind {
+        BlockerKind::HarnessRejected => 0,
+        BlockerKind::EntryNotSynthesized => 1,
+        BlockerKind::Unreached => 2,
+        BlockerKind::SanitizerSilent => 3,
+        BlockerKind::OracleMissing => 4,
+    }
+}
+
+pub fn blocker_kind_label(kind: BlockerKind) -> &'static str {
+    match kind {
+        BlockerKind::Unreached => "unreached",
+        BlockerKind::EntryNotSynthesized => "entry-not-synthesized",
+        BlockerKind::HarnessRejected => "harness-rejected",
+        BlockerKind::SanitizerSilent => "sanitizer-silent",
+        BlockerKind::OracleMissing => "oracle-missing",
+    }
+}
+
+/// 按 `(target, kind)` 去重、合并证据、只留 open、并按可执行性排序后封顶。
+pub fn dedupe_blockers(blockers: Vec<Blocker>) -> Vec<Blocker> {
+    let mut map: BTreeMap<(String, u8), Blocker> = BTreeMap::new();
+    for blocker in blockers {
+        if blocker.state == BlockerState::Closed {
+            continue;
+        }
+        let key = (blocker.target.clone(), kind_rank(blocker.kind));
+        match map.get_mut(&key) {
+            Some(old) => {
+                old.evidence.extend(blocker.evidence);
+                old.evidence.sort();
+                old.evidence.dedup();
+                old.evidence.truncate(MAX_BLOCKER_EVIDENCE);
+                old.attempts = old.attempts.saturating_add(blocker.attempts);
+                old.last_attempt_round =
+                    old.last_attempt_round.max(blocker.last_attempt_round);
+                if !blocker.detail.is_empty() {
+                    old.detail = blocker.detail;
+                }
+                // 状态取更"开放"的一方：Closed 已在上面丢弃。
+                if old.state == BlockerState::Closed {
+                    old.state = blocker.state;
+                }
+            }
+            None => {
+                map.insert(key, blocker);
+            }
+        }
+    }
+    let mut out: Vec<Blocker> = map.into_values().collect();
+    // HarnessRejected 最可执行，排最前；同 kind 按 target 稳定排序。
+    out.sort_by(|a, b| (kind_rank(a.kind), &a.target).cmp(&(kind_rank(b.kind), &b.target)));
+    out.truncate(MAX_OPEN_BLOCKERS);
+    out
+}
+
+/// 从 live evidence 构建本轮 guidance 的 blocker 输入。
+///
+/// 每个未覆盖且带分支的 API 一个 Blocker；每个失败变体一个 HarnessRejected
+/// Blocker；没有 corpus 时再加一个入口 blocker。最后按 `(api, kind)` 去重并封顶。
+pub fn build_blockers(evidence: &GuidanceEvidence) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    for api in &evidence.uncovered {
+        if !api.uncovered {
+            continue;
+        }
+        out.push(blocker_for_uncovered_api(api, evidence.round));
+    }
+    for failure in &evidence.failures {
+        out.push(blocker_for_failed_variant(failure, evidence.round));
+    }
+    if !evidence.corpus_present {
+        out.push(blocker_for_missing_corpus(evidence.round));
+    }
+    dedupe_blockers(out)
+}
+
+/// 把 blocker 映射回 live API 索引（只保留能对上 branch-bearing API 的）。
+///
+/// 返回顺序由 blocker 顺序决定（HarnessRejected 在前，但通常对不上 API；
+/// EntryNotSynthesized / Unreached 的 API 会按 blocker 优先级进入方向池）。
+pub fn blocked_api_pool(blockers: &[Blocker], uncovered: &[ApiId]) -> Vec<ApiId> {
+    let index: BTreeMap<String, &ApiId> = uncovered.iter().map(|a| (a.key(), a)).collect();
+    let mut out: Vec<ApiId> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for blocker in blockers {
+        if let Some(api) = index.get(&blocker.target) {
+            if seen.insert(api.key()) {
+                out.push((*api).clone());
+            }
+        }
+    }
+    out
+}
+
+/// 渲染"上一轮为什么没打到"的确定性 prompt 片段。
+///
+/// 空 blocker 不是错误：显式降级为"只按覆盖缺口给方向"，并禁止模型编造原因。
+pub fn render_blocker_prompt(blockers: &[Blocker]) -> String {
+    let mut out = String::from("\n\n## 上一轮为什么没打到（blocker 证据）\n");
+    if blockers.is_empty() {
+        out.push_str(
+            "- （本轮没有可用的 blocker 证据：降级为只按覆盖缺口给方向；不要凭空编造原因）\n",
+        );
+        return out;
+    }
+    out.push_str(&format!(
+        "- open blocker {} 个（上限 {}，按 (api, kind) 去重）\n",
+        blockers.len(),
+        MAX_OPEN_BLOCKERS
+    ));
+    for blocker in blockers {
+        out.push_str(&format!(
+            "- [{}] `{}`：{}（尝试 {} 次，最近第 {} 轮）\n",
+            blocker_kind_label(blocker.kind),
+            blocker.target,
+            if blocker.detail.is_empty() {
+                "无具体原因"
+            } else {
+                &blocker.detail
+            },
+            blocker.attempts,
+            blocker.last_attempt_round
+        ));
+        for evidence in blocker.evidence.iter().take(3) {
+            out.push_str(&format!("  - 证据：{evidence}\n"));
+        }
+    }
+    out.push_str(
+        "\n把上面的具体原因写进第 2/3 节：编译失败就改签名/前置条件，早崩就补 guard，\
+         corpus 缺失就先造/合并种子；禁止只重复第 1 节的 API 名。\n",
+    );
+    out
 }
 
 /// 一个方向的完整规格。`plan_variants` 只接受规格，不再接受裸标签。
@@ -908,5 +1239,165 @@ mod tests {
         r2[0].covered_branches = Some(17);
         let best = select_best(&r2).expect("best");
         assert_eq!(best.harness_id, "0001", "同覆盖取 execs 更高者");
+    }
+
+    // ---- Blocker 驱动的 guidance 输入 ----
+
+    fn failed_campaign() -> CampaignResult {
+        CampaignResult {
+            id: "0002".to_string(),
+            state: CampaignState::Aborted,
+            execs: 2,
+            coverage: None,
+            features: None,
+            corpus_files: 0,
+            crashes: Vec::new(),
+            panic_at: Some("/src/array_string.rs:374:21".to_string()),
+            class: None,
+            plateau: None,
+            gate_reason: Some("早期崩溃: index out of bounds".to_string()),
+        }
+    }
+
+    #[test]
+    fn blocker_extraction_from_failed_variant_carries_concrete_reason() {
+        let variant = BlockedVariant::from_campaign(&failed_campaign()).expect("非 Measured");
+        assert_eq!(variant.state, "aborted");
+        let blocker = blocker_for_failed_variant(&variant, 3);
+        assert_eq!(blocker.kind, BlockerKind::HarnessRejected);
+        assert_eq!(blocker.state, BlockerState::HarnessRelated);
+        assert!(
+            blocker.detail.contains("index out of bounds"),
+            "必须带具体原因原文: {blocker:?}"
+        );
+        assert!(blocker.evidence.iter().any(|e| e.contains("panic_at=")));
+        assert_eq!(blocker.last_attempt_round, 3);
+        assert_eq!(blocker.target, "harness_0002");
+    }
+
+    #[test]
+    fn blocked_variant_ignores_measured_campaign() {
+        let mut measured = failed_campaign();
+        measured.state = CampaignState::Measured;
+        assert!(BlockedVariant::from_campaign(&measured).is_none());
+    }
+
+    #[test]
+    fn blocker_per_uncovered_api_uses_branch_and_file_evidence() {
+        let mut a = api("BufReader", "fill_buf");
+        a.branches_total = 4;
+        a.branches_covered = 1;
+        a.branch_sites = vec!["src/io.rs:10:2".to_string()];
+        let b = blocker_for_uncovered_api(&a, 2);
+        assert_eq!(b.target, a.key());
+        assert_eq!(b.kind, BlockerKind::Unreached);
+        assert_eq!(b.state, BlockerState::HarnessRelated);
+        assert!(b.detail.contains("3/4"), "{}", b.detail);
+        assert!(b.detail.contains("src/fill_buf.rs"), "{}", b.detail);
+        assert!(b.evidence.iter().any(|e| e.contains("src/io.rs:10:2")));
+        assert_eq!(b.id, format!("{}#r2", a.key()));
+    }
+
+    #[test]
+    fn covered_api_is_not_an_open_blocker() {
+        let mut covered = api("BufReader", "capacity");
+        covered.uncovered = false;
+        covered.branches_total = 3;
+        covered.branches_covered = 3;
+        let events = GuidanceEvidence {
+            round: 1,
+            uncovered: vec![covered],
+            failures: Vec::new(),
+            corpus_present: true,
+        };
+        assert!(build_blockers(&events).is_empty(), "已覆盖 API 不该进 guidance");
+    }
+
+    #[test]
+    fn blockers_dedupe_by_api_and_kind_then_cap_at_fifty() {
+        // 同一个 API 的同类 blocker 重复 3 次 -> 合并成 1 个，证据/尝试次数累加。
+        let a = api("BufReader", "fill_buf");
+        let events = GuidanceEvidence {
+            round: 5,
+            uncovered: vec![a.clone(), a.clone(), a.clone()],
+            failures: Vec::new(),
+            corpus_present: true,
+        };
+        let blockers = build_blockers(&events);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert_eq!(blockers[0].attempts, 3);
+        assert!(blockers[0].evidence.len() <= MAX_BLOCKER_EVIDENCE);
+
+        // 60 个不同 API -> 封顶 50。
+        let many: Vec<ApiId> = (0..60)
+            .map(|i| api("Owner", &format!("method_{i}")))
+            .collect();
+        let events = GuidanceEvidence {
+            round: 1,
+            uncovered: many,
+            failures: Vec::new(),
+            corpus_present: true,
+        };
+        let blockers = build_blockers(&events);
+        assert_eq!(blockers.len(), MAX_OPEN_BLOCKERS, "open blocker 必须封顶");
+    }
+
+    #[test]
+    fn missing_corpus_is_an_entry_blocker() {
+        let events = GuidanceEvidence {
+            round: 2,
+            uncovered: Vec::new(),
+            failures: Vec::new(),
+            corpus_present: false,
+        };
+        let blockers = build_blockers(&events);
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].kind, BlockerKind::EntryNotSynthesized);
+        assert!(blockers[0].detail.contains("corpus"));
+    }
+
+    #[test]
+    fn blocker_prompt_states_why_and_contains_reason() {
+        let variant = BlockedVariant::compile_failed("0003", "error[E0308]: mismatched types");
+        let a = api("BufReader", "fill_buf");
+        let events = GuidanceEvidence {
+            round: 1,
+            uncovered: vec![a],
+            failures: vec![variant],
+            corpus_present: true,
+        };
+        let text = render_blocker_prompt(&build_blockers(&events));
+        assert!(text.contains("上一轮为什么没打到"), "{text}");
+        assert!(text.contains("E0308"), "必须带编译错误原文: {text}");
+        assert!(text.contains("harness-rejected"), "{text}");
+        assert!(text.contains("第 2/3 节"), "必须指导模型写进 2/3 节: {text}");
+    }
+
+    #[test]
+    fn empty_blocker_prompt_degrades_honestly() {
+        let text = render_blocker_prompt(&[]);
+        assert!(text.contains("上一轮为什么没打到"), "{text}");
+        assert!(text.contains("降级"), "空 blocker 必须显式降级: {text}");
+        assert!(text.contains("不要凭空编造原因"), "{text}");
+    }
+
+    #[test]
+    fn blocked_api_pool_only_keeps_live_api_targets() {
+        let a = api("BufReader", "fill_buf");
+        // 已覆盖的 API 不产出 blocker，因此不能进 blocker 优先池。
+        let mut other = api("BufWriter", "flush");
+        other.uncovered = false;
+        other.branches_total = 2;
+        other.branches_covered = 2;
+        let events = GuidanceEvidence {
+            round: 1,
+            uncovered: vec![a.clone(), other.clone()],
+            failures: vec![BlockedVariant::compile_failed("0009", "E0308")],
+            corpus_present: true,
+        };
+        let blockers = build_blockers(&events);
+        let pool = blocked_api_pool(&blockers, &[a.clone(), other.clone()]);
+        assert_eq!(pool.len(), 1, "{pool:?}");
+        assert_eq!(pool[0].key(), a.key());
     }
 }

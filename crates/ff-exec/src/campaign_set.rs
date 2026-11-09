@@ -45,6 +45,12 @@ pub struct CampaignSpec {
     /// 跑几片（片间共享同一 corpus，用于判 plateau）。
     pub slices: u32,
     pub dictionary: Option<PathBuf>,
+    /// libFuzzer `-fork=N` 的 N；0/1 = 关闭。**只有全局共享 corpus 层允许 >1**。
+    pub fork: u32,
+    /// true = SP/独立 corpus（默认）：独占自己的 corpus，永不追加 `-fork`。
+    pub independent_corpus: bool,
+    /// 可选 execs 上限（写成 `-runs=N`）；None = 只按 `-max_total_time` 收口。
+    pub max_execs: Option<u64>,
 }
 
 impl CampaignSpec {
@@ -68,6 +74,9 @@ impl CampaignSpec {
             duration: Duration::from_secs(10),
             slices: 6,
             dictionary: None,
+            fork: 0,
+            independent_corpus: true,
+            max_execs: None,
         }
     }
 
@@ -83,6 +92,26 @@ impl CampaignSpec {
 
     pub fn log_dir(mut self, p: impl Into<PathBuf>) -> Self {
         self.log_dir = p.into();
+        self
+    }
+
+    /// 全局共享 corpus 层：允许 `-fork=N`（N>1 时执行层才会真的追加）。
+    pub fn shared_global(mut self, fork: u32) -> Self {
+        self.independent_corpus = false;
+        self.fork = fork;
+        self
+    }
+
+    /// 显式独立 corpus（SP 路径）：清掉 fork 请求。
+    pub fn independent(mut self) -> Self {
+        self.independent_corpus = true;
+        self.fork = 0;
+        self
+    }
+
+    /// 可选 execs 上限（SP 的短预算）。
+    pub fn max_execs(mut self, n: u64) -> Self {
+        self.max_execs = Some(n);
         self
     }
 }
@@ -222,6 +251,36 @@ pub async fn run_campaign_set(
     Ok(outcomes)
 }
 
+/// campaign 的 libFuzzer argv（不含 binary；corpus 永远是最后一个位置参数）。
+///
+/// 双层执行的 argv 契约：
+/// - 默认（SP / 独立 corpus）：**绝不出现 `-fork`**，即使 `spec.fork > 1`；
+/// - 只有 `independent_corpus == false` 且 `fork > 1` 的全局共享 corpus 层，
+///   才会追加 `-fork=N`（N 只由 [`CampaignSpec::shared_global`] 显式给出）；
+/// - `max_execs` 落成 `-runs=N`（SP 的短预算上限）。
+pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
+    let mut args = vec![
+        format!("-max_total_time={}", spec.duration.as_secs().max(1)),
+        "-print_final_stats=1".to_string(),
+        format!("-artifact_prefix={}/", spec.artifact_root.display()),
+    ];
+    if let Some(dict) = &spec.dictionary {
+        args.push(format!("-dict={}", dict.display()));
+    }
+    if let Some(max_execs) = spec.max_execs {
+        if max_execs > 0 {
+            args.push(format!("-runs={max_execs}"));
+        }
+    }
+    // fork 只在全局共享 corpus 层、且 N>1 时出现；SP/独立 corpus 一律没有。
+    if !spec.independent_corpus && spec.fork > 1 {
+        args.push(format!("-fork={}", spec.fork));
+    }
+    // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
+    args.push(spec.corpus.to_string_lossy().into_owned());
+    args
+}
+
 async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> {
     let started = Instant::now();
     let log_dir = if spec.log_dir.as_os_str().is_empty() {
@@ -250,14 +309,10 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         let stdout_log = log_dir.join(format!("slice_{slice}.stdout.log"));
         let stderr_log = log_dir.join(format!("slice_{slice}.stderr.log"));
         let mut cmd = CommandSpec::new(spec.binary.to_string_lossy().to_string(), &spec.cwd)
-            .arg(format!("-max_total_time={}", spec.duration.as_secs().max(1)))
-            .arg("-print_final_stats=1")
-            .arg(format!("-artifact_prefix={}/", spec.artifact_root.display()))
             .timeout(spec.duration + Duration::from_secs(120));
-        if let Some(dict) = &spec.dictionary {
-            cmd = cmd.arg(format!("-dict={}", dict.display()));
+        for arg in fuzz_argv(&spec) {
+            cmd = cmd.arg(arg);
         }
-        cmd = cmd.arg(spec.corpus.to_string_lossy().to_string());
 
         let out = run_command(&cmd, Some(&stdout_log), Some(&stderr_log)).await?;
         slices_run += 1;
@@ -571,5 +626,112 @@ exit 0
         let text = "thread '<unnamed>' (7) panicked at /tmp/x/harness_0001.rs:12:5:\ncannot remove\n";
         assert_eq!(parse_panic(text).as_deref(), Some("/tmp/x/harness_0001.rs:12:5"));
         assert_eq!(parse_panic("nothing here"), None);
+    }
+
+    /// 默认 campagne（SP / 独立 corpus）argv 逐项精确匹配：没有 -fork、corpus 最后。
+    #[test]
+    fn default_campaign_argv_has_no_fork_and_corpus_last() {
+        let mut spec = CampaignSpec::new(
+            "0001",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/fuzzer/corpus",
+            "/work/fuzzer/crashes",
+        )
+        .duration(Duration::from_secs(30));
+        spec.dictionary = Some(PathBuf::from("/work/tokens.dict"));
+
+        let argv = fuzz_argv(&spec);
+        assert_eq!(
+            argv,
+            vec![
+                "-max_total_time=30".to_string(),
+                "-print_final_stats=1".to_string(),
+                "-artifact_prefix=/work/fuzzer/crashes/".to_string(),
+                "-dict=/work/tokens.dict".to_string(),
+                "/work/fuzzer/corpus".to_string(),
+            ],
+            "默认 argv 必须与今天的执行路径逐字节一致"
+        );
+        assert_eq!(argv.last().map(String::as_str), Some("/work/fuzzer/corpus"));
+    }
+
+    /// 只有全局共享 corpus 层才允许 -fork；N>1 才追加。
+    #[test]
+    fn fork_only_for_shared_global_layer_and_only_when_n_gt_one() {
+        let base = CampaignSpec::new(
+            "0001",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/global/corpus",
+            "/work/global/crashes",
+        )
+        .duration(Duration::from_secs(30));
+
+        // 默认独立 corpus：即使 fork 被误设也不追加。
+        let mut misconfigured = base.clone();
+        misconfigured.fork = 8;
+        assert!(
+            !fuzz_argv(&misconfigured).iter().any(|a| a.starts_with("-fork")),
+            "独立 corpus 绝不 fork"
+        );
+
+        // 显式全局层 + N=8：追加且排在 corpus 前。
+        let global = base.clone().shared_global(8);
+        let argv = fuzz_argv(&global);
+        assert!(argv.contains(&"-fork=8".to_string()), "{argv:?}");
+        assert_eq!(argv.last().map(String::as_str), Some("/work/global/corpus"));
+
+        // N=1 / N=0 是关闭，不是 -fork=1。
+        for n in [0u32, 1] {
+            let off = base.clone().shared_global(n);
+            assert!(
+                !fuzz_argv(&off).iter().any(|a| a.starts_with("-fork")),
+                "fork={n} 必须解释为关闭: {:?}",
+                fuzz_argv(&off)
+            );
+        }
+    }
+
+    /// SP 的 execs 上限落成 -runs=N；0 不写（避免 libFuzzer 把 0 当"跑 0 次"之外的含义）。
+    #[test]
+    fn max_execs_becomes_runs_flag() {
+        let spec = CampaignSpec::new(
+            "0002",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/sp/corpus",
+            "/work/sp/crashes",
+        )
+        .max_execs(123_456);
+        let argv = fuzz_argv(&spec);
+        assert!(argv.contains(&"-runs=123456".to_string()), "{argv:?}");
+
+        let zero = CampaignSpec::new(
+            "0003",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/sp/corpus",
+            "/work/sp/crashes",
+        )
+        .max_execs(0);
+        assert!(!fuzz_argv(&zero).iter().any(|a| a.starts_with("-runs=")));
+    }
+
+    /// 显式独立 corpus 的 builder 必须清掉 fork，防止上游把全局模式复制给 SP。
+    #[test]
+    fn independent_builder_clears_fork() {
+        let spec = CampaignSpec::new(
+            "0004",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/sp/corpus",
+            "/work/sp/crashes",
+        )
+        .shared_global(8)
+        .independent();
+        assert_eq!(spec.fork, 0);
+        assert!(spec.independent_corpus);
+        assert!(!fuzz_argv(&spec).iter().any(|a| a.starts_with("-fork")));
     }
 }

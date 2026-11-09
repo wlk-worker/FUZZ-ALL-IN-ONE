@@ -4,6 +4,7 @@
 //! 所有跨 crate 的接口都定义在 `traits` 模块里，**只有 Lead 能改**。
 
 pub mod blocker;
+pub mod budget;
 pub mod config;
 pub mod coverage;
 pub mod error;
@@ -20,6 +21,7 @@ pub mod state;
 pub mod target;
 pub mod traits;
 
+pub use budget::*;
 pub use config::*;
 pub use coverage::*;
 pub use error::*;

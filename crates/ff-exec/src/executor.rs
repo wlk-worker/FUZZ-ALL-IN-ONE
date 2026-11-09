@@ -357,6 +357,10 @@ pub fn instance_seed(index: u16) -> u64 {
 ///   参数末尾 push 一次。
 ///
 /// 其余参数（`-dict=`、`-max_len=`、harness 自定义参数）原样保留。
+///
+/// **本函数走的是独立实例路径，绝不追加 `-fork`**：适配器若给了 `-fork=` 也在这里
+/// 删掉。`-fork` 只属于"全局共享 corpus"层（见 [`apply_fork_flag`] /
+/// [`ff_core::budget::BudgetLayer::Global`]）。
 pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
     for prefix in [
         "-seed=",
@@ -364,11 +368,14 @@ pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
         "-artifact_prefix=",
         "-max_total_time=",
         "-print_final_stats=",
+        "-fork=",
     ] {
         spec.args.retain(|arg| !arg.starts_with(prefix));
     }
     // 适配器可能写成不带值的布尔形式；一并清掉，交给下面统一追加。
     spec.args.retain(|arg| arg != "-print_final_stats");
+    // 布尔形式 `-fork`（不带值）同样清掉；fork 只由全局层显式开启。
+    spec.args.retain(|arg| arg != "-fork");
 
     let corpus = ctx.corpus.to_string_lossy().into_owned();
     // 幂等：重试/重入时不能把同一个 corpus 目录叠加成多个位置参数。
@@ -389,6 +396,38 @@ pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
     // `stat::peak_rss_mb` / `stat::new_units_added` 等最终统计行，parse_stats 永远拿不到数据。
     spec.args.push("-print_final_stats=1".to_string());
     // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
+    spec.args.push(corpus);
+}
+
+/// 给 libFuzzer 命令追加 `-fork=N`。
+///
+/// 双层执行的 argv 契约：
+/// - **只有 N > 1 才追加**；N=0/1 表示关闭，绝不能写成 `-fork=1`；
+/// - 幂等：先清掉旧的 `-fork=` / 布尔 `-fork`，再按本次语义追加；
+/// - 只允许"全局共享 corpus"层调用。SP / 独立 corpus 路径必须走
+///   [`apply_independent_corpus`]——`-fork` 会让 SP 的独立归因失效。
+///
+/// 返回是否实际启用了 fork。
+pub fn apply_fork_flag(spec: &mut CommandSpec, fork: u32) -> bool {
+    spec.args
+        .retain(|arg| !arg.starts_with("-fork=") && arg != "-fork");
+    if fork <= 1 {
+        return false;
+    }
+    spec.args.push(format!("-fork={fork}"));
+    true
+}
+
+/// 显式独立 corpus 模式：corpus 目录只作为唯一位置参数，且**永不携带 `-fork`**。
+///
+/// 用于 SP / 单 harness 独立跑：即使上游误给了 `-fork`，也在这里清掉，保证
+/// "独立 corpus 的 campaign 不共享父进程的工作队列"（归因最小单元）。
+pub fn apply_independent_corpus(spec: &mut CommandSpec, corpus: &Path) {
+    spec.args
+        .retain(|arg| !arg.starts_with("-fork=") && arg != "-fork");
+    let corpus = corpus.to_string_lossy().into_owned();
+    // 幂等：重入/重试时不叠加同一个位置参数。
+    spec.args.retain(|arg| arg != &corpus);
     spec.args.push(corpus);
 }
 
@@ -879,6 +918,7 @@ mod tests {
             "-artifact_prefix=/old/".to_string(),
             "-max_total_time=1".to_string(),
             "-print_final_stats".to_string(),
+            "-fork=8".to_string(),
             "-kept=1".to_string(),
         ];
 
@@ -898,6 +938,12 @@ mod tests {
             .contains(&"-artifact_prefix=/tmp/ff-artifacts/".to_string()));
         assert!(spec.args.contains(&"-max_total_time=30".to_string()));
         assert!(spec.args.contains(&"-kept=1".to_string()));
+        // 独立实例路径绝不 fork：适配器给了也要删掉。
+        assert!(
+            !spec.args.iter().any(|arg| arg.starts_with("-fork")),
+            "独立实例路径不允许 -fork，实际 argv: {:?}",
+            spec.args
+        );
 
         // 两个真 bug 的回归断言：
         // 1) 没有这个旗标，libFuzzer 不输出最终 stat:: 行 → parse_stats 永远 None；
@@ -977,5 +1023,61 @@ mod tests {
         enforce_min_timeout(&mut spec, &ctx);
 
         assert_eq!(spec.timeout, Duration::from_secs(31));
+    }
+
+    /// `-fork` 是 opt-in：0/1 是关闭，绝不产生 `-fork=1`；重复调用幂等。
+    #[test]
+    fn apply_fork_flag_is_opt_in_and_idempotent() {
+        let mut spec = CommandSpec::new("fuzzer", "/tmp");
+        assert!(!apply_fork_flag(&mut spec, 0));
+        assert!(!apply_fork_flag(&mut spec, 1));
+        assert!(spec.args.is_empty(), "关闭 fork 时不许留下任何参数: {:?}", spec.args);
+
+        assert!(apply_fork_flag(&mut spec, 8));
+        assert!(apply_fork_flag(&mut spec, 8));
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|arg| arg.starts_with("-fork="))
+                .count(),
+            1,
+            "重复开启只能有一个 -fork: {:?}",
+            spec.args
+        );
+        assert!(spec.args.contains(&"-fork=8".to_string()));
+
+        // 再关掉：旧 flag 必须被清掉，而不是与 -fork=1 并存。
+        assert!(!apply_fork_flag(&mut spec, 1));
+        assert!(!spec.args.iter().any(|arg| arg.starts_with("-fork")));
+    }
+
+    /// 独立 corpus 模式：唯一位置参数 + 绝不 fork；其它旗标原样保留。
+    #[test]
+    fn independent_corpus_mode_strips_fork_and_keeps_one_positional() {
+        let corpus = Path::new("/tmp/ff-sp-corpus");
+        let mut spec = CommandSpec::new("fuzzer", "/tmp")
+            .arg("-fork=8")
+            .arg("/tmp/other-corpus")
+            .arg("-kept=1");
+
+        apply_independent_corpus(&mut spec, corpus);
+        apply_independent_corpus(&mut spec, corpus);
+
+        assert!(
+            !spec.args.iter().any(|arg| arg.starts_with("-fork")),
+            "独立 corpus 路径绝不能带 -fork: {:?}",
+            spec.args
+        );
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|arg| *arg == "/tmp/ff-sp-corpus")
+                .count(),
+            1,
+            "corpus 位置参数只能有一个: {:?}",
+            spec.args
+        );
+        assert_eq!(spec.args.last().map(String::as_str), Some("/tmp/ff-sp-corpus"));
+        assert!(spec.args.contains(&"-kept=1".to_string()));
     }
 }

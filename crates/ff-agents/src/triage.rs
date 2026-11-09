@@ -13,6 +13,7 @@
 //! 另有一条硬纪律（audit 裁决 2）：`Candidate` 的 repair **不许加 guard 吞掉崩溃**，
 //! 必须保留触发路径。
 
+use crate::oracle::{self, OracleFailure};
 use crate::panic_table::{documented_panic_at, CrashClass, PanicTable};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -75,6 +76,77 @@ impl Verdict {
     }
 }
 
+/// 语义归因种类。**与机械 `Verdict` 分离**：Verdict 只回答"三次重放是否确定性、
+/// 锚点在哪"；归因回答"这更像 harness 违约还是库的契约问题"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttributionKind {
+    /// harness 自身问题：编译失败、只在 harness 帧崩、早期崩溃。
+    HarnessViolation,
+    /// 库的契约问题：库帧 panic 且文档未承诺（# Panics），或 oracle 断言失败。
+    LibraryContract,
+    /// 证据不足，不做语义归因。
+    #[default]
+    Unknown,
+}
+
+impl AttributionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AttributionKind::HarnessViolation => "harness-violation",
+            AttributionKind::LibraryContract => "library-contract",
+            AttributionKind::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim() {
+            "harness-violation" => Some(AttributionKind::HarnessViolation),
+            "library-contract" => Some(AttributionKind::LibraryContract),
+            "unknown" => Some(AttributionKind::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// 语义归因。旧 JSON 没有该字段时按 Unknown 解析（`#[serde(default)]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Attribution {
+    pub kind: AttributionKind,
+    /// oracle-assert 时记录触发断言的 oracle 种类。
+    #[serde(default)]
+    pub oracle: Option<ff_core::OracleKind>,
+    /// 人读的归因理由（不是机械判据）。
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl Attribution {
+    pub fn harness_violation(reason: impl Into<String>) -> Self {
+        Self {
+            kind: AttributionKind::HarnessViolation,
+            oracle: None,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn library_contract(reason: impl Into<String>) -> Self {
+        Self {
+            kind: AttributionKind::LibraryContract,
+            oracle: None,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            kind: AttributionKind::Unknown,
+            oracle: None,
+            reason: reason.into(),
+        }
+    }
+}
+
 /// 带证据的判定。缺锚点直接报错，不允许"看起来像"。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Triage {
@@ -92,6 +164,9 @@ pub struct Triage {
     /// 文档承诺了 Panics，但**类别与本次 panic 不符** —— 这是"文档没覆盖的 panic"，
     /// 仍然保留为 candidate（假阴性比假阳性贵）。
     pub doc_mismatch: bool,
+    /// Phase 3：语义归因；旧 JSON 缺该字段时按 Unknown 解析。
+    #[serde(default)]
+    pub attribution: Attribution,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +180,18 @@ impl std::fmt::Display for TriageError {
 
 impl std::error::Error for TriageError {}
 
-/// 机械三分类。
+/// 机械三分类 + 语义归因（Phase 3）。
+///
+/// `Verdict` 仍是纯机械判据（需要正好 3 次重放）；`Attribution` 是语义建议，
+/// 不改变 Verdict，避免把推断混进"可复现/确定性"这类硬判据。
 pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageError> {
+    let mut mechanical = mechanical_triage(ev, table)?;
+    mechanical.attribution = classify_attribution(ev, &mechanical);
+    Ok(mechanical)
+}
+
+/// 机械三分类（不附加语义归因）。
+fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageError> {
     if ev.replays.len() != 3 {
         return Err(TriageError(format!(
             "必须有且正好 3 次重放，实际 {}",
@@ -151,6 +236,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("3 次重放只有 {crashed} 次崩：不是确定性崩溃"),
             hint: "非确定性：先固定输入重放 10 次看栈顶分布".to_string(),
+            attribution: Attribution::default(),
             doc_mismatch: false,
         });
     }
@@ -162,6 +248,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("3 次都崩但栈顶有 {} 种（很可能是 UB）", tops.len()),
             hint: "栈顶不一致：优先找未初始化读 / UB，不要用 guard 掩盖".to_string(),
+            attribution: Attribution::default(),
             doc_mismatch: false,
         });
     }
@@ -181,6 +268,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("crate 明确未实现该 API（unimplemented），是 harness 选错调用面：{}", truncate(&message)),
             hint: "换一个已实现的 API 或 no-op；不要把这个计入 crate 缺陷".to_string(),
+            attribution: Attribution::default(),
             doc_mismatch: false,
         });
     }
@@ -195,6 +283,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             rationale: format!("确定性 ASan 内存错误（没有 panic 原文，按 ASan 报告判定）：{message}"),
             hint: "ASan 报告是硬证据：先最小化输入，再核对分配/释放栈是否落在 crate 源码；不要加 guard 掩盖。"
                 .to_string(),
+            attribution: Attribution::default(),
             doc_mismatch: false,
         });
     }
@@ -219,6 +308,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                 truncate(&message)
             ),
             hint,
+            attribution: Attribution::default(),
             doc_mismatch: false,
         }),
         CrashClass::HarnessCode { file, line } => {
@@ -238,6 +328,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                     replay_summary: Some(replay_summary),
                     rationale: format!("oracle 断言失败（value oracle）：{inv}。原文：{}", truncate(&message)),
                     hint: "这是语义 oracle 抓到的值错误：去查被调用 API 的返回值/不变量，不要改 oracle".to_string(),
+                    attribution: Attribution::default(),
                     doc_mismatch: false,
                 });
             }
@@ -248,15 +339,33 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             replay_summary: Some(replay_summary),
             rationale: format!("panic 落在 harness 自己的源文件里。原文：{}", truncate(&message)),
             hint,
+            attribution: Attribution::default(),
             doc_mismatch: false,
             })
         }
+        // 未文档化 panic：位置在 crate 源码里，但函数文档没有 # Panics 承诺。
+        // 保留为 candidate（contract-panic 候选），绝不吸收成契约站点。
+        CrashClass::UndocumentedPanic { file, line } => Ok(Triage {
+            verdict: Verdict::Candidate,
+            anchor: format!("{file}:{line}（未文档化 panic）"),
+            repro_command: Some(repro_command),
+            replay_summary: Some(replay_summary),
+            rationale: format!(
+                "panic 落在 crate 源码 {}:{}，但该函数文档没有 # Panics 承诺：按未文档化契约候选处理。原文：{}",
+                file,
+                line,
+                truncate(&message)
+            ),
+            hint,
+            attribution: Attribution::default(),
+            doc_mismatch: false,
+        }),
         CrashClass::Candidate { file, line } => {
             // 第三判据（与 Unknown 分支同一判据）：表外 panic 如果落在
             // "文档承诺会 panic" 的函数上，那仍是有文档的契约 —— 按 harness 违约处理。
             // 这一类正是 14 条表扫不到的 core 传播 panic（切片索引/`unwrap`/溢出）。
             if let Some(src) = &ev.crate_src {
-                let conds = documented_panic_at(&src.display().to_string(), &file, *line);
+                let conds = documented_panic_at(&src.display().to_string(), file, *line);
                 let cat = panic_category(&message);
                 let matched = cat.map(|c| conds.contains(&c)).unwrap_or(false);
                 if matched {
@@ -270,6 +379,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                             truncate(&message)
                         ),
                         hint,
+                        attribution: Attribution::default(),
                         doc_mismatch: false,
                     });
                 }
@@ -277,7 +387,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
             // 文档承诺了 Panics 但类别不匹配 -> 仍保留 candidate，并标记 doc_mismatch
             let doc_mismatch = match (&ev.crate_src, &message) {
                 (Some(src), msg) => {
-                    let conds = documented_panic_at(&src.display().to_string(), &file, *line);
+                    let conds = documented_panic_at(&src.display().to_string(), file, *line);
                     !conds.is_empty() && panic_category(msg).map(|c| !conds.contains(&c)).unwrap_or(true)
                 }
                 _ => false,
@@ -295,6 +405,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                     truncate(&message)
                 ),
                 hint,
+                attribution: Attribution::default(),
                 doc_mismatch,
             })
         }
@@ -326,6 +437,7 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                                 truncate(&message)
                             ),
                             hint,
+                            attribution: Attribution::default(),
                             doc_mismatch: false,
                         });
                     }
@@ -339,10 +451,172 @@ pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageEr
                 rationale: "没有 panic 位置，无法锚定契约；**未定性**，不得当成真缺陷也不得吞掉"
                     .to_string(),
                 hint,
+                attribution: Attribution::default(),
                 doc_mismatch: false,
             })
         }
     }
+}
+
+/// 语义归因：只看证据，不改变机械 Verdict。
+fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
+    // 1) oracle 断言失败优先：这是语义发现（库契约被违反），不是 harness 写错。
+    if let Some(failure) = detect_oracle_failure(ev) {
+        return Attribution {
+            kind: AttributionKind::LibraryContract,
+            oracle: Some(failure.kind),
+            reason: format!(
+                "oracle 断言失败（{}）：{}",
+                oracle::kind_name(failure.kind),
+                failure.message
+            ),
+        };
+    }
+
+    let message = ev
+        .replays
+        .iter()
+        .find_map(|r| r.message.clone())
+        .unwrap_or_default();
+    let lowered = message.to_lowercase();
+    if lowered.contains("could not compile") || message.contains("error[E") {
+        return Attribution::harness_violation("编译失败：harness 源码不可编译");
+    }
+
+    let locations = panic_locations(ev);
+    // 2) 只在 harness 帧崩：harness 自己的问题。
+    if !locations.is_empty() && locations.iter().all(|loc| is_harness_path(loc)) {
+        return Attribution::harness_violation(format!(
+            "panic 只出现在 harness 帧：{}",
+            locations.first().map(String::as_str).unwrap_or("<未知>")
+        ));
+    }
+    // 3) 早期崩溃：没有 panic 原文也没有栈。
+    if message.trim().is_empty() && locations.is_empty() {
+        return Attribution::harness_violation("没有 panic 原文/栈（early crash），视为 harness 侧问题");
+    }
+    // 4) 已机械判为 harness 违约（文档契约 panic / harness 源码）。
+    if t.verdict == Verdict::HarnessError {
+        return Attribution::harness_violation("机械判定为 harness 违约（契约 panic 或 harness 源码）");
+    }
+    // 5) Flaky：语义不定，保持 Unknown。
+    if t.verdict == Verdict::Flaky {
+        return Attribution::unknown("非确定性崩溃，语义归因待定");
+    }
+    // 6) 库帧 panic：文档没有 # Panics => 库契约候选。
+    if let Some(loc) = locations.first() {
+        if !is_harness_path(loc) {
+            if let Some((file, line)) = location_file_line(loc) {
+                let documented = match &ev.crate_src {
+                    Some(src) => !documented_panic_at(&src.display().to_string(), &file, line)
+                        .is_empty(),
+                    None => false,
+                };
+                if documented {
+                    return Attribution::harness_violation(format!(
+                        "库帧 {loc} 的文档声明了 # Panics：调用方违约"
+                    ));
+                }
+                return Attribution::library_contract(format!(
+                    "panic 落在库帧 {loc}，且该函数文档未声明 # Panics"
+                ));
+            }
+        }
+    }
+    if matches!(t.verdict, Verdict::Candidate | Verdict::LibraryBug) {
+        return Attribution::library_contract("机械判定为疑似库缺陷，但缺少可解析的库帧");
+    }
+    Attribution::unknown("证据不足，无法做语义归因")
+}
+
+/// 从证据里找 oracle 失败：优先 canonical 日志消息，其次老 harness 的源码标记。
+fn detect_oracle_failure(ev: &CrashEvidence) -> Option<OracleFailure> {
+    let mut log = String::new();
+    for replay in &ev.replays {
+        if let Some(message) = &replay.message {
+            log.push_str(message);
+            log.push('\n');
+        }
+        if let Some(top) = &replay.stack_top {
+            log.push_str(top);
+            log.push('\n');
+        }
+    }
+    if let Some(failure) = oracle::parse_oracle_failures(&log).into_iter().next() {
+        return Some(failure);
+    }
+
+    // 老 harness 只有 `// ORACLE:<kind>` 标记、没有 canonical 消息：
+    // 只有 panic 确实落在 harness 帧时才认（否则标记可能只是没被触发的意图）。
+    let locations = panic_locations(ev);
+    if !locations.iter().any(|loc| is_harness_path(loc)) {
+        return None;
+    }
+    let path = ev.harness_src.as_ref()?;
+    let source = std::fs::read_to_string(path).ok()?;
+    let kind = *oracle::markers_in_source(&source).first()?;
+    Some(OracleFailure {
+        kind,
+        message: oracle::canonical_message(kind).to_string(),
+        location: locations.first().cloned(),
+    })
+}
+
+/// 收集 panic 位置（显式 panic_at + 三次重放栈顶），去重保序。
+fn panic_locations(ev: &CrashEvidence) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |candidate: Option<String>| {
+        if let Some(text) = candidate {
+            let normalized = normalize_location(&text);
+            if !normalized.is_empty() && !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    };
+    push(ev.panic_at.clone());
+    for replay in &ev.replays {
+        push(replay.stack_top.clone());
+    }
+    out.retain(|loc| location_file_line(loc).is_some());
+    out
+}
+
+/// 归一化位置串：去掉 `thread ... panicked at ` 前缀与尾随冒号。
+fn normalize_location(raw: &str) -> String {
+    let tail = match raw.rfind("panicked at ") {
+        Some(idx) => raw
+            .get(idx.saturating_add("panicked at ".len())..)
+            .unwrap_or(raw),
+        None => raw,
+    };
+    tail.trim().trim_end_matches(':').to_string()
+}
+
+/// `file:line` / `file:line:col` -> `(file, line)`。
+fn location_file_line(loc: &str) -> Option<(String, usize)> {
+    let raw = normalize_location(loc);
+    let mut parts = raw.rsplitn(3, ':');
+    let col = parts.next()?;
+    let maybe_line = parts.next()?;
+    let maybe_file = parts.next();
+    if let (Some(file), Ok(_col), Ok(line)) = (
+        maybe_file,
+        col.parse::<usize>(),
+        maybe_line.parse::<usize>(),
+    ) {
+        return Some((file.to_string(), line));
+    }
+    let (file, line) = raw.rsplit_once(':')?;
+    let line = line.parse::<usize>().ok()?;
+    Some((file.to_string(), line))
+}
+
+/// 是否是 harness 自己的源码帧。
+fn is_harness_path(loc: &str) -> bool {
+    let normalized = loc.replace('\\', "/");
+    normalized.contains("fuzz_targets")
+        || normalized.contains("harness_")
+        || normalized.contains("/harnesses/")
 }
 
 /// 从 panic 原文推修复提示（**只做提示，不改判决**）。
@@ -429,6 +703,12 @@ fn format_replays(replays: &[Replay]) -> String {
 pub fn render_repair(t: &Triage, harness_id: &str, crash_artifact: &str) -> String {
     let mut s = format!("# Repair 指令：harness_{harness_id}\n\n");
     s.push_str(&format!("- 判定：`{}`\n", t.verdict.label()));
+    s.push_str(&format!("- 语义归因：`{}`\n", t.attribution.kind.label()));
+    match t.attribution.oracle {
+        Some(oracle) => s.push_str(&format!("- oracle：`{}`\n", crate::oracle::kind_name(oracle))),
+        None => s.push_str("- oracle：无\n"),
+    }
+    s.push_str(&format!("- 归因理由：{}\n", t.attribution.reason));
     s.push_str(&format!("- 机械锚点：{}\n", t.anchor));
     s.push_str(&format!(
         "- 复现命令：{}\n",
@@ -733,6 +1013,7 @@ mod tests {
             replay_summary: Some("#1 exit=77".to_string()),
             rationale: "非契约站点".to_string(),
             hint: hint_for("CapacityError: insufficient capacity"),
+            attribution: Attribution::default(),
             doc_mismatch: false,
         };
         let text = render_repair(&t, "0001", "/tmp/crash");
@@ -765,6 +1046,7 @@ mod tests {
             replay_summary: Some("#1".to_string()),
             rationale: "harness 自身".to_string(),
             hint: "容量".to_string(),
+            attribution: Attribution::default(),
             doc_mismatch: false,
         };
         let text = render_repair(&t, "0008", "/tmp/c");
@@ -866,4 +1148,99 @@ mod tests {
         assert_eq!(t.verdict, Verdict::HarnessError, "{t:?}");
     }
 
+    fn attribution_evidence(
+        panic_at: Option<&str>,
+        message: &str,
+        exits: [i32; 3],
+    ) -> CrashEvidence {
+        CrashEvidence {
+            harness_id: "0001".to_string(),
+            artifact: PathBuf::from("/tmp/crash"),
+            binary: PathBuf::from("/tmp/harness_0001"),
+            panic_at: panic_at.map(str::to_string),
+            replays: exits
+                .iter()
+                .map(|code| Replay {
+                    exit_code: *code,
+                    stack_top: panic_at.map(str::to_string),
+                    message: Some(message.to_string()),
+                })
+                .collect(),
+            table_sha: "sha".to_string(),
+            crate_src: None,
+            harness_src: None,
+        }
+    }
+
+    #[test]
+    fn attribution_harness_violation_for_harness_only_frames() {
+        let e = attribution_evidence(
+            Some("/w/fuzz_targets/harness_0008.rs:6:9"),
+            "called `Option::unwrap()` on a `None` value",
+            [77, 77, 77],
+        );
+        let t = triage(&e, &PanicTable::default()).expect("triage");
+        assert_eq!(t.verdict, Verdict::HarnessError, "{t:?}");
+        assert_eq!(
+            t.attribution.kind,
+            AttributionKind::HarnessViolation,
+            "{t:?}"
+        );
+        assert!(!t.attribution.reason.is_empty(), "{t:?}");
+    }
+
+    #[test]
+    fn attribution_library_contract_for_undocumented_library_frame() {
+        let d = std::env::temp_dir().join(format!("ff-attr-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).expect("dir");
+        let src_file = d.join("src/lib.rs");
+        std::fs::write(&src_file, "pub fn truncate() {\n    panic!(\"boom\");\n}\n")
+            .expect("write");
+        let loc = format!("{}:2:5", src_file.display());
+        let mut e = attribution_evidence(Some(&loc), "index out of bounds", [77, 77, 77]);
+        e.crate_src = Some(d.clone());
+        let t = triage(&e, &PanicTable::default()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Candidate, "{t:?}");
+        assert_eq!(
+            t.attribution.kind,
+            AttributionKind::LibraryContract,
+            "{t:?}"
+        );
+        assert!(!t.attribution.reason.is_empty(), "{t:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn attribution_oracle_assert_is_library_contract_with_kind() {
+        let e = attribution_evidence(
+            Some("/w/src/lib.rs:10:5"),
+            crate::oracle::canonical_message(ff_core::OracleKind::Invariant),
+            [77, 77, 77],
+        );
+        let t = triage(&e, &PanicTable::default()).expect("triage");
+        assert_eq!(
+            t.attribution.kind,
+            AttributionKind::LibraryContract,
+            "{t:?}"
+        );
+        assert_eq!(t.attribution.oracle, Some(ff_core::OracleKind::Invariant));
+        assert!(t.attribution.reason.contains("oracle"), "{t:?}");
+    }
+
+    #[test]
+    fn attribution_unknown_for_flaky() {
+        let e = attribution_evidence(Some("/w/src/lib.rs:10:5"), "boom", [77, 0, 77]);
+        let t = triage(&e, &PanicTable::default()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Flaky, "{t:?}");
+        assert_eq!(t.attribution.kind, AttributionKind::Unknown, "{t:?}");
+    }
+
+    #[test]
+    fn old_triage_json_without_attribution_still_parses() {
+        let json = r#"{"verdict":"Candidate","anchor":"x:1","repro_command":null,"replay_summary":null,"rationale":"r","hint":"h","doc_mismatch":false}"#;
+        let t: Triage = serde_json::from_str(json).expect("old json");
+        assert_eq!(t.attribution.kind, AttributionKind::Unknown);
+        assert_eq!(t.attribution.oracle, None);
+    }
 }
