@@ -274,38 +274,45 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
     let _ = std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap_or_default());
 }
 
-/// 机器可读判定：优先 `round_verdict.json`；缺失时退回 `round_report.md` 的显式 key。
-///
-/// 不接受"两个来源各判一半"：有 verdict 就只认 verdict，没有才退回文本。
+/// 机器可读判定：有 verdict 文件就**只**认它（缺失字段/坏 JSON = false）；
+/// 只有 verdict 文件不存在（旧运行）才退回 round_report.md 的显式 marker_eligible=true。
 fn round_marker_eligible(out: &Path) -> bool {
-    if let Ok(t) = std::fs::read_to_string(out.join("round_verdict.json")) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-            if let Some(b) = v.get("marker_eligible").and_then(|x| x.as_bool()) {
-                return b;
-            }
-        }
+    let vpath = out.join("round_verdict.json");
+    if vpath.is_file() {
+        return std::fs::read_to_string(&vpath)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("marker_eligible").and_then(|x| x.as_bool()))
+            .unwrap_or(false);
     }
     let rr = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
-    !(rr.contains("round_status=failed") || rr.contains("marker_eligible=false"))
+    rr.contains("marker_eligible=true") && !rr.contains("round_status=failed")
 }
 
-pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
-    std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
-    // 只有 status=complete 的标记算"已完成轮次"；degraded 轮不许冒充完成。
-    let already = round_dirs(&args.base)
+/// 只数 status=complete 的标记；degraded 不算完成轮次。
+fn completed_rounds(base: &Path) -> u32 {
+    round_dirs(base)
         .into_iter()
         .filter(|n| {
-            let marker = args
-                .base
+            let marker = base
                 .join(format!("r{n}"))
                 .join("campaign_round_complete.json");
             std::fs::read_to_string(marker)
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "complete"))
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s == "complete")
+                })
                 .unwrap_or(false)
         })
-        .count() as u32;
+        .count() as u32
+}
+
+pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
+    std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+    let already = completed_rounds(&args.base);
     write_manifest(&args, already);
     // P1-2：工作副本。所有 fuzz 写入（fuzz/、fuzz_targets/、target/）都落在 <base>/src，
     // 用户给的 --src 全程只读；同一 crate 并发跑多个 campaign 也不会互踩 [[bin]]。
@@ -407,7 +414,13 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 续跑判定：sha 一致才跳过；不一致（或标记损坏）才删标记重跑。
         // 这两件事必须互斥——上一版把两段叠在一起，出现了"先打印跳过、再删标记"。
         if marker.is_file() {
-            if marker_sha.as_deref() == Some(current_sha.as_str()) {
+            let marker_status = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s.to_string()));
+            if marker_sha.as_deref() == Some(current_sha.as_str())
+                && marker_status.as_deref() == Some("complete")
+            {
                 println!("[campaign] R{n} 已完成且源树未变（sha 一致），跳过");
                 if frozen_denominator.is_none() {
                     let d = out.join("coverage/denominator.json");
@@ -417,7 +430,14 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 }
                 continue;
             }
-            println!("[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮");
+            if marker_status.as_deref() != Some("complete") {
+                println!(
+                    "[campaign] R{n} 标记不是 complete（{}）：重跑该轮",
+                    marker_status.unwrap_or_else(|| "missing".to_string())
+                );
+            } else {
+                println!("[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮");
+            }
             let _ = std::fs::remove_file(&marker);
         }
 
@@ -590,11 +610,18 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
 
         // 全部成功才写完成标记
-        let marker_status = if rr.contains("round_status=degraded") {
-            "degraded"
-        } else {
-            "complete"
-        };
+        // 标记状态只认 verdict（机器可读）；没有 verdict 的旧运行才退回 round_report。
+        let verdict_status = std::fs::read_to_string(out.join("round_verdict.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s.to_string()));
+        let marker_status = verdict_status.unwrap_or_else(|| {
+            if rr.contains("round_status=degraded") {
+                "degraded".to_string()
+            } else {
+                "complete".to_string()
+            }
+        });
         let marker_body = serde_json::json!({
             "round": n,
             "status": marker_status,
@@ -604,7 +631,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         });
         std::fs::write(&marker, serde_json::to_vec_pretty(&marker_body).unwrap_or_default())
             .map_err(|e| FuzzForgeError::io(&marker, e))?;
-        write_manifest(&args, n);
+        write_manifest(&args, completed_rounds(&args.base));
 
         println!(
             "[campaign] ==== R{n}/{} end ====",
@@ -1133,9 +1160,23 @@ mod tests {
         )
         .expect("rr");
         assert!(!round_marker_eligible(&d), "verdict=false 必须拒绝");
-        // 没有 verdict 才退回文本判定。
+        // verdict 存在但坏 JSON / 缺字段：fail-closed，不许退回文本。
+        std::fs::write(d.join("round_verdict.json"), "not json").expect("bad");
+        assert!(!round_marker_eligible(&d), "坏 verdict 必须拒绝");
+        std::fs::write(
+            d.join("round_verdict.json"),
+            r#"{"status":"complete"}"#,
+        )
+        .expect("nod");
+        assert!(!round_marker_eligible(&d), "缺 marker_eligible 必须拒绝");
+        // 没有 verdict 才退回文本判定（且必须显式 marker_eligible=true）。
         std::fs::remove_file(d.join("round_verdict.json")).expect("rm");
         assert!(round_marker_eligible(&d), "无 verdict 时退回文本");
+        std::fs::write(d.join("round_report.md"), "round_status=complete\n").expect("rr");
+        assert!(
+            !round_marker_eligible(&d),
+            "文本缺 marker_eligible=true 必须拒绝"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

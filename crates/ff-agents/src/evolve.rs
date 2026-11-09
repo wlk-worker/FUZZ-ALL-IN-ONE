@@ -146,7 +146,16 @@ fn direction_fingerprint(direction: &Direction, targets: &[ApiId]) -> String {
         h.push_str(k);
         h.push('\u{1f}');
     }
-    h.push_str(direction.kind_label());
+    // 只有 CoverageGap 的目标集合可规范化顺序；其它方向必须带上自己的参数，
+    // 否则所有 fallback / oracle / crash 方向会撞成同一个指纹（K 被静默压到 2）。
+    let tag = match direction {
+        Direction::CoverageGap { .. } => "coverage-gap".to_string(),
+        Direction::FixCrashPath { anchor } => format!("fix-crash:{anchor}"),
+        Direction::DeeperSequence => "deeper-sequence".to_string(),
+        Direction::AddOracle { invariant } => format!("oracle:{invariant}"),
+        Direction::Custom { label, instruction } => format!("custom:{label}:{instruction}"),
+    };
+    h.push_str(&tag);
     crate::gate::sha256_hex(h.as_bytes())
 }
 
@@ -332,34 +341,206 @@ fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// 去掉注释/字符串后，method 作为**调用点**出现的次数。
-///
-/// 判据：标识符边界完整（`push` 不算进 `try_push` / `push_back`），后面紧跟
-/// `(` 或 `::<`，且前面不是 `fn`（排除定义）。字符串/注释在进入本函数前已剥离，
-/// 所以 `assert!(false, "push")` 不会被算成调用。
-fn call_sites(stripped: &str, method: &str) -> usize {
-    if method.is_empty() {
-        return 0;
+/// owner 的最后一段类型名（去掉泛型），用于在源码里定位该类型的调用点。
+fn owner_marker(owner: &str) -> String {
+    let last = owner.rsplit("::").next().unwrap_or(owner);
+    let cut = last.split('<').next().unwrap_or(last);
+    cut.trim_matches(|c: char| !is_ident_char(c)).to_string()
+}
+
+/// 跳过空白与一个平衡的 `<...>`（泛型实参）。
+fn skip_generics(s: &str) -> &str {
+    let t = s.trim_start();
+    if !t.starts_with('<') {
+        return t;
     }
-    let mut count = 0usize;
+    let mut depth = 0i32;
+    for (i, c) in t.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return t[i + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// `Owner::method(...)` / `Owner::<T>::method(...)` 形式的限定调用。
+fn qualified_call(src: &str, marker: &str, method: &str) -> bool {
+    if marker.is_empty() || method.is_empty() {
+        return false;
+    }
     let mut from = 0usize;
-    while let Some(rel) = stripped[from..].find(method) {
+    while let Some(rel) = src[from..].find(marker) {
         let i = from + rel;
-        let j = i + method.len();
-        let before = stripped[..i].chars().next_back();
-        let after = stripped[j..].chars().next();
-        let boundary = !before.map(is_ident_char).unwrap_or(false)
-            && !after.map(is_ident_char).unwrap_or(false);
-        let tail = stripped[j..].trim_start();
-        let is_call = tail.starts_with('(') || tail.starts_with("::<");
-        let head = stripped[..i].trim_end();
-        let is_def = head.ends_with("fn");
-        if boundary && is_call && !is_def {
-            count += 1;
+        let j = i + marker.len();
+        let before_ok = !src[..i]
+            .chars()
+            .next_back()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        let after_ok = !src[j..]
+            .chars()
+            .next()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        if before_ok && after_ok {
+            let mut rest = &src[j..];
+            for _ in 0..3 {
+                rest = rest.trim_start();
+                rest = rest.strip_prefix("::").map(|r| r.trim_start()).unwrap_or(rest);
+                rest = skip_generics(rest);
+            }
+            if let Some(tail) = rest.strip_prefix(method) {
+                if !tail.chars().next().map(is_ident_char).unwrap_or(false)
+                    && tail.trim_start().starts_with('(')
+                {
+                    return true;
+                }
+            }
         }
         from = j;
     }
-    count
+    false
+}
+
+/// 从 `let x = Owner...` / `fn f(x: Owner)` 里取接收者变量名。
+fn receiver_before(src: &str, marker_at: usize) -> Option<String> {
+    let start = marker_at.saturating_sub(160);
+    let head = &src[start..marker_at];
+    let sep = head.rfind(|c| c == '=' || c == ':')?;
+    let before = head[..sep].trim_end();
+    let ident: String = before
+        .chars()
+        .rev()
+        .take_while(|c| is_ident_char(*c))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if ident.is_empty()
+        || matches!(
+            ident.as_str(),
+            "let" | "mut" | "fn" | "const" | "static" | "pub" | "ref" | "return"
+        )
+    {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+/// `recv.method(...)` 形式的调用。
+fn method_call(src: &str, recv: &str, method: &str) -> bool {
+    if recv.is_empty() || method.is_empty() {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(recv) {
+        let i = from + rel;
+        let j = i + recv.len();
+        let before_ok = !src[..i]
+            .chars()
+            .next_back()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        let after_ok = !src[j..]
+            .chars()
+            .next()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        if before_ok && after_ok {
+            let rest = src[j..].trim_start();
+            if let Some(rest) = rest.strip_prefix('.') {
+                let rest = rest.trim_start();
+                if let Some(tail) = rest.strip_prefix(method) {
+                    if !tail.chars().next().map(is_ident_char).unwrap_or(false)
+                        && tail.trim_start().starts_with('(')
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        from = j;
+    }
+    false
+}
+
+/// 不带 owner 的裸方法名（历史 guidance）：退化为任意调用点匹配。
+fn any_call(src: &str, method: &str) -> bool {
+    if method.is_empty() {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(method) {
+        let i = from + rel;
+        let j = i + method.len();
+        let before_ok = !src[..i]
+            .chars()
+            .next_back()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        let after_ok = !src[j..]
+            .chars()
+            .next()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        let tail = src[j..].trim_start();
+        let head = src[..i].trim_end();
+        if before_ok
+            && after_ok
+            && (tail.starts_with('(') || tail.starts_with("::<"))
+            && !head.ends_with("fn")
+        {
+            return true;
+        }
+        from = j;
+    }
+    false
+}
+
+/// 该 owner 的 method 是否在源码里被调用（限定调用或带类型接收者的方法调用）。
+fn calls_owner_method(src: &str, owner: &str, method: &str) -> bool {
+    if owner.is_empty() {
+        return any_call(src, method);
+    }
+    let marker = owner_marker(owner);
+    if marker.is_empty() {
+        return false;
+    }
+    if qualified_call(src, &marker, method) {
+        return true;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(&marker) {
+        let i = from + rel;
+        let j = i + marker.len();
+        let before_ok = !src[..i]
+            .chars()
+            .next_back()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        let after_ok = !src[j..]
+            .chars()
+            .next()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        if before_ok && after_ok {
+            if let Some(recv) = receiver_before(src, i) {
+                if method_call(src, &recv, method) {
+                    return true;
+                }
+            }
+        }
+        from = j;
+    }
+    false
 }
 
 /// 去掉注释/字符串后再归一化空白：行内注释只会留下空格差异，不能算语义变化。
@@ -370,14 +551,15 @@ fn semantic_normalized(src: &str) -> String {
         .join(" ")
 }
 
-/// 源码级 witness：变体是否真的调了每个目标、没碰别的方向、且与精英有语义差异。
+/// 源码级 witness：变体是否真的调了每个目标（按 owner::method）、没碰别的方向、
+/// 且与精英有语义差异。
 pub fn witness_gate(parent_src: &str, variant_src: &str, spec: &DirectionSpec) -> WitnessGate {
     let parent = semantic_normalized(parent_src);
     let variant = semantic_normalized(variant_src);
     let mut hit = Vec::new();
     let mut targets_hit = 0u32;
     for t in &spec.targets {
-        if call_sites(&variant, &t.method) >= 1 {
+        if calls_owner_method(&variant, &t.owner, &t.method) {
             targets_hit += 1;
             hit.push(t.key());
         }
@@ -388,9 +570,9 @@ pub fn witness_gate(parent_src: &str, variant_src: &str, spec: &DirectionSpec) -
         if a.method.is_empty() || a.method == a.owner {
             continue;
         }
-        let now = call_sites(&variant, &a.method);
-        let before = call_sites(&parent, &a.method);
-        if now > before {
+        if calls_owner_method(&variant, &a.owner, &a.method)
+            && !calls_owner_method(&parent, &a.owner, &a.method)
+        {
             anti_hits += 1;
             anti.push(a.key());
         }
@@ -573,12 +755,62 @@ mod tests {
             vec![api("BufReader", "fill_buf")],
             Vec::new(),
         );
-        let parent = "fn f() { r.fill_buf(); }";
-        let commented = "fn f() { r.fill_buf(); } // new comment";
+        let parent = "fn f() { let r = BufReader::new(); r.fill_buf(); }";
+        let commented = "fn f() { let r = BufReader::new(); r.fill_buf(); } // new comment";
         let g = witness_gate(parent, commented, &s);
         assert!(g.targets_hit >= 1, "调用点本来就在");
         assert!(!g.semantic_diff, "只改注释不算语义变化");
         assert!(!g.passed());
+    }
+
+    #[test]
+    fn fallback_fingerprints_are_distinct_and_keep_k() {
+        let specs: Vec<DirectionSpec> = (0..5)
+            .map(|i| {
+                DirectionSpec::new(
+                    Direction::Custom {
+                        label: format!("fallback-{i}"),
+                        instruction: format!("direction {i}"),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let fps: BTreeSet<String> = specs.iter().map(|s| s.fingerprint.clone()).collect();
+        assert_eq!(fps.len(), 5, "Custom 方向必须按 label/instruction 区分指纹");
+        let (_plans, k, reason) = plan_variants("elite", specs, 6);
+        assert_eq!(k, 6, "fallback 不能因指纹相同被压 K: {reason}");
+    }
+
+    #[test]
+    fn witness_owner_mismatch_is_not_a_call() {
+        let s = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "ArrayString::from".into(),
+            },
+            vec![api("arrayvec::array_string::ArrayString", "from")],
+            Vec::new(),
+        );
+        let fake = "fn f() { let s = String::from(\"x\"); }";
+        let g = witness_gate("fn f() {}", fake, &s);
+        assert_eq!(g.targets_hit, 0, "String::from 不是 ArrayString::from: {}", g.summary());
+    }
+
+    #[test]
+    fn anti_target_same_method_different_owner_is_not_rejected() {
+        let s = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "BufReader::read".into(),
+            },
+            vec![api("std::io::BufReader", "read")],
+            vec![api("std::io::BufWriter", "read")],
+        );
+        let src = "fn f() { let r = BufReader::new(); r.read(); }";
+        let g = witness_gate("fn f() {}", src, &s);
+        assert_eq!(g.targets_hit, 1, "{}", g.summary());
+        assert_eq!(g.anti_hits, 0, "BufWriter::read 才是 anti: {}", g.summary());
+        assert!(g.passed(), "{}", g.summary());
     }
 
     #[test]
@@ -596,17 +828,20 @@ mod tests {
     fn witness_requires_every_target_called() {
         let s = DirectionSpec::new(
             Direction::CoverageGap {
-                api: "R::fill_buf".into(),
+                api: "ArrayString::fill_buf".into(),
             },
-            vec![api("R", "fill_buf"), api("R", "consume")],
+            vec![
+                api("arrayvec::ArrayString", "fill_buf"),
+                api("arrayvec::ArrayString", "consume"),
+            ],
             Vec::new(),
         );
         let parent = "fn f() {}";
-        let one = "fn f() { r.fill_buf(); }";
+        let one = "fn f() { let a = ArrayString::new(); a.fill_buf(); }";
         let g = witness_gate(parent, one, &s);
         assert_eq!(g.targets_hit, 1);
         assert!(!g.passed(), "只调一个 target 不算通过: {}", g.summary());
-        let both = "fn f() { r.fill_buf(); r.consume(); }";
+        let both = "fn f() { let a = ArrayString::new(); a.fill_buf(); a.consume(); }";
         assert!(witness_gate(parent, both, &s).passed());
     }
 
@@ -614,13 +849,14 @@ mod tests {
     fn witness_ignores_substring_mentions() {
         let s = DirectionSpec::new(
             Direction::CoverageGap {
-                api: "R::push".into(),
+                api: "ArrayString::push".into(),
             },
-            vec![api("R", "push")],
+            vec![api("arrayvec::ArrayString", "push")],
             Vec::new(),
         );
         let parent = "fn f() {}";
-        let fake = "fn f() { v.try_push(1); let s = \"push\"; }";
+        let fake =
+            "fn f() { let v = ArrayString::new(); v.try_push(1); let s = \"push\"; }";
         let g = witness_gate(parent, fake, &s);
         assert_eq!(
             g.targets_hit, 0,

@@ -2033,8 +2033,21 @@ impl RoundDispatcher {
                             if st == "ok" || st == "retry_failed" {
                                 st = "witness_fail";
                             }
-                        } else if st == "witness_fail" {
-                            st = "ok";
+                        } else {
+                            // 重试后 witness 通过了：撤销第一次的拒绝记录，不能永久拉黑。
+                            let was = self
+                                .witness_failed_ids
+                                .lock()
+                                .ok()
+                                .map(|mut m| m.remove(&id))
+                                .unwrap_or(false);
+                            if was {
+                                self.witness_fail
+                                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if st == "witness_fail" {
+                                st = "ok";
+                            }
                         }
                     }
                 }
@@ -2864,11 +2877,13 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let dir = root.join("inputs/prev_guidance");
     // 上一轮 guidance 到底被哪个 harness 吃到了：读注入映射（state/guidance_injected.json）。
-    let injected: std::collections::BTreeMap<String, String> =
-        std::fs::read_to_string(root.join("state/guidance_injected.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+    // 映射存在时，没出现在映射里的 guidance = not_injected，绝不能按文件名猜消费者。
+    let map_path = root.join("state/guidance_injected.json");
+    let map_present = map_path.is_file();
+    let injected: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&map_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     let Ok(it) = std::fs::read_dir(&dir) else {
         return out;
     };
@@ -2882,12 +2897,14 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        // 优先用本轮注入映射解析消费者 id；没有映射才退回文件名里的 harness id。
-        let target_id = injected.get(&name).cloned().or_else(|| {
+        // 优先用本轮注入映射解析消费者 id；只有映射文件不存在（旧运行）才退回文件名。
+        let target_id = if map_present {
+            injected.get(&name).cloned()
+        } else {
             name.strip_prefix("harness_")
                 .and_then(|r| r.split('_').next())
                 .map(|s| s.to_string())
-        });
+        };
         let Some(id) = target_id else {
             continue;
         };
@@ -4675,6 +4692,62 @@ mod tests {
             .flat_map(|s| s.targets.iter().map(|t| t.method.clone()))
             .collect();
         assert_eq!(all.len(), 9, "同 owner 切组后 targets 必须两两不交");
+    }
+
+    #[test]
+    fn empty_guidance_fallbacks_are_distinct_directions() {
+        let specs = plan_direction_specs(&[], 6, &[]);
+        assert_eq!(specs.len(), 5, "{specs:?}");
+        let fps: std::collections::BTreeSet<String> =
+            specs.iter().map(|s| s.fingerprint.clone()).collect();
+        assert_eq!(fps.len(), 5, "fallback 指纹必须互异");
+        let (plans, k, _) = plan_variants("elite", specs, 6);
+        assert_eq!(k, 6, "fallback 不许把 K 压到 2");
+        let dirs: std::collections::BTreeSet<String> = plans[1..]
+            .iter()
+            .map(|p| p.direction.as_ref().unwrap().label())
+            .collect();
+        assert_eq!(dirs.len(), 5, "fallback 方向必须互异: {dirs:?}");
+    }
+
+    #[test]
+    fn guidance_consumption_ignores_uninjected_files_when_map_exists() {
+        let root = std::env::temp_dir().join(format!(
+            "ff-consume-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        let prev = root.join("inputs/prev_guidance");
+        std::fs::create_dir_all(&prev).expect("prev");
+        std::fs::write(
+            prev.join("harness_0002_s1_guidance.md"),
+            "## 目标 API 组\n- `push`\n## 必需 helper\n- x\n## 期望参数值\n- 1\n",
+        )
+        .expect("guidance");
+        let prof = root.join("fuzzers/fuzzer_0002/coverage");
+        std::fs::create_dir_all(&prof).expect("prof");
+        std::fs::write(
+            prof.join("profile.json"),
+            r#"{"functions":[{"name":"push","count":1}],"branches":[]}"#,
+        )
+        .expect("profile");
+        // 没有注入映射：旧运行按文件名回退，应该看到命中。
+        let legacy = RoundDispatcher::check_guidance_consumption(&root);
+        assert_eq!(legacy.len(), 1, "{legacy:?}");
+        assert_eq!(legacy[0].1, "1/1", "{legacy:?}");
+        // 有映射但文件不在映射里：not_injected，不许按文件名冒充。
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::write(
+            state.join("guidance_injected.json"),
+            r#"{"other_guidance.md":"0001"}"#,
+        )
+        .expect("map");
+        assert!(
+            RoundDispatcher::check_guidance_consumption(&root).is_empty(),
+            "未注入的 guidance 不能被算成已消费"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
