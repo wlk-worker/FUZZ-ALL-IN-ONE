@@ -471,3 +471,19 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
 - `global_layer.json` 的 execs=0、R1 旧二进制基线、smoke 崩溃是否隔离的口径未统一。
 
 **断言**：`cargo test --workspace` 430 passed / 0 failed / 4 ignored；clippy 0 error。
+
+## D22. witness 靶点可达性（B2）（2026-11-10）
+
+**问题**：guidance 第 1 节的 API 组里可能包含**私有方法**（smallvec 的 `extend_fallback`），
+调用方在 harness 里根本打不到；witness 却按 3/3 要求，合规变体被永久拒绝，R2 永远
+`measured_variants=0`。
+
+**实现**：
+- `declared_private_methods(src_root, api_words)` 扫描源码里 `fn <name>` 且不在公开 API 面
+  的名字集合（只认“确实声明但私有”，guidance 里凭空写的名字仍保留，让 witness 正常失败）。
+- `reachable_spec(spec, private)` 从 witness 的 targets/anti_targets 中剔除私有方法。
+- witness 只用滤后的 spec；`targets` 为空 → 记 `no_public_targets` 并放行（既不判通过也不拒绝），
+  其余情况仍要求“所有可达目标都被调用”，并在 summary 里带 `reachable=x/y`。
+- 新增单测：`witness_targets_are_limited_to_public_api`。
+
+**边界**：只按方法名剥离；同名公开/私有方法会一并保留，属可接受的保守偏差。

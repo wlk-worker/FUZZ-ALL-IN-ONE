@@ -131,6 +131,75 @@ pub struct RoundVerdict {
     pub reason: &'static str,
 }
 
+/// 只保留调用方可达（公开 API 面）的 witness 目标。
+///
+/// guidance 的 API 组可能包含私有方法（例如 smallvec 的 `extend_fallback`），
+/// 调用方打不到；把它们算进 3/3 会让合规变体被永久拒绝。
+pub fn reachable_spec(
+    spec: &DirectionSpec,
+    private_methods: &std::collections::BTreeSet<String>,
+) -> DirectionSpec {
+    let mut out = spec.clone();
+    out.targets
+        .retain(|target| !private_methods.contains(&target.method));
+    out.anti_targets
+        .retain(|target| !private_methods.contains(&target.method));
+    out
+}
+
+/// 源码里声明了、但不在公开 API 面里的方法名（`fn name` 扫描）。
+///
+/// 只过滤“确实存在但私有”的方法；guidance 里凭空写出的名字仍保留（它们会让 witness
+/// 正常失败），避免把“不可达目标”误判成“不存在目标”。
+pub fn declared_private_methods(
+    src_root: &std::path::Path,
+    api_words: &std::collections::BTreeSet<&str>,
+) -> std::collections::BTreeSet<String> {
+    fn walk(
+        dir: &std::path::Path,
+        depth: usize,
+        api_words: &std::collections::BTreeSet<&str>,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if matches!(name.as_ref(), "target" | ".git" | "fuzz" | "tests" | "benches") {
+                    continue;
+                }
+                walk(&path, depth + 1, api_words, out);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for chunk in text.split("fn ").skip(1) {
+                let name: String = chunk
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() && !api_words.contains(name.as_str()) {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(src_root, 0, api_words, &mut out);
+    out
+}
+
 /// 分类用 panic 位置：harness/fuzz_targets 里的位置不是库证据，优先 backtrace 的 crate 帧。
 pub fn prefer_crate_frame(recorded: Option<&str>, crate_frame: Option<&str>) -> Option<String> {
     let in_harness = |p: &str| p.contains("fuzz_targets") || p.contains("/fuzz/");
@@ -1731,6 +1800,12 @@ impl RoundDispatcher {
              清单里没有的名字一律视为不存在，不许凭记忆写）\n\n{}",
             api_surface
         );
+        // 公开 API 词表：witness 只能要求“调用方真的能调用”的方法。
+        let api_words: std::collections::BTreeSet<&str> = api_surface
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let private_methods = declared_private_methods(&self.cfg.src, &api_words);
 
         // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
         // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
@@ -2039,18 +2114,39 @@ impl RoundDispatcher {
                         if let (Some(dir), Some(elite)) = (spec, elite_path.as_ref()) {
                             let parent_src = std::fs::read_to_string(elite).unwrap_or_default();
                             let variant_src = std::fs::read_to_string(&mine).unwrap_or_default();
-                            let g = witness_gate(&parent_src, &variant_src, &dir);
-                            if let Ok(mut m) = self.witness.lock() {
-                                m.insert(id.clone(), g.summary());
-                            }
-                            if !g.passed() {
-                                self.witness_fail
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if let Ok(mut m) = self.witness_failed_ids.lock() {
-                                    m.insert(id.clone());
+                            // guidance 里的私有方法（如 extend_fallback）调用方打不到；
+                            // 把它们从 witness 目标里剔除，否则合规变体永远 3/3 失败。
+                            let witness_spec = reachable_spec(&dir, &private_methods);
+                            if witness_spec.targets.is_empty() {
+                                // 没有可达目标：既不能判通过，也不该拒绝；只记录后放行。
+                                if let Ok(mut m) = self.witness.lock() {
+                                    m.insert(id.clone(), "no_public_targets".to_string());
                                 }
                                 if st == "ok" {
-                                    st = "witness_fail";
+                                    st = "no_public_targets";
+                                }
+                            } else {
+                                let g = witness_gate(&parent_src, &variant_src, &witness_spec);
+                                if let Ok(mut m) = self.witness.lock() {
+                                    m.insert(
+                                        id.clone(),
+                                        format!(
+                                            "{} reachable={}/{}",
+                                            g.summary(),
+                                            witness_spec.targets.len(),
+                                            dir.targets.len()
+                                        ),
+                                    );
+                                }
+                                if !g.passed() {
+                                    self.witness_fail
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if let Ok(mut m) = self.witness_failed_ids.lock() {
+                                        m.insert(id.clone());
+                                    }
+                                    if st == "ok" {
+                                        st = "witness_fail";
+                                    }
                                 }
                             }
                         }
@@ -5674,6 +5770,26 @@ mod tests {
         .expect("valid");
         assert_eq!(count_valid_guidance(&dir), 1, "degraded 文件不算 guidance");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn witness_targets_are_limited_to_public_api() {
+        let mut spec = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "smallvec::SmallVec::append".to_string(),
+            },
+            vec![
+                ApiId::new("src", "smallvec::SmallVec", "append", "src/lib.rs", true),
+                ApiId::new("src", "smallvec::SmallVec", "extend_fallback", "src/lib.rs", true),
+            ],
+            Vec::new(),
+        );
+        spec.targets[0].branches_total = 2;
+        let private: std::collections::BTreeSet<String> =
+            ["extend_fallback".to_string()].into_iter().collect();
+        let reachable = reachable_spec(&spec, &private);
+        assert_eq!(reachable.targets.len(), 1);
+        assert_eq!(reachable.targets[0].method, "append");
     }
 
     #[test]
