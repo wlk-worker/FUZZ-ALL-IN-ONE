@@ -1029,17 +1029,31 @@ pub fn plan_direction_specs(
 /// 用 blocker 优先级决定要补的 API 池；空 blocker / 对不上 live API 时**降级**
 /// 回全量 uncovered（保持今天的确定性分组行为）。
 pub fn blocked_direction_specs(blockers: &[Blocker], uncovered: &[ApiId]) -> Vec<DirectionSpec> {
-    let pool = blocked_api_pool(blockers, uncovered);
-    if pool.is_empty() {
-        return uncovered_specs(uncovered);
+    // 先用全量 uncovered 做确定性分组（保证 ≥3 组、每组 ≥3 个 API 名）；
+    // blocker 再决定**顺序**：含 blocker target 的组排前面（组内保持原顺序）。
+    // 不按 blocker 池单独分组——池子常常是 2+2 跨 owner，会被"每组 ≥3"的契约打散成 0 组。
+    let mut specs = uncovered_specs(uncovered);
+    let targets: std::collections::BTreeSet<String> =
+        blockers.iter().map(|b| b.target.clone()).collect();
+    if targets.is_empty() {
+        return specs;
     }
-    uncovered_specs(&pool)
+    specs.sort_by_key(|spec| {
+        !spec
+            .targets
+            .iter()
+            .any(|api| targets.contains(&api.key()))
+    });
+    specs
 }
 
-/// 按 owner 分组并切成互不重叠的方向：组内同一 owner、每组 3 个 target。
+/// 按 owner 分组并切成互不重叠的方向：优先组内同一 owner、每组 3 个 target。
 ///
-/// 同一 owner 可以出现在多个组里（target 不重叠即可），但一组绝不跨 owner；
-/// 这让小 crate（只有一个类型）也能产出 3 份确定性 guidance。
+/// 小 crate 的 owner 组常常只有 1–2 个 API；这些尾巴不能直接丢（丢了就凑不满 3 份
+/// 确定性 guidance，整轮 coverage 降级）。规则：
+/// 1. 每个 owner 先按 3 个一组切完整组；
+/// 2. 所有尾巴按稳定顺序合并，每 3 个成一组（允许跨 owner）；
+/// 3. 尾巴不足 3 个时并入上一组，保证**每份 guidance 的 targets ≥ 3**。
 pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
     use std::collections::BTreeMap;
     let mut by_owner: BTreeMap<String, Vec<ApiId>> = BTreeMap::new();
@@ -1053,8 +1067,9 @@ pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
     }
     let mut groups: Vec<(String, Vec<ApiId>)> = by_owner.into_iter().collect();
     groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
-    let mut out = Vec::new();
-    for (owner, mut apis) in groups {
+    let mut chunks: Vec<Vec<ApiId>> = Vec::new();
+    let mut leftovers: Vec<ApiId> = Vec::new();
+    for (_owner, mut apis) in groups {
         // 未覆盖的排前面；同一 owner 内按方法名稳定排序。
         apis.sort_by(|a, b| {
             b.uncovered
@@ -1062,22 +1077,30 @@ pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
                 .then(a.method.cmp(&b.method))
         });
         apis.dedup_by(|a, b| a.method == b.method);
-        for chunk in apis.chunks(3) {
-            if chunk.len() < 3 {
-                continue;
-            }
-            let targets: Vec<ApiId> = chunk.to_vec();
-            let label = if owner.is_empty() {
-                targets[0].key()
-            } else {
-                format!("{owner}@{}", targets[0].method)
-            };
-            out.push(DirectionSpec::new(
-                Direction::CoverageGap { api: label },
-                targets,
-                Vec::new(),
-            ));
+        let full = apis.len() / 3;
+        for chunk in apis.chunks(3).take(full) {
+            chunks.push(chunk.to_vec());
         }
+        leftovers.extend(apis.iter().skip(full * 3).cloned());
+    }
+    for chunk in leftovers.chunks(3) {
+        if chunk.len() == 3 {
+            chunks.push(chunk.to_vec());
+        } else if let Some(last) = chunks.last_mut() {
+            last.extend(chunk.iter().cloned());
+        }
+    }
+    let mut out = Vec::new();
+    for targets in chunks {
+        if targets.is_empty() {
+            continue;
+        }
+        let label = targets[0].key();
+        out.push(DirectionSpec::new(
+            Direction::CoverageGap { api: label },
+            targets,
+            Vec::new(),
+        ));
     }
     out
 }
@@ -5197,6 +5220,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn blocked_direction_specs_tops_up_to_three_groups() {
+        let api = |owner: &str, method: &str, uncovered: bool| {
+            let mut id = ApiId::new("src/a.rs", owner, method, "/x/src/a.rs", uncovered);
+            id.branches_total = 2;
+            id.branches_covered = if uncovered { 0 } else { 2 };
+            id
+        };
+        let unreached = |target: &str| {
+            Blocker::classify(
+                target,
+                1,
+                ff_core::blocker::Observation {
+                    compiled: true,
+                    target_entered: true,
+                    seed_variants: 5,
+                    ..Default::default()
+                },
+            )
+        };
+        // 4 个 open blocker 分属两个 owner：按 owner 分组只有 2 组，永远凑不满 3 组。
+        let array_vec = "arrayvec::arrayvec::ArrayVec";
+        let array_string = "arrayvec::array_string::ArrayString";
+        let uncovered_apis = vec![
+            api(array_vec, "pop", true),
+            api(array_vec, "try_extend_from_slice", true),
+            api(array_string, "truncate", true),
+            api(array_string, "try_push_str", true),
+            api(array_vec, "try_push", false),
+            api(array_vec, "pop_at", false),
+            api(array_vec, "swap_pop", false),
+            api(array_vec, "len", false),
+            api("arrayvec::arrayvec::Drain", "drop", false),
+        ];
+        let blockers = vec![
+            unreached("arrayvec::arrayvec::ArrayVec::pop"),
+            unreached("arrayvec::arrayvec::ArrayVec::try_extend_from_slice"),
+            unreached("arrayvec::array_string::ArrayString::truncate"),
+            unreached("arrayvec::array_string::ArrayString::try_push_str"),
+        ];
+        let specs = blocked_direction_specs(&blockers, &uncovered_apis);
+        assert!(
+            specs.len() >= 3,
+            "必须补足到 3 组，实际 {} 组",
+            specs.len()
+        );
+        let has_blocker_target = specs.iter().any(|spec| {
+            spec.targets
+                .iter()
+                .any(|api| api.key() == "arrayvec::arrayvec::ArrayVec::pop")
+        });
+        assert!(has_blocker_target, "blocker 方向不能被补位挤掉");
+    }
+
     fn guidance_md(names: &[&str]) -> String {
         let list = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、");
         format!("## 目标 API 组\n- {list}\n## 必需 helper\n- x\n## 期望参数值\n- 1\n")
@@ -5255,12 +5332,19 @@ mod tests {
             apis.push(ApiId::new("io", "Tiny", m, "src/io/tiny.rs", true));
         }
         let specs = uncovered_specs(&apis);
+        // BufReader 3 个成一组；BufWriter 3 个成一组；Tiny 的 2 个尾巴并入上一组，
+        // 保证每份 guidance 至少 3 个 API 名（否则 deterministic 路径会被判无效）。
         assert_eq!(specs.len(), 2, "{specs:?}");
         for s in &specs {
-            let owners: std::collections::BTreeSet<&str> =
-                s.targets.iter().map(|t| t.owner.as_str()).collect();
-            assert_eq!(owners.len(), 1, "一个方向不许跨 owner: {owners:?}");
+            assert!(
+                s.targets.len() >= 3,
+                "每份 guidance 至少 3 个 target: {:?}",
+                s.targets
+            );
         }
+        let first_owners: std::collections::BTreeSet<&str> =
+            specs[0].targets.iter().map(|t| t.owner.as_str()).collect();
+        assert_eq!(first_owners.len(), 1, "第一组仍是同 owner: {first_owners:?}");
         let all: Vec<String> = specs
             .iter()
             .flat_map(|s| s.targets.iter().map(|t| t.key()))

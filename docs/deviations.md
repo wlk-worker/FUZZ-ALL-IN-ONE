@@ -231,3 +231,28 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
   orchestrator 会显式拒绝派活，这是有意行为，不是静默降 K。
 - smoke 报告头写"轮数: 1"但实际跑了 2 轮（`--total-secs` 按每轮 fuzz+240s 估算，边界处
   多跑一轮），属报告口径小瑕疵，不影响产物。
+
+## D15. 第二次 smoke：确定性 guidance 从 0 组到 2 组，仍差 1 组（2026-11-09）
+
+**实测（smoke-arr4，606k tokens，两轮）**：
+- coverage 本身已正常：R1 冻结 8 条 branch 站点，harness_0001 3/8；
+- `deterministic_groups=2`（修复前是 0），但仍 <3 → 退回 LLM；
+- LLM 两次都撞在 coverage stage 的 token/时间上限（141k/158k）或产出
+  `guidance_llm_unverified_targets`（3 个 API 不在真实 API 面）→ 整轮仍 degraded；
+- R2 `slot_guidance: none`，guidance 消费链路**仍未端到端验证**。
+
+**本轮修复（orchestrator）**：
+- `uncovered_specs`：每个 owner 先按 3 个切完整组；各 owner 的尾巴不再直接丢弃，
+  按稳定顺序每 3 个合成一组（允许跨 owner）；尾巴不足 3 个时并入上一组——
+  保证**每份 guidance 的 targets ≥ 3**（`guidance_text_ok` 的硬要求）。
+- `blocked_direction_specs`：不再按 blocker 池单独分组（池子常是 2+2 跨 owner，会被
+  "每组 ≥3" 打散成 0 组）。改为对全量 uncovered 做确定性分组，再把**含 blocker target
+  的组排到最前**；空 blocker 时顺序与今天完全一致。
+
+**诚实边界（结构性，不是 bug）**：
+- "3 份确定性 guidance × 每份 ≥3 个 API 名" 需要至少 9 个 branch-bearing API。
+  arrayvec 这轮 profile 只有 8 条 branch 站点，结构上凑不出 3 组；小 crate 必然退回 LLM。
+- LLM 兜底受 coverage stage 预算限制，在 140k tokens 内写完 3 份合格 guidance 并不稳定；
+  这是"小 crate + 低预算"的组合限制。smallvec（≥2000 站点）预期不受影响，但尚未验证。
+- 要真正打通小 crate，需要产品决策（降低 complete 门槛 / 允许 2 份 guidance / 提高
+  coverage stage token 预算），本轮不擅自改门槛。
