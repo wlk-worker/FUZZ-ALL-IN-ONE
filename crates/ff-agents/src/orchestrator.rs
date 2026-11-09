@@ -1696,9 +1696,11 @@ impl RoundDispatcher {
             (specs, k, format!("首轮独立生成 {k} 路（每路互斥方向）"))
         };
         // Phase 1：k_actual 只数“新方向”，精英槽不占 K（否则 k_actual-k_effective 恒为 1）。
+        // 首轮没有精英时 slot 0 也是新方向，必须计入，否则 k_actual 恒比 k_effective 少 1。
+        let has_elite_slot = elite_path.is_some();
         let variants = specs
             .iter()
-            .filter(|s| s.slot > 0 && s.direction.is_some())
+            .filter(|s| (!has_elite_slot || s.slot > 0) && s.direction.is_some())
             .count() as u32;
         let k = planned_k;
         if let Ok(mut g) = self.k_plan.lock() {

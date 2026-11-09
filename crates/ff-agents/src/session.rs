@@ -1054,6 +1054,13 @@ impl AgentSession {
             Some(c) => legal.contains(&c),
             None => false,
         };
+        tracing::info!(
+            agent = %agent,
+            stage = %runner.stage_label(),
+            legal = ?legal,
+            allowed,
+            "send_agent_task 派活"
+        );
         if !allowed {
             self.stats.tool_errors += 1;
             let obs = format!(
@@ -1067,10 +1074,12 @@ impl AgentSession {
         }
         match runner.dispatch(&agent, &task).await {
             Ok(reason) => {
+                tracing::info!(agent = %agent, reason = %reason, "子 agent 已结束");
                 let obs = format!("子 agent `{agent}` 已结束：{reason}");
                 self.push_tool_result(call, &obs);
             }
             Err(e) => {
+                tracing::warn!(agent = %agent, error = %e, "子 agent 派活失败");
                 self.stats.tool_errors += 1;
                 self.push_tool_result(call, &format!("派活失败：{e}"));
             }

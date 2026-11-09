@@ -128,6 +128,27 @@ fn list_corpora(out: &Path, only: Option<&str>) -> Vec<(String, PathBuf)> {
     v
 }
 
+/// 解析 `rustfilt`：`RUSTFILT` 覆盖 → `$HOME/.cargo/bin/rustfilt` → PATH。
+/// 不能只靠 PATH：WSL/服务/非登录 shell 不加载 `~/.cargo/bin`。
+fn rustfilt_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RUSTFILT") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home).join(".cargo/bin/rustfilt");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("rustfilt"))
+        .find(|candidate| candidate.is_file())
+}
+
 pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), FuzzForgeError> {
     if !args.src.is_dir() {
         return Err(FuzzForgeError::config(format!(
@@ -198,15 +219,27 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             continue;
         }
 
+        // llvm-cov export 的 name 字段是 v0 mangled；`-Xdemangler` 对 export 不生效，
+        // 所以整段 JSON 过一遍 rustfilt。rustfilt 常装在 ~/.cargo/bin，而 ff 可能从
+        // 非登录 shell（WSL / cron / 服务）启动，PATH 里没有它——显式解析，别靠 shell。
+        let rustfilt = rustfilt_path();
+        let demangle = match &rustfilt {
+            Some(path) => format!(" | '{}'", path.display()),
+            None => {
+                tracing::warn!(
+                    "rustfilt 未找到（cargo install rustfilt）：函数名保持 mangled，API 匹配可能退化"
+                );
+                String::new()
+            }
+        };
         let export = runner
             .run(&ShellSpec {
-                // llvm-cov export 的 name 字段是 v0 mangled；`-Xdemangler` 对 export 不生效，
-                // 所以整段 JSON 过一遍 rustfilt（它按 _R... 逐符号 demangle）。
                 command: format!(
-                    "'{}' export --instr-profile='{}' '{}' -format=text | rustfilt",
+                    "'{}' export --instr-profile='{}' '{}' -format=text{}",
                     llvm.join("llvm-cov").display(),
                     profdata.display(),
-                    covbin.display()
+                    covbin.display(),
+                    demangle
                 ),
                 cwd: args.src.join("fuzz"),
                 timeout: Duration::from_secs(600),

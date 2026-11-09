@@ -198,3 +198,36 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 
 **断言**：`cargo test --workspace` 0 failed（本次 417 passed / 4 ignored），
 `cargo clippy --workspace --all-targets` 0 error。
+
+## D14. 首次 smoke 实测与两处修复（2026-11-09）
+
+**怎么跑的**：`ff campaign --crate arrayvec --total-secs 420 --k 2 --fuzz-secs 60
+--agent-epochs 16 --manager-epochs 14 --max-round-tokens 900000`，两轮实际完成，
+合计 486,735 tokens；smallvec 同参数首轮因预算门槛被正确拒绝（见下）。
+
+**跑出来的事实（全部来自落盘产物）**：
+- 双层执行真的生效：`双层执行：全局层（共享 corpus） fork=8 secs=36`，
+  随后 `SP 层（独立 corpus） k=2 secs=12 max_execs=24000`；`global_layer.json` 落盘。
+- 每轮 2 路 harness 生成成功（每路 6–10 个 agent epoch），campaign 测量成功；
+  `attribution.md` 有 edges/ft/corpus 与失败槽位分类。
+- **coverage 全槽失败**：`llvm-cov export 失败`。根因不是 llvm-cov，而是 `rustfilt`
+  不在 PATH：ff 从非登录 shell（`wsl -- bash script`）启动时 `~/.cargo/bin` 不在 PATH，
+  管道最后一段 `rustfilt` 退出 127，整条 export 被判失败。
+- `k_actual=1` 而 `k_effective=2`：首轮没有精英，slot 0 也是新方向，却被无条件排除。
+
+**修复**：
+1. `coverage_cmd::rustfilt_path()`：`RUSTFILT` 覆盖 → `$HOME/.cargo/bin/rustfilt` → PATH；
+   缺失时降级为不 demangle 并显式 WARN（不再静默把整槽 coverage 判死）。
+   修复后对 smoke-arr2/r1 重跑 `ff coverage`：固定分母 30 条分支站点，两路 9/30。
+2. `k_actual`：只有存在精英槽（`FF_ELITE_HARNESS` 生效）时才排除 slot 0；首轮计入全部
+   新方向，目标与 `k_effective` 同口径。
+3. `send_agent_task` 增派活日志（stage/legal/allowed/失败原因），否则"子 agent 没跑"
+   只能靠猜；smallvec 首轮失败正是靠它定位到"剩余预算 < 350000/路"。
+
+**诚实边界**：
+- 修复后**尚未重跑 campaign**，guidance 链路（coverage → 3 文件 → 下一轮注入）仍未在
+  真实轮次里端到端验证；本轮只验证到"coverage 能产出分母"。
+- `--max-round-tokens` 必须 ≥ 每路 harness 的实测/假设成本（首轮回退 350k/路）；低于门槛时
+  orchestrator 会显式拒绝派活，这是有意行为，不是静默降 K。
+- smoke 报告头写"轮数: 1"但实际跑了 2 轮（`--total-secs` 按每轮 fuzz+240s 估算，边界处
+  多跑一轮），属报告口径小瑕疵，不影响产物。
