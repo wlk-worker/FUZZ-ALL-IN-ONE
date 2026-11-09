@@ -284,6 +284,8 @@ pub struct RoundReport {
     /// 所有注入的 guidance 第 1 节是否与本方向 target 集合**相等**：
     /// `ok` / `failed` / `not_attempted`（三态，禁止用默认 true 冒充已校验）。
     pub guidance_set: String,
+    /// LLM 改坏第 1 节、被确定性文本恢复的份数（恢复后才算 ok）。
+    pub guidance_restored: usize,
     /// 每个变体的源码 witness（targets=x/y anti=n diff=bool）。
     pub witness: Vec<(String, String)>,
     pub witness_fail: usize,
@@ -341,6 +343,7 @@ impl RoundReport {
         out.push_str(&format!("marker_eligible={}\n", self.marker_eligible));
         out.push_str(&format!("coverage_status={}\n", self.coverage_status));
         out.push_str(&format!("guidance_set={}\n", self.guidance_set));
+        out.push_str(&format!("guidance_restored={}\n", self.guidance_restored));
         for (id, g) in &self.slot_guidance {
             out.push_str(&format!("slot_guidance: {id}={g}\n"));
         }
@@ -658,6 +661,8 @@ pub struct RoundDispatcher {
     guidance_set_checked: std::sync::atomic::AtomicBool,
     /// 所有注入 guidance 的第 1 节集合相等校验是否全过。
     guidance_set_ok: std::sync::atomic::AtomicBool,
+    /// LLM 改坏第 1 节后被恢复的份数。
+    guidance_restored: std::sync::atomic::AtomicUsize,
     /// executor 实际准入并跑了多少路。
     k_admitted: std::sync::atomic::AtomicU32,
     /// 显式指定的精英源码（测试/嵌入用；优先于 FF_ELITE_HARNESS 环境变量）。
@@ -1146,6 +1151,7 @@ impl RoundDispatcher {
             witness_fail: std::sync::atomic::AtomicUsize::new(0),
             guidance_set_checked: std::sync::atomic::AtomicBool::new(false),
             guidance_set_ok: std::sync::atomic::AtomicBool::new(true),
+            guidance_restored: std::sync::atomic::AtomicUsize::new(0),
             k_admitted: std::sync::atomic::AtomicU32::new(0),
             elite_override: None,
             baseline,
@@ -1309,11 +1315,16 @@ impl RoundDispatcher {
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
             .filter(|r| {
-                direction_prompt
+                let is_variant = direction_prompt
                     .get(&r.id)
                     .map(|d| d.as_str() != "elite")
-                    .unwrap_or(false)
-                    && slot_status.get(&r.id).map(|s| s == "ok").unwrap_or(false)
+                    .unwrap_or(false);
+                // 只排除被门控拒绝的变体；会话没 exit 但 campaign 测到了仍是有效变体。
+                let rejected = slot_status
+                    .get(&r.id)
+                    .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
+                    .unwrap_or(false);
+                is_variant && !rejected
             })
             .count() as u32;
         let k_exited_ok = slot_status
@@ -1421,6 +1432,9 @@ impl RoundDispatcher {
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
             guidance_set: guidance_set.to_string(),
+            guidance_restored: self
+                .guidance_restored
+                .load(std::sync::atomic::Ordering::Relaxed),
             witness: self
                 .witness
                 .lock()
@@ -2799,20 +2813,26 @@ impl RoundDispatcher {
         );
         let outcome = self.ctx.run_agent(AgentKind::Coverage, &enrich_task, &id).await;
         let mut valid = 0usize;
+        let mut restored = 0usize;
         let mut all_match = true;
         for (name, expected, spec) in &rendered {
             let path = gdir.join(name);
             let got = std::fs::read_to_string(&path).unwrap_or_default();
-            let ok_set = guidance_matches_spec(&got, spec);
-            if !ok_set {
-                all_match = false;
+            if !guidance_matches_spec(&got, spec) {
+                // LLM 改了第 1 节：恢复确定性文本（这是"被纠正"，不是失败）。
+                restored += 1;
                 let _ = std::fs::write(&path, expected.as_bytes());
             }
             let final_text = std::fs::read_to_string(&path).unwrap_or_default();
+            if !guidance_matches_spec(&final_text, spec) {
+                all_match = false;
+            }
             if crate::session::guidance_text_ok(&final_text) {
                 valid += 1;
             }
         }
+        self.guidance_restored
+            .store(restored, std::sync::atomic::Ordering::Relaxed);
         self.coverage_attempted
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.guidance_set_checked
