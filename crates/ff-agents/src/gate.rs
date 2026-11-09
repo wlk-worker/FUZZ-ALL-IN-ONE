@@ -604,6 +604,15 @@ pub struct SmokeReport {
     pub reason: String,
 }
 
+/// smoke 崩溃产物的可审计副本目录（相对 round 根）。
+fn gate_crash_dir(work: &Path) -> PathBuf {
+    work.parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|round| round.join("crash_reports/smoke"))
+        .unwrap_or_else(|| work.join("crash_reports"))
+}
+
 async fn run_smoke(
     runner: &dyn crate::tool::CommandRunner,
     binary: &Path,
@@ -637,6 +646,7 @@ async fn run_smoke(
         duration_s: secs,
         ..SmokeReport::default()
     };
+    let _ = std::fs::create_dir_all(work);
     if !binary.is_file() {
         report.reason = "missing_binary".to_string();
         return report;
@@ -662,20 +672,30 @@ async fn run_smoke(
             report.crashes = std::fs::read_dir(&artifacts)
                 .map(|it| it.flatten().filter(|e| e.path().is_file()).count() as u64)
                 .unwrap_or(0);
+            if report.crashes > 0 {
+                // 证据不得静默消失：smoke 崩溃产物复制到 crash_reports/smoke_<id>/。
+                let dest = gate_crash_dir(work);
+                let _ = std::fs::create_dir_all(&dest);
+                if let Ok(entries) = std::fs::read_dir(&artifacts) {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            let _ = std::fs::copy(entry.path(), dest.join(name));
+                        }
+                    }
+                }
+            }
             // smoke 只要求“跑了 + 退出干净”；coverage 行在空 corpus 短跑里可能没有。
             report.stats_present = stats.execs.is_some();
             report.timed_out = o.timed_out;
             report.exit = o.status;
-            let enough = stats.execs.unwrap_or(0) >= min_execs;
-            report.passed = report.stats_present
-                && !report.timed_out
-                && report.exit == 0
-                && report.crashes == 0
-                && enough;
+            // smoke 是“活性检查”，不是“无崩溃证明”：
+            // - 崩溃是证据：保留 admitted，让 campaign/triage 去判，不能连证据一起隔离；
+            // - execs 低只是慢，不是违约，不能因此隔离真目标。
+            report.passed = report.stats_present && !report.timed_out && report.exit == 0;
             report.reason = if report.passed {
                 "ok".to_string()
             } else if report.crashes > 0 {
-                format!("crashed ({} artifact(s))", report.crashes)
+                format!("crashed ({} artifact(s)，证据留给 campaign triage)", report.crashes)
             } else if !report.stats_present {
                 "no_final_stats".to_string()
             } else if report.timed_out {

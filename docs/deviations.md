@@ -395,3 +395,42 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
 - R1 是旧二进制产物；跨轮比较需要显式 `baseline.binary_sha` 标注（未做）。
 
 **断言**：`cargo test --workspace` 428 passed / 0 failed / 4 ignored；clippy 0 error。
+
+## D20. 第二次专家复审（394f01c）后的修复（2026-11-09）
+
+专家指出 394f01c 仍有 blocker；本轮按顺序修复能闭合的部分：
+
+**轮次生命周期**
+- `archive_attempt` 从 `if marker.is_file()` 内移到所有未 complete 轮：失败轮没有 marker，
+  之前根本不会归档（smallvec R2 的 4 路污染正是这条路径）。
+- 归档 rename 失败**不再删除**轮目录；只告警并保留证据（原实现会 remove_dir_all）。
+- 非 complete（degraded）轮写完 marker 后直接 `Err` 停止进化链，坏 lineage 不再传到下一轮。
+
+**complete 门槛死锁**
+- `no_measured_variant` 改用 `k_actual`（本轮计划出的新方向数），不再用请求 K：
+  K 被预算钳到 1 的精英轮没有变体，旧条件会每轮 degraded → 重跑 → 永久活锁。
+  新增 `elite_only_round_is_not_no_measured_variant` 回归测试。
+
+**smoke（默认 Fast 的副作用）**
+- smoke 期崩溃**不再隔离槽位**：崩溃是证据，交给 campaign/triage 判；
+  artifact 复制到 `<round>/crash_reports/smoke/`，不再静默消失。
+- `too_slow`（5s/1000 execs）不再判失败，只记录 reason；`stats_present` 仍只看 execs。
+
+**证据与度量**
+- ASan 的真实锚点优先用 crate 帧（此前用 `message[..120]`，`anchor_in_src` 永远 false，
+  真 ASan 反而无法 confirmed）。
+- `--injected` 也必须带硬证据，不能再靠 CLI 开关把任意 candidate 升成 confirmed-injected。
+- `sum_round_tokens` 计入 `attempts/*` 的报告；预算合计缺轮时显式标注“N 轮缺预算字段”，
+  不再输出“预算 < 归属”的自相矛盾数字。
+- `findings` 的 replay 读端在 `--out rN` 时回退到 `<base>/replay/triage`。
+
+**仍未修（需要更大改动/产品决策，已记录）**
+- 结构化 triage JSON 仍是 agent 可写目录里的自声明 `source`；bash 子串拦截可被
+  拼接/glob/harness 运行时写盘绕过。真正关闭需要把证据写进 agent 不可写目录，或
+  在 findings 侧重放到 gate 校验过的二进制。
+- `fuzz/Cargo.toml` 未纳入 ArtifactKey；`policy_hash` 仍硬编码 `smoke=none`。
+- `catch_unwind` 仍挡不住 libFuzzer deadly signal（需 harness 契约或驱动层改动）。
+- R1 旧二进制基线未标注；report 无离线重写入口。
+- replay candidates 未去重、只收 candidate；union 未披露参与槽位数。
+
+**断言**：`cargo test --workspace` 429 passed / 0 failed / 4 ignored；clippy 0 error。

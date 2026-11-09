@@ -275,9 +275,16 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
 
     // 1.5) ASan 硬证据：double-free / UAF / OOB 没有 `panicked at`，但同样是确定性 crate 崩溃。
     if lower.contains("addresssanitizer") {
+        // 真实 ASan 报告的锚点必须能落回 crate 源码，否则 findings 的 anchor_in_src
+        // 会判 false，真 bug 永远进不了 confirmed（假阴性）。
+        let anchor = ev
+            .panic_at
+            .clone()
+            .or_else(|| ev.replays.iter().find_map(|r| location_from_top(r.stack_top.as_deref())))
+            .unwrap_or_else(|| message.chars().take(120).collect());
         return Ok(Triage {
             verdict: Verdict::Candidate,
-            anchor: message.chars().take(120).collect(),
+            anchor,
             repro_command: Some(repro_command),
             replay_summary: Some(replay_summary),
             rationale: format!("确定性 ASan 内存错误（没有 panic 原文，按 ASan 报告判定）：{message}"),

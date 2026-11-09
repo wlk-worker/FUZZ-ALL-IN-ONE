@@ -255,7 +255,8 @@ fn build_finding(
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
     // -> confirmed；其余 candidate 仍不计入 headline。
     let finding_triage = if injected {
-        if reproducible {
+        // 注入靶子也不能绕过硬证据白名单（agent 可用 --injected 自己晋升）。
+        if reproducible && hard_evidence {
             FindingTriage::ConfirmedInjected
         } else {
             FindingTriage::Candidate
@@ -400,7 +401,16 @@ pub struct DedupeReport {
 /// replay 命中不进 campaign 的 `crash_reports/`；没有读端时证据等于孤儿。
 /// 这里只产出 `findings/replay_candidates.json`，与 headline 完全隔离。
 pub fn surface_replay_candidates(out: &Path) -> Result<usize, FuzzForgeError> {
-    let dir = out.join("replay/triage");
+    // writer 在 base/replay/triage；campaign 调 findings 时 --out 是 base/rN。
+    let mut dir = out.join("replay/triage");
+    if !dir.is_dir() {
+        if let Some(base) = out.parent() {
+            let candidate = base.join("replay/triage");
+            if candidate.is_dir() {
+                dir = candidate;
+            }
+        }
+    }
     let mut entries: Vec<serde_json::Value> = Vec::new();
     if let Ok(read) = std::fs::read_dir(&dir) {
         let mut files: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();

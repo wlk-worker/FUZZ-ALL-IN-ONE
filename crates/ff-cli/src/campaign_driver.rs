@@ -131,8 +131,9 @@ fn archive_attempt(base: &Path, round: u32, out: &Path) -> Option<PathBuf> {
     }
     match std::fs::rename(out, &dst) {
         Ok(()) => Some(dst),
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(out);
+        Err(error) => {
+            // 绝不删证据：归档失败时保留原目录，让调用方看到“本轮未清理”的后果。
+            tracing::warn!(round, path = %out.display(), %error, "归档失败：保留原目录，不删除证据");
             None
         }
     }
@@ -525,11 +526,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 println!("[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮");
             }
             let _ = std::fs::remove_file(&marker);
-            // 一轮 = 一个 attempt = 一个空输出目录：把上一 attempt 的产物整体移走。
-            // 否则旧 harnesses/ 会被 list_harness_ids 当成本轮产物（smallvec R2 实测）。
-            if let Some(archived) = archive_attempt(&args.base, n, &out) {
-                println!("[campaign] R{n} 上一 attempt 已移到 {}", archived.display());
-            }
+        }
+        // 失败轮根本没有 marker：归档必须覆盖所有“未 complete 的轮”。
+        // complete 轮已在上面的 continue 跳过；否则旧 harnesses/ 会被当成本轮产物。
+        if let Some(archived) = archive_attempt(&args.base, n, &out) {
+            println!("[campaign] R{n} 上一 attempt 已移到 {}", archived.display());
         }
         std::fs::create_dir_all(&out)
             .map_err(|e| FuzzForgeError::io(&out, e))?;
@@ -725,6 +726,13 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         std::fs::write(&marker, serde_json::to_vec_pretty(&marker_body).unwrap_or_default())
             .map_err(|e| FuzzForgeError::io(&marker, e))?;
         write_manifest(&args, completed_rounds(&args.base));
+        if marker_status != "complete" {
+            // degraded 也写 marker，但绝不能当成“完成继续下一轮”：否则坏 lineage 向下传播。
+            let _ = write_report(&args);
+            return Err(FuzzForgeError::State(format!(
+                "R{n} 状态为 {marker_status}（非 complete），停止进化链；重跑本命令会归档并重做该轮"
+            )));
+        }
 
         println!(
             "[campaign] ==== R{n}/{} end ====",
@@ -739,6 +747,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut rows = Vec::new();
     let mut total_tokens: u64 = 0;
     let mut total_budget_used: u64 = 0;
+    let mut budget_missing: u64 = 0;
     let mut total_measured: u64 = 0;
     let mut total_llm_error: u64 = 0;
     let mut all_have_denominator = true;
@@ -784,6 +793,8 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         let budget_cell = get("tokens_budget_used");
         if let Ok(v) = budget_cell.parse::<u64>() {
             total_budget_used += v;
+        } else {
+            budget_missing += 1;
         }
         if let Ok(v) = get("tokens").parse::<u64>() {
             total_tokens += v;
@@ -873,8 +884,13 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     } else {
         total_tokens.to_string()
     };
+    let budget_cell_total = if budget_missing > 0 {
+        format!("{total_budget_used}（{budget_missing} 轮缺预算字段）")
+    } else {
+        total_budget_used.to_string()
+    };
     md.push_str(&format!(
-        "\n**合计**：measured={total_measured}，tokens(归属)={tokens_cell}，tokens(预算)={total_budget_used}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
+        "\n**合计**：measured={total_measured}，tokens(归属)={tokens_cell}，tokens(预算)={budget_cell_total}，llm_error={total_llm_error}，缺测轮次={missing_rounds}\n"
     ));
     md.push_str(&format!(
         "\n- 源树身份：`{}`\n- crate 版本：`{}`\n",
@@ -1148,21 +1164,30 @@ fn covered_from_structured(denom_path: &Path, profile_path: &Path) -> Option<u64
 /// 所有已完成轮次的 tokens 合计（用于总预算）。
 fn sum_round_tokens(base: &Path) -> u64 {
     let mut total = 0u64;
+    // 归档 attempt 的 token 也是真实花费，不能从总预算里消失。
+    if let Ok(entries) = std::fs::read_dir(base.join("attempts")) {
+        for entry in entries.flatten() {
+            total += round_report_tokens(&entry.path());
+        }
+    }
     if let Ok(it) = std::fs::read_dir(base) {
         for e in it.flatten() {
-            if let Ok(text) = std::fs::read_to_string(e.path().join("round_report.md")) {
-                if let Some(v) = text
-                    .split("tokens=")
-                    .nth(1)
-                    .and_then(|s| s.split_whitespace().next())
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    total += v;
-                }
-            }
+            total += round_report_tokens(&e.path());
         }
     }
     total
+}
+
+fn round_report_tokens(dir: &Path) -> u64 {
+    std::fs::read_to_string(dir.join("round_report.md"))
+        .ok()
+        .and_then(|text| {
+            text.split("tokens=")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
 }
 
 fn chrono_now() -> String {

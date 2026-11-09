@@ -112,6 +112,8 @@ pub struct RoundInputs {
     pub k_admitted: u32,
     /// 真正有产出的变体数（排除精英、重复源码、target_delta=0）。
     pub measured_variants: u32,
+    /// 本轮计划出来的新方向数（`k_plan.1`）。K 被预算钳到 1 时它恒为 0。
+    pub k_actual: u32,
 }
 
 /// 一轮的最终判定：stage / status / 是否允许写完成标记。
@@ -183,7 +185,9 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
     if i.k_target > 0 && i.k_admitted > i.k_target {
         return verdict(Stage::CampaignPending, "degraded", true, "k_overflow");
     }
-    if i.k_target >= 2 && i.measured_variants == 0 {
+    // 只有“真的计划了变体”才要求产出：K 被预算钳到 1 的精英轮没有变体，
+    // 否则会 no_measured_variant → degraded → 重跑 → 同样钳制 → 永久死循环。
+    if i.k_actual > 0 && i.measured_variants == 0 {
         return verdict(Stage::RepairPending, "degraded", true, "no_measured_variant");
     }
     if i.guidances_new >= 3 {
@@ -3453,6 +3457,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             k_target: self.cfg.k,
             k_admitted: self.k_admitted.load(std::sync::atomic::Ordering::Relaxed),
             measured_variants: self.measured_variants(),
+            k_actual: self.k_plan.lock().map(|g| g.1).unwrap_or(0),
             guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
             coverage_attempted: self
                 .coverage_attempted
@@ -5684,6 +5689,7 @@ mod tests {
             k_target: 2,
             k_admitted: 2,
             measured_variants: 0,
+            k_actual: 1,
             ..Default::default()
         });
         assert_eq!(zero.status, "degraded");
@@ -5701,6 +5707,24 @@ mod tests {
         });
         assert_eq!(overflow.status, "degraded");
         assert_eq!(overflow.reason, "k_overflow");
+    }
+
+    #[test]
+    fn elite_only_round_is_not_no_measured_variant() {
+        // K 被预算钳到 1 时没有变体；不能因此每轮 degraded 形成死循环。
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 1,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 4,
+            k_admitted: 1,
+            measured_variants: 0,
+            k_actual: 0,
+            ..Default::default()
+        });
+        assert_eq!(v.status, "complete", "{:?}", v);
     }
 
     #[test]
