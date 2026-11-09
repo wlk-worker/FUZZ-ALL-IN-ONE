@@ -752,6 +752,11 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         } else {
             hits.difference(&old_hits).count() as u64
         };
+        // 空转槽：固定分母命中 0 的“成功”槽不参与精英选择（不是有效 K）。
+        if covered == 0 {
+            tracing::warn!(harness = %id, "empty_slot：固定分母命中 0，移出精英候选");
+            continue;
+        }
         let replace = match &best {
             None => true,
             // F3：先比新命中（novelty），再比总命中（covered）；execs 不再参与排序。

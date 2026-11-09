@@ -24,6 +24,8 @@ pub enum Direction {
     DeeperSequence,
     /// 加 oracle：对返回值做不变式断言（value oracle）。
     AddOracle { invariant: String },
+    /// 无 coverage guidance 时的互斥 fallback 方向（带可执行指令）。
+    Custom { label: String, instruction: String },
 }
 
 impl Direction {
@@ -33,6 +35,7 @@ impl Direction {
             Direction::FixCrashPath { anchor } => format!("fix-crash:{anchor}"),
             Direction::DeeperSequence => "deeper-sequence".to_string(),
             Direction::AddOracle { invariant } => format!("oracle:{invariant}"),
+            Direction::Custom { label, .. } => label.clone(),
         }
     }
 
@@ -56,6 +59,7 @@ impl Direction {
                 "只加一个 value oracle：断言 `{invariant}`；不许改已有操作。\
                  在文件顶部写 `// ORACLE: {invariant}`"
             ),
+            Direction::Custom { instruction, .. } => instruction.clone(),
         }
     }
 }

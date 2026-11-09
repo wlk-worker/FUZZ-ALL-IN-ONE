@@ -13,6 +13,7 @@ use crate::campaign::{
     render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner,
     CampaignState, RepairRequest, RepairRunner,
 };
+use crate::evolve::{plan_variants, Direction, VariantSpec};
 use crate::panic_table::PanicTable;
 use crate::tool::ShellSpec;
 use crate::triage::{triage, CrashEvidence, Replay, Triage};
@@ -135,6 +136,8 @@ pub struct RoundReport {
     pub llm_error: usize,
     /// 每个槽位实际注入的 guidance（name#sha8 / none）——证明 guidance 进过 prompt。
     pub guidance_prompt: Vec<(String, String)>,
+    /// 每个槽位实际执行的方向标签（elite / coverage-gap / fallback-N）。
+    pub direction_prompt: Vec<(String, String)>,
     /// (请求 K, 实际 K, 原因)
     pub k_plan: (u32, u32, String),
     /// D12：上一轮 guidance 的消费情况（文件 → hit/total），证明"指导被真的调到"
@@ -217,6 +220,25 @@ impl RoundReport {
         for (id, g) in &self.guidance_prompt {
             out.push_str(&format!("guidance_prompt: {id}={g}\n"));
         }
+        for (id, d) in &self.direction_prompt {
+            out.push_str(&format!("direction_prompt: {id}={d}\n"));
+        }
+        let dir_uniq: std::collections::BTreeSet<&str> = self
+            .direction_prompt
+            .iter()
+            .filter(|(_, d)| d != "elite")
+            .map(|(_, d)| d.as_str())
+            .collect();
+        let dir_total = self
+            .direction_prompt
+            .iter()
+            .filter(|(_, d)| d != "elite")
+            .count();
+        out.push_str(&format!(
+            "distinct_directions={}/{} (non-elite slots)\n",
+            dir_uniq.len(),
+            dir_total
+        ));
         for (name, sha) in &self.guidance_shas {
             out.push_str(&format!("guidance_sha: {name} {sha}\n"));
         }
@@ -443,6 +465,8 @@ pub struct RoundDispatcher {
     llm_error: std::sync::atomic::AtomicUsize,
     /// 每个槽位实际注入的 guidance（name#sha8 / none）——证明 guidance 真的进了 prompt。
     guidance_prompt: Mutex<std::collections::BTreeMap<String, String>>,
+    /// 每个槽位实际执行的方向标签（elite / coverage-gap / fallback-N）。
+    direction_prompt: Mutex<std::collections::BTreeMap<String, String>>,
     /// 最近一次扇出的 K：请求 / 实际 / 原因（静默降 K 的反面）。
     k_plan: Mutex<(u32, u32, String)>,
     /// executor 跑完 0 measured 时置真（硬门：立即止损）。
@@ -519,6 +543,61 @@ fn fallback_direction(slot: u32) -> String {
     format!("{axis}；本槽参数：容量={cap}，步数={steps}，其余部分原样保留")
 }
 
+
+/// 从 guidance 的“目标 API 组”提取反引号 API 名（用于方向银行）。
+fn guidance_api_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        let tr = line.trim();
+        if tr.starts_with("## ") {
+            in_section = tr.contains("目标 API");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        for part in line.split('`').skip(1).step_by(2) {
+            let tok = part.trim();
+            if !tok.is_empty()
+                && tok.len() <= 80
+                && tok
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == ':' || c == '_')
+                && !out.iter().any(|x: &String| x == tok)
+            {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 方向银行：优先使用真 guidance 的 API 组，不足用互斥 fallback 补齐。
+fn plan_directions(guidances: &[(String, String)], k: u32) -> Vec<Direction> {
+    let want = k.saturating_sub(1) as usize;
+    let mut out: Vec<Direction> = Vec::new();
+    for (_, text) in guidances {
+        for api in guidance_api_names(text) {
+            let d = Direction::CoverageGap { api };
+            if !out.contains(&d) {
+                out.push(d);
+                if out.len() >= want {
+                    return out;
+                }
+            }
+        }
+    }
+    let mut slot = 1u32;
+    while out.len() < want {
+        out.push(Direction::Custom {
+            label: format!("fallback-{slot}"),
+            instruction: fallback_direction(slot),
+        });
+        slot += 1;
+    }
+    out
+}
 /// 每个 agent 会话的阶段硬超时（到点即杀，不让一轮卡到 90 分钟）。
 pub fn stage_budget(kind: AgentKind) -> Duration {
     let specific = match kind {
@@ -653,6 +732,7 @@ impl RoundDispatcher {
             slot_status: Mutex::new(std::collections::BTreeMap::new()),
             llm_error: std::sync::atomic::AtomicUsize::new(0),
             guidance_prompt: Mutex::new(std::collections::BTreeMap::new()),
+            direction_prompt: Mutex::new(std::collections::BTreeMap::new()),
             k_plan: Mutex::new((0, 0, "未扇出".to_string())),
             measured_zero: std::sync::atomic::AtomicBool::new(false),
             gate_summary: Mutex::new(Vec::new()),
@@ -821,6 +901,11 @@ impl RoundDispatcher {
                 .lock()
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
+            direction_prompt: self
+                .direction_prompt
+                .lock()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
             k_plan: self
                 .k_plan
                 .lock()
@@ -953,6 +1038,27 @@ impl RoundDispatcher {
         for i in 0..guidances.len().min(k.saturating_sub(1) as usize) {
             guidance_slots[i + 1] = Some(i);
         }
+        // P1：方向银行 → plan_variants。K 的上限由“可分区方向数”决定，
+        // 不再让 11 个变体共享同一个 fallback/guidance。
+        let (specs, planned_k, dir_reason) = if elite_path.is_some() {
+            let dirs = plan_directions(&guidances, k);
+            let (specs, actual, reason) = plan_variants("elite", dirs, k);
+            (specs, actual, reason)
+        } else {
+            let specs = (0..k)
+                .map(|slot| VariantSpec {
+                    slot,
+                    parent: String::new(),
+                    direction: None,
+                })
+                .collect();
+            (specs, k, format!("首轮独立生成 {k} 路"))
+        };
+        let k = planned_k;
+        if let Ok(mut g) = self.k_plan.lock() {
+            let requested = g.0;
+            *g = (requested, k, format!("{}；plan_variants: {}", g.2, dir_reason));
+        }
         // D2：协议级失败（function.arguments 非 JSON）时补槽，而不是把槽丢掉。
         let tasks: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
@@ -961,7 +1067,8 @@ impl RoundDispatcher {
         let slot_of: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, u32>>> =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         let mut set = tokio::task::JoinSet::new();
-        for slot in 0..k {
+        for spec in specs {
+            let slot = spec.slot;
             let id = format!("{:04}", base + slot);
             if slot == 0 && elite_path.is_some() {
                 if let Ok(mut g) = self.elite_slot.lock() {
@@ -977,16 +1084,34 @@ impl RoundDispatcher {
             // 方向：slot 0 = 逐字节保留精英；其余槽按 guidance 打一个方向。
             // 注意：guidance 不能按 slot 直接取（`guidances.get(slot)` 是 off-by-one，
             // 会让 slot0 拿到指导、变体拿不到）。slot0 不参与分配，变体从 0 开始循环取。
-            let guidance_idx = guidance_slots
-                .get(slot as usize)
-                .copied()
-                .flatten();
+            let guidance_idx = if matches!(spec.direction, Some(Direction::CoverageGap { .. })) {
+                guidance_slots.get(slot as usize).copied().flatten()
+            } else {
+                None
+            };
+            let direction_label = if slot == 0 && elite_path.is_some() {
+                "elite".to_string()
+            } else {
+                spec.direction
+                    .as_ref()
+                    .map(|d| d.label())
+                    .unwrap_or_else(|| format!("fallback-{slot}"))
+            };
+            if let Ok(mut m) = self.direction_prompt.lock() {
+                m.insert(id.clone(), direction_label);
+            }
             let direction_note = if let Some(elite) = &elite_path {
                 let (dir, requirement) = if slot == 0 {
                     (
                         "逐字节保留精英（只允许修编译错误，禁止改逻辑、注释、文件头）".to_string(),
                         "最终文件必须与精英源码**逐字节相同**（空 diff 才是正确结果）；\
                          任何注释/头/空白差异都会被判定为未保留精英。",
+                    )
+                } else if let Some(dir) = spec.direction.as_ref() {
+                    (
+                        dir.patch_instruction(),
+                        "最终文件与精英**去掉注释/空白后**必须至少有一处实质变化；\
+                         只改注释/文件头不算变异，会被判定 empty_mutation。",
                     )
                 } else if let Some((name, _)) = guidance_idx.and_then(|i| guidances.get(i)) {
                     (
@@ -3451,6 +3576,22 @@ mod tests {
         let dirs: std::collections::BTreeSet<String> =
             (1..=12u32).map(fallback_direction).collect();
         assert_eq!(dirs.len(), 12, "{dirs:?}");
+    }
+
+    #[test]
+    fn plan_directions_uses_guidance_then_distinct_fallbacks() {
+        let g = vec![(
+            "g.md".to_string(),
+            "## 目标 API 组\n- `push`、`pop`、`retain`\n## 必需 helper\n- x\n## 期望参数值\n- 1\n"
+                .to_string(),
+        )];
+        let dirs = plan_directions(&g, 5);
+        assert!(dirs.len() >= 4, "{dirs:?}");
+        let (specs, k, _) = plan_variants("elite", dirs, 5);
+        assert_eq!(k, 5);
+        let labels: Vec<String> = specs.iter().filter_map(|s| s.direction.as_ref().map(|d| d.label())).collect();
+        let uniq: std::collections::BTreeSet<&String> = labels.iter().collect();
+        assert_eq!(uniq.len(), labels.len(), "{labels:?}");
     }
 
 }
