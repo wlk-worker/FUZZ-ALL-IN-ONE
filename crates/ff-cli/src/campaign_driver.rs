@@ -792,11 +792,15 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    let old_covered = old
-        .as_ref()
-        .and_then(|v| v.get("covered_branches"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let old_covered = if !old_hits.is_empty() {
+        // Phase 1：ratchet 与 selection 用同一口径——denominator 的 branch-site 集合大小。
+        old_hits.len() as u64
+    } else {
+        old.as_ref()
+            .and_then(|v| v.get("covered_branches"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
 
     struct Cand {
         id: String,

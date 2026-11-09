@@ -115,3 +115,26 @@ run.json 把旧结果记到新 harness 头上。
 **动因**：M5 有权判定"这是 harness 的错"，判错就会把真 bug 埋掉。
 **诚实边界**：`LibraryBug` 也需要"已知契约表之外 + 可复现"，它**不是**"确认是库缺陷"，
 只是"值得按库缺陷深挖"。栈顶归一化用线程 id/地址做粗粒度清洗，不解析符号。
+
+## D11. Phase 1：三把尺子说真话（2026-11-09）
+
+**背景**：验收测试工程师判定产品层未达标——guidance 靶点是 0 分支函数、消费是文本重合、
+K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branches`(branch sites)
+/ `digest`(per-harness 站点) 三套数混用。
+
+**本实现**：
+- `PER_SLOT` 常量 → `per_slot_cost()`：读 `state/cost_ledger.jsonl` 的 p50，样本 <3 时回退 350k
+  并记 `assumed=true`（报告里不假装精确）。
+- guidance 方向数 `take(3)` → `take(max(k,3))`；
+- `load_uncovered_apis` 排除 `branches_total==0`（0/0 函数不是可观测缺口）；
+- `guidance_consumed` 主口径改为 `branches=+N/M`（目标函数 branches_covered 相对上一轮的增量），
+  文本重合降级为 `prose=hit/total` 辅助字段；
+- `k_actual` 只数新方向（精英槽不占 K），`k_effective` 与它同口径；
+- `attribution.md` 的 `cov` 列改名 `edges`（**breaking**：edges 是 libFuzzer feature 数，
+  不是 branch site，不能与 `elite.covered_branches` 直接比）。
+
+**未做（Phase 2/3）**：Branch blocker 分类、Target/Blocker/SP 对象、method-targeted scope、
+双层 fuzzer、oracle 契约、已知洞回放、换靶。Phase 1 不承诺 finding。
+断言：`cargo test --workspace` 0 failed；复跑后 `k_actual==k_effective`；
+`attribution.md` 表头为 `edges`；guidance target 的 `branches_total>0`。
+

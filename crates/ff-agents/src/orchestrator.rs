@@ -701,6 +701,42 @@ fn repair_state_path(root: &Path) -> PathBuf {
     root.parent().unwrap_or(root).join("state/repair_failures.json")
 }
 
+/// 每路 harness 的实测成本（tokens）：读 `state/cost_ledger.jsonl` 最近样本取 p50。
+/// 样本不足 3 个时回退 350k 并返回 `assumed=true`（报告里不能假装精确）。
+fn per_slot_cost(root: &Path) -> (u64, bool) {
+    let path = root.join("state/cost_ledger.jsonl");
+    let mut samples: Vec<u64> = std::fs::read_to_string(&path)
+        .ok()
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter_map(|v| v.get("tokens").and_then(|x| x.as_u64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if samples.len() < 3 {
+        return (350_000, true);
+    }
+    samples.sort_unstable();
+    let p50 = samples[samples.len() / 2];
+    (p50.clamp(150_000, 600_000), false)
+}
+
+/// 追加一条 harness 成本样本（跨轮 p50 的依据）。
+fn append_cost_ledger(root: &Path, id: &str, tokens: u64) {
+    let dir = root.join("state");
+    let _ = std::fs::create_dir_all(&dir);
+    let line = serde_json::json!({ "harness_id": id, "tokens": tokens });
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("cost_ledger.jsonl"))
+    {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
 fn load_repair_failures(root: &Path) -> std::collections::BTreeMap<String, u32> {
     std::fs::read_to_string(repair_state_path(root))
         .ok()
@@ -1447,15 +1483,15 @@ impl RoundDispatcher {
     /// 扇出 K 路 harness 会话。每路独立上下文、独立 id、独立编译。
     async fn harness_fanout(&self, task: &str) -> Result<String, String> {
         // 预算感知：本次扇出最多能负担几路。**显式拒绝，不静默降 K。**
-        const PER_SLOT: u64 = 350_000;
+        let (per_slot, assumed) = per_slot_cost(self.ctx.env.root());
         let spent = self
             .spent_tokens
             .load(std::sync::atomic::Ordering::Relaxed);
         let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
-        let affordable = (remaining / PER_SLOT) as u32;
+        let affordable = (remaining / per_slot) as u32;
         if affordable == 0 {
             return Err(format!(
-                "本轮剩余预算不足一路 harness 生成（剩余 {remaining} < {PER_SLOT}）。                 请提高 --max-round-tokens 或降低 --k。"
+                "本轮剩余预算不足一路 harness 生成（剩余 {remaining} < {per_slot}）。                 请提高 --max-round-tokens 或降低 --k。"
             ));
         }
         let mut k = self.cfg.k.clamp(1, 12).min(affordable.max(1));
@@ -1475,7 +1511,7 @@ impl RoundDispatcher {
                     )
                 } else {
                     format!(
-                        "预算钳制（remaining={remaining}, per_slot={PER_SLOT}, 请求 {}）",
+                        "预算钳制（remaining={remaining}, per_slot={per_slot}, assumed={assumed}, 请求 {}）",
                         self.cfg.k
                     )
                 }
@@ -1565,10 +1601,19 @@ impl RoundDispatcher {
             }
             (specs, k, format!("首轮独立生成 {k} 路（每路互斥方向）"))
         };
+        // Phase 1：k_actual 只数“新方向”，精英槽不占 K（否则 k_actual-k_effective 恒为 1）。
+        let variants = specs
+            .iter()
+            .filter(|s| s.slot > 0 && s.direction.is_some())
+            .count() as u32;
         let k = planned_k;
         if let Ok(mut g) = self.k_plan.lock() {
             let requested = g.0;
-            *g = (requested, k, format!("{}；plan_variants: {}", g.2, dir_reason));
+            *g = (
+                requested,
+                variants,
+                format!("{}；plan_variants: {}；variants={variants}", g.2, dir_reason),
+            );
         }
         // D2：协议级失败（function.arguments 非 JSON）时补槽，而不是把槽丢掉。
         let tasks: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
@@ -1846,6 +1891,11 @@ impl RoundDispatcher {
                             }
                         }
                     }
+                    append_cost_ledger(
+                        self.ctx.env.root(),
+                        &id,
+                        run.stats.total_tokens(),
+                    );
                     if let Ok(mut m) = self.slot_status.lock() {
                         m.insert(id, st.to_string());
                     }
@@ -2051,6 +2101,11 @@ impl RoundDispatcher {
                         }
                     }
                 }
+                append_cost_ledger(
+                    self.ctx.env.root(),
+                    &id,
+                    run.stats.total_tokens(),
+                );
                 if let Ok(mut m) = self.slot_status.lock() {
                     m.insert(id, st.to_string());
                 }
@@ -2684,6 +2739,10 @@ impl RoundDispatcher {
                     .get("branches_covered")
                     .and_then(|c| c.as_u64())
                     .unwrap_or(0);
+                // Phase 1：0 分支函数不是可观测缺口，绝不进 guidance 靶点。
+                if total == 0 {
+                    continue;
+                }
                 let uncovered = count == 0 || covered < total;
                 if let Some(mut id) = api_id_from_label(name, file) {
                     id.uncovered = uncovered;
@@ -2715,7 +2774,12 @@ impl RoundDispatcher {
         }
         // A 段：方向规格来自覆盖档案，按 owner 分组、targets 不重叠。
         let uncovered = self.load_uncovered_apis();
-        let mut specs: Vec<DirectionSpec> = uncovered_specs(&uncovered).into_iter().take(3).collect();
+        // Phase 1：方向数跟 K 走（至少保留 3 份以维持 complete 门槛）；不再硬编码 3。
+        let want_specs = (self.cfg.k as usize).max(3);
+        let mut specs: Vec<DirectionSpec> = uncovered_specs(&uncovered)
+            .into_iter()
+            .take(want_specs)
+            .collect();
         if specs.len() < 3 {
             // 覆盖档案不足以确定性分组：退回 LLM 生成（A+B 不可用，但 guidance 仍可消费）。
             let fallback_task = format!(
@@ -2871,8 +2935,46 @@ impl RoundDispatcher {
     }
 
 
-    /// D12：检查上一轮 guidance 里点名的 API 是否真的被调用过。
-/// 判据是插桩数据（profile.json 的函数 count>0），不是"文件进了 prompt"。
+    /// 分支增量：当前轮 profile 的 branches_covered 相对上一轮的增量（按目标函数求和）。
+    fn branch_gain(root: &Path, id: &str, names: &[String]) -> Option<(u64, u64)> {
+        fn load(path: &Path) -> Option<std::collections::BTreeMap<String, u64>> {
+            let text = std::fs::read_to_string(path).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let mut map = std::collections::BTreeMap::new();
+            for f in v.get("functions")?.as_array()? {
+                let name = f.get("name")?.as_str()?;
+                let short = name.rsplit("::").next().unwrap_or(name).to_string();
+                let covered = f
+                    .get("branches_covered")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0);
+                map.insert(short, covered);
+            }
+            Some(map)
+        }
+        let cur_path = root.join(format!("fuzzers/fuzzer_{id}/coverage/profile.json"));
+        let cur = load(&cur_path)?;
+        let n: u32 = root.file_name()?.to_str()?.strip_prefix('r')?.parse().ok()?;
+        let prev_path = root
+            .parent()?
+            .join(format!("r{}", n.saturating_sub(1)))
+            .join(format!("fuzzers/fuzzer_{id}/coverage/profile.json"));
+        let prev = load(&prev_path);
+        let mut gain = 0u64;
+        let mut total = 0u64;
+        for name in names {
+            let short = name.rsplit("::").next().unwrap_or(name);
+            total += 1;
+            let now = cur.get(short).copied().unwrap_or(0);
+            let before = prev.as_ref().and_then(|p| p.get(short)).copied().unwrap_or(0);
+            if now > before {
+                gain += now - before;
+            }
+        }
+        Some((gain, total))
+    }
+
+    /// D12：guidance 消费以“目标函数的分支覆盖增量”为主，文本重合只作 prose 辅助。
 fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let dir = root.join("inputs/prev_guidance");
@@ -2970,7 +3072,11 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             continue;
         }
         let hit = names.iter().filter(|n| called.contains(*n)).count();
-        out.push((name, format!("{hit}/{}", names.len())));
+        let branch = match Self::branch_gain(root, &id, &names) {
+            Some((gain, total)) => format!("branches=+{gain}/{total}"),
+            None => "branches=unknown".to_string(),
+        };
+        out.push((name, format!("{branch} prose={hit}/{}", names.len())));
     }
     out
 }
@@ -4594,6 +4700,62 @@ mod tests {
         assert_eq!(dirs.len(), 12, "{dirs:?}");
     }
 
+    #[test]
+    fn per_slot_cost_uses_p50_and_falls_back() {
+        let root = std::env::temp_dir().join(format!(
+            "ff-cost-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        assert_eq!(per_slot_cost(&root), (350_000, true), "样本不足必须 assumed");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::write(
+            state.join("cost_ledger.jsonl"),
+            "{\"tokens\":100000}\n{\"tokens\":200000}\n{\"tokens\":900000}\n",
+        )
+        .expect("ledger");
+        assert_eq!(per_slot_cost(&root), (200_000, false), "p50 且 clamp 到区间内");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_uncovered_apis_skips_zero_branch_functions() {
+        let fx = fixture("gapfilter", 2);
+        let dir = fx.cfg.out.join("coverage");
+        std::fs::create_dir_all(&dir).expect("coverage");
+        std::fs::write(
+            dir.join("profile.json"),
+            serde_json::json!({
+                "functions": [
+                    {"name":"krate::A::thin","file":"/x/src/a.rs","count":3,"branches_total":0,"branches_covered":0},
+                    {"name":"krate::A::deep","file":"/x/src/a.rs","count":3,"branches_total":4,"branches_covered":1},
+                    {"name":"krate::B::never","file":"/x/src/b.rs","count":0,"branches_total":2,"branches_covered":0}
+                ],
+                "branches": []
+            })
+            .to_string(),
+        )
+        .expect("profile");
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        let ids = disp.load_uncovered_apis();
+        assert!(ids.iter().any(|a| a.method == "deep"), "{ids:?}");
+        assert!(ids.iter().any(|a| a.method == "never"), "{ids:?}");
+        assert!(
+            !ids.iter().any(|a| a.method == "thin"),
+            "0 分支函数必须被排除: {ids:?}"
+        );
+    }
+
     fn guidance_md(names: &[&str]) -> String {
         let list = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、");
         format!("## 目标 API 组\n- {list}\n## 必需 helper\n- x\n## 期望参数值\n- 1\n")
@@ -4734,7 +4896,10 @@ mod tests {
         // 没有注入映射：旧运行按文件名回退，应该看到命中。
         let legacy = RoundDispatcher::check_guidance_consumption(&root);
         assert_eq!(legacy.len(), 1, "{legacy:?}");
-        assert_eq!(legacy[0].1, "1/1", "{legacy:?}");
+        assert!(
+            legacy[0].1.contains("prose=1/1"),
+            "文本重合降级为 prose 辅助: {legacy:?}"
+        );
         // 有映射但文件不在映射里：not_injected，不许按文件名冒充。
         let state = root.join("state");
         std::fs::create_dir_all(&state).expect("state");

@@ -204,7 +204,7 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
         measured.iter().map(|r| r.corpus_files).sum::<u64>()
     ));
     s.push_str(
-        "\n| harness | 状态 | execs | cov | ft | corpus | crashes | plateau |\n\
+        "\n| harness | 状态 | execs | edges | ft | corpus | crashes | plateau |\n\
          |---|---|---|---|---|---|---|---|\n",
     );
     for r in results {
