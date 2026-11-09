@@ -292,3 +292,24 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 - 小 crate（<9 个 branch-bearing API）仍凑不出 3 份确定性 guidance（D15）。
 - guidance 消费检测在 campaign 失败时把"无 profile"渲染成 `prose=0/N`，需要三态
   （not_injected / unmeasurable / consumed=false）。
+
+## D17. P0 修复后的复跑验证（2026-11-09）
+
+**修复提交**：`06f1d8e`（gate 新鲜度、witness 别名、token 账、证据白名单、replay 命名空间、隔离落盘）。
+
+**复跑**：`/home/wlk/runs/smallvec-1` 重试 R2（R1 完整跳过；总预算 900k，K=2，60s/轮）。
+
+**结果（盘上产物）**：
+- R2 `round_status=complete`、`reason=three_valid_guidances`；
+- gate 4/4 `admitted(structural_ok)`，`r2/gate/0001..0004.{json,md}` 全部落盘（修复前 R2 是 0 admitted、无 gate 目录）；
+- **首次拿到非 unknown 的 guidance 消费证据**：
+  `guidance_consumed: harness_0002_s1_guidance.md=branches=+1/14 prose=7/14`
+  （0004 槽注入了 s1，且 profile.json 存在，检测器不再把"无数据"渲染成 0）；
+- `tokens_budget_used=450140 budget_limit=900000`（归属口径 `tokens=381789`，差额是 Seed/Coverage 未被 record 的部分）；
+- findings 仍为 0；0002 槽崩在 `fuzz/fuzz_targets/harness_0002.rs:124`，triage=harness-error（不是 crate 缺陷）。
+
+**复跑暴露的新问题（P1）**：
+- 失败轮重试复用 `r2/harnesses/` 里的旧文件（0001/0002），与新一轮生成的 0003/0004 并存 →
+  本轮 4 个 harness、`k_admitted=4` 但 `k=2`；重试应先清理 round 目录或按 round id 隔离。
+- `complete` 仍允许 `measured_variants=0`（本轮 0004 `target_delta=0`），与专家 G1 要求不符；
+- 并集覆盖未计算；首轮 `want=k-1` 仍导致 `fallback-N`；consumption 三态未实现。
