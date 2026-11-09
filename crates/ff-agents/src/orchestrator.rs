@@ -741,19 +741,14 @@ fn fallback_direction(slot: u32) -> String {
 }
 
 
-/// 一个 API 标签 → ApiId。支持 `owner::method` 与裸 `method`（历史 guidance）。
+/// 一个 API 标签 → ApiId。支持 `owner::method`、裸 `method`（历史 guidance）
+/// 与 demangle 的 `<Type as Trait>::method` 形式。
 fn api_id_from_label(label: &str, file: &str) -> Option<ApiId> {
     let label = label.trim();
-    if label.is_empty() || label.len() > 120 {
+    if label.is_empty() || label.len() > 160 {
         return None;
     }
-    let (owner, method) = match label.rfind("::") {
-        Some(i) => (
-            short_owner(&sanitize_owner(&label[..i])),
-            label[i + 2..].to_string(),
-        ),
-        None => (String::new(), label.to_string()),
-    };
+    let (owner, owner_kind, method) = split_owner_method(label)?;
     if method.is_empty() || method.contains('<') || method.contains(' ') {
         return None;
     }
@@ -762,12 +757,47 @@ fn api_id_from_label(label: &str, file: &str) -> Option<ApiId> {
         .map(|(d, _)| d.trim_start_matches("src/").to_string())
         .unwrap_or_default();
     let mut id = ApiId::new(module_path, owner, method, file.to_string(), true);
-    id.owner_kind = if id.owner.is_empty() {
-        "module".to_string()
-    } else {
-        "inherent".to_string()
-    };
+    id.owner_kind = owner_kind;
     Some(id)
+}
+
+/// 拆 `owner::method` / `<Type as Trait>::method` / `<Type>::method`。
+fn split_owner_method(label: &str) -> Option<(String, String, String)> {
+    if let Some(rest) = label.strip_prefix('<') {
+        let mut depth = 1i32;
+        let mut close = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        let inner = &rest[..close];
+        let (ty, kind) = match inner.split_once(" as ") {
+            Some((t, _)) => (t.trim(), "trait"),
+            None => (inner.trim(), "inherent"),
+        };
+        let after = rest[close + 1..].trim_start();
+        let after = after.strip_prefix("::").unwrap_or(after);
+        let method = after.split("::").next().unwrap_or(after).trim();
+        return Some((short_owner(&sanitize_owner(ty)), kind.to_string(), method.to_string()));
+    }
+    match label.rfind("::") {
+        Some(i) => Some((
+            short_owner(&sanitize_owner(&label[..i])),
+            "inherent".to_string(),
+            label[i + 2..].to_string(),
+        )),
+        None => Some((String::new(), "module".to_string(), label.to_string())),
+    }
 }
 
 /// 去掉泛型参数，保留 `a::b::Type` 这样的归属路径。
@@ -885,11 +915,14 @@ pub fn plan_direction_specs(
     specs
 }
 
-/// 按 owner 分组未覆盖 API：每组同一 owner、≥3 个 target、组间不重叠。
+/// 按 owner 分组并切成互不重叠的方向：组内同一 owner、每组 3 个 target。
+///
+/// 同一 owner 可以出现在多个组里（target 不重叠即可），但一组绝不跨 owner；
+/// 这让小 crate（只有一个类型）也能产出 3 份确定性 guidance。
 pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
     use std::collections::BTreeMap;
     let mut by_owner: BTreeMap<String, Vec<ApiId>> = BTreeMap::new();
-    for a in uncovered.iter().filter(|a| a.uncovered) {
+    for a in uncovered {
         let key = if a.owner.is_empty() {
             a.module_path.clone()
         } else {
@@ -901,22 +934,29 @@ pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
     groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     let mut out = Vec::new();
     for (owner, mut apis) in groups {
-        apis.sort_by(|a, b| a.method.cmp(&b.method));
+        // 未覆盖的排前面；同一 owner 内按方法名稳定排序。
+        apis.sort_by(|a, b| {
+            b.uncovered
+                .cmp(&a.uncovered)
+                .then(a.method.cmp(&b.method))
+        });
         apis.dedup_by(|a, b| a.method == b.method);
-        if apis.len() < 3 {
-            continue;
+        for chunk in apis.chunks(3) {
+            if chunk.len() < 3 {
+                continue;
+            }
+            let targets: Vec<ApiId> = chunk.to_vec();
+            let label = if owner.is_empty() {
+                targets[0].key()
+            } else {
+                format!("{owner}@{}", targets[0].method)
+            };
+            out.push(DirectionSpec::new(
+                Direction::CoverageGap { api: label },
+                targets,
+                Vec::new(),
+            ));
         }
-        let targets: Vec<ApiId> = apis.into_iter().take(3).collect();
-        let label = if owner.is_empty() {
-            targets[0].key()
-        } else {
-            owner
-        };
-        out.push(DirectionSpec::new(
-            Direction::CoverageGap { api: label },
-            targets,
-            Vec::new(),
-        ));
     }
     out
 }
@@ -2618,10 +2658,8 @@ impl RoundDispatcher {
                     .and_then(|c| c.as_u64())
                     .unwrap_or(0);
                 let uncovered = count == 0 || covered < total;
-                if !uncovered {
-                    continue;
-                }
-                if let Some(id) = api_id_from_label(name, file) {
+                if let Some(mut id) = api_id_from_label(name, file) {
+                    id.uncovered = uncovered;
                     api.entry(id.key()).or_insert(id);
                 }
             }
@@ -2672,6 +2710,10 @@ impl RoundDispatcher {
             }
             // LLM 凭记忆写出的 API 不能直接变成下一轮 target：逐个对照真实 API 面。
             let api_surface = crate::api_surface::extract(&self.cfg.src);
+            let api_words: std::collections::BTreeSet<&str> = api_surface
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+                .collect();
             let mut valid = 0usize;
             let mut unverified = 0usize;
             for p in list_guidance(&gdir) {
@@ -2684,7 +2726,7 @@ impl RoundDispatcher {
                     .iter()
                     .filter(|n| {
                         let m = n.rsplit("::").next().unwrap_or(n.as_str());
-                        !api_surface.contains(m)
+                        !api_words.contains(m)
                     })
                     .count();
                 if bad > 0 {
@@ -4585,6 +4627,34 @@ mod tests {
             .collect();
         let uniq: std::collections::BTreeSet<&String> = all.iter().collect();
         assert_eq!(uniq.len(), all.len(), "targets 必须两两不交: {all:?}");
+    }
+
+    #[test]
+    fn demangled_owner_is_parsed_and_can_split_into_disjoint_groups() {
+        let id = api_id_from_label(
+            "<arrayvec::array_string::ArrayString<1>>::push",
+            "/x/src/array_string.rs",
+        )
+        .expect("id");
+        assert_eq!(id.owner, "arrayvec::array_string::ArrayString");
+        assert_eq!(id.method, "push");
+        let trait_id = api_id_from_label(
+            "<arrayvec::ArrayString<1> as core::fmt::Debug>::fmt",
+            "/x/src/lib.rs",
+        )
+        .expect("trait id");
+        assert_eq!(trait_id.owner_kind, "trait", "trait 方法必须标成 trait");
+        let mut apis = Vec::new();
+        for m in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            apis.push(ApiId::new("x", "arrayvec::ArrayString", m, "src/x.rs", true));
+        }
+        let specs = uncovered_specs(&apis);
+        assert_eq!(specs.len(), 3, "{specs:?}");
+        let all: std::collections::BTreeSet<String> = specs
+            .iter()
+            .flat_map(|s| s.targets.iter().map(|t| t.method.clone()))
+            .collect();
+        assert_eq!(all.len(), 9, "同 owner 切组后 targets 必须两两不交");
     }
 
     #[test]
