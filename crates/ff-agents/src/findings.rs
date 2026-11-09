@@ -75,6 +75,9 @@ pub struct Finding {
     pub replays: Vec<FindingReplay>,
     pub triage: FindingTriage,
     pub oracle_type: String,
+    /// Phase 3：证据种类（sanitizer / contract-panic / oracle-assert），对外单列。
+    #[serde(default)]
+    pub evidence_kind: String,
     pub cost_tokens: Option<u64>,
     pub commit: String,
     pub harness_sha256: String,
@@ -383,6 +386,7 @@ mod tests {
             ],
             triage: FindingTriage::ConfirmedInjected,
             oracle_type: "panic/asan".to_string(),
+            evidence_kind: "sanitizer".to_string(),
             cost_tokens: Some(1234),
             commit: "abc123".to_string(),
             harness_sha256: "h".to_string(),

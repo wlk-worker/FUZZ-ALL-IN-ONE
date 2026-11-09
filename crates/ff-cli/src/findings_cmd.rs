@@ -270,6 +270,17 @@ fn build_finding(
     };
     let (api_impl, api_public) = resolve_api(&api_anchor, src);
 
+    let evidence_kind = if triage_text.contains("AddressSanitizer")
+        || triage_text.contains("overflow")
+        || triage_text.contains("double-free")
+        || triage_text.contains("use-after-free")
+    {
+        "sanitizer"
+    } else if triage_text.contains("ORACLE") || triage_text.contains("oracle 断言") {
+        "oracle-assert"
+    } else {
+        "contract-panic"
+    };
     Finding {
         crate_name: crate_name.to_string(),
         crate_version: crate_version.to_string(),
@@ -289,6 +300,7 @@ fn build_finding(
         } else {
             "panic/asan".to_string()
         },
+        evidence_kind: evidence_kind.to_string(),
         cost_tokens,
         commit: commit.to_string(),
         harness_sha256: harness_sha,
