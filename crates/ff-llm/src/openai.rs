@@ -270,6 +270,16 @@ impl OpenAiLlmClient {
         let value = match self.send_once(&body).await {
             Ok(value) => value,
             Err(first) => {
+                let first_text = first.to_string();
+                if first_text.contains("invalid_request_error")
+                    || first_text.contains("must be followed by tool messages")
+                    || first_text.contains("tool_call_id")
+                {
+                    // 结构性 400 不是偶发：盲重发同一个 body 必然再 400。
+                    return Err(FuzzForgeError::Llm(format!(
+                        "不可重试的结构性 LLM 错误（已停止盲重发）：{first_text}"
+                    )));
+                }
                 tracing::warn!(error = %first, "LLM 请求失败，等待后重试一次");
                 tokio::time::sleep(self.retry_delay).await;
                 // D17：协议级错误（arguments 非 JSON）重试时**带错误回显**，

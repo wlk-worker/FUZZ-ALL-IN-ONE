@@ -363,14 +363,32 @@ impl Ctx {
             }
             Ok(Err(e)) => {
                 write_heartbeat(&hb_path, kind, id, "error", budget);
-                return Err(format!("{kind:?} 会话失败: {e}"));
+                let msg = format!("{kind:?} 会话失败: {e}");
+                write_transcript(
+                    &self.out,
+                    kind,
+                    id,
+                    &msg,
+                    &session.stats(),
+                    session.history(),
+                );
+                return Err(msg);
             }
             Err(_) => {
                 write_heartbeat(&hb_path, kind, id, "timeout", budget);
-                return Err(format!(
+                let msg = format!(
                     "llm_timeout: {kind:?} 阶段超过 {}s 无进展，已中断会话",
                     budget.as_secs()
-                ));
+                );
+                write_transcript(
+                    &self.out,
+                    kind,
+                    id,
+                    &msg,
+                    &session.stats(),
+                    session.history(),
+                );
+                return Err(msg);
             }
         };
         let stats = session.stats();
@@ -1160,12 +1178,35 @@ impl RoundDispatcher {
                     String::new()
                 }
             };
+            // P1：hints / API 面按 slot 轮转切片，避免 12 份 prompt 只差一个编号。
+            let hint_lines: Vec<&str> = hints.lines().filter(|l| !l.trim().is_empty()).collect();
+            let slot_hint = if hint_lines.is_empty() {
+                String::new()
+            } else {
+                format!("\n[Hint] {}\n", hint_lines[slot as usize % hint_lines.len()])
+            };
+            let api_lines: Vec<&str> = api_surface.lines().filter(|l| !l.trim().is_empty()).collect();
+            let slot_api = if api_lines.is_empty() {
+                String::new()
+            } else {
+                let picked: Vec<&str> = api_lines
+                    .iter()
+                    .skip((slot as usize) % api_lines.len())
+                    .step_by(k.max(1) as usize)
+                    .take(40)
+                    .copied()
+                    .collect();
+                format!(
+                    "\n\n## 本槽优先 API 子集（只能使用这里出现的真实签名）\n{}",
+                    picked.join("\n")
+                )
+            };
             let task = format!(
                 "{task}\n\n[本路] 你是本轮 {k} 路并行生成中的第 {}/{k} 路，harness_id 固定为 `{id}`。\
                  只负责这一路：独立读源码、独立写 `harnesses/harness_{id}.rs`、独立编译。\
                  尽量选一组与其他路不重叠的 API（不知道别人选了什么，就选你判断最能展开状态的）。\
                  在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。\n\
-                 {hints}{guidance_note}{direction_note}{api_block}",
+                 {slot_hint}{guidance_note}{direction_note}{slot_api}",
                 slot + 1
             );
             let slot_id = id.clone();

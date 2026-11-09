@@ -585,6 +585,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut total_llm_error: u64 = 0;
     let mut all_have_denominator = true;
     let mut missing_rounds: u64 = 0;
+    let mut empty_total: u64 = 0;
     for n in round_dirs(&args.base) {
         let out = args.base.join(format!("r{n}"));
         let text = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
@@ -615,6 +616,13 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             .ok()
             .and_then(|t| t.lines().next().map(|l| l.to_string()))
             .unwrap_or_else(|| "—".to_string());
+        if let Ok(t) = std::fs::read_to_string(out.join("empty_slots.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                if let Some(a) = v.get("empty_slots").and_then(|x| x.as_array()) {
+                    empty_total += a.len() as u64;
+                }
+            }
+        }
         if let Ok(v) = get("tokens").parse::<u64>() {
             total_tokens += v;
         } else {
@@ -671,6 +679,11 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     md.push_str("| 轮 | measured | tokens | llm_error | 分母 | 覆盖(分支,本轮最好) | triage | findings |\n|---|---|---|---|---|---|---|---|\n");
     for (n, m, t, e, d, c, tr, f) in &rows {
         md.push_str(&format!("| r{n} | {m} | {t} | {e} | {d} | {c} | {tr} | {f} |\n"));
+    }
+    if empty_total > 0 {
+        md.push_str(&format!(
+            "\n**空转槽**：{empty_total} 个 measured 槽固定分母命中 0，不计入有效 K（见各轮 `empty_slots.json`）。\n"
+        ));
     }
     let tokens_cell = if missing_rounds > 0 {
         format!("null（{missing_rounds} 轮缺测，未计入）")
@@ -729,6 +742,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         hits: std::collections::BTreeSet<String>,
     }
     let mut best: Option<Cand> = None;
+    let mut empty_slots: Vec<String> = Vec::new();
     for line in attr.lines() {
         let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
         if cells.len() < 6 || !cells[1].chars().all(|c| c.is_ascii_digit()) {
@@ -755,6 +769,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         // 空转槽：固定分母命中 0 的“成功”槽不参与精英选择（不是有效 K）。
         if covered == 0 {
             tracing::warn!(harness = %id, "empty_slot：固定分母命中 0，移出精英候选");
+            empty_slots.push(id.clone());
             continue;
         }
         let replace = match &best {
@@ -772,8 +787,19 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             });
         }
     }
+    let _ = std::fs::write(
+        out.join("empty_slots.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "round": round,
+            "empty_slots": empty_slots,
+        }))
+        .unwrap_or_default(),
+    );
     let Some(cand) = best else {
-        println!("[campaign] R{round}：没有可选的 measured 个体（跳过精英更新）");
+        println!(
+            "[campaign] R{round}：没有可选的 measured 个体（跳过精英更新；empty_slots={}）",
+            empty_slots.len()
+        );
         return Ok(());
     };
     // F3b：ratchet——平局或退步时保留现任精英，不允许"平局换人"。
