@@ -707,6 +707,16 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
             );
             let path = args.out.join("round_report.md");
             let _ = std::fs::write(&path, md.as_bytes());
+            // 失败也必须给机器可读判定：driver 只认 marker_eligible，不靠 markdown 子串。
+            let _ = std::fs::write(
+                args.out.join("round_verdict.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "status": label,
+                    "marker_eligible": false,
+                    "reason": text,
+                }))
+                .unwrap_or_default(),
+            );
             return Err(e);
         }
     };
@@ -723,6 +733,16 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
     let path = args.out.join("round_report.md");
     std::fs::write(&path, markdown.as_bytes())
         .map_err(|e| FuzzForgeError::io(&path, e))?;
+    // 机器可读判定：stage/status/marker_eligible 同源写入，driver 不再解析 markdown。
+    let verdict = serde_json::json!({
+        "status": report.round_status,
+        "stage": format!("{:?}", report.stage),
+        "reason": report.round_reason,
+        "marker_eligible": report.marker_eligible,
+    });
+    let vpath = args.out.join("round_verdict.json");
+    std::fs::write(&vpath, serde_json::to_vec_pretty(&verdict).unwrap_or_default())
+        .map_err(|e| FuzzForgeError::io(&vpath, e))?;
     println!("report: {}", path.display());
     Ok(())
 }

@@ -274,15 +274,36 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
     let _ = std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap_or_default());
 }
 
+/// 机器可读判定：优先 `round_verdict.json`；缺失时退回 `round_report.md` 的显式 key。
+///
+/// 不接受"两个来源各判一半"：有 verdict 就只认 verdict，没有才退回文本。
+fn round_marker_eligible(out: &Path) -> bool {
+    if let Ok(t) = std::fs::read_to_string(out.join("round_verdict.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+            if let Some(b) = v.get("marker_eligible").and_then(|x| x.as_bool()) {
+                return b;
+            }
+        }
+    }
+    let rr = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
+    !(rr.contains("round_status=failed") || rr.contains("marker_eligible=false"))
+}
+
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+    // 只有 status=complete 的标记算"已完成轮次"；degraded 轮不许冒充完成。
     let already = round_dirs(&args.base)
         .into_iter()
         .filter(|n| {
-            args.base
+            let marker = args
+                .base
                 .join(format!("r{n}"))
-                .join("campaign_round_complete.json")
-                .is_file()
+                .join("campaign_round_complete.json");
+            std::fs::read_to_string(marker)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "complete"))
+                .unwrap_or(false)
         })
         .count() as u32;
     write_manifest(&args, already);
@@ -494,10 +515,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 失败轮（round_status=failed 或 marker_eligible=false）不许写完成标记：
         // 否则续跑会把它当成功跳过，永远没有修复机会。
         let rr = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
-        if rr.contains("round_status=failed") || rr.contains("marker_eligible=false") {
+        if !round_marker_eligible(&out) {
             let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
-                "R{n} 的 round_status/marker_eligible 判定为失败（见 round_report.md）：已写 report.md，不写完成标记，重跑即重试本轮"
+                "R{n} 的 round_status/marker_eligible 判定为失败（见 round_verdict.json）：已写 report.md，不写完成标记，重跑即重试本轮"
             )));
         }
 
@@ -1082,6 +1103,41 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_gate_prefers_verdict_json_and_fails_closed() {
+        let d = std::env::temp_dir().join(format!("ff-verdict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        // verdict 说通过、markdown 说失败：只认 verdict。
+        std::fs::write(
+            d.join("round_report.md"),
+            "round_status=failed\nmarker_eligible=false\n",
+        )
+        .expect("rr");
+        std::fs::write(
+            d.join("round_verdict.json"),
+            r#"{"marker_eligible":true,"status":"degraded"}"#,
+        )
+        .expect("verdict");
+        assert!(round_marker_eligible(&d), "verdict 存在时只认 verdict");
+        // verdict 说失败、markdown 说通过：仍然拒绝（fail-closed）。
+        std::fs::write(
+            d.join("round_verdict.json"),
+            r#"{"marker_eligible":false,"status":"failed"}"#,
+        )
+        .expect("verdict");
+        std::fs::write(
+            d.join("round_report.md"),
+            "round_status=complete\nmarker_eligible=true\n",
+        )
+        .expect("rr");
+        assert!(!round_marker_eligible(&d), "verdict=false 必须拒绝");
+        // 没有 verdict 才退回文本判定。
+        std::fs::remove_file(d.join("round_verdict.json")).expect("rm");
+        assert!(round_marker_eligible(&d), "无 verdict 时退回文本");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn source_tree_sha_ignores_build_artifacts_and_git() {

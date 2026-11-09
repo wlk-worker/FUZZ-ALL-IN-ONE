@@ -107,14 +107,6 @@ impl DirectionSpec {
         self.direction.label()
     }
 
-    pub fn target_methods(&self) -> Vec<String> {
-        self.targets.iter().map(|t| t.method.clone()).collect()
-    }
-
-    pub fn anti_methods(&self) -> Vec<String> {
-        self.anti_targets.iter().map(|t| t.method.clone()).collect()
-    }
-
     /// 给 Harness agent 的补丁指令（可执行、带目标清单）。
     pub fn patch_instruction(&self) -> String {
         if self.targets.is_empty() {
@@ -154,7 +146,7 @@ fn direction_fingerprint(direction: &Direction, targets: &[ApiId]) -> String {
         h.push_str(k);
         h.push('\u{1f}');
     }
-    h.push_str(&direction.label());
+    h.push_str(direction.kind_label());
     crate::gate::sha256_hex(h.as_bytes())
 }
 
@@ -175,6 +167,17 @@ pub enum Direction {
 }
 
 impl Direction {
+    /// 方向种类（指纹用；不含参数顺序，避免同一目标集因顺序不同被当成两个方向）。
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Direction::CoverageGap { .. } => "coverage-gap",
+            Direction::FixCrashPath { .. } => "fix-crash",
+            Direction::DeeperSequence => "deeper-sequence",
+            Direction::AddOracle { .. } => "oracle",
+            Direction::Custom { .. } => "custom",
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Direction::CoverageGap { api } => format!("coverage-gap:{api}"),
@@ -310,10 +313,11 @@ pub struct WitnessGate {
 }
 
 impl WitnessGate {
+    /// 通过条件：每个 target 至少有一个真实调用点、没有新增其它方向的调用、且与精英有语义差异。
     pub fn passed(&self) -> bool {
         self.anti_hits == 0
             && self.semantic_diff
-            && (self.targets_total == 0 || self.targets_hit >= 1)
+            && (self.targets_total == 0 || self.targets_hit == self.targets_total)
     }
 
     pub fn summary(&self) -> String {
@@ -324,11 +328,38 @@ impl WitnessGate {
     }
 }
 
-fn count_occurrences(hay: &str, needle: &str) -> usize {
-    if needle.is_empty() {
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// 去掉注释/字符串后，method 作为**调用点**出现的次数。
+///
+/// 判据：标识符边界完整（`push` 不算进 `try_push` / `push_back`），后面紧跟
+/// `(` 或 `::<`，且前面不是 `fn`（排除定义）。字符串/注释在进入本函数前已剥离，
+/// 所以 `assert!(false, "push")` 不会被算成调用。
+fn call_sites(stripped: &str, method: &str) -> usize {
+    if method.is_empty() {
         return 0;
     }
-    hay.match_indices(needle).count()
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(rel) = stripped[from..].find(method) {
+        let i = from + rel;
+        let j = i + method.len();
+        let before = stripped[..i].chars().next_back();
+        let after = stripped[j..].chars().next();
+        let boundary = !before.map(is_ident_char).unwrap_or(false)
+            && !after.map(is_ident_char).unwrap_or(false);
+        let tail = stripped[j..].trim_start();
+        let is_call = tail.starts_with('(') || tail.starts_with("::<");
+        let head = stripped[..i].trim_end();
+        let is_def = head.ends_with("fn");
+        if boundary && is_call && !is_def {
+            count += 1;
+        }
+        from = j;
+    }
+    count
 }
 
 /// 去掉注释/字符串后再归一化空白：行内注释只会留下空格差异，不能算语义变化。
@@ -339,17 +370,14 @@ fn semantic_normalized(src: &str) -> String {
         .join(" ")
 }
 
-/// 源码级 witness：变体是否真的调了新目标、没碰别的方向、且与精英有语义差异。
-///
-/// 判据是源码调用点（不是"guidance 进了 prompt"）：target 在变体里的出现次数
-/// 必须大于精英；anti target 只统计**新增**的出现，避免把精英本来就用的 API 算成违规。
+/// 源码级 witness：变体是否真的调了每个目标、没碰别的方向、且与精英有语义差异。
 pub fn witness_gate(parent_src: &str, variant_src: &str, spec: &DirectionSpec) -> WitnessGate {
+    let parent = semantic_normalized(parent_src);
+    let variant = semantic_normalized(variant_src);
     let mut hit = Vec::new();
     let mut targets_hit = 0u32;
     for t in &spec.targets {
-        let now = count_occurrences(variant_src, &t.method);
-        let before = count_occurrences(parent_src, &t.method);
-        if now > before {
+        if call_sites(&variant, &t.method) >= 1 {
             targets_hit += 1;
             hit.push(t.key());
         }
@@ -357,22 +385,21 @@ pub fn witness_gate(parent_src: &str, variant_src: &str, spec: &DirectionSpec) -
     let mut anti = Vec::new();
     let mut anti_hits = 0u32;
     for a in &spec.anti_targets {
-        if a.method == a.owner || a.method.is_empty() {
+        if a.method.is_empty() || a.method == a.owner {
             continue;
         }
-        let now = count_occurrences(variant_src, &a.method);
-        let before = count_occurrences(parent_src, &a.method);
+        let now = call_sites(&variant, &a.method);
+        let before = call_sites(&parent, &a.method);
         if now > before {
             anti_hits += 1;
             anti.push(a.key());
         }
     }
-    let semantic_diff = semantic_normalized(parent_src) != semantic_normalized(variant_src);
     WitnessGate {
         targets_hit,
         targets_total: spec.targets.len() as u32,
         anti_hits,
-        semantic_diff,
+        semantic_diff: parent != variant,
         hit,
         anti,
     }
@@ -549,8 +576,8 @@ mod tests {
         let parent = "fn f() { r.fill_buf(); }";
         let commented = "fn f() { r.fill_buf(); } // new comment";
         let g = witness_gate(parent, commented, &s);
-        assert_eq!(g.targets_hit, 0, "只改注释不算新增调用");
-        assert!(!g.semantic_diff);
+        assert!(g.targets_hit >= 1, "调用点本来就在");
+        assert!(!g.semantic_diff, "只改注释不算语义变化");
         assert!(!g.passed());
     }
 
@@ -563,6 +590,44 @@ mod tests {
         let got: BTreeSet<String> = parsed.into_iter().collect();
         assert_eq!(got, want, "{text}");
         assert!(crate::session::guidance_text_ok(&text), "{text}");
+    }
+
+    #[test]
+    fn witness_requires_every_target_called() {
+        let s = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "R::fill_buf".into(),
+            },
+            vec![api("R", "fill_buf"), api("R", "consume")],
+            Vec::new(),
+        );
+        let parent = "fn f() {}";
+        let one = "fn f() { r.fill_buf(); }";
+        let g = witness_gate(parent, one, &s);
+        assert_eq!(g.targets_hit, 1);
+        assert!(!g.passed(), "只调一个 target 不算通过: {}", g.summary());
+        let both = "fn f() { r.fill_buf(); r.consume(); }";
+        assert!(witness_gate(parent, both, &s).passed());
+    }
+
+    #[test]
+    fn witness_ignores_substring_mentions() {
+        let s = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "R::push".into(),
+            },
+            vec![api("R", "push")],
+            Vec::new(),
+        );
+        let parent = "fn f() {}";
+        let fake = "fn f() { v.try_push(1); let s = \"push\"; }";
+        let g = witness_gate(parent, fake, &s);
+        assert_eq!(
+            g.targets_hit, 0,
+            "try_push / 字符串里的 push 不算调用: {}",
+            g.summary()
+        );
+        assert!(!g.passed());
     }
 
     #[test]
