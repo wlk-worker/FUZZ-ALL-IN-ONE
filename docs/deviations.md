@@ -487,3 +487,20 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
 - 新增单测：`witness_targets_are_limited_to_public_api`。
 
 **边界**：只按方法名剥离；同名公开/私有方法会一并保留，属可接受的保守偏差。
+
+## D23. 无精英时 slot 0 的增量口径（2026-11-10）
+
+**漏洞**：有精英时 slot 0 是字节复制，跳过 witness/target_delta 是对的；但**首轮/无精英**
+时 slot 0 也是新方向，旧代码仍用 `slot > 0` 过滤 → slot 0 没有 `target_delta` 记录，
+`measured_variants` 的 `cov_ok` 默认 true，等于给 slot 0“免检通过”。smallvec-2 R2 的
+`measured_variants=1` 就是这么来的。
+
+**修复**：
+- `should_track_delta(slot, has_elite)`：`slot>0 || !has_elite`；delta 计算循环改用该判据。
+- 无精英时基线取**上一轮所有 profile 的逐函数 covered 最大值**（`prev_round_func_cov`），
+  不再因找不到精英而把 before 当 0。
+- 没有 `profile.json` 的槽不写 delta（无证据 ≠ 增量 0），避免把无测量误判成“零产出”。
+- 单测：`slot_zero_tracks_delta_only_without_elite`。
+
+**影响**：首轮/无精英轮里 slot 0 若真的没有新分支覆盖，`measured_variants` 会降为 0，
+该轮将按 `no_measured_variant` 收尾，而不是虚报 complete。

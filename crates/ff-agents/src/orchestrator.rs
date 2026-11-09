@@ -3272,6 +3272,33 @@ impl RoundDispatcher {
     }
 
 
+    /// 是否要为该槽计算 target_delta（无精英时 slot 0 也是新方向）。
+    fn should_track_delta(slot: u32, has_elite: bool) -> bool {
+        slot > 0 || !has_elite
+    }
+
+    /// 上一轮所有 harness 的逐函数 covered 最大值（无精英时的基线）。
+    fn prev_round_func_cov(root: &Path, cur_round: u32) -> std::collections::BTreeMap<String, u64> {
+        let mut merged: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        let Some(base) = root.parent() else {
+            return merged;
+        };
+        let dir = base
+            .join(format!("r{}", cur_round.saturating_sub(1)))
+            .join("fuzzers");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return merged;
+        };
+        for entry in entries.flatten() {
+            let map = read_func_cov(&entry.path().join("coverage/profile.json"));
+            for (name, covered) in map {
+                let slot = merged.entry(name).or_insert(0);
+                *slot = (*slot).max(covered);
+            }
+        }
+        merged
+    }
+
     /// 分支增量：当前轮 profile 的 branches_covered 相对上一轮的增量（按目标函数求和）。
     fn branch_gain(root: &Path, id: &str, names: &[String]) -> Option<(u64, u64)> {
         fn load(path: &Path) -> Option<std::collections::BTreeMap<String, u64>> {
@@ -4233,7 +4260,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             for r in results.iter().filter(|r| r.state == CampaignState::Measured) {
                 let Some(spec) = specs
                     .iter()
-                    .filter(|(slot, _)| **slot > 0)
+                    // 有精英时 slot 0 是字节复制（不占方向）；没有精英时 slot 0 也是新方向，
+                    // 必须同口径计算 target_delta，否则 measured_variants 会给它“免检通过”。
+                    .filter(|(slot, _)| Self::should_track_delta(**slot, elite.is_some()))
                     .filter_map(|(_, s)| s.as_ref())
                     .find(|s| labels.get(&r.id).map(|l| l == &s.label()).unwrap_or(false))
                 else {
@@ -4246,19 +4275,28 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                         .root()
                         .join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id)),
                 );
-                let prev = elite
-                    .as_ref()
-                    .and_then(|e| {
-                        self.ctx.env.root().parent().map(|b| {
+                // 没有 profile 就没有“增量证据”，不能把它记成 target_delta=0 去否决变体。
+                if cur.is_empty() {
+                    continue;
+                }
+                let prev = match elite.as_ref() {
+                    Some(e) => self
+                        .ctx
+                        .env
+                        .root()
+                        .parent()
+                        .map(|b| {
                             b.join(format!(
                                 "r{}/fuzzers/fuzzer_{}/coverage/profile.json",
                                 cur_round.saturating_sub(1),
                                 e.harness_id
                             ))
                         })
-                    })
-                    .map(|p| read_func_cov(&p))
-                    .unwrap_or_default();
+                        .map(|p| read_func_cov(&p))
+                        .unwrap_or_default(),
+                    // 无精英：基线取上一轮所有 profile 的逐函数最大值。
+                    None => Self::prev_round_func_cov(self.ctx.env.root(), cur_round),
+                };
                 let mut gain = 0u64;
                 for t in &spec.targets {
                     let now = cur.get(&t.method).copied().unwrap_or(0);
@@ -5770,6 +5808,14 @@ mod tests {
         .expect("valid");
         assert_eq!(count_valid_guidance(&dir), 1, "degraded 文件不算 guidance");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_zero_tracks_delta_only_without_elite() {
+        assert!(RoundDispatcher::should_track_delta(0, false), "无精英时 slot 0 必须计增量");
+        assert!(!RoundDispatcher::should_track_delta(0, true), "有精英时 slot 0 是字节复制");
+        assert!(RoundDispatcher::should_track_delta(1, true));
+        assert!(RoundDispatcher::should_track_delta(3, false));
     }
 
     #[test]
