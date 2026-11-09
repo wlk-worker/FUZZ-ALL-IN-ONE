@@ -926,8 +926,16 @@ async fn execute(
             });
             // 命中后立刻推进 triage 管线：同一二进制、同一输入再重放 3 次，
             // 判定后写 crash_reports/，否则 `ff findings` 永远看不到 replay 命中。
-            if let Some(md) =
-                emit_triage_artifacts(base, &prefix, target, seed, binary, &text).await
+            if let Some(md) = emit_triage_artifacts(
+                base,
+                &prefix,
+                target,
+                seed,
+                binary,
+                &text,
+                pre_fix_commit,
+            )
+            .await
             {
                 result.triage_written += 1;
                 println!("triage 证据：{}", md.display());
@@ -947,6 +955,7 @@ async fn emit_triage_artifacts(
     seed: &Path,
     binary: &Path,
     first_log: &str,
+    pre_fix_commit: &str,
 ) -> Option<PathBuf> {
     let mut texts = Vec::with_capacity(3);
     let mut replays = Vec::with_capacity(3);
@@ -999,6 +1008,7 @@ async fn emit_triage_artifacts(
         &table_sha,
         evidence.crate_src.as_deref(),
         &verdict,
+        pre_fix_commit,
     )
 }
 
@@ -1012,18 +1022,25 @@ fn write_triage_files(
     table_sha: &str,
     crate_src: Option<&Path>,
     verdict: &Triage,
+    pre_fix_commit: &str,
 ) -> Option<PathBuf> {
-    let dir = base.join("crash_reports");
+    // 独立命名空间：绝不写 `crash_reports/`（campaign 的证据归 campaign）。
+    let dir = base.join("replay/triage");
     std::fs::create_dir_all(&dir).ok()?;
-    let md_path = dir.join(format!("harness_{harness_id}_triage.md"));
+    let seed_name = seed
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "seed".to_string());
+    let stem = format!("harness_{harness_id}_{seed_name}");
+    let md_path = dir.join(format!("{stem}_triage.md"));
     let body = format!(
-        "{}\n\n## 证据\n\n- panic 表 sha256：`{table_sha}`\n- 二进制：`{}`\n- 输入：`{}`\n- 来源：`replay`\n",
+        "{}\n\n## 证据\n\n- panic 表 sha256：`{table_sha}`\n- 二进制：`{}`\n- 输入：`{}`\n- 来源：`replay`\n- 修复前 commit：`{pre_fix_commit}`\n",
         render_repair(verdict, harness_id, &seed.display().to_string()),
         binary.display(),
         seed.display(),
     );
     std::fs::write(&md_path, body.as_bytes()).ok()?;
-    let json_path = dir.join(format!("harness_{harness_id}_triage.json"));
+    let json_path = dir.join(format!("{stem}_triage.json"));
     let body = serde_json::json!({
         "harness_id": harness_id,
         "verdict": verdict.verdict.label(),
@@ -1036,6 +1053,9 @@ fn write_triage_files(
         "attribution_reason": &verdict.attribution.reason,
         "oracle": verdict.attribution.oracle.map(ff_agents::oracle::kind_name),
         "source": "replay",
+        "pre_fix_commit": pre_fix_commit,
+        "seed": seed.display().to_string(),
+        "binary": binary.display().to_string(),
     });
     std::fs::write(&json_path, serde_json::to_vec_pretty(&body).ok()?).ok()?;
     Some(md_path)
@@ -1330,7 +1350,7 @@ struct ReplayReport {
     scenarios: usize,
     runs: u64,
     hits: u64,
-    /// 已落盘 triage 证据的命中数（>0 时可直接 `ff findings --dedupe`）。
+    /// 已落盘 replay 独立 triage 证据的命中数（不写 campaign 的 crash_reports/）。
     triage_written: u64,
     evidence_kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1726,14 +1746,29 @@ mod tests {
         fs::write(&seed, b"\x01").expect("写 seed");
         let log = "thread 'main' panicked at src/lib.rs:7:5: boom\n";
 
-        let md = emit_triage_artifacts(&base, &prefix, "harness_0001", &seed, &binary, log)
-            .await
-            .expect("应写 triage 证据");
-        assert!(md.ends_with("harness_0001_triage.md"), "{}", md.display());
+        let md = emit_triage_artifacts(
+            &base,
+            &prefix,
+            "harness_0001",
+            &seed,
+            &binary,
+            log,
+            "deadbeef",
+        )
+        .await
+        .expect("应写 triage 证据");
+        assert!(
+            md.ends_with("harness_0001_seed_0001_triage.md"),
+            "{}",
+            md.display()
+        );
         let body = fs::read_to_string(&md).expect("读 md");
         assert!(body.contains("判定：`candidate`"), "{body}");
         let json: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(base.join("crash_reports/harness_0001_triage.json")).expect("读 json"),
+            &fs::read_to_string(
+                base.join("replay/triage/harness_0001_seed_0001_triage.json"),
+            )
+            .expect("读 json"),
         )
         .expect("解析 json");
         assert_eq!(

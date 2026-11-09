@@ -147,6 +147,14 @@ pub trait LlmClient: Send + Sync {
             ))
         }
     }
+
+    /// 客户端自创建以来成功响应的累计 token（prompt + completion）。
+    ///
+    /// 编排层用它报告**真实预算用量**；`SessionStats` 只覆盖被 `record` 的会话，
+    /// Seed/Coverage 失败会漏账。默认 0：旧 client 不实现也不影响行为。
+    fn tokens_used(&self) -> u64 {
+        0
+    }
 }
 
 /// 编译与 fuzz 的执行器。**唯一允许 Command::new 的地方。**

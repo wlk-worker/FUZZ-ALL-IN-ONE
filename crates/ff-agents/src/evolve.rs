@@ -790,6 +790,81 @@ fn receiver_before(src: &str, marker_at: usize) -> Option<String> {
     }
 }
 
+/// `type Alias = Owner...;` 声明的别名（只认 RHS 以 owner marker 起头的）。
+fn type_aliases(src: &str, marker: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for stmt in src.split(';') {
+        let Some(pos) = stmt.rfind("type ") else {
+            continue;
+        };
+        let rest = &stmt[pos + "type ".len()..];
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let alias = lhs.split('<').next().unwrap_or(lhs).trim();
+        let rhs = rhs.trim();
+        if alias.is_empty() || alias.chars().any(|c| !is_ident_char(c)) {
+            continue;
+        }
+        if rhs.starts_with(marker) {
+            let boundary_ok = rhs[marker.len()..]
+                .chars()
+                .next()
+                .map(|c| !is_ident_char(c))
+                .unwrap_or(true);
+            if boundary_ok {
+                out.push(alias.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `let v: Alias` / `fn f(v: Alias)` 里的变量名（接收者）。
+fn alias_receivers(src: &str, alias: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(alias) {
+        let i = from + rel;
+        let j = i + alias.len();
+        let before_ok = !src[..i]
+            .chars()
+            .next_back()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        let after_ok = !src[j..]
+            .chars()
+            .next()
+            .map(is_ident_char)
+            .unwrap_or(false);
+        if before_ok && after_ok {
+            let head = src[..i].trim_end();
+            if let Some(cut) = head.strip_suffix(':') {
+                let before = cut.trim_end();
+                let ident: String = before
+                    .chars()
+                    .rev()
+                    .take_while(|c| is_ident_char(*c))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if !ident.is_empty()
+                    && !matches!(ident.as_str(), "let" | "mut" | "fn" | "ref" | "pub")
+                {
+                    out.push(ident);
+                }
+            }
+        }
+        from = j;
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// `recv.method(...)` 形式的调用。
 fn method_call(src: &str, recv: &str, method: &str) -> bool {
     if recv.is_empty() || method.is_empty() {
@@ -872,6 +947,9 @@ fn calls_owner_method(src: &str, owner: &str, method: &str) -> bool {
     if qualified_call(src, &marker, method) {
         return true;
     }
+    // `type V = SmallVec<...>; let mut v: V = SmallVec::new(); v.insert_mut(...)`
+    // 这种最常见写法里接收者被解析成别名 V，必须再解析一层到真实变量名。
+    let aliases = type_aliases(src, &marker);
     let mut from = 0usize;
     while let Some(rel) = src[from..].find(&marker) {
         let i = from + rel;
@@ -889,6 +967,13 @@ fn calls_owner_method(src: &str, owner: &str, method: &str) -> bool {
         if before_ok && after_ok {
             if let Some(recv) = receiver_before(src, i) {
                 if method_call(src, &recv, method) {
+                    return true;
+                }
+                if aliases.iter().any(|alias| alias == &recv)
+                    && alias_receivers(src, &recv)
+                        .iter()
+                        .any(|var| method_call(src, var, method))
+                {
                     return true;
                 }
             }
@@ -1023,6 +1108,17 @@ pub fn lineage_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn witness_resolves_type_alias_receiver() {
+        let src = "type V = SmallVec<u8, 2>;\nfn harness() {\n    let mut v: V = SmallVec::new();\n    v.insert_mut(0, 1);\n}\n";
+        assert!(
+            calls_owner_method(src, "smallvec::SmallVec", "insert_mut"),
+            "type alias 接收者必须能解析"
+        );
+        assert!(!calls_owner_method(src, "smallvec::SmallVec", "truncate"));
+    }
+
 
     fn api(owner: &str, method: &str) -> ApiId {
         ApiId::new("io", owner, method, format!("src/{method}.rs"), true)

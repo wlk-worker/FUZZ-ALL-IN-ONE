@@ -44,12 +44,15 @@ pub enum FindingTriage {
 
 /// 硬证据白名单：只有这些 evidence_kind 允许把 candidate 晋升成 confirmed。
 ///
-/// - `sanitizer`：ASan / 算术溢出等硬证据；
-/// - `contract-panic`：库帧里没有文档承诺 `# Panics` 的 panic（未文档化契约）；
+/// - `sanitizer`：ASan 内存错误的硬证据（double-free / UAF / buffer-overflow）；
 /// - `oracle-assert`：语义 oracle 断言失败（值/不变量被破坏）。
 ///
-/// 其余（`panic`、空字符串等）只能留在 candidate，不进 headline。
-pub const HARD_EVIDENCE_KINDS: [&str; 3] = ["sanitizer", "contract-panic", "oracle-assert"];
+/// **`contract-panic` 不在白名单**：库帧里的无文档 panic 也可能只是调用方违反
+/// 前置条件（如 `Vec::insert` 越界 assert）。它保留为 candidate 证据，不直接进
+/// headline；要晋升必须由人工对照 upstream advisory 确认。
+///
+/// 其余（`panic`、`contract-panic`、空字符串等）只能留在 candidate。
+pub const HARD_EVIDENCE_KINDS: [&str; 2] = ["sanitizer", "oracle-assert"];
 
 /// `evidence_kind` 是否属于硬证据。
 pub fn is_hard_evidence(kind: &str) -> bool {
@@ -89,7 +92,7 @@ pub struct Finding {
     pub replays: Vec<FindingReplay>,
     pub triage: FindingTriage,
     pub oracle_type: String,
-    /// Phase 3：证据种类（sanitizer / contract-panic / oracle-assert），对外单列。
+    /// Phase 3：证据种类（sanitizer / oracle-assert / contract-panic / panic），对外单列。
     #[serde(default)]
     pub evidence_kind: String,
     pub cost_tokens: Option<u64>,
@@ -413,11 +416,12 @@ mod tests {
     #[test]
     fn hard_evidence_whitelist_covers_contract_panic_and_oracle_assert() {
         assert!(is_hard_evidence("sanitizer"));
-        assert!(is_hard_evidence("contract-panic"));
         assert!(is_hard_evidence("oracle-assert"));
+        // 契约 panic 只作 candidate：库帧 assert 可能只是调用方违反前置条件。
+        assert!(!is_hard_evidence("contract-panic"));
         assert!(!is_hard_evidence("panic"));
         assert!(!is_hard_evidence(""));
-        assert_eq!(HARD_EVIDENCE_KINDS.len(), 3);
+        assert_eq!(HARD_EVIDENCE_KINDS.len(), 2);
     }
 
     #[test]

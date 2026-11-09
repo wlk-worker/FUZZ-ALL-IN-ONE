@@ -258,12 +258,21 @@ fn exit_schema() -> ff_core::ToolSchema {
 #[async_trait]
 pub trait ToolLlm: Send + Sync {
     async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError>;
+
+    /// 客户端累计 token（真实预算用量）；默认 0。
+    fn tokens_used(&self) -> u64 {
+        0
+    }
 }
 
 #[async_trait]
 impl<T: LlmClient + ?Sized> ToolLlm for T {
     async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
         LlmClient::complete_tools(self, req).await
+    }
+
+    fn tokens_used(&self) -> u64 {
+        LlmClient::tokens_used(self)
     }
 }
 

@@ -338,7 +338,8 @@ impl Gate {
     fn check_cache(&self, key: &ArtifactKey) -> Option<GateReport> {
         let store = self.store();
         match store.load(&key.id) {
-            LoadResult::Ok(r) if r.key.hash() == key.hash() => Some(r),
+            // 只缓存 admitted 报告：Quarantined 若被当缓存返回，源码修好后仍会被拒。
+            LoadResult::Ok(r) if r.key.hash() == key.hash() && r.admitted => Some(r),
             _ => None,
         }
     }
@@ -361,6 +362,10 @@ impl Gate {
                 Ok(r) => {
                     if r.admitted {
                         admitted.push((id.clone(), r.key.hash()));
+                    } else {
+                        // 隔离决定必须落盘：没有 gate/<id>.json 就无法事后审计，
+                        // 报告里的一句 quarantined 也不算证据。
+                        let _ = self.store().save(&r);
                     }
                     reports.push(r);
                 }
@@ -801,6 +806,33 @@ mod tests {
         k.binary_sha256 = "b".into();
         k.protocol_version = ProtocolVersion::Legacy;
         assert_ne!(h, k.hash());
+    }
+
+    #[test]
+    fn admit_all_persists_quarantine_reports() {
+        let base = std::env::temp_dir().join(format!("ff-gate-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out = base.join("out");
+        let src = base.join("src");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let gate = Gate::new(&out, &src);
+        let (admitted, reports) = gate.admit_all(&["0001".to_string()], &[]);
+        assert!(admitted.is_empty());
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].admitted);
+        if let LoadResult::Ok(saved) = gate.store().load("0001") {
+            assert_eq!(saved.stage, GateStage::Quarantined);
+            assert!(!saved.admitted);
+            assert!(
+                matches!(saved.admit_reason.as_str(), "missing_binary" | "missing_source"),
+                "{}",
+                saved.admit_reason
+            );
+        } else {
+            panic!("隔离报告必须落盘到 gate/<id>.json");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -237,7 +237,8 @@ fn build_finding(
         (Some(f), Some(s)) => anchor_path_in_src(f, s),
         _ => false,
     };
-    // Phase 3：证据种类先归一化，再看白名单（sanitizer / contract-panic / oracle-assert）。
+    // Phase 3：证据种类先归一化，再看白名单（sanitizer / oracle-assert；
+    // contract-panic 只留 candidate）。
     let evidence_kind = classify_evidence_kind(triage_text, triage_meta);
     let hard_evidence = is_hard_evidence(evidence_kind)
         || triage_text.contains("AddressSanitizer")
@@ -347,19 +348,24 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
 
 /// 证据种类归一化：sanitizer / oracle-assert / contract-panic / panic。
 ///
-/// `contract-panic` 只给"库帧里没有文档承诺 # Panics"的证据（triage 的归因或
-/// md 里的未文档化标记），不能把所有普通 panic 都当成硬证据。
+/// 硬证据只认**具体**模式：
+/// - sanitizer 只认 ASan 明确报告，不把裸 `overflow` 子串当内存错误
+///   （`capacity overflow` 是库的既定 CapacityError 语义，不是 sanitizer）；
+/// - oracle-assert 只认结构化 `meta.oracle`，不从 md 文案反推；
+/// - contract-panic 仍可标注，但**不再进硬证据白名单**（见 findings::HARD_EVIDENCE_KINDS）。
 fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str {
     let lowered = triage_text.to_lowercase();
     if triage_text.contains("AddressSanitizer")
         || lowered.contains("double-free")
         || lowered.contains("use-after-free")
         || lowered.contains("heap-buffer-overflow")
-        || lowered.contains("overflow")
+        || lowered.contains("stack-buffer-overflow")
+        || lowered.contains("global-buffer-overflow")
+        || lowered.contains("use-after-poison")
     {
         return "sanitizer";
     }
-    if meta.oracle.is_some() || triage_text.contains("ORACLE:") || lowered.contains("oracle 断言") {
+    if meta.oracle.is_some() {
         return "oracle-assert";
     }
     if meta.attribution_kind.as_deref() == Some("library-contract")
@@ -834,8 +840,21 @@ mod tests {
             classify_evidence_kind("panic 落在库帧，未文档化", &contract_meta),
             "contract-panic"
         );
-        assert!(is_hard_evidence("contract-panic"));
+        // 契约 panic 只留 candidate：不能把调用方违反前置条件的 assert 当 confirmed。
+        assert!(!is_hard_evidence("contract-panic"));
         assert!(is_hard_evidence("oracle-assert"));
+        // capacity overflow 是库的既定错误语义，不是 sanitizer。
+        assert_eq!(
+            classify_evidence_kind("panicked at capacity overflow", &TriageMeta::default()),
+            "panic"
+        );
+        assert_eq!(
+            classify_evidence_kind(
+                "ERROR: AddressSanitizer: heap-use-after-free",
+                &TriageMeta::default()
+            ),
+            "sanitizer"
+        );
 
         let unknown_meta = TriageMeta::default();
         assert_eq!(

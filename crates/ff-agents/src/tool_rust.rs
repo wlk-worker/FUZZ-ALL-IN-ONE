@@ -163,6 +163,31 @@ pub fn wrap_body(body: &str) -> String {
     )
 }
 
+/// 工具根据 body 形态应写出的 compiled 副本（gate 与 compile sweep 共用同一口径）。
+///
+/// gate 判断"编译源 == 工具生成物"；sweep 判断"二进制是否新鲜"时也必须用同一口径，
+/// 否则 agent 自己写 `build.sh` 覆写 `fuzz/fuzz_targets/` 后，mtime 会让它永远不被纠正。
+pub fn expected_compiled(source_text: &str) -> Option<String> {
+    match detect_shape(source_text) {
+        SourceShape::Body => Some(wrap_body(source_text)),
+        SourceShape::LegacyFuzzTarget => Some(source_text.to_string()),
+        SourceShape::MissingEntry => None,
+    }
+}
+
+/// compiled 副本是否等于工具生成物（防止旁路写者用语义不同的 wrapper 冒充）。
+pub fn compiled_source_matches(src_root: &Path, id: &str, source_text: &str) -> bool {
+    let Some(expected) = expected_compiled(source_text) else {
+        return false;
+    };
+    let path = src_root
+        .join("fuzz/fuzz_targets")
+        .join(format!("harness_{id}.rs"));
+    std::fs::read(&path)
+        .map(|bytes| bytes == expected.as_bytes())
+        .unwrap_or(false)
+}
+
 /// 是否使用了工具提供的 canonical 记录解码器（`next_op`）。
 ///
 /// 只有 canonical body 才允许吃共享种子/共享 corpus；否则跨协议污染。
@@ -1102,6 +1127,28 @@ pub fn make(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_compiled_rejects_foreign_wrapper() {
+        let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) { let _ = u; }\n";
+        let expected = expected_compiled(body).expect("body");
+        assert!(expected.contains("fuzz_target!"));
+
+        let root = std::env::temp_dir().join(format!("ff-compiled-{}", std::process::id()));
+        let dir = root.join("fuzz/fuzz_targets");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("harness_0001.rs");
+        std::fs::write(&path, &expected).expect("write");
+        assert!(compiled_source_matches(&root, "0001", body));
+
+        // 语义不同的外来 wrapper（多一行长度守卫）必须被判为不一致。
+        let foreign =
+            expected.replace("harness(&mut u);", "if data.len() < 3 { return; }\n    harness(&mut u);");
+        std::fs::write(&path, &foreign).expect("write");
+        assert!(!compiled_source_matches(&root, "0001", body));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use crate::environment::AgentKind;
     use crate::environment::Environment;
     use crate::tool::ShellOutput;

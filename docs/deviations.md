@@ -256,3 +256,39 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
   这是"小 crate + 低预算"的组合限制。smallvec（≥2000 站点）预期不受影响，但尚未验证。
 - 要真正打通小 crate，需要产品决策（降低 complete 门槛 / 允许 2 份 guidance / 提高
   coverage stage token 预算），本轮不擅自改门槛。
+
+## D16. 专家审查后的 P0 修复（2026-11-09）
+
+三位专家（架构 / AppSec / 验收）对 smallvec-1 的审查结论：链路跑通但**不可放行**。
+本轮只修 P0，且都配了回归测试。
+
+**已修**：
+1. **编译副本不变式（架构 F1）**：`tool_rust::expected_compiled` / `compiled_source_matches`
+   成为 gate 与 compile sweep 的共同口径；sweep 的"新鲜"= 二进制不旧于源 **且** compiled
+   副本等于工具生成物。根因不是 gate 太严，而是 agent 的 `build.sh` 可以旁路覆写
+   `fuzz/fuzz_targets/`，而 mtime 短路让纠正机会永远关闭。gate 判据保持字节严格。
+2. **witness 类型别名（架构 F2）**：`evolve::calls_owner_method` 增加
+   `type Alias = Owner` 与 `let v: Alias` 的接收者解析；`v.insert_mut(...)` 不再因
+   接收者被解析成别名而 0/3。方法名仍精确匹配，未放宽 owner 校验。
+3. **token 账真实化（AppSec）**：`LlmClient/ToolLlm` 增加 `tokens_used()`（默认 0，
+   OpenAi 客户端转发），`RoundReport` 新增 `tokens_budget_used` / `budget_limit`；
+   Coverage 增强失败也计入 `llm_error`。此前报告 703,759，transcript 实为 901,498。
+4. **硬证据收紧（AppSec）**：`HARD_EVIDENCE_KINDS` 移除 `contract-panic`（库帧 assert
+   可能只是调用方违反前置条件）；删除裸 `"overflow"→sanitizer`（`capacity overflow`
+   是 CapacityError 语义）；oracle-assert 只认结构化 `meta.oracle`，不再从 md 文案反推。
+5. **replay 独立命名空间（AppSec）**：triage 证据写 `replay/triage/harness_<id>_<seed>_triage.*`，
+   不再覆盖 campaign 的 `crash_reports/`；json 记录 `source=replay` / `pre_fix_commit` /
+   seed / binary；findings/index 合并仍只写 `evidence_kind=replay`，不写 confirmed。
+6. **隔离报告落盘（架构 F3/F4/F5）**：`admit_all` 对 Quarantined 报告 `gate/<id>.json`；
+   witness_rejected 也写隔离报告；`gate_summary` 不再 `clear()` 吞掉 witness 记录；
+   `check_cache` 只缓存 admitted（避免隔离报告在源码修好后仍被当缓存拒绝）。
+
+**未修（P1，需产品决策/更大改动）**：
+- `complete` 仍只要求 `measured>0 && guidances>=3`，未硬要求 `measured_variants>=2`、
+  `k_admitted>=2`、guidance 消费非 unknown、`target_delta>0`；
+- 并集覆盖未计算，"本轮最好 33/54"不等于并集；报告头的"轮数"仍是计划值；
+- 首轮 `plan_direction_specs` 的 `want=k-1` 导致方向全是 `fallback-N`，coverage/blocker
+  没有进入首轮派活；
+- 小 crate（<9 个 branch-bearing API）仍凑不出 3 份确定性 guidance（D15）。
+- guidance 消费检测在 campaign 失败时把"无 profile"渲染成 `prose=0/N`，需要三态
+  （not_injected / unmeasurable / consumed=false）。

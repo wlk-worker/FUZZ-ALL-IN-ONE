@@ -244,7 +244,12 @@ pub struct RoundReport {
     pub stage: Stage,
     /// 不同方向数（非精英槽），是有效 K 的唯一口径。
     pub k_effective: u32,
+    /// 归属到被 record 的会话的 token 之和（不含 Seed/Coverage 失败等漏账）。
     pub tokens: u64,
+    /// 客户端侧真实累计 token（prompt+completion），预算审计口径。
+    pub tokens_budget_used: u64,
+    /// 本轮 token 上限（`--max-round-tokens`）。
+    pub budget_limit: u64,
     /// 本轮 triage 会用到的 panic 表 sha256（落盘在产物目录，可审计）。
     pub panic_table_sha: String,
     /// 本轮崩溃槽位的机械判定（id, verdict）。
@@ -338,6 +343,11 @@ impl RoundReport {
         out.push_str(&format!("round_reason={}\n", self.round_reason));
         out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
         out.push_str(&format!("tokens_unattributed={}\n", self.tokens_unattributed));
+        // 客户端真实用量：不能让 "tokens" 只统计被 record 的会话而漏掉 Seed/Coverage 失败。
+        out.push_str(&format!(
+            "tokens_budget_used={} budget_limit={}\n",
+            self.tokens_budget_used, self.budget_limit
+        ));
         // 这三个字段是 campaign_driver / findings / 验收脚本的读取口径，
         // 不能只放在 RoundReport 结构里而不落盘（否则"静默归零"）。
         out.push_str(&format!("llm_error={}\n", self.llm_error));
@@ -1402,6 +1412,7 @@ impl RoundDispatcher {
             .count();
         let tokens = session.stats().total_tokens()
             + runs.iter().map(|r| r.stats.total_tokens()).sum::<u64>();
+        let tokens_budget_used = self.ctx.llm.tokens_used();
         // 账要平：归属到 agent 的 tokens 不可能超过总数；超过说明统计口径有 bug，
         // 不能像 saturating_sub 那样把差额吞成 0 而看不出来。
         let attributed: u64 = runs.iter().map(|r| r.stats.total_tokens()).sum();
@@ -1519,6 +1530,8 @@ impl RoundDispatcher {
             round_status: verdict.status.to_string(),
             round_reason: verdict.reason.to_string(),
             tokens,
+            tokens_budget_used,
+            budget_limit: self.cfg.max_round_tokens,
             panic_table_sha,
             slot_status: slot_status
                 .iter()
@@ -2304,13 +2317,17 @@ impl RoundDispatcher {
                 .src
                 .join("fuzz/target/x86_64-unknown-linux-gnu/release")
                 .join(format!("harness_{id}"));
+            // 新鲜 = 二进制不旧于源 **且** compiled 副本等于工具生成物。
+            // 只看 mtime 会让 agent 自己写 build.sh 覆写 fuzz_targets 后永远不被纠正，
+            // gate 随后以 source_copy_mismatch 把精英槽隔离（smallvec R2 实测）。
+            let source_text = std::fs::read_to_string(&source).unwrap_or_default();
             let fresh = match (
                 std::fs::metadata(&binary).and_then(|m| m.modified()),
                 std::fs::metadata(&source).and_then(|m| m.modified()),
             ) {
                 (Ok(b), Ok(s)) => b >= s,
                 _ => false,
-            };
+            } && crate::tool_rust::compiled_source_matches(&self.ctx.src, &id, &source_text);
             if fresh {
                 out.ready.push(id);
                 continue;
@@ -2955,7 +2972,12 @@ impl RoundDispatcher {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let note = match &outcome {
                 Ok(run) => run.outcome.clone(),
-                Err(e) => format!("LLM 失败：{e}"),
+                Err(e) => {
+                    // LLM 增强失败不能只在 note 里写一句；账本必须能看见。
+                    self.llm_error
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("LLM 失败：{e}")
+                }
             };
             if let Ok(run) = outcome {
                 self.record(run);
@@ -3600,6 +3622,8 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 error.clone(),
             ));
         }
+        // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
+        let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src);
         // 源码 witness 未通过的变体不进 campaign：门控必须真的挡住测量，而不是只改标签。
         {
             let failed = self
@@ -3618,6 +3642,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     }
                 });
                 if !rejected.is_empty() {
+                    for id in &rejected {
+                        let report = gate.quarantine_dropped(id, "witness_rejected");
+                        let _ = gate.store().save(&report);
+                    }
                     if let Ok(mut m) = self.gate_summary.lock() {
                         for id in &rejected {
                             m.push((id.clone(), "witness_rejected".to_string()));
@@ -3640,11 +3668,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         }
         // SeedAgent：必须在 admit 之前——ArtifactKey.seeds_sha256 要记录本轮实际种子。
         self.seed_pass(&sweep.ready).await;
-        // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
-        let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src);
         let (admitted, reports) = gate.admit_all(&sweep.ready, &sweep.dropped);
         if let Ok(mut m) = self.gate_summary.lock() {
-            m.clear();
+            // 不 clear：witness_rejected 已经写进摘要，clear 会把"为什么没跑"擦掉。
             for r in &reports {
                 let stage = match r.stage {
                     crate::gate::GateStage::Admitted => "admitted",
@@ -3652,7 +3678,11 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     crate::gate::GateStage::Ungated => "ungated",
                     _ => "other",
                 };
-                m.push((r.key.id.clone(), format!("{stage}({})", r.admit_reason)));
+                let label = format!("{stage}({})", r.admit_reason);
+                match m.iter_mut().find(|(id, _)| id == &r.key.id) {
+                    Some(slot) => slot.1 = label,
+                    None => m.push((r.key.id.clone(), label)),
+                }
             }
         }
         for report in &reports {

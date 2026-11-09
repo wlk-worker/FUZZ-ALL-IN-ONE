@@ -341,6 +341,10 @@ impl OpenAiLlmClient {
 }
 
 impl LlmClient for OpenAiLlmClient {
+    fn tokens_used(&self) -> u64 {
+        self.tokens.get()
+    }
+
     fn complete(
         &self,
         req: LlmRequest,
