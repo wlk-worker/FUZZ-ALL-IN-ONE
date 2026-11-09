@@ -434,3 +434,40 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
 - replay candidates 未去重、只收 candidate；union 未披露参与槽位数。
 
 **断言**：`cargo test --workspace` 429 passed / 0 failed / 4 ignored；clippy 0 error。
+
+## D21. 第三次专家复审（d4f4a84 + smallvec-2）后的修复（2026-11-10）
+
+专家确认：R1 数字真实但语义被高估；R2 是**纯函数活锁**；并实测出一条仍可伪造 confirmed 的
+`oracle` JSON 通道。本轮按优先级修复：
+
+**repair 活锁（架构 B1）**
+- 新增 `Stage::DegradedTerminal`（`legal_actions=[]`、`round_complete=true`）。
+- `RoundInputs.repair_attempts` 来自 `campaign_attempts`（每次 campaign-set +1）：
+  第一次 `no_measured_variant` → `RepairPending`；修完仍无产出 → `DegradedTerminal`。
+- `round_failed()` 增加兜底：已跑 ≥2 次 campaign-set 且 `measured_variants==0` 即止损，
+  不再让 Manager 派活到底。
+- witness 拒绝进入 `repair_failures`、`BlockedVariant` 与 gate 理由（含 targets 摘要）；
+  同一 id 第 2 次被拒即 drop。此前它只做过滤，三振机制对其永不生效。
+
+**超时与脏目录（架构/验收）**
+- campaign_driver 在 agent-round 超时/看门狗时写 `round_verdict.json(status=timeout,
+  marker_eligible=false)`，不再只有 report 里一行 null。
+- `archive_attempt` 返回 None 且轮目录仍存在 → 直接失败，拒绝在旧 harness 冒充新产物的
+  脏目录上继续。
+
+**证据（AppSec）**
+- `oracle-assert` 必须同时有结构化 `source`；无 source 的 `"oracle"` 键不再晋升。
+  这关掉专家实测的“一行 JSON 直接 confirmed”最便宜通道。真正关闭仍需证据目录隔离或
+  findings 重放自证（未做，见下）。
+
+**报告**
+- `tokens(归属)` 列改用 `tokens_attributed`（此前与预算列重复，都是 `tokens`）。
+- smoke 的 `too_slow` 只写 `soft_fails`，不再作为隔离理由。
+
+**仍未做（需下一批）**
+- witness 靶点可达性：guidance 第 1 节里的私有方法（如 `extend_fallback`）仍会成为靶点，
+  导致合规变体在原理上无法 3/3；本轮只保证拒绝后不再活锁。
+- 证据目录仍 agent 可写；`source` 仍是自声明，findings 重放自证未实现。
+- `global_layer.json` 的 execs=0、R1 旧二进制基线、smoke 崩溃是否隔离的口径未统一。
+
+**断言**：`cargo test --workspace` 430 passed / 0 failed / 4 ignored；clippy 0 error。

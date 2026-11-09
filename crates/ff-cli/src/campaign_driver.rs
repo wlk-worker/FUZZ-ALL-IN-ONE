@@ -531,6 +531,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // complete 轮已在上面的 continue 跳过；否则旧 harnesses/ 会被当成本轮产物。
         if let Some(archived) = archive_attempt(&args.base, n, &out) {
             println!("[campaign] R{n} 上一 attempt 已移到 {}", archived.display());
+        } else if out.exists() {
+            // 归档失败仍继续 = 旧 harness 冒充本轮产物；宁可停下。
+            return Err(FuzzForgeError::State(format!(
+                "R{n} 归档上一 attempt 失败且目录仍存在：拒绝在脏目录继续"
+            )));
         }
         std::fs::create_dir_all(&out)
             .map_err(|e| FuzzForgeError::io(&out, e))?;
@@ -615,8 +620,18 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         {
             Ok(v) => v,
             Err(e) => {
-                // 看门狗/启动失败也要落 report（缺测记 null），否则"超时了"在盘上不可见。
+                // 看门狗/启动失败也要落 report（缺测记 null），并且留下机器可读的 verdict。
                 let _ = write_report(&args);
+                let verdict = serde_json::json!({
+                    "status": "timeout",
+                    "reason": format!("agent-round 超时或被看门狗终止：{e}"),
+                    "stage": "Timeout",
+                    "marker_eligible": false,
+                });
+                let _ = ff_store::atomic_write_json(
+                    &out.join("round_verdict.json"),
+                    &verdict,
+                );
                 return Err(e);
             }
         };
@@ -834,10 +849,14 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             Some((inside, total, raw)) => format!("{inside}/{total}（raw={raw}）"),
             None => "null".to_string(),
         };
+        let attributed_cell = {
+            let v = get("tokens_attributed");
+            if v == "null" { get("tokens") } else { v }
+        };
         rows.push((
             n,
             get("measured"),
-            get("tokens"),
+            attributed_cell,
             budget_cell,
             get("llm_error"),
             denom,

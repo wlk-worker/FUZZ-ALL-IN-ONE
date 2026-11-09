@@ -49,6 +49,8 @@ pub enum Stage {
     CoveragePending,
     /// 有 measured，但 coverage 尝试过且降级：轮次可结束，状态不是 complete。
     CoverageDegraded,
+    /// 修复后仍无有效变体：终态，不再允许派活（防止 repair 活锁）。
+    DegradedTerminal,
     /// 三件都齐了。
     RoundComplete,
 }
@@ -61,6 +63,7 @@ impl Stage {
             Stage::RepairPending => "RepairPending",
             Stage::CoveragePending => "CoveragePending",
             Stage::CoverageDegraded => "CoverageDegraded",
+            Stage::DegradedTerminal => "DegradedTerminal",
             Stage::RoundComplete => "RoundComplete",
         }
     }
@@ -72,7 +75,7 @@ impl Stage {
             Stage::CampaignPending => vec!["executor"],
             Stage::RepairPending => vec!["harness", "executor"],
             Stage::CoveragePending => vec!["coverage"],
-            Stage::CoverageDegraded | Stage::RoundComplete => Vec::new(),
+            Stage::CoverageDegraded | Stage::DegradedTerminal | Stage::RoundComplete => Vec::new(),
         }
     }
 }
@@ -114,6 +117,8 @@ pub struct RoundInputs {
     pub measured_variants: u32,
     /// 本轮计划出来的新方向数（`k_plan.1`）。K 被预算钳到 1 时它恒为 0。
     pub k_actual: u32,
+    /// 本轮已经派过几次 campaign-set（0 = 初次，>=1 = 修复后重跑）。
+    pub repair_attempts: u32,
 }
 
 /// 一轮的最终判定：stage / status / 是否允许写完成标记。
@@ -188,6 +193,15 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
     // 只有“真的计划了变体”才要求产出：K 被预算钳到 1 的精英轮没有变体，
     // 否则会 no_measured_variant → degraded → 重跑 → 同样钳制 → 永久死循环。
     if i.k_actual > 0 && i.measured_variants == 0 {
+        // 第一次给一次修复机会；修完仍无产出 → 终态，Manager 不许再派活。
+        if i.repair_attempts >= 1 {
+            return verdict(
+                Stage::DegradedTerminal,
+                "degraded",
+                true,
+                "no_measured_variant_after_repair",
+            );
+        }
         return verdict(Stage::RepairPending, "degraded", true, "no_measured_variant");
     }
     if i.guidances_new >= 3 {
@@ -686,6 +700,7 @@ pub struct RoundDispatcher {
     k_plan: Mutex<(u32, u32, String)>,
     /// executor 跑完 0 measured 时置真（硬门：立即止损）。
     measured_zero: std::sync::atomic::AtomicBool,
+    campaign_attempts: std::sync::atomic::AtomicU32,
     /// 本轮准入摘要（id, `stage(reason)`），进 round_report 的 `gate:` 行。
     gate_summary: Mutex<Vec<(String, String)>>,
     /// 执行期探针与 gate 结论相反的次数。
@@ -1318,6 +1333,7 @@ impl RoundDispatcher {
             direction_prompt: Mutex::new(std::collections::BTreeMap::new()),
             k_plan: Mutex::new((0, 0, "未扇出".to_string())),
             measured_zero: std::sync::atomic::AtomicBool::new(false),
+            campaign_attempts: std::sync::atomic::AtomicU32::new(0),
             gate_summary: Mutex::new(Vec::new()),
             gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
             coverage_degraded: std::sync::atomic::AtomicBool::new(false),
@@ -3458,6 +3474,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             k_admitted: self.k_admitted.load(std::sync::atomic::Ordering::Relaxed),
             measured_variants: self.measured_variants(),
             k_actual: self.k_plan.lock().map(|g| g.1).unwrap_or(0),
+            repair_attempts: self
+                .campaign_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
             guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
             coverage_attempted: self
                 .coverage_attempted
@@ -3724,6 +3743,8 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 )
             }
         };
+        self.campaign_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 确定性 Seed/Dictionary 组件：源码字面量 -> dictionary/tokens.dict，
         // 通用边界输入 -> seeds/。全程无 LLM。
         let seed_root = self.ctx.env.root();
@@ -3756,9 +3777,37 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     }
                 });
                 if !rejected.is_empty() {
+                    let mut drop_ids: Vec<String> = Vec::new();
                     for id in &rejected {
-                        let report = gate.quarantine_dropped(id, "witness_rejected");
+                        let summary = self
+                            .witness
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(id).cloned())
+                            .unwrap_or_default();
+                        let report = gate
+                            .quarantine_dropped(id, &format!("witness_rejected: {summary}"));
                         let _ = gate.persist(&report);
+                        self.record_blocked_variant(BlockedVariant::execution_failed(
+                            id.clone(),
+                            "witness-rejected",
+                            summary,
+                            None,
+                        ));
+                        let n = if let Ok(mut m) = self.repair_failures.lock() {
+                            let n = m.entry(id.clone()).or_insert(0);
+                            *n += 1;
+                            *n
+                        } else {
+                            0
+                        };
+                        if n >= 2 {
+                            drop_ids.push(id.clone());
+                        }
+                    }
+                    if !drop_ids.is_empty() {
+                        sweep.dropped.extend(drop_ids);
+                        self.save_repair_failures();
                     }
                     if let Ok(mut m) = self.gate_summary.lock() {
                         for id in &rejected {
@@ -4213,7 +4262,13 @@ impl SubAgentRunner for RoundDispatcher {
     }
 
     fn round_failed(&self) -> bool {
+        // 0 measured 是失败；跑过 >=2 次 campaign-set 仍没有有效变体也是失败（防活锁）。
         self.measured_zero.load(std::sync::atomic::Ordering::Relaxed)
+            || (self
+                .campaign_attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2
+                && self.measured_variants() == 0)
     }
 
     fn stage_label(&self) -> String {
@@ -4257,7 +4312,10 @@ impl SubAgentRunner for RoundDispatcher {
 
     fn round_complete(&self) -> bool {
         // 终态 = complete 或 degraded（degraded 也结束本轮，但状态绝不是 complete）。
-        matches!(self.stage(), Stage::RoundComplete | Stage::CoverageDegraded)
+        matches!(
+            self.stage(),
+            Stage::RoundComplete | Stage::CoverageDegraded | Stage::DegradedTerminal
+        )
     }
 }
 
@@ -5707,6 +5765,42 @@ mod tests {
         });
         assert_eq!(overflow.status, "degraded");
         assert_eq!(overflow.reason, "k_overflow");
+    }
+
+    #[test]
+    fn no_measured_variant_is_terminal_after_one_repair() {
+        let first = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 1,
+            ran_campaign: true,
+            guidances_new: 0,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 0,
+            k_actual: 1,
+            repair_attempts: 0,
+            ..Default::default()
+        });
+        assert_eq!(first.stage, Stage::RepairPending);
+        assert_eq!(first.reason, "no_measured_variant");
+        let repaired = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 1,
+            ran_campaign: true,
+            guidances_new: 0,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 0,
+            k_actual: 1,
+            repair_attempts: 1,
+            ..Default::default()
+        });
+        assert_eq!(repaired.stage, Stage::DegradedTerminal);
+        assert_eq!(repaired.reason, "no_measured_variant_after_repair");
+        assert_eq!(repaired.status, "degraded");
+        assert!(repaired.marker_eligible);
     }
 
     #[test]

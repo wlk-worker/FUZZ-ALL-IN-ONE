@@ -737,6 +737,9 @@ impl Gate {
             r.admitted = false;
             r.evidence_eligible = false;
             r.admit_reason = format!("smoke_failed: {}", report.reason);
+        } else if report.reason.contains("too_slow") {
+            // 活性下限只作告警，不作为隔离理由（慢目标不是违约）。
+            r.soft_fails.push(format!("smoke: {}", report.reason));
         }
         r.smoke = Some(report.clone());
         r.updated_at_unix = now_unix();

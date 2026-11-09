@@ -374,7 +374,9 @@ fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str 
     {
         return "sanitizer";
     }
-    if meta.oracle.is_some() {
+    // oracle 也必须是结构化产者签名：agent 可写 JSON 里一行 "oracle" 不能直接晋升
+    // （专家实测：无 source、无 ASan 的 oracle 键即可伪造 confirmed）。
+    if trusted && meta.oracle.is_some() {
         return "oracle-assert";
     }
     if meta.attribution_kind.as_deref() == Some("library-contract")
@@ -926,6 +928,7 @@ mod tests {
         let oracle_meta = TriageMeta {
             attribution_kind: Some("library-contract".to_string()),
             oracle: Some("Invariant".to_string()),
+            source: Some("orchestrator".to_string()),
             ..TriageMeta::default()
         };
         assert_eq!(
