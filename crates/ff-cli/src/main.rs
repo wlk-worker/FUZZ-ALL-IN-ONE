@@ -753,6 +753,11 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         .map_err(|e| FuzzForgeError::io(&path, e))?;
     // 机器可读汇总：消费端不再用前缀切 markdown（tokens= 会撞 tokens_attributed=）。
     let report_json = args.out.join("round_report.json");
+    let duplicates: serde_json::Value =
+        std::fs::read_to_string(args.out.join("state/duplicates.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
     let body = serde_json::json!({
         "round_status": report.round_status,
         "round_reason": report.round_reason,
@@ -768,6 +773,14 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         "marker_eligible": report.marker_eligible,
         "k_requested": report.k_plan.0,
         "k_actual": report.k_plan.1,
+        "k_launched": report.k_launched,
+        "k_variants": report.k_variants,
+        "k_admitted": report.k_admitted,
+        "k_measured": report.k_measured,
+        "k_exited_ok": report.k_exited_ok,
+        "slot_status": report.slot_status,
+        "empty_mutations": report.empty_mutations,
+        "duplicates": duplicates,
         "variant_checks": report.variant_checks,
         "guidance_consumed": report.guidance_consumed,
         "witness": report.witness,
@@ -778,10 +791,16 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
     )
     .map_err(|e| FuzzForgeError::io(&report_json, e))?;
     // 机器可读判定：stage/status/marker_eligible 同源写入，driver 不再解析 markdown。
+    // F3：coverage_status 进 verdict，并断言"coverage ok 却判 not_attempted"这种自相矛盾不会再出现。
+    debug_assert!(
+        !(report.coverage_status == "ok" && report.round_reason == "coverage_not_attempted"),
+        "verdict 不一致：coverage_status=ok 但 reason=coverage_not_attempted"
+    );
     let verdict = serde_json::json!({
         "status": report.round_status,
         "stage": format!("{:?}", report.stage),
         "reason": report.round_reason,
+        "coverage_status": report.coverage_status,
         "marker_eligible": report.marker_eligible,
     });
     let vpath = args.out.join("round_verdict.json");

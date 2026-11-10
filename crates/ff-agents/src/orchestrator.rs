@@ -942,10 +942,44 @@ pub struct SweepOutcome {
     pub ready: Vec<String>,
     pub failed: Vec<(String, String)>,
     pub dropped: Vec<String>,
+    /// P0-2：按源码字节判定的重复槽位（duplicate_id, first_id），提前隔离、不进 seed/gate/smoke。
+    pub duplicates: Vec<(String, String)>,
 }
 
 /// 同槽 repair 连续失败上限；达到即 Dropped。
 pub const MAX_REPAIR_FAILURES: u32 = 3;
+
+/// `coverage/attempt.json` 是否落过终态（status=ok）；verdict 的磁盘回退用，读不动就 false。
+fn coverage_attempt_ok(path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v.get("status").and_then(|s| s.as_str()) == Some("ok")
+}
+
+/// 按源码字节识别重复 harness（生成阶段提前隔离）。
+/// 返回 `duplicate_id -> first_id`；按给定 id 顺序决定保留者（精英槽在前）。
+fn duplicate_harness_bodies(
+    dir: &std::path::Path,
+    ids: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    let mut seen: std::collections::HashMap<Vec<u8>, String> = std::collections::HashMap::new();
+    let mut out = std::collections::BTreeMap::new();
+    for id in ids {
+        let Ok(bytes) = std::fs::read(dir.join(format!("harness_{id}.rs"))) else {
+            continue;
+        };
+        if let Some(first) = seen.get(&bytes) {
+            out.insert(id.clone(), first.clone());
+        } else {
+            seen.insert(bytes, id.clone());
+        }
+    }
+    out
+}
 
 /// repair 计数落盘到轮外（`<base>/state/repair_failures.json`）：
 /// `campaign_driver` 每轮 spawn 新进程，进程内 HashMap 跨轮永远是 0（M1）。
@@ -2677,7 +2711,37 @@ impl RoundDispatcher {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
-        for id in list_harness_ids(&root.join("harnesses")) {
+        let ids = list_harness_ids(&root.join("harnesses"));
+        // P0-2：同源码重复槽位在 compile 之前就隔离，别等 seed/gate/smoke 白做一轮（R8 0002）。
+        let dup = duplicate_harness_bodies(&root.join("harnesses"), &ids);
+        if !dup.is_empty() {
+            let path = root.join("state/duplicates.json");
+            let mut merged: std::collections::BTreeMap<String, String> =
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+            for (id, first) in &dup {
+                tracing::warn!(
+                    harness = %id,
+                    duplicate_of = %first,
+                    "同源码重复槽位（生成阶段提前隔离，不进 seed/gate/smoke）"
+                );
+                merged.insert(id.clone(), first.clone());
+                if let Ok(mut m) = self.slot_status.lock() {
+                    m.insert(id.clone(), "empty_mutation".to_string());
+                }
+                out.duplicates.push((id.clone(), first.clone()));
+            }
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, serde_json::to_vec_pretty(&merged).unwrap_or_default());
+        }
+        for id in ids {
+            if dup.contains_key(&id) {
+                continue;
+            }
             // 同槽修复失败达到上限 -> Dropped：显式列出（gate 会写 quarantined）。
             if failures.get(&id).copied().unwrap_or(0) >= MAX_REPAIR_FAILURES {
                 tracing::warn!(harness = %id, "repair 失败达到上限，本槽 Dropped");
@@ -3791,6 +3855,12 @@ impl RoundDispatcher {
         );
     }
 
+    /// coverage 已在本轮落过终态（磁盘证据）。verdict 的防御性回退：
+    /// 内存 latch 可能被 repair 重跑清掉，但磁盘上的 attempt 已经 ok。
+    fn coverage_attempt_terminal(&self) -> bool {
+        coverage_attempt_ok(&self.ctx.env.root().join("coverage/attempt.json"))
+    }
+
     /// 有 measured 槽位却拿不到 per-fuzzer profile（repair 重跑会生成新 id）。
     fn variant_profiles_missing(&self) -> bool {
         let root = self.ctx.env.root();
@@ -4269,7 +4339,8 @@ impl RoundDispatcher {
             guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
             coverage_attempted: self
                 .coverage_attempted
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .load(std::sync::atomic::Ordering::Relaxed)
+                || (!self.variant_profiles_missing() && self.coverage_attempt_terminal()),
             coverage_degraded: self
                 .coverage_degraded
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -4886,12 +4957,14 @@ impl RoundDispatcher {
         if let Ok(mut slot) = self.attribution.lock() {
             *slot = results.clone();
         }
-        // 新一次 campaign-set 之后，coverage 结果（以及基于它的变体校验）已经过期：
-        // 清掉 latch，让 Manager 重新进 CoveragePending（force 重算新 id 的 profile）。
-        self.coverage_attempted
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.coverage_degraded
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // 只有确实缺 profile（repair 重跑引入了新 id）才清 latch；否则保留本轮 coverage
+        // 已完成的事实，避免 verdict 读到 false 后误判 coverage_not_attempted（R8 假 failed）。
+        if self.variant_profiles_missing() {
+            self.coverage_attempted
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.coverage_degraded
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(format!(
             "跑了 {k} 路 campaign：测量成功 {measured} / 失败 {}，Repair 指令 {repairs} 份。归因表 `{}`。",
             k - measured,
@@ -4943,13 +5016,18 @@ impl SubAgentRunner for RoundDispatcher {
 
     fn round_failed(&self) -> bool {
         // 0 measured 是失败；跑过 >=2 次 campaign-set 仍没有有效变体也是失败（防活锁）。
+        // 但必须先把 coverage 跑完：repair 后若 latch 已被清（缺 profile），要允许 Manager
+        // 派一次 coverage，否则会像 R8 一样在 coverage 之前硬停，verdict 永远看不到 ok。
         self.measured_zero
             .load(std::sync::atomic::Ordering::Relaxed)
             || (self
                 .campaign_attempts
                 .load(std::sync::atomic::Ordering::Relaxed)
                 >= 2
-                && self.measured_variants() == 0)
+                && self.measured_variants() == 0
+                && self
+                    .coverage_attempted
+                    .load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn stage_label(&self) -> String {
@@ -6548,6 +6626,58 @@ mod tests {
             Some("/x/src/a.rs:1:2")
         );
         assert_eq!(prefer_crate_frame(None, None), None);
+    }
+
+    #[test]
+    fn coverage_attempt_ok_reads_disk_terminal_state() {
+        let d = std::env::temp_dir().join(format!("ff-cov-attempt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("attempt.json");
+        std::fs::write(&p, "{\"status\":\"ok\"}").unwrap();
+        assert!(coverage_attempt_ok(&p));
+        std::fs::write(&p, "{\"status\":\"failed\"}").unwrap();
+        assert!(!coverage_attempt_ok(&p));
+        std::fs::write(&p, "not json").unwrap();
+        assert!(!coverage_attempt_ok(&p));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn repair_without_variants_is_degraded_terminal_not_coverage_failed() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 2,
+            ran_campaign: true,
+            prev_guidance_present: true,
+            guidance_branch_gain: Some(0),
+            k_target: 4,
+            k_actual: 3,
+            measured_variants: 0,
+            repair_attempts: 1,
+            coverage_attempted: true,
+            ..Default::default()
+        });
+        assert_eq!(v.stage, Stage::DegradedTerminal);
+        assert_eq!(v.status, "degraded");
+        assert!(v.marker_eligible, "repair 后无变体是 degraded 收尾，不是 failed");
+        assert_ne!(v.reason, "coverage_not_attempted");
+    }
+
+    #[test]
+    fn duplicate_harness_bodies_keeps_first_and_flags_later() {
+        let d = std::env::temp_dir().join(format!("ff-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("harness_0001.rs"), b"same").unwrap();
+        std::fs::write(d.join("harness_0002.rs"), b"same").unwrap();
+        std::fs::write(d.join("harness_0003.rs"), b"other").unwrap();
+        let ids = vec!["0001".to_string(), "0002".to_string(), "0003".to_string()];
+        let dup = duplicate_harness_bodies(&d, &ids);
+        assert_eq!(dup.get("0002").map(String::as_str), Some("0001"));
+        assert!(!dup.contains_key("0001"));
+        assert!(!dup.contains_key("0003"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
