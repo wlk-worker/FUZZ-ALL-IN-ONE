@@ -17,7 +17,27 @@ use async_trait::async_trait;
 use ff_core::{ChatMessage, FuzzForgeError, LlmClient, ToolCall, ToolChoice, ToolRequest, ToolResponse};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+/// 读取秒级环境变量；0/非法值回退默认值。
+fn env_secs(name: &str, default: u64) -> Duration {
+    let secs = std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default);
+    Duration::from_secs(secs)
+}
+
+/// 单次 LLM 请求的硬超时（外层兜底，独立于 reqwest 的 client timeout）。
+fn llm_request_budget() -> Duration {
+    env_secs("FF_LLM_REQUEST_SECS", 120)
+}
+
+/// 一次 send_agent_task 派活的硬超时；必须大于单个 agent 的 stage budget。
+fn dispatch_budget() -> Duration {
+    env_secs("FF_DISPATCH_TIMEOUT_SECS", 1800)
+}
 
 /// 注入给 agent 的"下一步必须给出三段式推理"提醒。
 pub const NEXT_ACTION_PLANNING: &str = "**ACTION PLANNING**: 用 Reasoning / Thought / Action 三段说明下一步；一次只做一个动作。";
@@ -670,12 +690,13 @@ impl AgentSession {
                 temperature: self.cfg.temperature,
                 tool_choice: ToolChoice::Auto,
             };
-            let resp = match llm.complete_tools(req).await {
-                Ok(r) => {
+            let req_budget = llm_request_budget();
+            let resp = match tokio::time::timeout(req_budget, llm.complete_tools(req)).await {
+                Ok(Ok(r)) => {
                     consecutive_timeouts = 0;
                     r
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let text = e.to_string();
                     if is_timeout_error(&text) {
                         consecutive_timeouts += 1;
@@ -694,6 +715,27 @@ impl AgentSession {
                         continue;
                     }
                     return Err(e);
+                }
+                Err(_) => {
+                    // 外层请求级超时：即使 reqwest 层卡住，也必须变成可分类的 llm_timeout。
+                    let text = format!(
+                        "llm_timeout: request timeout after {}s",
+                        req_budget.as_secs()
+                    );
+                    consecutive_timeouts += 1;
+                    self.stats.tool_errors += 1;
+                    if consecutive_timeouts >= 3 {
+                        return Err(FuzzForgeError::Llm(format!(
+                            "llm_timeout: 连续 3 次 LLM 请求超时（{text}）"
+                        )));
+                    }
+                    self.history.push(ChatMessage::User {
+                        content: format!(
+                            "【LLM 超时】上一次请求超时（第 {consecutive_timeouts}/3 次）。\
+                             请缩小输出、直接给出下一步动作；连续 3 次超时会终止本 agent。"
+                        ),
+                    });
+                    continue;
                 }
             };
 
@@ -1081,16 +1123,29 @@ impl AgentSession {
             self.push_tool_result(call, &obs);
             return;
         }
-        match runner.dispatch(&agent, &task).await {
-            Ok(reason) => {
+        let dispatched =
+            tokio::time::timeout(dispatch_budget(), runner.dispatch(&agent, &task)).await;
+        match dispatched {
+            Ok(Ok(reason)) => {
                 tracing::info!(agent = %agent, reason = %reason, "子 agent 已结束");
                 let obs = format!("子 agent `{agent}` 已结束：{reason}");
                 self.push_tool_result(call, &obs);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(agent = %agent, error = %e, "子 agent 派活失败");
                 self.stats.tool_errors += 1;
                 self.push_tool_result(call, &format!("派活失败：{e}"));
+            }
+            Err(_) => {
+                tracing::warn!(agent = %agent, "子 agent 派活超时");
+                self.stats.tool_errors += 1;
+                self.push_tool_result(
+                    call,
+                    &format!(
+                        "派活超时（>{}s）：该子 agent 未在预算内结束，按失败处理",
+                        dispatch_budget().as_secs()
+                    ),
+                );
             }
         }
     }
@@ -1277,6 +1332,19 @@ fn repair_tool_pairing(history: &mut Vec<ChatMessage>) {
             }
         }
         i = insert_at;
+    }
+}
+
+#[cfg(test)]
+mod timeout_budget_tests {
+    use super::*;
+
+    #[test]
+    fn env_secs_parses_and_falls_back() {
+        assert_eq!(env_secs("FF_TEST_UNSET_ENV_XYZ", 7).as_secs(), 7);
+        std::env::set_var("FF_TEST_ENV_SECS_XYZ", "3");
+        assert_eq!(env_secs("FF_TEST_ENV_SECS_XYZ", 7).as_secs(), 3);
+        std::env::remove_var("FF_TEST_ENV_SECS_XYZ");
     }
 }
 

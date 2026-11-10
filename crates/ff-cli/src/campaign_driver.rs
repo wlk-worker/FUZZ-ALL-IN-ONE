@@ -215,7 +215,7 @@ fn archive_attempt(base: &Path, round: u32, out: &Path) -> Option<PathBuf> {
 }
 
 async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, FuzzForgeError> {
-    run_ff_env(args, &[], timeout).await
+    run_ff_env(args, &[], timeout, None).await
 }
 
 /// 每轮子进程硬超时：harness 生成 + campaign + coverage 的最坏情况给足，但绝不无限等。
@@ -249,6 +249,7 @@ async fn run_ff_env(
     args: &[String],
     envs: &[(&str, String)],
     timeout: std::time::Duration,
+    heartbeat: Option<PathBuf>,
 ) -> Result<bool, FuzzForgeError> {
     let mut cmd = tokio::process::Command::new(exe()?);
     for (k, v) in envs {
@@ -266,31 +267,71 @@ async fn run_ff_env(
     let mut child = cmd
         .spawn()
         .map_err(|e| FuzzForgeError::State(format!("子命令启动失败: {e}")))?;
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Err(_) => {
-            // 只杀直接子进程不够：fuzz 进程由 ff-exec 放进独立进程组，
-            // 父进程死掉后它们会变成孤儿继续写 --base。先按 PPid 链把后代全杀掉。
-            if let Some(pid) = child.id() {
-                let kids = descendants_of(pid);
-                for p in &kids {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-9", &p.to_string()])
-                        .status();
+    // D19 + 心跳看门狗：tokio::time::timeout 只能包住"子进程正常等待"，
+    // 对同步死锁/执行器卡死不可靠；用父进程轮询心跳做真正的兜底。
+    let stale_after = heartbeat_stale_secs();
+    let started = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
+            Ok(Ok(status)) => return Ok(status.success()),
+            Ok(Err(e)) => return Err(FuzzForgeError::State(format!("子命令等待失败: {e}"))),
+            Err(_) => {
+                if started.elapsed() >= timeout {
+                    kill_child_tree(&mut child).await;
+                    return Err(FuzzForgeError::State(format!(
+                        "子命令超时（{}s）：已 kill 子进程及其后代，本轮判失败",
+                        timeout.as_secs()
+                    )));
                 }
-                if !kids.is_empty() {
-                    tracing::warn!(pid, descendants = kids.len(), "超时：已 kill 后代进程");
+                if let Some(hb) = &heartbeat {
+                    if heartbeat_stale(hb, stale_after, started) {
+                        kill_child_tree(&mut child).await;
+                        return Err(FuzzForgeError::State(format!(
+                            "子命令心跳停更（>{}s 无更新）：判定卡死，已 kill 子进程及其后代",
+                            stale_after.as_secs()
+                        )));
+                    }
                 }
             }
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            Err(FuzzForgeError::State(format!(
-                "子命令超时（{}s）：已 kill 子进程及其后代，本轮判失败",
-                timeout.as_secs()
-            )))
         }
-        Ok(Err(e)) => Err(FuzzForgeError::State(format!("子命令等待失败: {e}"))),
-        Ok(Ok(status)) => Ok(status.success()),
     }
+}
+
+fn heartbeat_stale_secs() -> std::time::Duration {
+    let secs = std::env::var("FF_HEARTBEAT_STALE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(300);
+    std::time::Duration::from_secs(secs)
+}
+
+/// 心跳文件是否停更。文件不存在时给启动宽限 `stale`：Manager 首次派活前本来就没有心跳。
+fn heartbeat_stale(
+    path: &Path,
+    stale: std::time::Duration,
+    started: tokio::time::Instant,
+) -> bool {
+    match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(t) => t.elapsed().map(|e| e > stale).unwrap_or(true),
+        Err(_) => started.elapsed() > stale,
+    }
+}
+
+async fn kill_child_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let kids = descendants_of(pid);
+        for p in &kids {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &p.to_string()])
+                .status();
+        }
+        if !kids.is_empty() {
+            tracing::warn!(pid, descendants = kids.len(), "看门狗：已 kill 后代进程");
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 /// 进程树里所有后代（按 /proc 的 PPid 链）。
@@ -727,6 +768,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             ],
             &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat(),
             round_deadline,
+            Some(out.join("state/heartbeat.json")),
         )
         .await
         {
@@ -1670,6 +1712,39 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
         "smoke" => Some((8, 60, 16, 14, 3_000_000)),
         "campaign" => Some((8, 600, 18, 16, 6_000_000)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn heartbeat_missing_within_grace_is_not_stale() {
+        let started = tokio::time::Instant::now();
+        let p = Path::new("/nonexistent/ff-hb-test.json");
+        assert!(!heartbeat_stale(p, Duration::from_secs(300), started));
+    }
+
+    #[test]
+    fn heartbeat_missing_after_grace_is_stale() {
+        let started = tokio::time::Instant::now() - Duration::from_secs(400);
+        let p = Path::new("/nonexistent/ff-hb-test.json");
+        assert!(heartbeat_stale(p, Duration::from_secs(300), started));
+    }
+
+    #[test]
+    fn heartbeat_existing_old_is_stale() {
+        let d = std::env::temp_dir().join(format!("ff-hb-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let p = d.join("heartbeat.json");
+        std::fs::write(&p, "{}").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let started = tokio::time::Instant::now();
+        assert!(heartbeat_stale(&p, Duration::ZERO, started));
+        assert!(!heartbeat_stale(&p, Duration::from_secs(300), started));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

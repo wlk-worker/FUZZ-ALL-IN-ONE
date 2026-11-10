@@ -1562,7 +1562,9 @@ fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, budget: 
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
-    let _ = std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default());
+    if let Err(error) = std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default()) {
+        tracing::warn!(path = %path.display(), %error, "写 heartbeat 失败：外部看门狗会看不到进展");
+    }
 }
 
 /// 上一轮精英的 corpus 来源（campaign_driver 写 `<base>/elite.json`）。
@@ -2450,10 +2452,12 @@ impl RoundDispatcher {
                     }
                     let protocol =
                         e.contains("function.arguments") || e.contains("must be in JSON format");
+                    let lower = e.to_ascii_lowercase();
                     let llm = protocol
-                        || e.contains("llm error")
-                        || e.contains("HTTP 400")
-                        || e.contains("LLM");
+                        || lower.contains("llm error")
+                        || lower.contains("http 400")
+                        || lower.contains("llm_timeout")
+                        || lower.contains("llm");
                     if llm {
                         self.llm_error
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2680,6 +2684,12 @@ impl RoundDispatcher {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(&path, serde_json::to_vec_pretty(&map).unwrap_or_default());
+        }
+        if ok.is_empty() && !bad.is_empty() {
+            return Err(format!(
+                "harness 扇出全部失败：0/{} 正常退出（最可能是 LLM 超时/会话未启动）",
+                bad.len()
+            ));
         }
         Ok(format!(
             "已扇出 {k} 路 harness：正常退出 {} / 未完成 {}。",
