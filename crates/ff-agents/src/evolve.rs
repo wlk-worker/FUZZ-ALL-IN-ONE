@@ -806,15 +806,13 @@ fn type_aliases(src: &str, marker: &str) -> Vec<String> {
         if alias.is_empty() || alias.chars().any(|c| !is_ident_char(c)) {
             continue;
         }
-        if rhs.starts_with(marker) {
-            let boundary_ok = rhs[marker.len()..]
-                .chars()
-                .next()
-                .map(|c| !is_ident_char(c))
-                .unwrap_or(true);
-            if boundary_ok {
-                out.push(alias.to_string());
-            }
+        // 别名 RHS 可能是 `smallvec::SmallVec<...>`（带完整路径），
+        // 不能只比 `starts_with(marker)`，否则最常见的 `type V = crate::Type<..>`
+        // 全部识别不到（专家复现的 R2 假阴性根因之一）。
+        let base = rhs.split('<').next().unwrap_or(rhs).trim();
+        let seg = base.rsplit("::").next().unwrap_or(base).trim();
+        if seg == marker {
+            out.push(alias.to_string());
         }
     }
     out.sort();
@@ -823,6 +821,72 @@ fn type_aliases(src: &str, marker: &str) -> Vec<String> {
 }
 
 /// `let v: Alias` / `fn f(v: Alias)` 里的变量名（接收者）。
+/// `<Ty as Trait>::method(...)` / `<Ty>::method(...)`（UFCS）。
+fn ufcs_call(src: &str, ty: &str, method: &str) -> bool {
+    if ty.is_empty() || method.is_empty() {
+        return false;
+    }
+    for pat in [format!("<{ty} as "), format!("<{ty}>")] {
+        let mut from = 0usize;
+        while let Some(rel) = src[from..].find(&pat) {
+            let i = from + rel;
+            let end = (i + 400).min(src.len());
+            if src[i..end].contains(&format!(">::{method}(")) {
+                return true;
+            }
+            from = i + pat.len();
+        }
+    }
+    false
+}
+
+/// `let mut v = Alias::new();` / `let v = &Alias { .. };` 这类没写类型注解的接收者。
+fn constructed_receivers(src: &str, ty: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if ty.is_empty() {
+        return out;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find("let ") {
+        let i = from + rel;
+        let rest = &src[i + 4..];
+        let Some(eq) = rest.find('=') else {
+            from = i + 4;
+            continue;
+        };
+        let lhs = &rest[..eq];
+        let rhs = rest[eq + 1..].trim_start();
+        let rhs = rhs.strip_prefix('&').map(|r| r.trim_start()).unwrap_or(rhs);
+        let boundary = rhs
+            .strip_prefix(ty)
+            .map(|tail| {
+                tail.chars()
+                    .next()
+                    .map(|c| !is_ident_char(c))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        if boundary {
+            let tail = rhs.strip_prefix(ty).unwrap_or(rhs).trim_start();
+            if tail.starts_with("::") || tail.starts_with('{') {
+                let name: String = lhs
+                    .trim_start()
+                    .trim_start_matches("mut ")
+                    .chars()
+                    .take_while(|c| is_ident_char(*c))
+                    .collect();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+        }
+        from = i + 4;
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn alias_receivers(src: &str, alias: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut from = 0usize;
@@ -944,12 +1008,27 @@ fn calls_owner_method(src: &str, owner: &str, method: &str) -> bool {
     if marker.is_empty() {
         return false;
     }
-    if qualified_call(src, &marker, method) {
+    if qualified_call(src, &marker, method) || ufcs_call(src, &marker, method) {
         return true;
     }
     // `type V = SmallVec<...>; let mut v: V = SmallVec::new(); v.insert_mut(...)`
     // 这种最常见写法里接收者被解析成别名 V，必须再解析一层到真实变量名。
     let aliases = type_aliases(src, &marker);
+    // 别名限定静态调用 `SV4::from(...)`、UFCS `<SV4 as Trait>::from(...)`。
+    for alias in &aliases {
+        if qualified_call(src, alias, method) || ufcs_call(src, alias, method) {
+            return true;
+        }
+    }
+    // 没写类型注解的接收者：`let mut g = SV4::new(); g.push_mut(..)`。
+    for ty in std::iter::once(marker.as_str()).chain(aliases.iter().map(|a| a.as_str())) {
+        if constructed_receivers(src, ty)
+            .iter()
+            .any(|var| method_call(src, var, method))
+        {
+            return true;
+        }
+    }
     let mut from = 0usize;
     while let Some(rel) = src[from..].find(&marker) {
         let i = from + rel;
@@ -1496,4 +1575,44 @@ mod tests {
         assert_eq!(pool.len(), 1, "{pool:?}");
         assert_eq!(pool[0].key(), a.key());
     }
+    fn spec_with(owner: &str, method: &str) -> DirectionSpec {
+        let mut api = ApiId::new("src", owner, method, "src/lib.rs", true);
+        api.branches_total = 2;
+        DirectionSpec::new(
+            Direction::CoverageGap {
+                api: api.key(),
+            },
+            vec![api],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn witness_accepts_alias_qualified_ufcs_and_inferred_receivers() {
+        let owner = "smallvec::SmallVec";
+        let variant = r#"
+type SV4 = smallvec::SmallVec<u8, 4>;
+fn h() {
+    let a = SV4::from(&[1u8][..]);
+    let b = <SV4 as From<&[u8]>>::from(&[2u8][..]);
+    let mut g = SV4::new();
+    g.push_mut(3);
+    let d = <SV4>::from(&[4u8][..]);
+    let _ = (a, b, d);
+}
+"#;
+        let from_gate = witness_gate("", variant, &spec_with(owner, "from"));
+        assert_eq!(from_gate.summary(), "targets=1/1 anti=0 diff=true", "{}", from_gate.summary());
+        let push_gate = witness_gate("", variant, &spec_with(owner, "push_mut"));
+        assert_eq!(push_gate.summary(), "targets=1/1 anti=0 diff=true", "{}", push_gate.summary());
+    }
+
+    #[test]
+    fn witness_still_rejects_missing_calls() {
+        let owner = "smallvec::SmallVec";
+        let variant = "fn h() { let _ = 1; }";
+        let gate = witness_gate("", variant, &spec_with(owner, "try_grow"));
+        assert!(gate.summary().starts_with("targets=0/1"), "{}", gate.summary());
+    }
+
 }

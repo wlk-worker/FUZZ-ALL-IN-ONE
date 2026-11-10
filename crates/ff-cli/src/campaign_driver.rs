@@ -100,7 +100,11 @@ fn union_coverage(out: &Path) -> Option<(usize, usize, usize)> {
             }
         }
     }
-    if raw.is_empty() && denom_set.is_empty() {
+    if denom_set.is_empty() {
+        return None;
+    }
+    // 分母存在但一个 profile 都没解析到 = 没测到，不能写成 0/N。
+    if raw.is_empty() {
         return None;
     }
     let inside = raw.intersection(&denom_set).count();
@@ -119,7 +123,12 @@ fn union_coverage(out: &Path) -> Option<(usize, usize, usize)> {
 fn cumulative_union(base: &Path) -> Option<(usize, usize, usize, usize)> {
     let mut denom_set: std::collections::BTreeSet<(String, u64, u64)> =
         std::collections::BTreeSet::new();
-    let first = round_dirs(base).into_iter().next()?;
+    // 首轮 coverage 可能失败（允许），找第一个真正有冻结分母的轮；找不到才返回 None。
+    let first = round_dirs(base).into_iter().find(|n| {
+        base.join(format!("r{n}"))
+            .join("coverage/denominator.json")
+            .is_file()
+    })?;
     let text = std::fs::read_to_string(
         base.join(format!("r{first}"))
             .join("coverage/denominator.json"),
@@ -411,7 +420,8 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
     let mut manifest = serde_json::json!({
         "crate": args.crate_name,
         "src": args.src.display().to_string(),
-        "rounds": args.planned_rounds(),
+        "planned_rounds": args.planned_rounds(),
+        "rounds_total": round_dirs(&args.base).len(),
         "rounds_completed": completed,
         "k": args.k,
         "fuzz_secs": args.fuzz_secs,
@@ -552,6 +562,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut frozen_denominator: Option<PathBuf> = None;
 
     let started = std::time::Instant::now();
+    let mut degraded_streak = 0u32;
     for n in 1..=u32::MAX {
         if let Some(total) = args.total_secs {
             if n > 1 && started.elapsed().as_secs() >= total {
@@ -586,9 +597,14 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                         .and_then(|s| s.as_str())
                         .map(|s| s.to_string())
                 });
-            if marker_sha.as_deref() == Some(current_sha.as_str())
-                && marker_status.as_deref() == Some("complete")
-            {
+            let marker_continued = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("continued").and_then(|x| x.as_bool()))
+                .unwrap_or(false);
+            let reusable = marker_status.as_deref() == Some("complete")
+                || (marker_status.as_deref() == Some("degraded") && marker_continued);
+            if marker_sha.as_deref() == Some(current_sha.as_str()) && reusable {
                 println!("[campaign] R{n} 已完成且源树未变（sha 一致），跳过");
                 if frozen_denominator.is_none() {
                     let d = out.join("coverage/denominator.json");
@@ -622,13 +638,17 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
             .map_err(|e| FuzzForgeError::io(&out, e))?;
-        // guidance 前递：上一轮 coverage_guidance -> 本轮 inputs/prev_guidance（只读输入）
+        // guidance 前递：此前所有轮未消费的方向都进池（orchestrator 用
+        // state/guidance_used.json 过滤）。只拷 r{n-1} 会丢掉未使用的方向。
         if n > 1 {
-            let prev = args
-                .base
-                .join(format!("r{}", n - 1))
-                .join("coverage_guidance");
-            if let Ok(it) = std::fs::read_dir(&prev) {
+            for prev_round in 1..n {
+                let prev = args
+                    .base
+                    .join(format!("r{prev_round}"))
+                    .join("coverage_guidance");
+                let Ok(it) = std::fs::read_dir(&prev) else {
+                    continue;
+                };
                 for e in it.flatten() {
                     let p = e.path();
                     let is_md = p.extension().map(|x| x == "md").unwrap_or(false);
@@ -645,7 +665,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     }
                     if (is_md && ff_agents::session::is_guidance_file(&p)) || is_meta {
                         if let Some(name) = p.file_name() {
-                            let _ = std::fs::copy(&p, out.join("inputs/prev_guidance").join(name));
+                            let dest = out.join("inputs/prev_guidance").join(name);
+                            if !dest.exists() {
+                                let _ = std::fs::copy(&p, &dest);
+                            }
                         }
                     }
                 }
@@ -829,9 +852,26 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 "complete".to_string()
             }
         });
+        // 专家 B：单轮 0 产出不再直接终止链；带方向池继续，最多连续 2 轮 degraded。
+        let verdict_reason = std::fs::read_to_string(out.join("round_verdict.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("reason").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let can_continue = marker_status == "degraded"
+            && degraded_streak < 2
+            && matches!(
+                verdict_reason.as_str(),
+                "no_measured_variant_after_repair"
+                    | "zero_guidance_gain"
+                    | "guidance_gain_unmeasured"
+                    | "elite_only_no_variant"
+            );
         let marker_body = serde_json::json!({
             "round": n,
             "status": marker_status,
+            "continued": can_continue,
+            "reason": verdict_reason,
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
             "completed_at": chrono_now(),
@@ -843,12 +883,19 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         .map_err(|e| FuzzForgeError::io(&marker, e))?;
         write_manifest(&args, completed_rounds(&args.base));
         if marker_status != "complete" {
-            // degraded 也写 marker，但绝不能当成“完成继续下一轮”：否则坏 lineage 向下传播。
+            if can_continue {
+                degraded_streak += 1;
+                println!(
+                    "[campaign] R{n} degraded（{verdict_reason}）：按方向池继续下一轮（连续 degraded={degraded_streak}/2）"
+                );
+                continue;
+            }
             let _ = write_report(&args);
             return Err(FuzzForgeError::State(format!(
-                "R{n} 状态为 {marker_status}（非 complete），停止进化链；重跑本命令会归档并重做该轮"
+                "R{n} 状态为 {marker_status}（{verdict_reason}），停止进化链；重跑本命令会归档并重做该轮"
             )));
         }
+        degraded_streak = 0;
 
         println!(
             "[campaign] ==== R{n}/{} end ====",
@@ -869,16 +916,33 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut total_measured: u64 = 0;
     let mut total_llm_error: u64 = 0;
     let mut bootstrap_total: u64 = 0;
+    let mut elite_skipped: Vec<u32> = Vec::new();
     let mut all_have_denominator = true;
     let mut missing_rounds: u64 = 0;
     let mut empty_total: u64 = 0;
     for n in round_dirs(&args.base) {
         let out = args.base.join(format!("r{n}"));
         let text = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
+        // 优先读机器可读 JSON；markdown 只作人读副本。旧轮没有 JSON 才退回文本。
+        let rr_json: Option<serde_json::Value> = std::fs::read_to_string(
+            out.join("round_report.json"),
+        )
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
         // 缺测写 null（不写 0）——"没测到"和"测到 0"必须是两个数
         let get = |key: &str| -> String {
-            text.split(&format!("{key}="))
+            if let Some(v) = rr_json.as_ref().and_then(|j| j.get(key)) {
+                return match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    _ => "null".to_string(),
+                };
+            }
+            text.split(&format!("
+{key}="))
                 .nth(1)
+                .or_else(|| text.split(&format!("{key}=")).nth(1))
                 .and_then(|s| s.split_whitespace().next())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "null".to_string())
@@ -928,6 +992,9 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         }
         total_measured += get("measured").parse::<u64>().unwrap_or(0);
         total_llm_error += get("llm_error").parse::<u64>().unwrap_or(0);
+        if out.join("elite_skipped.json").is_file() {
+            elite_skipped.push(n);
+        }
         bootstrap_total += text
             .lines()
             .filter(|l| l.starts_with("variant_check:") && l.contains("=bootstrap"))
@@ -1019,6 +1086,11 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "\n**空转槽**：{empty_total} 个 measured 槽固定分母命中 0，不计入有效 K（见各轮 `empty_slots.json`）。\n"
         ));
     }
+    if !elite_skipped.is_empty() {
+        md.push_str(&format!(
+            "\n**精英未更新**：轮次 {elite_skipped:?} 没有可选的 measured 个体（见 elite_skipped.json），进化链会使用上一任精英继续。\n"
+        ));
+    }
     if bootstrap_total > 0 {
         md.push_str(&format!(
             "\n**首轮 bootstrap**：{bootstrap_total} 个变体没有可测 target（首轮尚无覆盖可指导），状态记 `bootstrap`，不冒充分支增量。\n"
@@ -1060,9 +1132,13 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     ));
     let (attempt_tokens, attempt_n) = attempts_tokens(&args.base);
     if attempt_n > 0 {
+        let grand = if missing_rounds > 0 {
+            format!("null（{missing_rounds} 轮缺测，不能给出完整合计）")
+        } else {
+            (total_tokens + attempt_tokens).to_string()
+        };
         md.push_str(&format!(
-            "\n- 归档 attempts：{attempt_n} 次失败/重跑，tokens(归属)={attempt_tokens}；总成本（含 attempts）={}\n",
-            total_tokens + attempt_tokens
+            "\n- 归档 attempts：{attempt_n} 次失败/重跑，tokens(归属)={attempt_tokens}；总成本（含 attempts）={grand}\n"
         ));
     }
     if let Some(b) = args.total_budget {
@@ -1134,7 +1210,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         } else {
             hits.len() as u64
         };
-        let novelty = if old_hits.is_empty() {
+        let novelty_absolute = old_hits.is_empty();
+        let novelty = if novelty_absolute {
             covered
         } else {
             hits.difference(&old_hits).count() as u64
@@ -1169,6 +1246,15 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         .unwrap_or_default(),
     );
     let Some(cand) = best else {
+        let _ = std::fs::write(
+            out.join("elite_skipped.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "round": round,
+                "reason": "no_measured_candidate",
+                "empty_slots": empty_slots,
+            }))
+            .unwrap_or_default(),
+        );
         println!(
             "[campaign] R{round}：没有可选的 measured 个体（跳过精英更新；empty_slots={}）",
             empty_slots.len()
@@ -1238,6 +1324,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         "lineage": lineage,
         "covered_branches": cand.covered,
         "novelty": cand.novelty,
+        "novelty_kind": if old_hits.is_empty() { "absolute" } else { "delta" },
         "execs": cand.execs,
         "hit_set": hit_vec,
     });
@@ -1315,12 +1402,12 @@ fn triage_cell(out: &Path) -> String {
             }
         }
     }
-    if triaged > 0 {
-        format!("done({triaged})")
-    } else if crashes > 0 {
-        "untriaged".to_string()
-    } else {
+    if crashes == 0 {
         "none".to_string()
+    } else if triaged > 0 {
+        format!("done({triaged}/{crashes})")
+    } else {
+        "untriaged".to_string()
     }
 }
 
@@ -1474,15 +1561,28 @@ fn sum_round_tokens(base: &Path) -> u64 {
 }
 
 fn round_report_tokens(dir: &Path) -> u64 {
-    std::fs::read_to_string(dir.join("round_report.md"))
-        .ok()
-        .and_then(|text| {
-            text.split("tokens=")
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
-                .and_then(|s| s.parse::<u64>().ok())
-        })
-        .unwrap_or(0)
+    // 预算闸门要用**预算口径**，不能拿归属 tokens 少报 Seed/Coverage 的漏账。
+    if let Ok(text) = std::fs::read_to_string(dir.join("round_report.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            for key in ["tokens_budget_used", "tokens"] {
+                if let Some(n) = v.get(key).and_then(|x| x.as_u64()) {
+                    return n;
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(dir.join("round_report.md")).unwrap_or_default();
+    for key in ["tokens_budget_used", "tokens_attributed", "tokens"] {
+        let hit = text
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u64>().ok());
+        if let Some(v) = hit {
+            return v;
+        }
+    }
+    0
 }
 
 fn chrono_now() -> String {

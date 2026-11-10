@@ -51,6 +51,30 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         .unwrap_or_else(|| "unknown".to_string());
     let cost_tokens = read_round_tokens(out); // Option<u64>
 
+    // 证据目录必须是真目录：符号链接会把写入引到 agent 控制的位置。
+    for name in ["gate", "fuzzers", "crash_reports", "findings"] {
+        let p = out.join(name);
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.file_type().is_symlink() {
+                return Err(FuzzForgeError::State(format!(
+                    "证据目录 `{name}` 是符号链接：拒绝在不可信路径上生成 findings"
+                )));
+            }
+        }
+    }
+    // findings 是 gate + 重放重建的派生数据：每次先全部作废，
+    // 绝不保留 agent 预置的账本（专家 P4）。
+    if let Ok(it) = std::fs::read_dir(out.join("findings")) {
+        for e in it.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "json").unwrap_or(false) {
+                let stale = p.with_extension("json.stale");
+                let _ = std::fs::remove_file(&stale);
+                let _ = std::fs::rename(&p, stale);
+            }
+        }
+    }
+
     let mut unclassified = 0usize;
     let mut skipped = 0usize;
     let mut accepted = Vec::new();
@@ -224,13 +248,19 @@ fn build_finding(
         .unwrap_or(0);
     // 专家 P0：不信 crash_reports 里 agent 可写的 md/js“结论”——
     // 本进程用 gate 记录过 sha 的二进制重放 3 次，自己看栈顶、自己定 evidence_kind。
-    let self_replay = self_replay(out, harness_id, &artifact_path);
+    let self_replay = self_replay(out, harness_id, &artifact_path, src, commit);
     let (anchor, replays, evidence_kind, replay_ok) = match &self_replay {
         Some(ev) => (
             ev.anchor.clone(),
             ev.replays.clone(),
-            classify_output_kind(&ev.output),
-            true,
+            // gdb 在 ASan 断点停下时，报告还没打印，不能用文本判定。
+            if ev.kind == "sanitizer" {
+                "sanitizer".to_string()
+            } else {
+                classify_output_kind(&ev.output)
+            },
+            // 只有 gdb 真实故障验证才允许晋升；text 模式只能做 candidate。
+            ev.verifier == "gdb",
         ),
         None => (
             parse_field(triage_text, "- 机械锚点：").unwrap_or_default(),
@@ -593,8 +623,17 @@ fn anchor_path_in_src(anchor: &str, src: &Path) -> bool {
         return false;
     }
     let root = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
-    let f = Path::new(file);
-    let f = f.canonicalize().unwrap_or_else(|_| f.to_path_buf());
+    let raw = Path::new(file);
+    // 相对锚点（`src/lib.rs:12`）必须相对 crate 根解析；直接 canonicalize 会
+    // 相对进程 CWD 解析失败，把所有相对锚点的真 finding 判假。
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let Ok(f) = candidate.canonicalize() else {
+        return false;
+    };
     f.starts_with(&root)
 }
 
@@ -761,10 +800,20 @@ struct ReplayEvidence {
     anchor: String,
     output: String,
     binary_sha: String,
+    /// `gdb` = 真实故障/断点验证；`text` = 仅文本匹配（不可晋升）。
+    verifier: &'static str,
+    /// 真实触发种类：`asan` / `panic` / `signal`（text 模式为 `text`）。
+    kind: &'static str,
 }
 
-/// 用 gate 记录过 sha 的二进制重放 3 次；任何一步对不上就返回 None（= 不可晋升）。
-fn self_replay(out: &Path, harness_id: &str, artifact: &Path) -> Option<ReplayEvidence> {
+/// 证据绑定：gate 记录、harness 源码 sha、二进制 sha、源树 sha 必须全部对齐。
+/// 返回 (二进制路径, 二进制 sha)。
+fn gate_binding(
+    out: &Path,
+    harness_id: &str,
+    src: Option<&Path>,
+    commit: &str,
+) -> Option<(PathBuf, String)> {
     if !valid_harness_id(harness_id) {
         return None;
     }
@@ -781,6 +830,17 @@ fn self_replay(out: &Path, harness_id: &str, artifact: &Path) -> Option<ReplayEv
         .get("key")
         .and_then(|k| k.get("binary_sha256"))
         .and_then(|x| x.as_str())?;
+    let gate_src_sha = gate
+        .get("key")
+        .and_then(|k| k.get("source_sha256"))
+        .and_then(|x| x.as_str())?;
+    // harness 源码必须就是 gate 记录的那份（防止“换了 harness/二进制再重放”）。
+    let harness_src = out
+        .join("harnesses")
+        .join(format!("harness_{harness_id}.rs"));
+    if sha256_file(&harness_src)? != gate_src_sha {
+        return None;
+    }
     let bin = out
         .join("fuzzers")
         .join(format!("fuzzer_{harness_id}"))
@@ -789,15 +849,43 @@ fn self_replay(out: &Path, harness_id: &str, artifact: &Path) -> Option<ReplayEv
     if binary_sha != gate_sha {
         return None;
     }
+    // 源树身份：账本声称的 src-sha256 必须等于本次 --src 的实际内容。
+    if let Some(expected) = commit.strip_prefix("src-sha256:") {
+        let src = src?;
+        let actual = source_tree_sha(src);
+        if actual.strip_prefix("src-sha256:").unwrap_or(&actual) != expected {
+            return None;
+        }
+    }
+    Some((bin, binary_sha))
+}
+
+/// 用 gate 绑定过的二进制重放 3 次。默认用 gdb 验证真实故障；text 模式只用于测试。
+fn self_replay(
+    out: &Path,
+    harness_id: &str,
+    artifact: &Path,
+    src: Option<&Path>,
+    commit: &str,
+) -> Option<ReplayEvidence> {
+    let (bin, binary_sha) = gate_binding(out, harness_id, src, commit)?;
     let meta = std::fs::metadata(artifact).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
+    let mode = std::env::var("FF_REPLAY_VERIFIER").unwrap_or_else(|_| "gdb".to_string());
+    if mode == "text" {
+        return text_replay(&bin, artifact, binary_sha);
+    }
+    gdb_replay(&bin, artifact, src?, binary_sha)
+}
+
+fn text_replay(bin: &Path, artifact: &Path, binary_sha: String) -> Option<ReplayEvidence> {
     let mut replays = Vec::new();
     let mut anchors = Vec::new();
     let mut output = String::new();
     for _ in 0..3 {
-        let (code, text) = run_replay(&bin, artifact)?;
+        let (code, text) = run_replay(bin, artifact)?;
         if code == 0 {
             return None;
         }
@@ -822,22 +910,208 @@ fn self_replay(out: &Path, harness_id: &str, artifact: &Path) -> Option<ReplayEv
         anchor: anchors.pop()?,
         output,
         binary_sha,
+        verifier: "text",
+        kind: "text",
     })
 }
 
+/// 真实故障验证：gdb 捕获信号/panic 断点/ASan 断点，并从真实栈帧取 crate 锚点。
+/// 只打印假 ASan 文本再 exit/abort 的 harness 没有 crate 栈帧，必然被拒。
+fn gdb_replay(
+    bin: &Path,
+    artifact: &Path,
+    src: &Path,
+    binary_sha: String,
+) -> Option<ReplayEvidence> {
+    let mut replays = Vec::new();
+    let mut anchors = Vec::new();
+    let mut output = String::new();
+    let mut last_kind = "";
+    let mut final_kind = "panic";
+    for _ in 0..3 {
+        let text = run_gdb(bin, artifact)?;
+        if !gdb_triggered(&text) {
+            return None;
+        }
+        let anchor = gdb_frame(&text, src)?;
+        anchors.push(anchor.clone());
+        let kind = if gdb_hit_sanitizer_breakpoint(&text) {
+            "sanitizer"
+        } else if text.contains("ORACLE:") {
+            "oracle"
+        } else if text.contains("Program received signal") {
+            "signal"
+        } else {
+            "panic"
+        };
+        output = text;
+        replays.push(FindingReplay {
+            exit_code: -1,
+            stack_top: anchor,
+        });
+        // 三次触发的种类必须一致（同一故障，不能一次 ASan 一次 panic）。
+        if replays.len() > 1 && kind != last_kind {
+            return None;
+        }
+        last_kind = kind;
+        final_kind = kind;
+    }
+    if anchors
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != 1
+    {
+        return None;
+    }
+    Some(ReplayEvidence {
+        replays,
+        anchor: anchors.pop()?,
+        output,
+        binary_sha,
+        verifier: "gdb",
+        kind: final_kind,
+    })
+}
+
+fn replay_timeout_secs() -> u64 {
+    std::env::var("FF_REPLAY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(30)
+}
+
+fn run_gdb(bin: &Path, artifact: &Path) -> Option<String> {
+    // 没有 coreutils timeout 就不验证（fail closed），绝不无限阻塞。
+    let timeout = Path::new("/usr/bin/timeout");
+    if !timeout.is_file() || !Path::new("/usr/bin/gdb").is_file() && !which_gdb() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(timeout);
+    cmd.arg("-s")
+        .arg("KILL")
+        .arg(replay_timeout_secs().to_string())
+        .arg("gdb")
+        .arg("-batch")
+        .arg("-q")
+        .arg("-ex")
+        .arg("set pagination off")
+        .arg("-ex")
+        .arg("set confirm off")
+        .arg("-ex")
+        .arg("set breakpoint pending on")
+        .arg("-ex")
+        .arg("break rust_begin_unwind")
+        .arg("-ex")
+        .arg("break core::panicking::panic_fmt")
+        .arg("-ex")
+        .arg("break __asan::ReportGenericError")
+        .arg("-ex")
+        .arg("break __asan_report_error")
+        .arg("-ex")
+        // UBSan 处理器：命中即真实 UB 报告，bt 的上一帧就是 crate 代码。
+        .arg("rbreak ^__ubsan_handle_")
+        .arg("-ex")
+        .arg("run")
+        .arg("-ex")
+        .arg("bt 30")
+        .arg("--args")
+        .arg(bin)
+        .arg(artifact);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .env("RUST_BACKTRACE", "0");
+    let out = cmd.output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some(text)
+}
+
+fn which_gdb() -> bool {
+    std::process::Command::new("gdb")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn gdb_triggered(text: &str) -> bool {
+    for sig in ["SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE", "SIGTRAP"] {
+        if text.contains(&format!("Program received signal {sig}")) {
+            return true;
+        }
+    }
+    text.lines().any(|l| {
+        let t = l.trim_start();
+        // 实际停止行：`Breakpoint 3, 0x... in __asan::ReportGenericError`。
+        t.starts_with("Breakpoint ") && t.contains(',')
+    }) || text.contains("hit Breakpoint")
+}
+
+fn gdb_hit_sanitizer_breakpoint(text: &str) -> bool {
+    // 断点编号由 -ex 顺序决定：1=rust_begin_unwind, 2=panic_fmt, 3/4=__asan*。
+    // 实际输出形如 `Breakpoint 3, 0x... in __asan::ReportGenericError`。
+    for line in text.lines() {
+        let l = line.trim_start();
+        if (l.starts_with("Breakpoint 3,") || l.starts_with("Breakpoint 4,"))
+            && l.contains("__asan")
+        {
+            return true;
+        }
+        if let Some(rest) = l.split("hit Breakpoint").nth(1) {
+            let n: String = rest.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if matches!(n.as_str(), "3" | "4") && l.contains("__asan") {
+                return true;
+            }
+        }
+        if l.contains("__ubsan_handle_") && l.contains("Breakpoint") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从 gdb 的 `bt` 里取第一个落在 crate 源码的栈帧（排除 harness/fuzz_targets）。
+fn gdb_frame(text: &str, src: &Path) -> Option<String> {
+    for line in text.lines() {
+        let l = line.trim();
+        if !l.starts_with('#') {
+            continue;
+        }
+        let Some(pos) = l.rfind(" at ") else {
+            continue;
+        };
+        let loc = l[pos + 4..].trim();
+        let Some((file, line_no)) = loc.rsplit_once(':') else {
+            continue;
+        };
+        if file.contains("fuzz_targets") || file.contains("/harnesses/") {
+            continue;
+        }
+        if !line_no.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if anchor_path_in_src(loc, src) {
+            return Some(normalize_anchor(loc).unwrap_or_else(|| loc.to_string()));
+        }
+    }
+    None
+}
+
 fn run_replay(bin: &Path, artifact: &Path) -> Option<(i32, String)> {
-    let mut cmd = if Path::new("/usr/bin/timeout").is_file() {
-        let mut c = std::process::Command::new("/usr/bin/timeout");
-        c.arg("-s").arg("KILL").arg("20").arg(bin).arg(artifact);
-        c
-    } else {
-        let mut c = std::process::Command::new(bin);
-        c.arg(artifact);
-        c
-    };
-    // 正常退出不允许被 leak/UB 默认选项污染成“崩溃”。
+    let timeout = Path::new("/usr/bin/timeout");
+    if !timeout.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(timeout);
+    cmd.arg("-s")
+        .arg("KILL")
+        .arg(replay_timeout_secs().to_string())
+        .arg(bin)
+        .arg(artifact);
     cmd.env("ASAN_OPTIONS", "detect_leaks=0")
-        .env("UBSAN_OPTIONS", "halt_on_error=1");
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
     let out = cmd.output().ok()?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -901,6 +1175,49 @@ fn classify_output_kind(text: &str) -> String {
         return "panic".to_string();
     }
     "unknown".to_string()
+}
+
+/// 源树内容 sha（与 campaign_driver 同算法）；用于核对账本 commit 与实际 --src。
+fn source_tree_sha(src: &Path) -> String {
+    use sha2::Digest;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(it) = std::fs::read_dir(&dir) {
+            for e in it.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if name == ".git" || name == "target" || name == "node_modules" {
+                        continue;
+                    }
+                    stack.push(p);
+                } else if p.is_file() {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut h = sha2::Sha256::new();
+    for f in files {
+        let rel = f.strip_prefix(src).unwrap_or(&f).display().to_string();
+        h.update(rel.as_bytes());
+        h.update([0u8]);
+        if let Ok(bytes) = std::fs::read(&f) {
+            h.update(&bytes);
+        }
+        h.update([0u8]);
+    }
+    let mut out = String::with_capacity(72);
+    out.push_str("src-sha256:");
+    for b in h.finalize() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// 本轮 `fuzzers/fuzzer_<id>/crashes/` 里的第一个 artifact。
@@ -996,6 +1313,17 @@ fn finding_evidence_ok(f: &Finding) -> bool {
         f.triage,
         FindingTriage::Confirmed | FindingTriage::ConfirmedInjected
     ) {
+        // 账本里的 trigger sha/字节数必须用当前文件复算（防自填 JSON）。
+        let now_sha = sha256_file(&f.trigger_input.path).unwrap_or_default();
+        if now_sha != f.trigger_input.sha256 {
+            return false;
+        }
+        let now_len = std::fs::metadata(&f.trigger_input.path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if now_len != f.trigger_input.bytes {
+            return false;
+        }
         return f.replays.len() == 3 && f.replays.iter().all(|r| r.exit_code != 0);
     }
     true
@@ -1045,9 +1373,10 @@ mod tests {
     fn evidence_gate_rejects_harness_anchor_and_empty_input() {
         let p = stamp();
         std::fs::write(&p, [1u8]).expect("w");
+        let sha = sha256_file(Path::new(&p)).expect("sha");
         let base = format!(
             r#"{{"crate_name":"c","crate_version":"v","api_impl":"{}",
-                "trigger_input":{{"path":"{}","sha256":"aa","bytes":{}}},
+                "trigger_input":{{"path":"{}","sha256":"{sha}","bytes":{}}},
                 "expected_vs_actual":"e","repro_command":"r",
                 "replays":[{{"exit_code":77,"stack_top":"a"}},{{"exit_code":77,"stack_top":"a"}},{{"exit_code":77,"stack_top":"a"}}],
                 "triage":"confirmed-injected","oracle_type":"panic/asan","cost_tokens":0,
@@ -1261,14 +1590,22 @@ mod tests {
         let artifact = out.join("crash_input");
         std::fs::write(&artifact, b"boom").expect("artifact");
         let sha = sha256_file(&bin).expect("sha");
+        std::fs::create_dir_all(out.join("harnesses")).expect("harnesses");
+        let harness = out.join("harnesses/harness_0001.rs");
+        std::fs::write(&harness, "// harness\n").expect("harness");
+        let hsha = sha256_file(&harness).expect("hsha");
         std::fs::write(
             out.join("gate/0001.json"),
             format!(
-                r#"{{"admitted":true,"evidence_eligible":true,"key":{{"binary_sha256":"{sha}"}}}}"#
+                r#"{{"admitted":true,"evidence_eligible":true,"key":{{"source_sha256":"{hsha}","binary_sha256":"{sha}"}}}}"#
             ),
         )
         .expect("gate json");
-        let ev = self_replay(&out, "0001", &artifact).expect("gate+sha+3 crashes verified");
+        std::env::set_var("FF_REPLAY_VERIFIER", "text");
+        let ev = self_replay(&out, "0001", &artifact, Some(&out), "")
+            .expect("gate+sha+3 crashes verified");
+        std::env::remove_var("FF_REPLAY_VERIFIER");
+        assert_eq!(ev.verifier, "text");
         assert_eq!(ev.replays.len(), 3);
         assert!(ev.replays.iter().all(|r| r.exit_code != 0));
         assert!(ev.anchor.ends_with("/tmp/src/lib.rs:7"), "{}", ev.anchor);
@@ -1278,7 +1615,114 @@ mod tests {
             r#"{"admitted":true,"evidence_eligible":true,"key":{"binary_sha256":"deadbeef"}}"#,
         )
         .expect("gate json2");
-        assert!(self_replay(&out, "0001", &artifact).is_none());
+        assert!(self_replay(&out, "0001", &artifact, Some(&out), "").is_none());
         let _ = std::fs::remove_dir_all(&out);
     }
+    #[test]
+    fn relative_anchor_is_resolved_inside_src() {
+        let d = std::env::temp_dir().join(format!(
+            "ff-anchorrel-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(d.join("src")).expect("src");
+        std::fs::write(d.join("src/lib.rs"), "fn a() {}").expect("write");
+        assert!(anchor_path_in_src("src/lib.rs:7", &d), "相对锚点必须能解析");
+        assert!(!anchor_path_in_src("../x/src/lib.rs:7", &d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gdb_verifier_accepts_real_panic_and_rejects_fake_asan() {
+        use std::process::Command;
+        if !Path::new("/usr/bin/gdb").is_file() || !Path::new("/usr/bin/timeout").is_file() {
+            return;
+        }
+        if Command::new("rustc").arg("--version").output().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "ff-replay-gdb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src = base.join("src");
+        let fake = base.join("fake");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::create_dir_all(&fake).expect("fake");
+        let artifact = base.join("input");
+        std::fs::write(&artifact, b"x").expect("artifact");
+
+        let real_src = src.join("main.rs");
+        std::fs::write(
+            &real_src,
+            "fn main() { panic!(\"real boom\"); }\n",
+        )
+        .expect("real");
+        let real_bin = base.join("real_bin");
+        let ok = Command::new("rustc")
+            .args(["-g", "-C", "panic=abort", "-o"])
+            .arg(&real_bin)
+            .arg(&real_src)
+            .output()
+            .expect("rustc");
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+
+        // 假 ASan：打印伪造报告后 abort；gdb 栈里没有 crate 帧，必须拒绝。
+        let fake_src = fake.join("main.rs");
+        std::fs::write(
+            &fake_src,
+            "fn main() {\n    eprintln!(\"ERROR: AddressSanitizer: heap-buffer-overflow\");\n    eprintln!(\"    #0 0x1 in foo {}/src/main.rs:1:1\", \"/tmp\");\n    std::process::abort();\n}\n",
+        )
+        .expect("fake");
+        let fake_bin = base.join("fake_bin");
+        let ok = Command::new("rustc")
+            .args(["-g", "-C", "panic=abort", "-o"])
+            .arg(&fake_bin)
+            .arg(&fake_src)
+            .output()
+            .expect("rustc fake");
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+
+        let sha = sha256_file(&real_bin).expect("sha");
+        let ev = gdb_replay(&real_bin, &artifact, &src, sha)
+            .expect("real panic must be verified by gdb");
+        assert_eq!(ev.verifier, "gdb");
+        assert!(ev.anchor.ends_with("main.rs:1"), "anchor={}", ev.anchor);
+        let fake_sha = sha256_file(&fake_bin).expect("sha");
+        assert!(
+            gdb_replay(&fake_bin, &artifact, &src, fake_sha).is_none(),
+            "伪造 ASan 文本 + abort 必须被拒"
+        );
+
+        // 真实 ASan：gdb 在 __asan::ReportGenericError 断点停下，kind 必须是 sanitizer。
+        let asan_src = base.join("asan_src");
+        std::fs::create_dir_all(&asan_src).expect("asan src");
+        let asan_main = asan_src.join("main.rs");
+        std::fs::write(
+            &asan_main,
+            "fn main() { let v = vec![0u8; 4]; let p = v.as_ptr() as *mut u8; unsafe { *p.add(8) = 1; } }\n",
+        )
+        .expect("asan main");
+        let asan_bin = base.join("asan_bin");
+        let built = Command::new("rustc")
+            .args(["+nightly", "-g", "-Zsanitizer=address", "-C", "panic=abort", "-o"])
+            .arg(&asan_bin)
+            .arg(&asan_main)
+            .output();
+        if let Ok(out) = built {
+            if out.status.success() {
+                let asan_sha = sha256_file(&asan_bin).expect("sha");
+                let ev = gdb_replay(&asan_bin, &artifact, &asan_src, asan_sha)
+                    .expect("real ASan must be verified");
+                assert_eq!(ev.kind, "sanitizer", "{}", ev.output);
+                assert!(ev.anchor.ends_with("main.rs:1"), "{}", ev.anchor);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

@@ -828,6 +828,73 @@ impl BashTool {
 impl BashTool {
     /// 证据目录（crash_reports / findings / gate）由工具与编排器写，agent 不得经 shell
     /// 篡改：否则可伪造 triage 文本/JSON 把 candidate 抬成 confirmed。
+    /// 递归快照证据目录（gate / findings / crash_reports）。
+    /// 命令执行后对比；被改动就回滚并拒绝——子串黑名单可被变量拼接/符号链接绕过。
+    fn evidence_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(it) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in it.flatten() {
+                let p = e.path();
+                let Ok(md) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if md.file_type().is_symlink() {
+                    continue;
+                }
+                if md.is_dir() {
+                    walk(&p, out);
+                    continue;
+                }
+                if md.is_file() && md.len() <= 4 * 1024 * 1024 {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        out.insert(p, bytes);
+                    }
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for d in ["gate", "findings", "crash_reports"] {
+            walk(&root.join(d), &mut out);
+        }
+        out
+    }
+
+    fn restore_evidence(
+        root: &Path,
+        before: &BTreeMap<PathBuf, Vec<u8>>,
+        after: &BTreeMap<PathBuf, Vec<u8>>,
+    ) -> bool {
+        let mut changed = false;
+        for (p, bytes) in before {
+            if after.get(p) != Some(bytes) {
+                let _ = std::fs::write(p, bytes);
+                changed = true;
+            }
+        }
+        for p in after.keys() {
+            if !before.contains_key(p) {
+                let _ = std::fs::remove_file(p);
+                changed = true;
+            }
+        }
+        // 新建的子目录也清掉（只清空目录）。
+        for d in ["gate", "findings", "crash_reports"] {
+            let dir = root.join(d);
+            if let Ok(it) = std::fs::read_dir(&dir) {
+                let mut dirs: Vec<PathBuf> = it.flatten().map(|e| e.path()).collect();
+                dirs.sort();
+                for p in dirs.into_iter().rev() {
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir(&p);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     fn reject_evidence_write(command: &str) -> Option<String> {
         const EVIDENCE: [&str; 3] = ["crash_reports", "findings/", "gate/"];
         EVIDENCE
@@ -889,6 +956,8 @@ impl Tool for BashTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(BASH_TIMEOUT.as_secs())
             .min(5400);
+        let out_root = self.sb.out_root().to_path_buf();
+        let before = Self::evidence_snapshot(&out_root);
         let out = self
             .runner
             .run(&ShellSpec {
@@ -897,8 +966,14 @@ impl Tool for BashTool {
                 timeout: Duration::from_secs(timeout_s),
             })
             .await
-            .map_err(ToolError::new)?;
-        Ok(out.render())
+            .map_err(ToolError::new);
+        let after = Self::evidence_snapshot(&out_root);
+        if Self::restore_evidence(&out_root, &before, &after) {
+            return Err(ToolError::new(
+                "bash 修改了证据目录（gate/findings/crash_reports）：已回滚并拒绝该命令",
+            ));
+        }
+        Ok(out?.render())
     }
 }
 
@@ -1214,4 +1289,53 @@ mod tests {
         let bytes = std::fs::read(out.root().join("seeds/ok")).expect("read");
         assert_eq!(bytes, vec![0x00, 0xff, 0x10]);
     }
+    struct TamperRunner {
+        out: PathBuf,
+    }
+
+    #[async_trait]
+    impl CommandRunner for TamperRunner {
+        async fn run(&self, spec: &ShellSpec) -> Result<ShellOutput, String> {
+            if spec.command == "tamper" {
+                let _ = std::fs::write(self.out.join("gate/0001.json"), b"{\"forged\":true}");
+            }
+            Ok(ShellOutput {
+                status: 0,
+                stdout: "ok".to_string(),
+                stderr: String::new(),
+                timed_out: false,
+                elapsed_ms: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_evidence_tamper_is_rolled_back() {
+        let base = std::env::temp_dir().join(format!(
+            "ff-tool-tamper-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        let src = base.join("src_crate");
+        std::fs::create_dir_all(src.join("src")).expect("src");
+        std::fs::write(src.join("src/lib.rs"), "pub fn a() {}").expect("lib");
+        let out = Environment::new(base.join("out"));
+        out.ensure_layout().expect("layout");
+        std::fs::create_dir_all(out.root().join("gate")).expect("gate");
+        std::fs::write(out.root().join("gate/0001.json"), b"original").expect("gate file");
+        let tb = Toolbox::new(
+            out.clone(),
+            src,
+            Arc::new(TamperRunner {
+                out: out.root().to_path_buf(),
+            }),
+        );
+        let reg = tb.build(AgentKind::Harness);
+        let obs = call(&reg, "bash", json!({ "command": "tamper" })).await;
+        assert!(obs.contains("已回滚"), "{obs}");
+        let now = std::fs::read_to_string(out.root().join("gate/0001.json")).expect("restored");
+        assert_eq!(now, "original");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

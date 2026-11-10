@@ -751,6 +751,32 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
     let path = args.out.join("round_report.md");
     std::fs::write(&path, markdown.as_bytes())
         .map_err(|e| FuzzForgeError::io(&path, e))?;
+    // 机器可读汇总：消费端不再用前缀切 markdown（tokens= 会撞 tokens_attributed=）。
+    let report_json = args.out.join("round_report.json");
+    let body = serde_json::json!({
+        "round_status": report.round_status,
+        "round_reason": report.round_reason,
+        "measured": report.measured,
+        "measured_variants": report.measured_variants,
+        "bootstrap_variants": report.bootstrap_variants,
+        "tokens": report.tokens,
+        "tokens_attributed": report.tokens_attributed,
+        "tokens_unattributed": report.tokens_unattributed,
+        "tokens_budget_used": report.tokens_budget_used,
+        "llm_error": report.llm_error,
+        "coverage_status": report.coverage_status,
+        "marker_eligible": report.marker_eligible,
+        "k_requested": report.k_plan.0,
+        "k_actual": report.k_plan.1,
+        "variant_checks": report.variant_checks,
+        "guidance_consumed": report.guidance_consumed,
+        "witness": report.witness,
+    });
+    std::fs::write(
+        &report_json,
+        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+    )
+    .map_err(|e| FuzzForgeError::io(&report_json, e))?;
     // 机器可读判定：stage/status/marker_eligible 同源写入，driver 不再解析 markdown。
     let verdict = serde_json::json!({
         "status": report.round_status,

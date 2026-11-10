@@ -70,6 +70,12 @@ pub fn harness_prompt(
 你是 **HarnessGeneratorAgent**（Rust 版）。任务：为 crate `{crate_name}` 写一个能编译、
 能被 libFuzzer 驱动的 harness，并把它编译到通过。
 
+## 本轮 target 契约（最高优先级，先读这个）
+{constraint}
+
+契约里的每一个 target 都必须在 harness 里**被真实调用**，并且覆盖它的两条边
+（边界内/边界外、空/满、inline/spilled 等）。只编译通过不算完成。
+
 ## 路径
 - 源码树：`{src_root}`（用 `SRC/` 前缀访问，例如 `SRC/src/lib.rs`）
 - 产物目录：`{out_root}`（你**只能**写 `harnesses/`，越界会被拒绝）
@@ -118,7 +124,8 @@ pub fn harness_prompt(
    特别禁止把 drain/splice 写成 `while k < e {{ remove(k); k += 1; }}`——删除后索引前移，
    终会删到 len 触发 `assert!(index < len)`；要么用库自带 drain/splice，要么每次删同一位置，要么 no-op。
    也**不要用 `std::panic::set_hook` 静音 panic**：panic 必须留下 `panicked at`，否则 triage 无法归因。
-4. 首次提交控制在 **≤120 行 / 4 种操作**；编译通过前不要扩展；最终不超过 180 行。
+4. 首次提交控制在 **≤120 行 / 4 种操作**；编译通过后按 target 数扩展：
+   每个 target 至少一条调用 + 两侧边，3 个 target 时可到 ~180 行、6 种操作；不要为了短而空转。
    循环自然由 `next_op` 结束，不要用 `arbitrary_len`、不要自己读长度前缀。
 5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
 6. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
@@ -130,9 +137,13 @@ pub fn harness_prompt(
    如果错误是 `E0599: no method/associated function ... trait is not in scope`，按编译器建议
    在文件顶部补 `use`（`std::iter::FromIterator` / `std::convert::TryFrom` /
    `std::borrow::{{Borrow, BorrowMut}}` / `std::clone::Clone`），**不要**改 API 调用本身。
-8. 只能用「API 面清单」里出现的方法名；清单外的名字一律视为不存在。
+8. 「API 面清单」是**提示，不是白名单**；真实签名以源码为准。清单里没有但源码里真实存在的 API 可以用。
+9. **target 调用写法**（直接影响验收器能否识别，也影响实测依从性）：
+   - 静态调用写全类型 `SmallVec::from(..)` / `Type::method(..)`，不要只写类型别名限定
+     `SV4::from(..)`（虽然现在也认，但显式写全最稳）；
+   - 接收者显式注解：`let mut v: SmallVec<u8, 4> = SmallVec::new(); v.push_mut(1);`
+   - UFCS 也认：`<SmallVec<u8, 4>>::from(..)`；不要用泛型推断的临时值去调 target。
 
-{constraint}
 
 ## 流程（照做，别跳；你只有 12 轮左右）
 0. **读源码最多 4 个动作**（find_file / open / search_file / goto），第 5 个动作必须是
@@ -142,12 +153,14 @@ pub fn harness_prompt(
 1. `find_file` / `open` 读源码，确认真实 API。
 2. `write_file` 写 `harnesses/harness_{harness_id}.rs`。
 3. `compile_and_check_harness`。失败就按诊断改，再编译。**改完必须重新编译**。
-4. 编译通过后再 `exit`。**一旦 compile_and_check_harness 返回「编译通过」，下一步就应该是
-   exit**，不要再改源码、不要再跑 bash 验证——除非编译失败。
+4. 编译通过后做**一次 target 自检**（不是再跑 bash 乱试）：
+   对照 target 契约逐个确认：这个 target 在 harness 里哪一行被调用？前置状态是什么？
+   参数覆盖了哪两侧？缺失的 target 补上再编译一次（最多补 2 次）；全部齐了再 `exit`。
 5. 不要用 bash 读代码或找文件：读用 open / search_file / find_file，bash 只留给编译。
 
 ## 完成后
-在 exit 的 reason 里写：harness 路径、用到的 API 列表、最后 3 个操作是什么。
+在 exit 的 reason 里写：harness 路径、用到的 API 列表，以及**每个 target 一行自检表**：
+`API | 调用位置 file:line | 前置状态 | 参数 | 覆盖的边`。缺 target 的轮次会被验收器判低依从性。
 "
     )
 }

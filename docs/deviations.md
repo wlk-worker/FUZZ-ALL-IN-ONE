@@ -579,3 +579,57 @@ agent 可写区，安全性依赖 findings 的自证重放。
 有效变体列 R2=0、累计并集 33/49、归档 attempts 379,900、总成本 1,785,612、
 `global_layer.json` execs=16,535,151（此前记 0）、crate 版本 2.0.0-beta.4。
 
+## D25. 第三轮专家复审后的信任边界与准入改造（2026-11-10）
+
+七位专家（Reality Checker / Code Reviewer / AppSec / Rust Refactoring / Architect /
+Test Results / Prompt Engineer）只读复审，结论：**方向偏在目标函数**——连续三轮在修
+记账诚实性，而 R2 停链是 witness 假阴性 + repair off-by-one，不是 agent 不听话。
+采纳并落地：
+
+**1. 确定性 bug**
+- `repair_attempts = campaign_attempts - 1`（此前首次评估就是 1，RepairPending 永不可达）。
+- `run_coverage` 的“本轮已试过”早退路径恢复 `coverage_attempted`（否则 repair 后
+  latch=false → CoveragePending 活锁），并同步复位 `coverage_degraded`。
+- `anchor_path_in_src` 相对锚点先 `src.join(file)` 再 canonicalize（此前相对锚点恒 false）。
+
+**2. witness 从准入降级为标注**
+- 所有编译通过 + 结构准入的变体都进 campaign；witness 只写标注，不再 quarantine/
+  repair_failures。方向依从性在 coverage 之后用 profile 的 branch site 实测，
+  写入 `variant_checks.adherence`（hit/total），与 delta 分开。
+- 匹配器补：别名 RHS 带完整路径（`type V = crate::Type<..>`）、别名限定静态调用
+  `SV4::from(..)`、UFCS `<SV4 as Trait>::from(..)`、无类型注解的 `let g = SV4::new()`
+  接收者。归档 R2 变体复算从 0/3 变 3/3，证明此前是假阴性。
+- prompt：target 契约置顶、可识别写法、exit 自检表、去掉“只能使用 API 子集”的冲突指令。
+
+**3. 证据链（P0）**
+- `findings` 默认用 **gdb 真实故障验证**：断点 `rust_begin_unwind` /
+  `core::panicking::panic_fmt` / `__asan::ReportGenericError` / `rbreak ^__ubsan_handle_`，
+  只从 gdb `bt` 的第一个 crate 源码帧取锚点。打印假 ASan 后 abort 的 harness 没有
+  crate 帧，必被拒；`text` 模式只能产 candidate，不能晋升。
+- gate 绑定：gate 的 `source_sha256` 必须等于当前 harness 源码 sha，`binary_sha256`
+  必须等于 `fuzzers/fuzzer_<id>/harness_<id>`；账本 `commit` 若是 `src-sha256:...`，
+  必须等于本次 `--src` 的内容 sha（挡住 patch 工作副本）。
+- findings 每次先作废 `findings/*.json` 再从 gate+重放重建（挡住预置账本）；证据目录
+  为符号链接直接拒绝；confirmed 的 trigger sha/字节数每次复算。
+- bash 对 `gate/ findings/ crash_reports/` 做执行前后快照，改动即回滚并拒绝（子串黑名单
+  可被变量拼接/符号链接绕过）。
+- gdb 测试：真实 panic / 真实 ASan 通过，打印假 ASan + abort、假 panic + exit 均被拒。
+
+**4. 指标与进化**
+- 首轮 bootstrap 不再计入 `measured_variants`；单列 `bootstrap_variants`，complete 理由
+  为 `bootstrap_round`；bootstrap 必须有实测证据（coverage>0 或 profile 非空）且无基线。
+- `round_report.json` 成为机器可读事实源，driver/findings 优先读 JSON；triage 三态
+  `none / untriaged / done(a/b)`；union 无 profile 写 null；累计并集找第一个有分母的轮；
+  attempts 缺测时不给“伪完整合计”；总预算用 budget 口径。
+- 方向池：driver 把此前所有轮未消费的 guidance 带入，orchestrator 用
+  `state/guidance_used.json` 过滤并在消费后记账；单轮 0 产出不再立即终止，
+  连续 ≤2 轮 degraded 后继续下一轮（marker 记 `continued=true`，续跑不重做）。
+- `read_func_cov` / `read_func_calls` / `branch_gain` 对同名泛型实例取 max（不再 last-wins）。
+
+**边界（未完成，明确记账）**
+- 证据目录仍在 agent 可写文件系统内；安全锚点是 gdb 真实栈帧 + gate/源码/源树 sha，
+  不是 OS 隔离。无 gdb 的机器上 confirmed 会全部停在 candidate（fail closed）。
+- oracle-assert 的 harness 断言在 fuzz_targets 帧里，gdb 取不到 crate 帧 → 真实 oracle
+  发现目前也停在 candidate；语义 oracle / unsafe 不变式方向（专家 P2）尚未实现。
+- 尚无一条真实 confirmed 走通全链；下一里程碑是用注入靶/真实 crate 做正负对照。
+

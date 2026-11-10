@@ -15,8 +15,8 @@ use crate::campaign::{
 };
 use crate::environment::{AgentKind, Environment};
 use crate::evolve::{
-    blocked_api_pool, build_blockers, plan_variants, render_blocker_prompt, render_guidance,
-    witness_gate, ApiId, BlockedVariant, Direction, DirectionSpec, GuidanceEvidence, VariantSpec,
+    build_blockers, plan_variants, render_blocker_prompt, render_guidance, witness_gate, ApiId,
+    BlockedVariant, Direction, DirectionSpec, GuidanceEvidence, VariantSpec,
 };
 use crate::panic_table::PanicTable;
 use crate::prompt;
@@ -113,8 +113,10 @@ pub struct RoundInputs {
     pub k_target: u32,
     /// 实际进入 campaign 的不同源码槽位数。
     pub k_admitted: u32,
-    /// 真正有产出的变体数（排除精英、重复源码、target_delta=0/unknown）。
+    /// 真正有产出的变体数（只数 pass；bootstrap 不算）。
     pub measured_variants: u32,
+    /// 首轮无基线、没有 target 可测的 bootstrap 槽位数（单独列，不冒充增量）。
+    pub bootstrap_variants: u32,
     /// 本轮是否存在上一轮 guidance（存在就要求“有增益或显式零增益”）。
     pub prev_guidance_present: bool,
     /// 本轮消费上一轮 guidance 的分支总增量；None = 有不可测条目（unknown）。
@@ -294,6 +296,17 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
         );
     }
     if i.k_actual > 0 && i.measured_variants == 0 {
+        // 首轮没有基线、方向没有 target：结构上算不出增量。允许以
+        // `bootstrap_round` 收尾（marker 可写），但不计入有效变体。
+        // 冷启动轮里可能有一路 abort：所有**测到的**变体都是 bootstrap 即可收尾。
+        if i.bootstrap_variants > 0 && i.bootstrap_variants as usize == i.measured {
+            return verdict(
+                Stage::RoundComplete,
+                "complete",
+                true,
+                "bootstrap_round",
+            );
+        }
         // 第一次给一次修复机会；修完仍无产出 → 终态，Manager 不许再派活。
         if i.repair_attempts >= 1 {
             return verdict(
@@ -481,6 +494,8 @@ pub struct RoundReport {
     pub k_exited_ok: u32,
     pub measured_campaigns: usize,
     pub measured_variants: u32,
+    /// 首轮 bootstrap 槽位数（无 target 可测，单列，不并入有效变体）。
+    pub bootstrap_variants: u32,
     /// 每个变体的三态校验：`pass/fail/unknown/elite/bootstrap`（state/variant_checks.json）。
     pub variant_checks: Vec<(String, String)>,
     pub distinct_directions: u32,
@@ -551,6 +566,10 @@ impl RoundReport {
         out.push_str(&format!(
             "measured_campaigns={} measured_variants={} distinct_directions={} empty_mutations={}\n",
             self.measured_campaigns, self.measured_variants, self.distinct_directions, self.empty_mutations
+        ));
+        out.push_str(&format!(
+            "bootstrap_variants={}\n",
+            self.bootstrap_variants
         ));
         for (id, check) in &self.variant_checks {
             out.push_str(&format!("variant_check: {id}={check}\n"));
@@ -1905,6 +1924,7 @@ impl RoundDispatcher {
             k_exited_ok,
             measured_campaigns: measured,
             measured_variants,
+            bootstrap_variants: self.bootstrap_variants(),
             variant_checks: Self::read_variant_checks(&self.ctx.env.root()),
             distinct_directions,
             empty_mutations,
@@ -2012,11 +2032,6 @@ impl RoundDispatcher {
                 .map(PathBuf::from)
         });
         let api_surface = crate::api_surface::extract(&self.cfg.src);
-        let api_block = format!(
-            "\n\n## crate 的真实 API 面（**只能使用这里出现的签名与方法名**；\n\
-             清单里没有的名字一律视为不存在，不许凭记忆写）\n\n{}",
-            api_surface
-        );
         // 公开 API 词表：witness 只能要求“调用方真的能调用”的方法。
         let api_words: std::collections::BTreeSet<&str> = api_surface
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -2226,11 +2241,11 @@ impl RoundDispatcher {
                     .iter()
                     .skip((slot as usize) % api_lines.len())
                     .step_by(k.max(1) as usize)
-                    .take(40)
+                    .take(12)
                     .copied()
                     .collect();
                 format!(
-                    "\n\n## 本槽优先 API 子集（只能使用这里出现的真实签名）\n{}",
+                    "\n\n## 本槽 API 提示（不是白名单；真实签名以源码为准）\n{}",
                     picked.join("\n")
                 )
             };
@@ -2576,9 +2591,7 @@ impl RoundDispatcher {
                             if let Ok(mut m) = self.witness_failed_ids.lock() {
                                 m.insert(id.clone());
                             }
-                            if st == "ok" || st == "retry_failed" {
-                                st = "witness_fail";
-                            }
+                            // 只记录 witness 标注；会话本身是成功的，不改 slot 状态。
                         } else {
                             // 重试后 witness 通过了：撤销第一次的拒绝记录，不能永久拉黑。
                             let was = self
@@ -3322,6 +3335,14 @@ impl RoundDispatcher {
         let missing_profiles = self.variant_profiles_missing();
         if !missing_profiles {
             if let Some(a) = self.coverage_done_this_round() {
+                // 早退路径也必须把 latch 恢复：campaign-set 会把它清 false，
+                // 不恢复就会永远停在 CoveragePending 的活锁里。
+                self.coverage_attempted
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if a.status == "degraded" {
+                    self.coverage_degraded
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.refresh_target_deltas();
                 return Ok(format!(
                     "coverage: 本轮已尝试过（status={}，guidances={}），不重复计算",
@@ -3586,14 +3607,20 @@ impl RoundDispatcher {
                 continue;
             }
             if spec.targets.is_empty() {
-                // fallback 方向没有具体 target：首轮是 bootstrap（尚无覆盖可指导），
-                // 之后出现就是“不可测方向”，不能再冒充有效变体。
-                let status = if cur_round <= 1 { "bootstrap" } else { "unknown" };
+                // fallback 方向没有具体 target。只有“确实测到了东西 + 没有任何
+                // 上一轮基线”才是 bootstrap；其余一律 unknown，不冒充有效变体。
+                let prof =
+                    root.join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id));
+                let measured_something =
+                    r.coverage.unwrap_or(0) > 0 || !read_func_cov(&prof).is_empty();
+                let has_baseline = elite.is_some()
+                    || (cur_round > 1 && !Self::prev_round_func_cov(root, cur_round).is_empty());
+                let bootstrap = measured_something && !has_baseline;
                 checks.insert(
                     r.id.clone(),
                     serde_json::json!({
-                        "status": status,
-                        "reason": if cur_round <= 1 { "bootstrap_no_targets" } else { "direction_without_targets" }
+                        "status": if bootstrap { "bootstrap" } else { "unknown" },
+                        "reason": if bootstrap { "bootstrap_no_targets" } else if !measured_something { "no_measurement" } else { "direction_without_targets" }
                     }),
                 );
                 continue;
@@ -3689,6 +3716,24 @@ impl RoundDispatcher {
                 }
             }
             let status = if gain > 0 { "pass" } else { "fail" };
+            // 方向依从性：本轮实际命中了几个 target（绝对量，不是增量）。
+            // 这是“有没有按方向打”的实测证据，和“有没有新进展”(delta) 分开报。
+            let mut hit = 0u64;
+            for t in &spec.targets {
+                if t.branch_sites.is_empty() {
+                    if cur_calls.get(&t.method).copied().unwrap_or(0) > 0 {
+                        hit += 1;
+                    }
+                    continue;
+                }
+                if t.branch_sites.iter().any(|site| {
+                    parse_branch_site(site)
+                        .map(|(file, line, col)| site_hit(&cur_sites, &file, line, col))
+                        .unwrap_or(false)
+                }) {
+                    hit += 1;
+                }
+            }
             deltas.insert(r.id.clone(), gain);
             checks.insert(
                 r.id.clone(),
@@ -3697,6 +3742,8 @@ impl RoundDispatcher {
                     "target_delta": gain,
                     "slot": slot,
                     "direction": spec.label(),
+                    "adherence": format!("{hit}/{}", spec.targets.len()),
+                    "adherence_hits": hit,
                 }),
             );
             let ev = ff_core::evidence::Evidence::new(
@@ -3797,7 +3844,9 @@ impl RoundDispatcher {
                     .get("branches_covered")
                     .and_then(|c| c.as_u64())
                     .unwrap_or(0);
-                map.insert(short, covered);
+                // 与 read_func_cov 同口径：同名泛型实例取最大值，不能 last-wins。
+                let slot = map.entry(short).or_insert(0);
+                *slot = (*slot).max(covered);
             }
             Some(map)
         }
@@ -4058,10 +4107,10 @@ impl RoundDispatcher {
                     .get(&r.id)
                     .map(|d| d.as_str() != "elite")
                     .unwrap_or(false);
-                // 只排除被门控拒绝的变体；会话没 exit 但 campaign 测到了仍是有效变体。
+                // witness 已是标注，不再参与“有效变体”判定；只排除空变更。
                 let rejected = slot_status
                     .get(&r.id)
-                    .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
+                    .map(|s| s.as_str() == "empty_mutation")
                     .unwrap_or(false);
                 // 专家 R2：只有 pass 计数。`bootstrap`（首轮 fallback 方向没有 target，
                 // 结构上无法算 delta）单独放行，且只允许出现在首轮。
@@ -4069,7 +4118,7 @@ impl RoundDispatcher {
                     .get(&r.id)
                     .and_then(|v| v.get("status"))
                     .and_then(|s| s.as_str())
-                    .map(|s| s == "pass" || s == "bootstrap")
+                    .map(|s| s == "pass")
                     .unwrap_or(false);
                 is_variant && !rejected && cov_ok
             })
@@ -4102,6 +4151,44 @@ impl RoundDispatcher {
         }
         out.sort();
         out
+    }
+
+    /// 只统计“首轮无基线且确实测到”的 bootstrap 槽位，单独进报告，不并入有效变体。
+    fn bootstrap_variants(&self) -> u32 {
+        let root = self.ctx.env.root();
+        let attribution = self
+            .attribution
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let direction_prompt = self
+            .direction_prompt
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let checks: std::collections::BTreeMap<String, serde_json::Value> =
+            std::fs::read_to_string(root.join("state/variant_checks.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+        attribution
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+            .filter(|r| {
+                direction_prompt
+                    .get(&r.id)
+                    .map(|d| d.as_str() != "elite")
+                    .unwrap_or(false)
+            })
+            .filter(|r| {
+                checks
+                    .get(&r.id)
+                    .and_then(|v| v.get("status"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s == "bootstrap")
+                    .unwrap_or(false)
+            })
+            .count() as u32
     }
 
     fn round_inputs(&self) -> RoundInputs {
@@ -4171,10 +4258,14 @@ impl RoundDispatcher {
             k_target: self.cfg.k,
             k_admitted: self.k_admitted.load(std::sync::atomic::Ordering::Relaxed),
             measured_variants: self.measured_variants(),
+            bootstrap_variants: self.bootstrap_variants(),
             k_actual: self.k_plan.lock().map(|g| g.1).unwrap_or(0),
+            // campaign_attempts 在每次 run_campaign_set 开头 +1，所以第一次评估时
+            // 已经是 1。这里换成"修复后重跑次数"（0 = 初次），否则 RepairPending 死分支。
             repair_attempts: self
                 .campaign_attempts
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(1),
             guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
             coverage_attempted: self
                 .coverage_attempted
@@ -4455,7 +4546,10 @@ impl RoundDispatcher {
         }
         // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
         let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src);
-        // 源码 witness 未通过的变体不进 campaign：门控必须真的挡住测量，而不是只改标签。
+        // 专家复审：witness 是源码文本启发式，会把 `SV4::from(...)` / 推断接收者
+        // 这类地道写法判成 0/3；把“测量问题”当准入门槛会直接终止整条链。
+        // 现在 witness 只做标注，所有编译通过的变体都进 campaign；
+        // 方向依从性在 coverage 之后用 profile 的 branch site 实测（variant_checks.adherence）。
         {
             let failed = self
                 .witness_failed_ids
@@ -4463,55 +4557,15 @@ impl RoundDispatcher {
                 .map(|m| m.clone())
                 .unwrap_or_default();
             if !failed.is_empty() {
-                let mut rejected: Vec<String> = Vec::new();
-                sweep.ready.retain(|id| {
-                    if failed.contains(id) {
-                        rejected.push(id.clone());
-                        false
-                    } else {
-                        true
+                if let Ok(mut m) = self.gate_summary.lock() {
+                    for id in &failed {
+                        m.push((id.clone(), "witness_annotation_only".to_string()));
                     }
-                });
-                if !rejected.is_empty() {
-                    let mut drop_ids: Vec<String> = Vec::new();
-                    for id in &rejected {
-                        let summary = self
-                            .witness
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(id).cloned())
-                            .unwrap_or_default();
-                        let report =
-                            gate.quarantine_dropped(id, &format!("witness_rejected: {summary}"));
-                        let _ = gate.persist(&report);
-                        self.record_blocked_variant(BlockedVariant::execution_failed(
-                            id.clone(),
-                            "witness-rejected",
-                            summary,
-                            None,
-                        ));
-                        let n = if let Ok(mut m) = self.repair_failures.lock() {
-                            let n = m.entry(id.clone()).or_insert(0);
-                            *n += 1;
-                            *n
-                        } else {
-                            0
-                        };
-                        if n >= 2 {
-                            drop_ids.push(id.clone());
-                        }
-                    }
-                    if !drop_ids.is_empty() {
-                        sweep.dropped.extend(drop_ids);
-                        self.save_repair_failures();
-                    }
-                    if let Ok(mut m) = self.gate_summary.lock() {
-                        for id in &rejected {
-                            m.push((id.clone(), "witness_rejected".to_string()));
-                        }
-                    }
-                    tracing::warn!(?rejected, "witness 未通过的变体被挡在 campaign 之前");
                 }
+                tracing::warn!(
+                    ?failed,
+                    "witness 静态判定未通过：仅标注，变体仍进入 campaign，依从性由 profile 实测"
+                );
             }
         }
         if sweep.ready.is_empty() {
@@ -4823,7 +4877,7 @@ impl RoundDispatcher {
                     .fetch_add(conflicts, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(
                     conflicts,
-                    "witness 未通过但 campaign measured：记 gate_conflict"
+                    "witness 静态判定与实测不一致：仅记录，不再拦截（依从性看 variant_checks.adherence）"
                 );
             }
         }
@@ -4835,6 +4889,8 @@ impl RoundDispatcher {
         // 新一次 campaign-set 之后，coverage 结果（以及基于它的变体校验）已经过期：
         // 清掉 latch，让 Manager 重新进 CoveragePending（force 重算新 id 的 profile）。
         self.coverage_attempted
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.coverage_degraded
             .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(format!(
             "跑了 {k} 路 campaign：测量成功 {measured} / 失败 {}，Repair 指令 {repairs} 份。归因表 `{}`。",
@@ -7245,7 +7301,119 @@ mod tests {
         .expect("json");
         // 不是 pass，也不是默认放行：显式 bootstrap（无 target 可测）。
         assert_eq!(checks["0001"]["status"], "bootstrap", "{checks}");
-        assert_eq!(disp.measured_variants(), 1);
+        assert_eq!(disp.measured_variants(), 0, "bootstrap 不冒充有效变体");
+        assert_eq!(disp.bootstrap_variants(), 1);
+    }
+
+    #[test]
+    fn first_campaign_evaluation_counts_zero_repairs() {
+        let fx = fixture("attempts", 2);
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        disp.campaign_attempts
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(disp.round_inputs().repair_attempts, 0, "首次 campaign 后应为 0");
+        disp.campaign_attempts
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(disp.round_inputs().repair_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn coverage_early_return_restores_latch() {
+        let fx = fixture("latch", 2);
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        disp.write_coverage_attempt("ok", "test", 3, std::time::Instant::now());
+        disp.coverage_attempted
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let note = disp.run_coverage("生成 guidance").await.expect("coverage");
+        assert!(note.contains("不重复计算"), "{note}");
+        assert!(
+            disp.round_inputs().coverage_attempted,
+            "早退路径必须恢复 latch，否则 CoveragePending 活锁"
+        );
+    }
+
+    #[test]
+    fn bootstrap_requires_measurement_and_no_baseline() {
+        let fx = fixture("boot2", 1);
+        let mut cfg = fx.cfg.clone();
+        cfg.out = fx.base.join("r2");
+        let disp = RoundDispatcher::new(
+            cfg,
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        let spec = DirectionSpec::new(
+            Direction::Custom {
+                label: "fallback-1".to_string(),
+                instruction: "随便打".to_string(),
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let label = spec.label();
+        disp.specs_by_slot.lock().expect("specs").insert(0, Some(spec));
+        disp.direction_prompt
+            .lock()
+            .expect("dirs")
+            .insert("0001".to_string(), label);
+        *disp.attribution.lock().expect("attr") = vec![CampaignResult {
+            id: "0001".to_string(),
+            state: CampaignState::Measured,
+            execs: 1000,
+            coverage: None,
+            features: None,
+            corpus_files: 1,
+            crashes: Vec::new(),
+            panic_at: None,
+            class: None,
+            plateau: None,
+            gate_reason: None,
+        }];
+        // 没测到任何东西 -> unknown（不是 bootstrap）。
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.base.join("r2/state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        assert_eq!(checks["0001"]["status"], "unknown", "{checks}");
+        assert_eq!(checks["0001"]["reason"], "no_measurement");
+        // 有 profile -> 无基线，bootstrap。
+        write_site_profile(&fx.base.join("r2"), "0001", "/x/src/lib.rs", 1, 1, 3);
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.base.join("r2/state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        assert_eq!(checks["0001"]["status"], "bootstrap", "{checks}");
+        // 上一轮有 profile -> 有基线，不再 bootstrap。
+        write_site_profile(&fx.base.join("r1"), "0001", "/x/src/lib.rs", 1, 1, 3);
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.base.join("r2/state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        assert_eq!(checks["0001"]["status"], "unknown", "{checks}");
+        assert_eq!(checks["0001"]["reason"], "direction_without_targets");
     }
 
 }
