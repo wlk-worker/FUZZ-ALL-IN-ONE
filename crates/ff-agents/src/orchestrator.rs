@@ -481,6 +481,8 @@ pub struct RoundReport {
     pub k_exited_ok: u32,
     pub measured_campaigns: usize,
     pub measured_variants: u32,
+    /// 每个变体的三态校验：`pass/fail/unknown/elite/bootstrap`（state/variant_checks.json）。
+    pub variant_checks: Vec<(String, String)>,
     pub distinct_directions: u32,
     /// `empty_mutation` 槽位数（只改注释/空白的变体）。
     pub empty_mutations: usize,
@@ -550,6 +552,9 @@ impl RoundReport {
             "measured_campaigns={} measured_variants={} distinct_directions={} empty_mutations={}\n",
             self.measured_campaigns, self.measured_variants, self.distinct_directions, self.empty_mutations
         ));
+        for (id, check) in &self.variant_checks {
+            out.push_str(&format!("variant_check: {id}={check}\n"));
+        }
         out.push_str(&format!("marker_eligible={}\n", self.marker_eligible));
         out.push_str(&format!("coverage_status={}\n", self.coverage_status));
         out.push_str(&format!("guidance_set={}\n", self.guidance_set));
@@ -950,10 +955,59 @@ fn read_func_cov(path: &Path) -> std::collections::BTreeMap<String, u64> {
                 .get("branches_covered")
                 .and_then(|c| c.as_u64())
                 .unwrap_or(0);
-            out.insert(short, covered);
+            // 同一个短名有多个泛型实例（SmallVec<u8,2> / <u8,4> / 占位泛型），
+            // 不能 last-wins：占位实例 count=0 会把真实覆盖盖掉。取最大值。
+            let slot = out.entry(short).or_insert(0);
+            *slot = (*slot).max(covered);
         }
     }
     out
+}
+
+/// 每个函数的调用次数（泛型实例取最大值）。
+fn read_func_calls(path: &Path) -> std::collections::BTreeMap<String, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return out;
+    };
+    let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) else {
+        return out;
+    };
+    for f in funcs {
+        let Some(name) = f.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let short = name.rsplit("::").next().unwrap_or(name).to_string();
+        let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+        let slot = out.entry(short).or_insert(0);
+        *slot = (*slot).max(count);
+    }
+    out
+}
+
+/// 上一轮所有 harness 的函数调用次数最大值（无精英时的基线）。
+fn prev_round_func_calls(root: &Path, cur_round: u32) -> std::collections::BTreeMap<String, u64> {
+    let mut merged: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let Some(base) = root.parent() else {
+        return merged;
+    };
+    let dir = base
+        .join(format!("r{}", cur_round.saturating_sub(1)))
+        .join("fuzzers");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return merged;
+    };
+    for entry in entries.flatten() {
+        let map = read_func_calls(&entry.path().join("coverage/profile.json"));
+        for (name, count) in map {
+            let slot = merged.entry(name).or_insert(0);
+            *slot = (*slot).max(count);
+        }
+    }
+    merged
 }
 
 /// profile 里 count>0 的分支站点集合（file 用绝对路径，匹配时按后缀）。
@@ -1851,6 +1905,7 @@ impl RoundDispatcher {
             k_exited_ok,
             measured_campaigns: measured,
             measured_variants,
+            variant_checks: Self::read_variant_checks(&self.ctx.env.root()),
             distinct_directions,
             empty_mutations,
             slot_guidance: self
@@ -3530,6 +3585,19 @@ impl RoundDispatcher {
                 checks.insert(r.id.clone(), serde_json::json!({ "status": "elite" }));
                 continue;
             }
+            if spec.targets.is_empty() {
+                // fallback 方向没有具体 target：首轮是 bootstrap（尚无覆盖可指导），
+                // 之后出现就是“不可测方向”，不能再冒充有效变体。
+                let status = if cur_round <= 1 { "bootstrap" } else { "unknown" };
+                checks.insert(
+                    r.id.clone(),
+                    serde_json::json!({
+                        "status": status,
+                        "reason": if cur_round <= 1 { "bootstrap_no_targets" } else { "direction_without_targets" }
+                    }),
+                );
+                continue;
+            }
             let prof = root.join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id));
             let cur = read_func_cov(&prof);
             if cur.is_empty() {
@@ -3540,10 +3608,13 @@ impl RoundDispatcher {
                 continue;
             }
             let cur_sites = covered_branch_sites(&prof);
+            let cur_calls = read_func_calls(&prof);
             let empty_sites = std::collections::BTreeSet::new();
-            let (prev, prev_sites): (
+            let empty_calls = std::collections::BTreeMap::new();
+            let (prev, prev_sites, prev_calls): (
                 Option<std::collections::BTreeMap<String, u64>>,
                 std::collections::BTreeSet<(String, u64, u64)>,
+                std::collections::BTreeMap<String, u64>,
             ) = match elite.as_ref() {
                 Some(e) => {
                     let p = root.parent().map(|b| {
@@ -3557,23 +3628,28 @@ impl RoundDispatcher {
                         Some(p) if p.is_file() => {
                             let m = read_func_cov(&p);
                             if m.is_empty() {
-                                (None, empty_sites)
+                                (None, empty_sites, empty_calls)
                             } else {
-                                (Some(m), covered_branch_sites(&p))
+                                (Some(m), covered_branch_sites(&p), read_func_calls(&p))
                             }
                         }
-                        _ => (None, empty_sites),
+                        _ => (None, empty_sites, empty_calls),
                     }
                 }
                 // 首轮没有父级：基线为空是事实（绝对覆盖），不是 unknown。
-                None if cur_round <= 1 => (Some(std::collections::BTreeMap::new()), empty_sites),
+                None if cur_round <= 1 => (
+                    Some(std::collections::BTreeMap::new()),
+                    empty_sites,
+                    empty_calls,
+                ),
                 None => {
                     let m = Self::prev_round_func_cov(root, cur_round);
                     let sites = prev_round_branch_sites(root, cur_round);
+                    let calls = prev_round_func_calls(root, cur_round);
                     if m.is_empty() {
-                        (None, sites)
+                        (None, sites, calls)
                     } else {
-                        (Some(m), sites)
+                        (Some(m), sites, calls)
                     }
                 }
             };
@@ -3590,9 +3666,16 @@ impl RoundDispatcher {
             let mut gain = 0u64;
             for t in &spec.targets {
                 if t.branch_sites.is_empty() {
+                    // 没有站点信息（首轮 fallback 方向）：分支增量 + “目标函数从
+                    // 没被调用变成被调用”。profile 是实测的，不是默认放行。
                     let now = cur.get(&t.method).copied().unwrap_or(0);
                     let before = prev.get(&t.method).copied().unwrap_or(0);
                     gain += now.saturating_sub(before);
+                    let now_calls = cur_calls.get(&t.method).copied().unwrap_or(0);
+                    let before_calls = prev_calls.get(&t.method).copied().unwrap_or(0);
+                    if now_calls > 0 && before_calls == 0 {
+                        gain += 1;
+                    }
                     continue;
                 }
                 for site in &t.branch_sites {
@@ -3980,16 +4063,45 @@ impl RoundDispatcher {
                     .get(&r.id)
                     .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
                     .unwrap_or(false);
-                // 专家 R2：只有 pass 计数；unknown（缺 profile/基线）与 fail 都不算有效变体。
+                // 专家 R2：只有 pass 计数。`bootstrap`（首轮 fallback 方向没有 target，
+                // 结构上无法算 delta）单独放行，且只允许出现在首轮。
                 let cov_ok = checks
                     .get(&r.id)
                     .and_then(|v| v.get("status"))
                     .and_then(|s| s.as_str())
-                    .map(|s| s == "pass")
+                    .map(|s| s == "pass" || s == "bootstrap")
                     .unwrap_or(false);
                 is_variant && !rejected && cov_ok
             })
             .count() as u32
+    }
+
+    /// 读 `state/variant_checks.json` 渲染成 `状态(delta)`；缺失返回空。
+    fn read_variant_checks(root: &Path) -> Vec<(String, String)> {
+        let text =
+            std::fs::read_to_string(root.join("state/variant_checks.json")).unwrap_or_default();
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(map) = v.as_object() {
+            for (id, check) in map {
+                let status = check
+                    .get("status")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("invalid");
+                let delta = check.get("target_delta").and_then(|x| x.as_u64());
+                out.push((
+                    id.clone(),
+                    match delta {
+                        Some(g) => format!("{status}({g})"),
+                        None => status.to_string(),
+                    },
+                ));
+            }
+        }
+        out.sort();
+        out
     }
 
     fn round_inputs(&self) -> RoundInputs {
@@ -7084,4 +7196,56 @@ mod tests {
         assert!(site_hit(&set, "src/lib.rs", 903, 12));
         assert!(!site_hit(&set, "src/lib.rs", 903, 13));
     }
+    #[test]
+    fn first_round_fallback_is_explicit_bootstrap_not_silent_pass() {
+        let fx = fixture("boot", 1);
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        let spec = DirectionSpec::new(
+            Direction::Custom {
+                label: "fallback-1".to_string(),
+                instruction: "随便打".to_string(),
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let label = spec.label();
+        disp.specs_by_slot
+            .lock()
+            .expect("specs")
+            .insert(0, Some(spec));
+        disp.direction_prompt
+            .lock()
+            .expect("dirs")
+            .insert("0001".to_string(), label);
+        *disp.attribution.lock().expect("attr") = vec![CampaignResult {
+            id: "0001".to_string(),
+            state: CampaignState::Measured,
+            execs: 1000,
+            coverage: Some(10),
+            features: Some(20),
+            corpus_files: 1,
+            crashes: Vec::new(),
+            panic_at: None,
+            class: None,
+            plateau: None,
+            gate_reason: None,
+        }];
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.cfg.out.join("state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        // 不是 pass，也不是默认放行：显式 bootstrap（无 target 可测）。
+        assert_eq!(checks["0001"]["status"], "bootstrap", "{checks}");
+        assert_eq!(disp.measured_variants(), 1);
+    }
+
 }

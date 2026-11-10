@@ -868,6 +868,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut budget_missing: u64 = 0;
     let mut total_measured: u64 = 0;
     let mut total_llm_error: u64 = 0;
+    let mut bootstrap_total: u64 = 0;
     let mut all_have_denominator = true;
     let mut missing_rounds: u64 = 0;
     let mut empty_total: u64 = 0;
@@ -927,6 +928,10 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         }
         total_measured += get("measured").parse::<u64>().unwrap_or(0);
         total_llm_error += get("llm_error").parse::<u64>().unwrap_or(0);
+        bootstrap_total += text
+            .lines()
+            .filter(|l| l.starts_with("variant_check:") && l.contains("=bootstrap"))
+            .count() as u64;
         if denom == "null" || denom == "—" {
             all_have_denominator = false;
         }
@@ -967,7 +972,9 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         let attributed_cell = attributed_now;
         rows.push((
             n,
+            get("round_status"),
             get("measured"),
+            get("measured_variants"),
             attributed_cell,
             budget_cell,
             get("llm_error"),
@@ -983,13 +990,15 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n- 分母口径：**参与并集的 harness 链接进二进制的分支并集**，不是 crate 全量分支；冻结后跨轮/跨 harness 比较才成立。\n\n",
         args.crate_name,
         args.src.display(),
-        std::fs::read_to_string(args.base.join("manifest.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("rounds_completed").and_then(|x| x.as_u64()))
-            .map(|x| x.to_string())
-            .or_else(|| args.planned_rounds().map(|x| x.to_string()))
-            .unwrap_or_else(|| "auto（无限进化，手动停止）".into()),
+        format!(
+            "{}（complete {}）",
+            round_dirs(&args.base).len(),
+            std::fs::read_to_string(args.base.join("manifest.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("rounds_completed").and_then(|x| x.as_u64()))
+                .unwrap_or(0)
+        ),
         args.k,
         args.fuzz_secs,
         args.max_round_tokens,
@@ -999,16 +1008,24 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "未冻结（有轮次缺分母，不可跨轮比较）"
         }
     );
-    md.push_str("| 轮 | measured | tokens(归属) | tokens(预算) | llm_error | 分母 | 覆盖(并集/分母) | 覆盖(最好单路) | triage | findings |\n|---|---|---|---|---|---|---|---|---|---|\n");
-    for (n, m, t, b, e, d, u, c, tr, f) in &rows {
+    md.push_str("| 轮 | 状态 | measured | 有效变体 | tokens(归属) | tokens(预算) | llm_error | 分母 | 覆盖(并集/分母) | 覆盖(最好单路) | triage | findings |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    for (n, st, m, v, t, b, e, d, u, c, tr, f) in &rows {
         md.push_str(&format!(
-            "| r{n} | {m} | {t} | {b} | {e} | {d} | {u} | {c} | {tr} | {f} |\n"
+            "| r{n} | {st} | {m} | {v} | {t} | {b} | {e} | {d} | {u} | {c} | {tr} | {f} |\n"
         ));
     }
     if empty_total > 0 {
         md.push_str(&format!(
             "\n**空转槽**：{empty_total} 个 measured 槽固定分母命中 0，不计入有效 K（见各轮 `empty_slots.json`）。\n"
         ));
+    }
+    if bootstrap_total > 0 {
+        md.push_str(&format!(
+            "\n**首轮 bootstrap**：{bootstrap_total} 个变体没有可测 target（首轮尚无覆盖可指导），状态记 `bootstrap`，不冒充分支增量。\n"
+        ));
+    }
+    if std::env::var("FF_ALLOW_ZERO_GAIN").map(|v| v == "1").unwrap_or(false) {
+        md.push_str("\n**零增益放行**：本轮链以 `FF_ALLOW_ZERO_GAIN=1` 运行；零增量轮不会被判 degraded，但 round_report 仍记录 `+0` 消费。\n");
     }
     if let Some((inside, total, rounds, raw)) = cumulative_union(&args.base) {
         md.push_str(&format!(

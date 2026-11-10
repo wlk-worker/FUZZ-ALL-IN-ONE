@@ -566,3 +566,16 @@ agent 可写区，安全性依赖 findings 的自证重放。
 --all-targets` 0 error。新增单测覆盖：delta 三态（unknown/pass/fail）、站点匹配、
 自证重放（gate sha 不符必须拒绝）、triage 三态、crate 版本回退、zero-gain 门槛。
 
+**补充（同日实测）**：首轮没有上一轮 guidance，生成的 fallback 方向根本没有 target
+（`DirectionSpec.targets` 为空），结构上算不出分支增量。因此首轮这类槽位显式记为
+`bootstrap`（`reason=bootstrap_no_targets`），报告单列“首轮 bootstrap”，不伪装成
+`pass`；第二轮起再出现无 target 方向记 `unknown`，不计数。另：`read_func_cov` /
+`read_func_calls` 对同名泛型实例取**最大值**（旧实现 last-wins，占位实例 count=0
+会把真实覆盖盖掉）。
+
+**实测（smallvec-3，2 轮）**：R1 `complete`（2 个 bootstrap 变体，33/49，tokens
+归属 871,204）；R2 唯一变体 witness `targets=0/3` 被拒 → `measured_variants=0` →
+`no_measured_variant_after_repair`，链停在 R2（degraded）。报告：轮数 2（complete 1）、
+有效变体列 R2=0、累计并集 33/49、归档 attempts 379,900、总成本 1,785,612、
+`global_layer.json` execs=16,535,151（此前记 0）、crate 版本 2.0.0-beta.4。
+
