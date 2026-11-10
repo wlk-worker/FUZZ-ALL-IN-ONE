@@ -504,3 +504,65 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
 
 **影响**：首轮/无精英轮里 slot 0 若真的没有新分支覆盖，`measured_variants` 会降为 0，
 该轮将按 `no_measured_variant` 收尾，而不是虚报 complete。
+
+## D24. 专家复审后的诚实性修复（2026-11-10）
+
+第三轮专家复审结论：D23 的 slot0 修复“写对了但拿不到数据”，并且从“误否决”翻成
+“默认放行”；精英选择会用低覆盖个体顶掉高覆盖现任；报告 token 合计混用预算列；
+证据链仍可被 agent 可写的 triage 文本伪造。按专家给出的最小修复顺序处理：
+
+**1. delta 时机与三态（R1/R2）**
+- `refresh_target_deltas()` 移到 coverage 之后（`run_coverage` 里 `ensure_coverage_digest`
+  成功之后），并在 campaign-set 结束时先记 `unknown`。
+- 落盘 `state/variant_checks.json`：`pass` / `fail` / `unknown` / `elite`。
+  `measured_variants` 只数 `pass`；缺 profile、缺基线一律 `unknown`，绝不再
+  `unwrap_or(true)` 默认放行。
+- `decide_round` 先判 `coverage_attempted` 再判变体，避免 Manager 在
+  RepairPending 里空转、永远到不了覆盖阶段。
+- repair 重跑产生新 fuzzer id 时，`ensure_coverage_digest(force=true)` 用本轮冻结
+  分母重算全部 profile，新槽不再永远 unknown。
+
+**2. 站点级增量（R5）**
+- `ApiId::branch_sites` 是 guidance 要打的具体分支 `src/...:line:col`；
+  delta 改为“这些站点从 count=0 变成 count>0 的个数”，只有没有站点信息的 target
+  才退回函数级 `branches_covered`。smallvec 的 `append`/`push`/`truncate` 等包装
+  函数 `branches_total=0`，函数级口径会把“真打到了”误判成 0。
+
+**3. 精英 ratchet（R3）**
+- `select_elite`：候选总命中 `< 现任` 时一律保留现任（`coverage_regression=true`，
+  lineage 记 `covered_old/covered_new/novelty/reason`）。上一版先比 novelty，
+  30 命中 novelty=10 的候选顶掉了 42 命中的现任，冻结站点丢 12 个。
+
+**4. complete 门槛（R4）**
+- 纯精英轮（`k_actual==0 && k_target>1`）不再 complete → `elite_only_no_variant`。
+- 有上一轮 guidance 时，complete 需要分支增益 `>0`；`0` → `zero_guidance_gain`，
+  `unknown` → `guidance_gain_unmeasured`。只有显式 `FF_ALLOW_ZERO_GAIN=1` 才放行。
+
+**5. 证据自证（R5/P0）**
+- `findings` 不再相信 `crash_reports/*.md` 的结论：本进程读 gate 记录的
+  `binary_sha256`，校验 `fuzzers/fuzzer_<id>/harness_<id>` 的 sha 一致后，
+  用 crash artifact 重放 **3 次**，自己取 Rust panic / sanitizer frame 作为锚点，
+  自己从输出判定 `sanitizer` / `oracle-assert` / `panic`。
+- 任一环节缺失（无 gate、sha 不符、0 字节输入、重放非崩溃、栈顶不一致）→ 不晋升。
+- `bash` 的 `cwd` 解析后落在 `crash_reports/`、`findings/`、`gate/` 内直接拒绝，
+  封死“cd 进证据目录再 `echo > x`”的子串绕过。
+
+**6. 报告口径（R6）**
+- 合计 tokens 用 `tokens_attributed`（预算列不再冒充归属）；归档 attempts 的成本
+  单列并给出“含 attempts 总成本”。
+- triage 三态由产物判定：`none` / `untriaged` / `done(N)`。
+- 新增“不同程序数 / 槽位数”（同二进制重复槽位合并）与“累计并集”（跨轮，和逐轮
+  并集分开写）。
+- `--crate-version` 缺省时从源树 `Cargo.toml` 读 `package.version`，不再让真实
+  confirmed 卡在 `unknown`。
+- `parse_execs` 支持 `-fork=N` 的 `#<execs>:` 进度行，`global_layer.json` 不再把
+  2100 万次执行记成 0。
+
+**未完成（明确记账）**：guidance 消费仍是函数级 `branches_covered` 差值（站点级
+需要把 guidance 的 API 名重新映射到 branch_sites，留待下一轮）；证据目录没有迁出
+agent 可写区，安全性依赖 findings 的自证重放。
+
+**验证**：`cargo test --workspace` 441 passed / 0 failed；`cargo clippy --workspace
+--all-targets` 0 error。新增单测覆盖：delta 三态（unknown/pass/fail）、站点匹配、
+自证重放（gate sha 不符必须拒绝）、triage 三态、crate 版本回退、zero-gain 门槛。
+

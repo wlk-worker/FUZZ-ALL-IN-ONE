@@ -686,7 +686,11 @@ impl Tool for WriteBinTool {
         }
         std::fs::write(&path, &out)
             .map_err(|e| ToolError::new(format!("写入失败 `{}`: {e}", path.display())))?;
-        Ok(format!("已写入 `{}`（{} 字节）。", path.display(), out.len()))
+        Ok(format!(
+            "已写入 `{}`（{} 字节）。",
+            path.display(),
+            out.len()
+        ))
     }
 }
 
@@ -725,7 +729,10 @@ impl Tool for FindFileTool {
         let pattern = str_arg(args, "pattern")?.to_lowercase();
         let roots = match args.get("under").and_then(|v| v.as_str()) {
             Some(u) if !u.trim().is_empty() => vec![self.sb.resolve_read(u)?],
-            _ => vec![self.sb.src_root().to_path_buf(), self.sb.out_root().to_path_buf()],
+            _ => vec![
+                self.sb.src_root().to_path_buf(),
+                self.sb.out_root().to_path_buf(),
+            ],
         };
         let mut hits: Vec<String> = Vec::new();
         for root in roots {
@@ -784,7 +791,10 @@ impl Tool for SearchFileTool {
         let pattern = str_arg(args, "pattern")?;
         let starts = match args.get("path").and_then(|v| v.as_str()) {
             Some(p) if !p.trim().is_empty() => vec![self.sb.resolve_read(p)?],
-            _ => vec![self.sb.src_root().to_path_buf(), self.sb.out_root().to_path_buf()],
+            _ => vec![
+                self.sb.src_root().to_path_buf(),
+                self.sb.out_root().to_path_buf(),
+            ],
         };
         let mut hits: Vec<String> = Vec::new();
         for start in starts {
@@ -864,6 +874,16 @@ impl Tool for BashTool {
             Some(c) if !c.trim().is_empty() => self.sb.resolve_read(c)?,
             _ => self.sb.out_root().to_path_buf(),
         };
+        // 专家 P0：只查命令子串可以被 `cwd` 绕过（cd 进证据目录后 `echo > x`）。
+        // 证据目录的写入权限必须按**解析后的路径**拒绝。
+        let out_root = self.sb.out_root().to_path_buf();
+        for protected in ["crash_reports", "findings", "gate"] {
+            if cwd.starts_with(out_root.join(protected)) {
+                return Err(ToolError::new(format!(
+                    "bash 的 cwd 不得进入证据目录 `{protected}`：证据只能由 triage/findings 工具写"
+                )));
+            }
+        }
         let timeout_s = args
             .get("timeout_s")
             .and_then(|v| v.as_u64())
@@ -931,12 +951,7 @@ impl Toolbox {
         reg
     }
 
-    fn make(
-        &self,
-        name: &str,
-        sb: &FileSandbox,
-        nav: &SharedNav,
-    ) -> Option<Arc<dyn Tool>> {
+    fn make(&self, name: &str, sb: &FileSandbox, nav: &SharedNav) -> Option<Arc<dyn Tool>> {
         let tool: Arc<dyn Tool> = match name {
             "open" => Arc::new(OpenTool::new(sb.clone(), Arc::clone(nav))),
             "goto" => Arc::new(GotoTool::new(Arc::clone(nav), sb.clone())),
@@ -1083,8 +1098,11 @@ mod tests {
         ));
         let src = base.join("src_crate");
         std::fs::create_dir_all(src.join("src")).expect("src");
-        std::fs::write(src.join("src/lib.rs"), "pub fn alpha() {}\npub fn beta() {}\n")
-            .expect("lib");
+        std::fs::write(
+            src.join("src/lib.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .expect("lib");
         let out = Environment::new(base.join("out"));
         out.ensure_layout().expect("layout");
         let tb = Toolbox::new(out.clone(), src.clone(), Arc::new(EchoRunner));
@@ -1148,7 +1166,11 @@ mod tests {
         let (_out, _src, tb) = fixture("cov");
         let reg = tb.build(AgentKind::Coverage);
         assert!(!reg.contains("write_file"), "{:?}", reg.names());
-        assert!(!reg.contains("compile_and_check_harness"), "{:?}", reg.names());
+        assert!(
+            !reg.contains("compile_and_check_harness"),
+            "{:?}",
+            reg.names()
+        );
         // 但能读
         assert!(reg.contains("open"), "{:?}", reg.names());
     }
@@ -1175,9 +1197,19 @@ mod tests {
         let (out, _src, tb) = fixture("hex");
         let reg = tb.build(AgentKind::Seed);
         // 偶数长度但含非 ASCII：旧实现 &hex[i..i+2] 会切在 UTF-8 中间 panic。
-        let obs = call(&reg, "write_bin_to_file", json!({"path": "seeds/x", "hex": "aéa"})).await;
+        let obs = call(
+            &reg,
+            "write_bin_to_file",
+            json!({"path": "seeds/x", "hex": "aéa"}),
+        )
+        .await;
         assert!(obs.contains("ASCII"), "{obs}");
-        let obs = call(&reg, "write_bin_to_file", json!({"path": "seeds/ok", "hex": "00ff10"})).await;
+        let obs = call(
+            &reg,
+            "write_bin_to_file",
+            json!({"path": "seeds/ok", "hex": "00ff10"}),
+        )
+        .await;
         assert!(obs.contains("3 字节"), "{obs}");
         let bytes = std::fs::read(out.root().join("seeds/ok")).expect("read");
         assert_eq!(bytes, vec![0x00, 0xff, 0x10]);

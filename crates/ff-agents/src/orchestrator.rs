@@ -10,23 +10,23 @@
 //! 轮间那条链永远是串行的：分析 → 生成(K 并行) → 编译(随生成) → 执行(K 并行) → 归因 → 下一轮。
 
 use crate::campaign::{
-    render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner,
-    CampaignState, RepairRequest, RepairRunner,
+    render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner, CampaignState,
+    RepairRequest, RepairRunner,
 };
+use crate::environment::{AgentKind, Environment};
 use crate::evolve::{
     blocked_api_pool, build_blockers, plan_variants, render_blocker_prompt, render_guidance,
     witness_gate, ApiId, BlockedVariant, Direction, DirectionSpec, GuidanceEvidence, VariantSpec,
 };
 use crate::panic_table::PanicTable;
-use crate::tool::ShellSpec;
-use crate::triage::{triage, CrashEvidence, Replay, Triage};
-use crate::environment::{AgentKind, Environment};
 use crate::prompt;
 use crate::session::{
     AgentSession, CompletionRule, SessionConfig, SessionOutcome, SessionStats, SubAgentRunner,
     ToolLlm,
 };
+use crate::tool::ShellSpec;
 use crate::tool::Toolbox;
+use crate::triage::{triage, CrashEvidence, Replay, Triage};
 use async_trait::async_trait;
 use ff_core::blocker::Blocker;
 use ff_core::budget::BudgetPlan;
@@ -113,8 +113,14 @@ pub struct RoundInputs {
     pub k_target: u32,
     /// 实际进入 campaign 的不同源码槽位数。
     pub k_admitted: u32,
-    /// 真正有产出的变体数（排除精英、重复源码、target_delta=0）。
+    /// 真正有产出的变体数（排除精英、重复源码、target_delta=0/unknown）。
     pub measured_variants: u32,
+    /// 本轮是否存在上一轮 guidance（存在就要求“有增益或显式零增益”）。
+    pub prev_guidance_present: bool,
+    /// 本轮消费上一轮 guidance 的分支总增量；None = 有不可测条目（unknown）。
+    pub guidance_branch_gain: Option<u64>,
+    /// 操作者显式接受零增量轮（`FF_ALLOW_ZERO_GAIN=1`）。
+    pub zero_gain_allowed: bool,
     /// 本轮计划出来的新方向数（`k_plan.1`）。K 被预算钳到 1 时它恒为 0。
     pub k_actual: u32,
     /// 本轮已经派过几次 campaign-set（0 = 初次，>=1 = 修复后重跑）。
@@ -172,7 +178,10 @@ pub fn declared_private_methods(
             if path.is_dir() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if matches!(name.as_ref(), "target" | ".git" | "fuzz" | "tests" | "benches") {
+                if matches!(
+                    name.as_ref(),
+                    "target" | ".git" | "fuzz" | "tests" | "benches"
+                ) {
                     continue;
                 }
                 walk(&path, depth + 1, api_words, out);
@@ -211,7 +220,12 @@ pub fn prefer_crate_frame(recorded: Option<&str>, crate_frame: Option<&str>) -> 
     }
 }
 
-fn verdict(stage: Stage, status: &'static str, marker_eligible: bool, reason: &'static str) -> RoundVerdict {
+fn verdict(
+    stage: Stage,
+    status: &'static str,
+    marker_eligible: bool,
+    reason: &'static str,
+) -> RoundVerdict {
     RoundVerdict {
         stage,
         status,
@@ -259,8 +273,26 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
     if i.k_target > 0 && i.k_admitted > i.k_target {
         return verdict(Stage::CampaignPending, "degraded", true, "k_overflow");
     }
-    // 只有“真的计划了变体”才要求产出：K 被预算钳到 1 的精英轮没有变体，
-    // 否则会 no_measured_variant → degraded → 重跑 → 同样钳制 → 永久死循环。
+    // 专家 R1：profile 是变体校验的输入，必须先跑 coverage 再判变体。
+    // 否则 delta 永远是 unknown，Manager 会在 RepairPending 里空转、永远到不了覆盖阶段。
+    if !i.coverage_attempted {
+        return verdict(
+            Stage::CoveragePending,
+            "failed",
+            false,
+            "coverage_not_attempted",
+        );
+    }
+    // 专家 R4：纯精英轮（预算把 K 钳到 1）没有可验证的变体，不许再算 complete。
+    // 显式 `--k 1` 例外：k_target==1 时本来就不要求变体。
+    if i.k_actual == 0 && i.k_target > 1 {
+        return verdict(
+            Stage::CoverageDegraded,
+            "degraded",
+            true,
+            "elite_only_no_variant",
+        );
+    }
     if i.k_actual > 0 && i.measured_variants == 0 {
         // 第一次给一次修复机会；修完仍无产出 → 终态，Manager 不许再派活。
         if i.repair_attempts >= 1 {
@@ -271,13 +303,52 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
                 "no_measured_variant_after_repair",
             );
         }
-        return verdict(Stage::RepairPending, "degraded", true, "no_measured_variant");
+        return verdict(
+            Stage::RepairPending,
+            "degraded",
+            true,
+            "no_measured_variant",
+        );
+    }
+    // 专家 R4：complete 不能无视“上一轮 guidance 没换来任何新分支”。
+    // Some(0)=测到但零增量；None=有 guidance 不可测（unknown）。两者都不构成进展，
+    // 只有显式 FF_ALLOW_ZERO_GAIN=1 才允许以 complete 收尾。
+    if i.prev_guidance_present && !i.zero_gain_allowed {
+        match i.guidance_branch_gain {
+            Some(g) if g > 0 => {}
+            Some(_) => {
+                return verdict(
+                    Stage::CoverageDegraded,
+                    "degraded",
+                    true,
+                    "zero_guidance_gain",
+                )
+            }
+            None => {
+                return verdict(
+                    Stage::CoverageDegraded,
+                    "degraded",
+                    true,
+                    "guidance_gain_unmeasured",
+                )
+            }
+        }
     }
     if i.guidances_new >= 3 {
-        return verdict(Stage::RoundComplete, "complete", true, "three_valid_guidances");
+        return verdict(
+            Stage::RoundComplete,
+            "complete",
+            true,
+            "three_valid_guidances",
+        );
     }
     if !i.coverage_attempted {
-        return verdict(Stage::CoveragePending, "failed", false, "coverage_not_attempted");
+        return verdict(
+            Stage::CoveragePending,
+            "failed",
+            false,
+            "coverage_not_attempted",
+        );
     }
     let reason = if i.guidances_new == 0 {
         "coverage_attempted_zero_guidance"
@@ -309,7 +380,11 @@ pub struct RoundConfig {
 }
 
 impl RoundConfig {
-    pub fn new(crate_name: impl Into<String>, src: impl Into<PathBuf>, out: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        crate_name: impl Into<String>,
+        src: impl Into<PathBuf>,
+        out: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             crate_name: crate_name.into(),
             src: src.into(),
@@ -427,10 +502,7 @@ impl RoundReport {
     pub fn render(&self) -> String {
         let mut out = format!(
             "round: crate={} stage={:?} manager_epochs={} outcome={}\n",
-            self.crate_name,
-            self.stage,
-            self.manager_epochs,
-            self.manager_outcome
+            self.crate_name, self.stage, self.manager_epochs, self.manager_outcome
         );
         out.push_str(&format!(
             "panic_table_sha={}\n",
@@ -454,7 +526,10 @@ impl RoundReport {
         out.push_str(&format!("round_status={}\n", self.round_status));
         out.push_str(&format!("round_reason={}\n", self.round_reason));
         out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
-        out.push_str(&format!("tokens_unattributed={}\n", self.tokens_unattributed));
+        out.push_str(&format!(
+            "tokens_unattributed={}\n",
+            self.tokens_unattributed
+        ));
         // 客户端真实用量：不能让 "tokens" 只统计被 record 的会话而漏掉 Seed/Coverage 失败。
         out.push_str(&format!(
             "tokens_budget_used={} budget_limit={}\n",
@@ -523,7 +598,14 @@ impl RoundReport {
             out.push_str(&format!("guidance_sha: {name} {sha}\n"));
         }
         if !self.triage.is_empty() {
-            out.push_str(&format!("triage: {}\n", self.triage.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(", ")));
+            out.push_str(&format!(
+                "triage: {}\n",
+                self.triage
+                    .iter()
+                    .map(|(a, b)| format!("{a}={b}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !self.attribution.is_empty() {
             out.push_str(&render_attribution(&self.attribution));
@@ -554,12 +636,7 @@ struct Ctx {
 }
 
 impl Ctx {
-    async fn run_agent(
-        &self,
-        kind: AgentKind,
-        task: &str,
-        id: &str,
-    ) -> Result<AgentRun, String> {
+    async fn run_agent(&self, kind: AgentKind, task: &str, id: &str) -> Result<AgentRun, String> {
         let src = self.src.display().to_string();
         let out = self.out.display().to_string();
         let (system, cfg) = match kind {
@@ -634,7 +711,8 @@ impl Ctx {
                 write_heartbeat(&hb_loop_global, kind, &hb_id, "running", budget);
             }
         });
-        let outcome = tokio::time::timeout(budget, session.run(self.llm.as_ref(), &system, task)).await;
+        let outcome =
+            tokio::time::timeout(budget, session.run(self.llm.as_ref(), &system, task)).await;
         heartbeat.abort();
         let outcome = match outcome {
             Ok(Ok(o)) => {
@@ -674,7 +752,14 @@ impl Ctx {
         let stats = session.stats();
         // 全量轨迹日志：不截断、不抽样。一天也就几百 MB，省这个没意义；
         // 截断恰恰会让编译错误/误判无法复核（验收缺陷 H3）。
-        write_transcript(&self.out, kind, id, &describe(&outcome), &stats, session.history());
+        write_transcript(
+            &self.out,
+            kind,
+            id,
+            &describe(&outcome),
+            &stats,
+            session.history(),
+        );
         Ok(AgentRun {
             agent: format!("{kind:?}").to_lowercase(),
             epochs: stats.epochs,
@@ -734,7 +819,11 @@ fn write_transcript(
                 "outcome": outcome,
             });
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&index) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&index)
+            {
                 let _ = writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default());
             }
         }
@@ -837,7 +926,9 @@ pub const MAX_REPAIR_FAILURES: u32 = 3;
 /// repair 计数落盘到轮外（`<base>/state/repair_failures.json`）：
 /// `campaign_driver` 每轮 spawn 新进程，进程内 HashMap 跨轮永远是 0（M1）。
 fn repair_state_path(root: &Path) -> PathBuf {
-    root.parent().unwrap_or(root).join("state/repair_failures.json")
+    root.parent()
+        .unwrap_or(root)
+        .join("state/repair_failures.json")
 }
 
 /// 读取 profile 里每个函数的 `branches_covered`（短名 → 覆盖数）。
@@ -863,6 +954,79 @@ fn read_func_cov(path: &Path) -> std::collections::BTreeMap<String, u64> {
         }
     }
     out
+}
+
+/// profile 里 count>0 的分支站点集合（file 用绝对路径，匹配时按后缀）。
+fn covered_branch_sites(path: &Path) -> std::collections::BTreeSet<(String, u64, u64)> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return out;
+    };
+    let Some(branches) = v.get("branches").and_then(|b| b.as_array()) else {
+        return out;
+    };
+    for b in branches {
+        if b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) == 0 {
+            continue;
+        }
+        if let (Some(file), Some(line), Some(col)) = (
+            b.get("file").and_then(|x| x.as_str()),
+            b.get("line").and_then(|x| x.as_u64()),
+            b.get("col").and_then(|x| x.as_u64()),
+        ) {
+            out.insert((file.to_string(), line, col));
+        }
+    }
+    out
+}
+
+/// 上一轮所有 harness 的已覆盖站点并集（无精英时的基线）。
+fn prev_round_branch_sites(
+    root: &Path,
+    cur_round: u32,
+) -> std::collections::BTreeSet<(String, u64, u64)> {
+    let mut merged = std::collections::BTreeSet::new();
+    let Some(base) = root.parent() else {
+        return merged;
+    };
+    let dir = base
+        .join(format!("r{}", cur_round.saturating_sub(1)))
+        .join("fuzzers");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return merged;
+    };
+    for entry in entries.flatten() {
+        merged.extend(covered_branch_sites(
+            &entry.path().join("coverage/profile.json"),
+        ));
+    }
+    merged
+}
+
+/// `src/lib.rs:903:12` -> (file, line, col)。
+fn parse_branch_site(site: &str) -> Option<(String, u64, u64)> {
+    let mut it = site.rsplitn(3, ':');
+    let col = it.next()?.parse::<u64>().ok()?;
+    let line = it.next()?.parse::<u64>().ok()?;
+    let file = it.next()?.to_string();
+    if file.is_empty() {
+        return None;
+    }
+    Some((file, line, col))
+}
+
+/// 站点是否命中：file 按后缀匹配（profile 是绝对路径，guidance 是 crate 相对路径）。
+fn site_hit(
+    set: &std::collections::BTreeSet<(String, u64, u64)>,
+    file: &str,
+    line: u64,
+    col: u64,
+) -> bool {
+    set.iter()
+        .any(|(f, l, c)| *l == line && *c == col && f.ends_with(file))
 }
 
 /// 追加一行 JSONL（evidence/sp 共用；append-only）。
@@ -960,7 +1124,6 @@ fn fallback_direction(slot: u32) -> String {
     format!("{axis}；本槽参数：容量={cap}，步数={steps}，其余部分原样保留")
 }
 
-
 /// 一个 API 标签 → ApiId。支持 `owner::method`、裸 `method`（历史 guidance）
 /// 与 demangle 的 `<Type as Trait>::method` 形式。
 fn api_id_from_label(label: &str, file: &str) -> Option<ApiId> {
@@ -1008,7 +1171,11 @@ fn split_owner_method(label: &str) -> Option<(String, String, String)> {
         let after = rest[close + 1..].trim_start();
         let after = after.strip_prefix("::").unwrap_or(after);
         let method = after.split("::").next().unwrap_or(after).trim();
-        return Some((short_owner(&sanitize_owner(ty)), kind.to_string(), method.to_string()));
+        return Some((
+            short_owner(&sanitize_owner(ty)),
+            kind.to_string(),
+            method.to_string(),
+        ));
     }
     match label.rfind("::") {
         Some(i) => Some((
@@ -1057,7 +1224,9 @@ fn short_owner(owner: &str) -> String {
 }
 
 fn guidance_set(text: &str) -> std::collections::BTreeSet<String> {
-    crate::session::guidance_api_names(text).into_iter().collect()
+    crate::session::guidance_api_names(text)
+        .into_iter()
+        .collect()
 }
 
 /// 一份 guidance 的第 1 节是否与本方向 targets **集合相等**（多一个少一个都不行）。
@@ -1097,7 +1266,10 @@ pub fn plan_direction_specs(
         if names.len() < 3 {
             continue;
         }
-        let targets: Vec<ApiId> = names.iter().filter_map(|n| api_id_from_label(n, "")).collect();
+        let targets: Vec<ApiId> = names
+            .iter()
+            .filter_map(|n| api_id_from_label(n, ""))
+            .collect();
         if targets.len() < 3 {
             continue;
         }
@@ -1109,8 +1281,7 @@ pub fn plan_direction_specs(
         if owners.len() > 1 {
             continue;
         }
-        let set: std::collections::BTreeSet<String> =
-            targets.iter().map(|t| t.key()).collect();
+        let set: std::collections::BTreeSet<String> = targets.iter().map(|t| t.key()).collect();
         if used.iter().any(|s| !s.is_disjoint(&set)) {
             continue;
         }
@@ -1167,12 +1338,7 @@ pub fn blocked_direction_specs(blockers: &[Blocker], uncovered: &[ApiId]) -> Vec
     if targets.is_empty() {
         return specs;
     }
-    specs.sort_by_key(|spec| {
-        !spec
-            .targets
-            .iter()
-            .any(|api| targets.contains(&api.key()))
-    });
+    specs.sort_by_key(|spec| !spec.targets.iter().any(|api| targets.contains(&api.key())));
     specs
 }
 
@@ -1200,11 +1366,7 @@ pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
     let mut leftovers: Vec<ApiId> = Vec::new();
     for (_owner, mut apis) in groups {
         // 未覆盖的排前面；同一 owner 内按方法名稳定排序。
-        apis.sort_by(|a, b| {
-            b.uncovered
-                .cmp(&a.uncovered)
-                .then(a.method.cmp(&b.method))
-        });
+        apis.sort_by(|a, b| b.uncovered.cmp(&a.uncovered).then(a.method.cmp(&b.method)));
         apis.dedup_by(|a, b| a.method == b.method);
         let full = apis.len() / 3;
         for chunk in apis.chunks(3).take(full) {
@@ -1299,45 +1461,44 @@ fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, budget: 
 /// 上一轮精英的 corpus 来源（campaign_driver 写 `<base>/elite.json`）。
 #[derive(Debug, Clone)]
 struct EliteInfo {
-source_path: PathBuf,
-corpus_path: Option<PathBuf>,
-harness_id: String,
-lineage: String,
+    source_path: PathBuf,
+    corpus_path: Option<PathBuf>,
+    harness_id: String,
+    lineage: String,
 }
 
 fn read_elite(root: &Path) -> Option<EliteInfo> {
-let base = root.parent()?;
-let text = std::fs::read_to_string(base.join("elite.json")).ok()?;
-let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-let source_path = PathBuf::from(v.get("source_path")?.as_str()?);
-let harness_id = v
-    .get("harness_id")
-    .and_then(|x| x.as_str())
-    .unwrap_or("")
-    .to_string();
-let corpus_path = v
-    .get("corpus_path")
-    .and_then(|x| x.as_str())
-    .map(PathBuf::from);
-let lineage = v
-    .get("lineage")
-    .and_then(|x| x.as_str())
-    .map(|x| x.to_string())
-    .unwrap_or_else(|| {
-        format!(
-            "r{}#{}",
-            v.get("round").and_then(|r| r.as_u64()).unwrap_or(0),
-            harness_id
-        )
-    });
-Some(EliteInfo {
-    source_path,
-    corpus_path,
-    harness_id,
-    lineage,
-})
+    let base = root.parent()?;
+    let text = std::fs::read_to_string(base.join("elite.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let source_path = PathBuf::from(v.get("source_path")?.as_str()?);
+    let harness_id = v
+        .get("harness_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let corpus_path = v
+        .get("corpus_path")
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from);
+    let lineage = v
+        .get("lineage")
+        .and_then(|x| x.as_str())
+        .map(|x| x.to_string())
+        .unwrap_or_else(|| {
+            format!(
+                "r{}#{}",
+                v.get("round").and_then(|r| r.as_u64()).unwrap_or(0),
+                harness_id
+            )
+        });
+    Some(EliteInfo {
+        source_path,
+        corpus_path,
+        harness_id,
+        lineage,
+    })
 }
-
 
 /// coverage 前置的显式缺路径检查（错误必须带路径，不能只报 ENOENT）。
 fn coverage_prereq_error(out: &Path) -> Option<String> {
@@ -1492,7 +1653,11 @@ impl RoundDispatcher {
         let md = table.render_md();
         let root = self.ctx.env.root();
         std::fs::write(root.join("panic_sites.md"), md.as_bytes()).ok();
-        let meta = format!("# panic 表元信息\n\n- 站点数：{}\n- sha256：{}\n", table.len(), sha256(md.as_bytes()));
+        let meta = format!(
+            "# panic 表元信息\n\n- 站点数：{}\n- sha256：{}\n",
+            table.len(),
+            sha256(md.as_bytes())
+        );
         std::fs::write(root.join("panic_sites.meta.md"), meta.as_bytes()).ok();
         let panic_table_sha = sha256(md.as_bytes());
         let reg = self.ctx.toolbox.build_manager();
@@ -1525,7 +1690,11 @@ impl RoundDispatcher {
             .await?;
 
         let runs = self.runs.lock().map(|g| g.clone()).unwrap_or_default();
-        let attribution = self.attribution.lock().map(|g| g.clone()).unwrap_or_default();
+        let attribution = self
+            .attribution
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let measured = attribution
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
@@ -1549,7 +1718,10 @@ impl RoundDispatcher {
         let guidance_provenance = collect_guidance_provenance(self.ctx.env.root());
         if let Ok(md) = serde_json::to_string_pretty(&guidance_provenance) {
             std::fs::write(
-                self.ctx.env.root().join("coverage_guidance/provenance.json"),
+                self.ctx
+                    .env
+                    .root()
+                    .join("coverage_guidance/provenance.json"),
                 md,
             )
             .ok();
@@ -1572,18 +1744,8 @@ impl RoundDispatcher {
             .len() as u32;
         let k_effective = distinct_directions;
         let k_admitted = self.k_admitted.load(std::sync::atomic::Ordering::Relaxed);
-        let direction_prompt = self
-            .direction_prompt
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
         let slot_status = self
             .slot_status
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
-        let witness = self
-            .witness
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
@@ -1674,7 +1836,9 @@ impl RoundDispatcher {
                 .map(|g| g.clone())
                 .unwrap_or_default(),
             gate_disabled: false,
-            gate_conflicts: self.gate_conflicts.load(std::sync::atomic::Ordering::Relaxed),
+            gate_conflicts: self
+                .gate_conflicts
+                .load(std::sync::atomic::Ordering::Relaxed),
             coverage_degraded: self
                 .coverage_degraded
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -1711,9 +1875,7 @@ impl RoundDispatcher {
     async fn harness_fanout(&self, task: &str) -> Result<String, String> {
         // 预算感知：本次扇出最多能负担几路。**显式拒绝，不静默降 K。**
         let (per_slot, assumed) = per_slot_cost(self.ctx.env.root());
-        let spent = self
-            .spent_tokens
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
         let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
         let affordable = (remaining / per_slot) as u32;
         if affordable == 0 {
@@ -1851,7 +2013,10 @@ impl RoundDispatcher {
             *g = (
                 requested,
                 variants,
-                format!("{}；plan_variants: {}；variants={variants}", g.2, dir_reason),
+                format!(
+                    "{}；plan_variants: {}；variants={variants}",
+                    g.2, dir_reason
+                ),
             );
         }
         // D2：协议级失败（function.arguments 非 JSON）时补槽，而不是把槽丢掉。
@@ -1881,24 +2046,28 @@ impl RoundDispatcher {
             let ctx = self.ctx.clone();
             // guidance 与方向的映射来自 spec.guidance（确定性 A+B 写入时记录），
             // 不再按 slot 猜；并且必须通过“第 1 节集合相等”校验，否则不注入。
-            let guidance_idx = spec.direction.as_ref().and_then(|d| d.guidance).filter(|i| {
-                let ok = guidances
-                    .get(*i)
-                    .map(|(_, text)| {
-                        spec.direction
-                            .as_ref()
-                            .map(|d| guidance_matches_spec(text, d))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                self.guidance_set_checked
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                if !ok {
-                    self.guidance_set_ok
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-                ok
-            });
+            let guidance_idx = spec
+                .direction
+                .as_ref()
+                .and_then(|d| d.guidance)
+                .filter(|i| {
+                    let ok = guidances
+                        .get(*i)
+                        .map(|(_, text)| {
+                            spec.direction
+                                .as_ref()
+                                .map(|d| guidance_matches_spec(text, d))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    self.guidance_set_checked
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    if !ok {
+                        self.guidance_set_ok
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ok
+                });
             let direction_label = if slot == 0 && elite_path.is_some() {
                 "elite".to_string()
             } else {
@@ -1986,9 +2155,15 @@ impl RoundDispatcher {
             let slot_hint = if hint_lines.is_empty() {
                 String::new()
             } else {
-                format!("\n[Hint] {}\n", hint_lines[slot as usize % hint_lines.len()])
+                format!(
+                    "\n[Hint] {}\n",
+                    hint_lines[slot as usize % hint_lines.len()]
+                )
             };
-            let api_lines: Vec<&str> = api_surface.lines().filter(|l| !l.trim().is_empty()).collect();
+            let api_lines: Vec<&str> = api_surface
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
             let slot_api = if api_lines.is_empty() {
                 String::new()
             } else {
@@ -2069,7 +2244,8 @@ impl RoundDispatcher {
                                         std::sync::Arc::clone(&self.ctx.toolbox.runner),
                                     );
                                     let args = serde_json::json!({ "harness_id": id });
-                                    recompiled = crate::tool::Tool::invoke(&tool, &args).await.is_ok();
+                                    recompiled =
+                                        crate::tool::Tool::invoke(&tool, &args).await.is_ok();
                                 }
                                 elite_status = Some(if recompiled {
                                     "elite_restored"
@@ -2091,7 +2267,8 @@ impl RoundDispatcher {
                     }
                     let mut st = if run.outcome.starts_with("exited") {
                         "ok"
-                    } else if run.outcome.contains("token 上限") || run.outcome.contains("轮次耗尽") {
+                    } else if run.outcome.contains("token 上限") || run.outcome.contains("轮次耗尽")
+                    {
                         "budget_exhausted"
                     } else if run.outcome.contains("编译") {
                         "compile_fail"
@@ -2151,11 +2328,7 @@ impl RoundDispatcher {
                             }
                         }
                     }
-                    append_cost_ledger(
-                        self.ctx.env.root(),
-                        &id,
-                        run.stats.total_tokens(),
-                    );
+                    append_cost_ledger(self.ctx.env.root(), &id, run.stats.total_tokens());
                     if let Ok(mut m) = self.slot_status.lock() {
                         m.insert(id, st.to_string());
                     }
@@ -2171,8 +2344,12 @@ impl RoundDispatcher {
                     if let Ok(mut m) = self.slot_outcomes.lock() {
                         m.insert(id.clone(), format!("派活失败: {e}"));
                     }
-                    let protocol = e.contains("function.arguments") || e.contains("must be in JSON format");
-                    let llm = protocol || e.contains("llm error") || e.contains("HTTP 400") || e.contains("LLM");
+                    let protocol =
+                        e.contains("function.arguments") || e.contains("must be in JSON format");
+                    let llm = protocol
+                        || e.contains("llm error")
+                        || e.contains("HTTP 400")
+                        || e.contains("LLM");
                     if llm {
                         self.llm_error
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2188,7 +2365,9 @@ impl RoundDispatcher {
                                  请重新生成 tool call，确保 arguments 是**合法 JSON 对象**（不要带注释/尾逗号）。"
                             );
                             set.spawn(async move {
-                                let out = ctx.run_agent(AgentKind::Harness, &retry_task, &new_id).await;
+                                let out = ctx
+                                    .run_agent(AgentKind::Harness, &retry_task, &new_id)
+                                    .await;
                                 (new_id, out)
                             });
                             continue;
@@ -2257,7 +2436,9 @@ impl RoundDispatcher {
                      不要扩展功能、不要换 API 面、不要重写整个文件。"
                 );
                 set.spawn(async move {
-                    let out = ctx.run_agent(AgentKind::Harness, &retry_task, &new_id).await;
+                    let out = ctx
+                        .run_agent(AgentKind::Harness, &retry_task, &new_id)
+                        .await;
                     (new_id, out)
                 });
             }
@@ -2361,11 +2542,7 @@ impl RoundDispatcher {
                         }
                     }
                 }
-                append_cost_ledger(
-                    self.ctx.env.root(),
-                    &id,
-                    run.stats.total_tokens(),
-                );
+                append_cost_ledger(self.ctx.env.root(), &id, run.stats.total_tokens());
                 if let Ok(mut m) = self.slot_status.lock() {
                     m.insert(id, st.to_string());
                 }
@@ -2449,13 +2626,14 @@ impl RoundDispatcher {
             // 只看 mtime 会让 agent 自己写 build.sh 覆写 fuzz_targets 后永远不被纠正，
             // gate 随后以 source_copy_mismatch 把精英槽隔离（smallvec R2 实测）。
             let source_text = std::fs::read_to_string(&source).unwrap_or_default();
-            let fresh = match (
-                std::fs::metadata(&binary).and_then(|m| m.modified()),
-                std::fs::metadata(&source).and_then(|m| m.modified()),
-            ) {
-                (Ok(b), Ok(s)) => b >= s,
-                _ => false,
-            } && crate::tool_rust::compiled_source_matches(&self.ctx.src, &id, &source_text);
+            let fresh =
+                match (
+                    std::fs::metadata(&binary).and_then(|m| m.modified()),
+                    std::fs::metadata(&source).and_then(|m| m.modified()),
+                ) {
+                    (Ok(b), Ok(s)) => b >= s,
+                    _ => false,
+                } && crate::tool_rust::compiled_source_matches(&self.ctx.src, &id, &source_text);
             if fresh {
                 out.ready.push(id);
                 continue;
@@ -2485,7 +2663,8 @@ impl RoundDispatcher {
                     } else {
                         "CompileFailed（代码编译不过，应重生成）"
                     };
-                    out.failed.push((id, format!("{label}：{}", detail.join(" / "))));
+                    out.failed
+                        .push((id, format!("{label}：{}", detail.join(" / "))));
                 }
             }
         }
@@ -2622,8 +2801,7 @@ impl RoundDispatcher {
         }
         let body = crate::triage::render_repair(&t, harness_id, &artifact.display().to_string());
         let p = repair_dir.join(format!("harness_{harness_id}_triage.md"));
-        std::fs::write(&p, body.as_bytes())
-            .map_err(|e| format!("写 triage 报告失败: {e}"))?;
+        std::fs::write(&p, body.as_bytes()).map_err(|e| format!("写 triage 报告失败: {e}"))?;
         let jp = repair_dir.join(format!("harness_{harness_id}_triage.json"));
         let jb = serde_json::json!({
             "harness_id": harness_id,
@@ -2755,7 +2933,9 @@ impl RoundDispatcher {
                                     "按 lineage 继承上一轮精英 corpus"
                                 );
                             }
-                            Err(e) => tracing::warn!(harness = %id, error = %e, "继承精英 corpus 失败"),
+                            Err(e) => {
+                                tracing::warn!(harness = %id, error = %e, "继承精英 corpus 失败")
+                            }
                         }
                     }
                 }
@@ -2764,9 +2944,9 @@ impl RoundDispatcher {
                 match std::fs::read_to_string(root.join("seeds/accepted.json"))
                     .ok()
                     .and_then(|t| {
-                        serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&t).ok()
-                    })
-                {
+                        serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&t)
+                            .ok()
+                    }) {
                     Some(map) => {
                         if let Some(list) = map.get(id) {
                             let _ = std::fs::create_dir_all(&corpus);
@@ -2859,9 +3039,10 @@ impl RoundDispatcher {
     ///
     /// 否则 coverage agent 是在"没有六级摘要"的情况下写 guidance（实测退化成
     /// 零源码读取版），下游 harness 也就拿不到基于覆盖的指导。
-    async fn ensure_coverage_digest(&self) -> Result<(), String> {
+    async fn ensure_coverage_digest(&self, force: bool) -> Result<(), String> {
         let out = self.ctx.env.root().to_path_buf();
-        if out.join("coverage/denominator.json").is_file() {
+        let denom = out.join("coverage/denominator.json");
+        if denom.is_file() && !force {
             return Ok(());
         }
         let exe = std::env::current_exe().map_err(|e| format!("取当前可执行文件失败: {e}"))?;
@@ -2886,10 +3067,14 @@ impl RoundDispatcher {
             .arg(&out);
         // D1：campaign 通过 FF_FROZEN_DENOMINATOR 传入第 1 轮冻结的分母，
         // coverage agent 必须基于同一份分诊断，否则跨轮不可比（验收实测 32/280 vs 31/335）。
-        if let Ok(frozen) = std::env::var("FF_FROZEN_DENOMINATOR") {
-            if !frozen.is_empty() && Path::new(&frozen).is_file() {
-                cmd.arg("--denominator").arg(frozen);
-            }
+        let frozen = std::env::var("FF_FROZEN_DENOMINATOR")
+            .ok()
+            .filter(|f| !f.is_empty() && Path::new(f).is_file());
+        if let Some(frozen) = frozen {
+            cmd.arg("--denominator").arg(frozen);
+        } else if force && denom.is_file() {
+            // repair 重跑生成了新 fuzzer id：用本轮已冻结的分母重算全部 profile。
+            cmd.arg("--denominator").arg(&denom);
         }
         let output = {
             // 覆盖计算必须有独立超时：它跑的是 llvm-cov，卡住会把整轮拖到 90 分钟（实测）。
@@ -3077,17 +3262,25 @@ impl RoundDispatcher {
     /// coverage 阶段：算六级覆盖 → **确定性**写 3 份 guidance → LLM 只补第 2/3 节。
     async fn run_coverage(&self, task: &str) -> Result<String, String> {
         // 同轮去重：本轮已经尝试过就不再重复算（coverage 不是免费操作）。
-        if let Some(a) = self.coverage_done_this_round() {
-            return Ok(format!(
-                "coverage: 本轮已尝试过（status={}，guidances={}），不重复计算",
-                a.status, a.guidances
-            ));
+        // 例外：repair 重跑产生了新 fuzzer id 且还没有 profile —— 必须强制重算，
+        // 否则新槽永远 unknown（默认拒绝），本轮会白跑。
+        let missing_profiles = self.variant_profiles_missing();
+        if !missing_profiles {
+            if let Some(a) = self.coverage_done_this_round() {
+                self.refresh_target_deltas();
+                return Ok(format!(
+                    "coverage: 本轮已尝试过（status={}，guidances={}），不重复计算",
+                    a.status, a.guidances
+                ));
+            }
         }
         let started = std::time::Instant::now();
         self.write_coverage_attempt("running", "start", 0, started);
-        if let Err(e) = self.ensure_coverage_digest().await {
+        if let Err(e) = self.ensure_coverage_digest(missing_profiles).await {
             return Ok(self.degrade_coverage(&format!("coverage_digest_failed: {e}"), started));
         }
+        // profile 现在才齐：target_delta / 变体三态在这里才算得出来。
+        self.refresh_target_deltas();
         let id = self.current_harness_id();
         let gdir = self.ctx.env.root().join("coverage_guidance");
         if let Err(e) = std::fs::create_dir_all(&gdir) {
@@ -3117,7 +3310,10 @@ impl RoundDispatcher {
                  先写 3 份再补充第 4 份，不要先读完整源码才动笔。",
                 specs.len()
             );
-            let outcome = self.ctx.run_agent(AgentKind::Coverage, &fallback_task, &id).await;
+            let outcome = self
+                .ctx
+                .run_agent(AgentKind::Coverage, &fallback_task, &id)
+                .await;
             self.coverage_attempted
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let note = match &outcome {
@@ -3225,7 +3421,10 @@ impl RoundDispatcher {
              **禁止修改第 1 节 `## 目标 API 组`、禁止新增/删除/改名文件**。\n\
              每份补一条本 crate 特有的调用顺序与参数边界；没有把握就原样保留。"
         );
-        let outcome = self.ctx.run_agent(AgentKind::Coverage, &enrich_task, &id).await;
+        let outcome = self
+            .ctx
+            .run_agent(AgentKind::Coverage, &enrich_task, &id)
+            .await;
         let mut valid = 0usize;
         let mut restored = 0usize;
         let mut all_match = true;
@@ -3254,9 +3453,8 @@ impl RoundDispatcher {
         self.guidance_set_ok
             .store(all_match, std::sync::atomic::Ordering::Relaxed);
         if valid < 3 {
-            let reason = format!(
-                "deterministic_guidance_below_three: {valid}/3 valid, set_ok={all_match}"
-            );
+            let reason =
+                format!("deterministic_guidance_below_three: {valid}/3 valid, set_ok={all_match}");
             return Ok(self.degrade_coverage(&reason, started));
         }
         let llm_note = match outcome {
@@ -3268,13 +3466,217 @@ impl RoundDispatcher {
             Err(e) => format!("LLM 增强失败（确定性 guidance 不受影响）：{e}"),
         };
         self.write_coverage_attempt("ok", "deterministic_guidance", valid, started);
-        Ok(format!("coverage: 写入 {valid} 份确定性 guidance；{llm_note}"))
+        Ok(format!(
+            "coverage: 写入 {valid} 份确定性 guidance；{llm_note}"
+        ))
     }
-
 
     /// 是否要为该槽计算 target_delta（无精英时 slot 0 也是新方向）。
     fn should_track_delta(slot: u32, has_elite: bool) -> bool {
         slot > 0 || !has_elite
+    }
+
+    /// 变体校验（专家 R1/R2）：target_delta 只能在 per-fuzzer profile 就绪后计算。
+    ///
+    /// 三态落盘到 `state/variant_checks.json`：
+    /// - `pass`：有 profile、有基线、target 分支增量为正；
+    /// - `fail`：有 profile、有基线、增量为 0；
+    /// - `unknown`：缺 profile / 缺基线（绝不当成 pass，也绝不伪造成 0）；
+    /// - `elite`：字节复制的精英槽，不是变体。
+    ///
+    /// 上一版的 bug：delta 在 profile 生成前计算，永远写空 map；随后
+    /// `unwrap_or(true)` 把“没有数据”当成“通过”。现在 unknown 不计入
+    /// measured_variants，complete 必须建立在可验证的增量上。
+    fn refresh_target_deltas(&self) {
+        let root = self.ctx.env.root();
+        let specs = self
+            .specs_by_slot
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let labels = self
+            .direction_prompt
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let attribution = self
+            .attribution
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let elite = read_elite(root);
+        let cur_round: u32 = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix('r'))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let mut deltas: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        let mut checks = serde_json::Map::new();
+        for r in attribution
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+        {
+            let matched = specs
+                .iter()
+                .filter_map(|(slot, s)| s.as_ref().map(|s| (*slot, s)))
+                .find(|(_, s)| labels.get(&r.id).map(|l| l == &s.label()).unwrap_or(false));
+            let Some((slot, spec)) = matched else {
+                // 精英槽（字节复制）不占方向，不是变体。
+                checks.insert(r.id.clone(), serde_json::json!({ "status": "elite" }));
+                continue;
+            };
+            if !Self::should_track_delta(slot, elite.is_some()) {
+                checks.insert(r.id.clone(), serde_json::json!({ "status": "elite" }));
+                continue;
+            }
+            let prof = root.join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id));
+            let cur = read_func_cov(&prof);
+            if cur.is_empty() {
+                checks.insert(
+                    r.id.clone(),
+                    serde_json::json!({ "status": "unknown", "reason": "no_profile" }),
+                );
+                continue;
+            }
+            let cur_sites = covered_branch_sites(&prof);
+            let empty_sites = std::collections::BTreeSet::new();
+            let (prev, prev_sites): (
+                Option<std::collections::BTreeMap<String, u64>>,
+                std::collections::BTreeSet<(String, u64, u64)>,
+            ) = match elite.as_ref() {
+                Some(e) => {
+                    let p = root.parent().map(|b| {
+                        b.join(format!(
+                            "r{}/fuzzers/fuzzer_{}/coverage/profile.json",
+                            cur_round.saturating_sub(1),
+                            e.harness_id
+                        ))
+                    });
+                    match p {
+                        Some(p) if p.is_file() => {
+                            let m = read_func_cov(&p);
+                            if m.is_empty() {
+                                (None, empty_sites)
+                            } else {
+                                (Some(m), covered_branch_sites(&p))
+                            }
+                        }
+                        _ => (None, empty_sites),
+                    }
+                }
+                // 首轮没有父级：基线为空是事实（绝对覆盖），不是 unknown。
+                None if cur_round <= 1 => (Some(std::collections::BTreeMap::new()), empty_sites),
+                None => {
+                    let m = Self::prev_round_func_cov(root, cur_round);
+                    let sites = prev_round_branch_sites(root, cur_round);
+                    if m.is_empty() {
+                        (None, sites)
+                    } else {
+                        (Some(m), sites)
+                    }
+                }
+            };
+            let Some(prev) = prev else {
+                checks.insert(
+                    r.id.clone(),
+                    serde_json::json!({ "status": "unknown", "reason": "no_baseline" }),
+                );
+                continue;
+            };
+            // 站点级增量（专家 R5）：target 的 branch_sites 是本轮要打的具体分支；
+            // 函数级 branches_covered 对无分支的包装函数恒为 0，会误判“没产出”。
+            // 没有站点信息的 target 才退回函数级 delta。
+            let mut gain = 0u64;
+            for t in &spec.targets {
+                if t.branch_sites.is_empty() {
+                    let now = cur.get(&t.method).copied().unwrap_or(0);
+                    let before = prev.get(&t.method).copied().unwrap_or(0);
+                    gain += now.saturating_sub(before);
+                    continue;
+                }
+                for site in &t.branch_sites {
+                    if let Some((file, line, col)) = parse_branch_site(site) {
+                        if !site_hit(&prev_sites, &file, line, col)
+                            && site_hit(&cur_sites, &file, line, col)
+                        {
+                            gain += 1;
+                        }
+                    }
+                }
+            }
+            let status = if gain > 0 { "pass" } else { "fail" };
+            deltas.insert(r.id.clone(), gain);
+            checks.insert(
+                r.id.clone(),
+                serde_json::json!({
+                    "status": status,
+                    "target_delta": gain,
+                    "slot": slot,
+                    "direction": spec.label(),
+                }),
+            );
+            let ev = ff_core::evidence::Evidence::new(
+                format!("cov:{}:r{cur_round}", r.id),
+                ff_core::evidence::EvidenceKind::CoverageDelta,
+                ff_core::evidence::EvidenceScope::Target(spec.label()),
+                format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id),
+                serde_json::json!({
+                    "gain": gain,
+                    "status": status,
+                    "targets": spec.targets.iter().map(|t| t.key()).collect::<Vec<_>>()
+                }),
+                cur_round,
+            );
+            if let Ok(v) = serde_json::to_value(&ev) {
+                append_jsonl(&root.join("state/evidence.jsonl"), &v);
+            }
+            let mut sp = ff_core::sp::Sp::new(
+                format!("sp:{}:r{cur_round}", r.id),
+                spec.label(),
+                "target-delta",
+                spec.direction.patch_instruction(),
+                ff_core::sp::OracleSpec::Sanitizer,
+            );
+            sp.lifecycle = if !r.crashes.is_empty() {
+                ff_core::sp::SpLifecycle::Reproduced
+            } else if gain == 0 {
+                ff_core::sp::SpLifecycle::Refuted
+            } else {
+                ff_core::sp::SpLifecycle::Fuzzed
+            };
+            if let Ok(v) = serde_json::to_value(&sp) {
+                append_jsonl(&root.join("state/sp.jsonl"), &v);
+            }
+        }
+        let state = root.join("state");
+        let _ = std::fs::create_dir_all(&state);
+        let _ = std::fs::write(
+            state.join("target_delta.json"),
+            serde_json::to_vec_pretty(&deltas).unwrap_or_default(),
+        );
+        let _ = std::fs::write(
+            state.join("variant_checks.json"),
+            serde_json::to_vec_pretty(&serde_json::Value::Object(checks)).unwrap_or_default(),
+        );
+    }
+
+    /// 有 measured 槽位却拿不到 per-fuzzer profile（repair 重跑会生成新 id）。
+    fn variant_profiles_missing(&self) -> bool {
+        let root = self.ctx.env.root();
+        let attribution = self
+            .attribution
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        attribution
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+            .any(|r| {
+                !root
+                    .join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id))
+                    .is_file()
+            })
     }
 
     /// 上一轮所有 harness 的逐函数 covered 最大值（无精英时的基线）。
@@ -3318,7 +3720,12 @@ impl RoundDispatcher {
         }
         let cur_path = root.join(format!("fuzzers/fuzzer_{id}/coverage/profile.json"));
         let cur = load(&cur_path)?;
-        let n: u32 = root.file_name()?.to_str()?.strip_prefix('r')?.parse().ok()?;
+        let n: u32 = root
+            .file_name()?
+            .to_str()?
+            .strip_prefix('r')?
+            .parse()
+            .ok()?;
         // 基线不能按“同 id”找：id 是全局递增的，上一轮不可能有同 id 的 profile。
         // 用上一轮**所有** profile 的逐函数最大值当“上一轮最好”，缺失则返回 None（unknown），
         // 绝不把缺失父级当 0 伪造 +N 增量。
@@ -3362,128 +3769,135 @@ impl RoundDispatcher {
     }
 
     /// D12：guidance 消费以“目标函数的分支覆盖增量”为主，文本重合只作 prose 辅助。
-fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let dir = root.join("inputs/prev_guidance");
-    // 上一轮 guidance 到底被哪个 harness 吃到了：读注入映射（state/guidance_injected.json）。
-    // 映射存在时，没出现在映射里的 guidance = not_injected，绝不能按文件名猜消费者。
-    let map_path = root.join("state/guidance_injected.json");
-    let map_present = map_path.is_file();
-    let injected: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&map_path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    let Ok(it) = std::fs::read_dir(&dir) else {
-        return out;
-    };
-    let mut files: Vec<std::path::PathBuf> = it.flatten().map(|e| e.path()).collect();
-    files.sort();
-    for f in files {
-        if f.extension().map(|x| x != "md").unwrap_or(true) {
-            continue;
-        }
-        let name = f
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        // 优先用本轮注入映射解析消费者 id；只有映射文件不存在（旧运行）才退回文件名。
-        let target_id = if map_present {
-            injected.get(&name).cloned()
-        } else {
-            name.strip_prefix("harness_")
-                .and_then(|r| r.split('_').next())
-                .map(|s| s.to_string())
+    fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let dir = root.join("inputs/prev_guidance");
+        // 上一轮 guidance 到底被哪个 harness 吃到了：读注入映射（state/guidance_injected.json）。
+        // 映射存在时，没出现在映射里的 guidance = not_injected，绝不能按文件名猜消费者。
+        let map_path = root.join("state/guidance_injected.json");
+        let map_present = map_path.is_file();
+        let injected: std::collections::BTreeMap<String, String> =
+            std::fs::read_to_string(&map_path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+        let Ok(it) = std::fs::read_dir(&dir) else {
+            return out;
         };
-        let Some(id) = target_id else {
-            continue;
-        };
-        let prof = root
-            .join(format!("fuzzers/fuzzer_{id}"))
-            .join("coverage/profile.json");
-        let mut called: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut profile_ok = false;
-        if let Ok(text) = std::fs::read_to_string(&prof) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
-                    profile_ok = true;
-                    for f in funcs {
-                        let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
-                        let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        if name.is_empty() {
-                            continue;
+        let mut files: Vec<std::path::PathBuf> = it.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            if f.extension().map(|x| x != "md").unwrap_or(true) {
+                continue;
+            }
+            let name = f
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            // 优先用本轮注入映射解析消费者 id；只有映射文件不存在（旧运行）才退回文件名。
+            let target_id = if map_present {
+                injected.get(&name).cloned()
+            } else {
+                name.strip_prefix("harness_")
+                    .and_then(|r| r.split('_').next())
+                    .map(|s| s.to_string())
+            };
+            let Some(id) = target_id else {
+                continue;
+            };
+            let prof = root
+                .join(format!("fuzzers/fuzzer_{id}"))
+                .join("coverage/profile.json");
+            let mut called: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut profile_ok = false;
+            if let Ok(text) = std::fs::read_to_string(&prof) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) {
+                        profile_ok = true;
+                        for f in funcs {
+                            let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                            let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let short = name.rsplit("::").next().unwrap_or(name).to_string();
+                            if count > 0 {
+                                called.insert(short.clone());
+                            }
+                            known.insert(short);
                         }
-                        let short = name.rsplit("::").next().unwrap_or(name).to_string();
-                        if count > 0 {
-                            called.insert(short.clone());
-                        }
-                        known.insert(short);
                     }
                 }
             }
+            if !profile_ok {
+                // 三态：没有 profile 是“不可测”，不是“0 消费”。绝不渲染成 prose=0/N。
+                out.push((name, "unmeasured".to_string()));
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            let mut names: Vec<String> = Vec::new();
+            for part in text.split('`').skip(1).step_by(2) {
+                let t = part.trim();
+                if t.len() < 2 || t.len() > 48 {
+                    continue;
+                }
+                if !t
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if !t
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                {
+                    continue;
+                }
+                if matches!(
+                    t,
+                    "cov"
+                        | "ft"
+                        | "next_op"
+                        | "main"
+                        | "catch_unwind"
+                        | "AssertUnwindSafe"
+                        | "Unknown"
+                        | "unclassified"
+                        | "libfuzzer"
+                        | "AddressSanitizer"
+                ) {
+                    continue;
+                }
+                if t.starts_with("seed_") {
+                    continue;
+                }
+                let short = t.rsplit("::").next().unwrap_or(t).to_string();
+                if !names.contains(&short) {
+                    names.push(short);
+                }
+            }
+            // guidance 里的非函数 token（MAX_LEN / Unstructured 等）不计入分母。
+            names.retain(|n| known.contains(n));
+            if names.is_empty() {
+                out.push((name, "targets_unresolved".to_string()));
+                continue;
+            }
+            let hit = names.iter().filter(|n| called.contains(*n)).count();
+            let branch = match Self::branch_gain(root, &id, &names) {
+                Some((gain, total)) => format!("branches=+{gain}/{total}"),
+                None => "branches=unknown".to_string(),
+            };
+            out.push((name, format!("{branch} prose={hit}/{}", names.len())));
         }
-        if !profile_ok {
-            // 三态：没有 profile 是“不可测”，不是“0 消费”。绝不渲染成 prose=0/N。
-            out.push((name, "unmeasured".to_string()));
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&f) else {
-            continue;
-        };
-        let mut names: Vec<String> = Vec::new();
-        for part in text.split('`').skip(1).step_by(2) {
-            let t = part.trim();
-            if t.len() < 2 || t.len() > 48 {
-                continue;
-            }
-            if !t.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) {
-                continue;
-            }
-            if !t
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-            {
-                continue;
-            }
-            if matches!(
-                t,
-                "cov" | "ft"
-                    | "next_op"
-                    | "main"
-                    | "catch_unwind"
-                    | "AssertUnwindSafe"
-                    | "Unknown"
-                    | "unclassified"
-                    | "libfuzzer"
-                    | "AddressSanitizer"
-            ) {
-                continue;
-            }
-            if t.starts_with("seed_") {
-                continue;
-            }
-            let short = t.rsplit("::").next().unwrap_or(t).to_string();
-            if !names.contains(&short) {
-                names.push(short);
-            }
-        }
-        // guidance 里的非函数 token（MAX_LEN / Unstructured 等）不计入分母。
-        names.retain(|n| known.contains(n));
-        if names.is_empty() {
-            out.push((name, "targets_unresolved".to_string()));
-            continue;
-        }
-        let hit = names.iter().filter(|n| called.contains(*n)).count();
-        let branch = match Self::branch_gain(root, &id, &names) {
-            Some((gain, total)) => format!("branches=+{gain}/{total}"),
-            None => "branches=unknown".to_string(),
-        };
-        out.push((name, format!("{branch} prose={hit}/{}", names.len())));
+        out
     }
-    out
-}
 
-/// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
+    /// 上一轮的 guidance：只从 `inputs/prev_guidance/` 读。
     ///
     /// **绝不能从 `coverage_guidance/` 读**——那是本轮输出。混用会让"复制上一轮文件"
     /// 和"本轮生成"无法区分（M5.5 实测：三轮 guidance md5 完全相同，实验直接作废）。
@@ -3532,14 +3946,27 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
     /// 收集本轮判定输入（唯一事实源：产物目录 + 内存计数）。
     /// 真正有产出的变体数（排除精英、重复源码、target_delta=0）。
     fn measured_variants(&self) -> u32 {
-        let attribution = self.attribution.lock().map(|g| g.clone()).unwrap_or_default();
+        let attribution = self
+            .attribution
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let direction_prompt = self
             .direction_prompt
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
-        let slot_status = self.slot_status.lock().map(|m| m.clone()).unwrap_or_default();
-        let witness = self.witness.lock().map(|m| m.clone()).unwrap_or_default();
+        let slot_status = self
+            .slot_status
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        // 变体三态来自 state/variant_checks.json（coverage 之后刷新）；缺文件=全 unknown。
+        let checks: std::collections::BTreeMap<String, serde_json::Value> =
+            std::fs::read_to_string(self.ctx.env.root().join("state/variant_checks.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
         attribution
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
@@ -3553,11 +3980,13 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                     .get(&r.id)
                     .map(|s| s.as_str() == "witness_fail" || s.as_str() == "empty_mutation")
                     .unwrap_or(false);
-                // Phase 2：有 target_delta 就必须 >0 才算有效变体；首轮没有父 profile 时放行。
-                let cov_ok = witness
+                // 专家 R2：只有 pass 计数；unknown（缺 profile/基线）与 fail 都不算有效变体。
+                let cov_ok = checks
                     .get(&r.id)
-                    .map(|v| !v.contains("target_delta=0"))
-                    .unwrap_or(true);
+                    .and_then(|v| v.get("status"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s == "pass")
+                    .unwrap_or(false);
                 is_variant && !rejected && cov_ok
             })
             .count() as u32
@@ -3569,7 +3998,11 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let measured = self
             .attribution
             .lock()
-            .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
+            .map(|g| {
+                g.iter()
+                    .filter(|r| r.state == CampaignState::Measured)
+                    .count()
+            })
             .unwrap_or(0);
         let ran_campaign = self
             .attribution
@@ -3588,11 +4021,41 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 })
             })
             .unwrap_or(false);
+        let consumed = Self::check_guidance_consumption(&root);
+        let prev_guidance_present = std::fs::read_dir(root.join("inputs/prev_guidance"))
+            .map(|it| {
+                it.flatten()
+                    .any(|e| e.path().extension().map(|x| x == "md").unwrap_or(false))
+            })
+            .unwrap_or(false);
+        let guidance_branch_gain = if prev_guidance_present && !consumed.is_empty() {
+            let mut total: Option<u64> = Some(0);
+            for (_, v) in &consumed {
+                if let Some(rest) = v.split("branches=+").nth(1) {
+                    let n = rest.split('/').next().and_then(|x| x.parse::<u64>().ok());
+                    match (total, n) {
+                        (Some(t), Some(n)) => total = Some(t + n),
+                        _ => total = None,
+                    }
+                } else {
+                    total = None;
+                }
+            }
+            total
+        } else {
+            None
+        };
+        let zero_gain_allowed = std::env::var("FF_ALLOW_ZERO_GAIN")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         RoundInputs {
             harnesses_new,
             measured,
             ran_campaign,
             has_candidate,
+            prev_guidance_present,
+            guidance_branch_gain,
+            zero_gain_allowed,
             k_target: self.cfg.k,
             k_admitted: self.k_admitted.load(std::sync::atomic::Ordering::Relaxed),
             measured_variants: self.measured_variants(),
@@ -3621,7 +4084,11 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let measured = self
             .attribution
             .lock()
-            .map(|g| g.iter().filter(|r| r.state == CampaignState::Measured).count())
+            .map(|g| {
+                g.iter()
+                    .filter(|r| r.state == CampaignState::Measured)
+                    .count()
+            })
             .unwrap_or(0);
         let guidances = count_guidance(&root.join("coverage_guidance"));
         (harnesses, measured, guidances)
@@ -3672,12 +4139,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let mut total = all_names.len();
         let mut usable = all_names.len();
         if !legacy_bins.is_empty() {
-            let acc = crate::seed::accept_seeds(
-                self.ctx.toolbox.runner.as_ref(),
-                &seeds,
-                &legacy_bins,
-            )
-            .await;
+            let acc =
+                crate::seed::accept_seeds(self.ctx.toolbox.runner.as_ref(), &seeds, &legacy_bins)
+                    .await;
             total = acc.total;
             usable = acc.usable;
             matrix = acc.matrix;
@@ -3875,10 +4339,7 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         let mut sweep = self.compile_sweep().await;
         // 编译淘汰也是 guidance 的 blocker 证据：必须带具体编译错误原文。
         for (id, error) in &sweep.failed {
-            self.record_blocked_variant(BlockedVariant::compile_failed(
-                id.clone(),
-                error.clone(),
-            ));
+            self.record_blocked_variant(BlockedVariant::compile_failed(id.clone(), error.clone()));
         }
         // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
         let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src);
@@ -3908,8 +4369,8 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                             .ok()
                             .and_then(|m| m.get(id).cloned())
                             .unwrap_or_default();
-                        let report = gate
-                            .quarantine_dropped(id, &format!("witness_rejected: {summary}"));
+                        let report =
+                            gate.quarantine_dropped(id, &format!("witness_rejected: {summary}"));
                         let _ = gate.persist(&report);
                         self.record_blocked_variant(BlockedVariant::execution_failed(
                             id.clone(),
@@ -4023,7 +4484,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         self.k_admitted
             .store(k as u32, std::sync::atomic::Ordering::Relaxed);
         let mut results = match self.cfg.budget.filter(|b| b.is_enabled()) {
-            Some(budget) => self.run_double_layer(runner.as_ref(), &budget, &plans).await?,
+            Some(budget) => {
+                self.run_double_layer(runner.as_ref(), &budget, &plans)
+                    .await?
+            }
             None => runner.run_set(plans.clone()).await?,
         };
         // campaign 失败变体（早崩/超时/spawn 失败）也是 guidance 的证据。
@@ -4087,7 +4551,15 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             if let Some((id, crash, panic_at)) = &target {
                 if let (Some(binary), Some(artifact)) = (binaries.get(id), crash.as_ref()) {
                     if let Err(e) = self
-                        .triage_slot(id, panic_at.as_deref(), binary, artifact, &table, &table_sha, &repair_dir)
+                        .triage_slot(
+                            id,
+                            panic_at.as_deref(),
+                            binary,
+                            artifact,
+                            &table,
+                            &table_sha,
+                            &repair_dir,
+                        )
                         .await
                     {
                         tracing::warn!(harness = %id, error = %e, "repair 前的 triage 失败，退回通用 repair");
@@ -4169,7 +4641,9 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
         if measured_after_repair == 0 {
             self.measured_zero
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!("本轮 0 measured（repair 后仍为 0）：标记止损，不再让 Manager 继续重生成");
+            tracing::warn!(
+                "本轮 0 measured（repair 后仍为 0）：标记止损，不再让 Manager 继续重生成"
+            );
         }
         let mut attribution = render_attribution(&results);
         if !failed.is_empty() {
@@ -4179,11 +4653,13 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             }
         }
         let path = root.join("attribution.md");
-        std::fs::write(&path, attribution.as_bytes())
-            .map_err(|e| format!("写归因表失败: {e}"))?;
+        std::fs::write(&path, attribution.as_bytes()).map_err(|e| format!("写归因表失败: {e}"))?;
 
         let mut repairs = 0;
-        for r in results.iter().filter(|r| r.state != CampaignState::Measured) {
+        for r in results
+            .iter()
+            .filter(|r| r.state != CampaignState::Measured)
+        {
             // 有 artifact 就做 3 次确定性重放 + 机械三分类；没有 artifact 就只写通用 repair
             if let Some(artifact) = r.crashes.first() {
                 if let Some(binary) = binaries.get(&r.id) {
@@ -4222,7 +4698,10 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
                 .map(|m| m.clone())
                 .unwrap_or_default();
             let mut conflicts = 0usize;
-            for r in results.iter().filter(|r| r.state == CampaignState::Measured) {
+            for r in results
+                .iter()
+                .filter(|r| r.state == CampaignState::Measured)
+            {
                 if failed.contains(&r.id) {
                     conflicts += 1;
                 }
@@ -4230,125 +4709,21 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
             if conflicts > 0 {
                 self.gate_conflicts
                     .fetch_add(conflicts, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(conflicts, "witness 未通过但 campaign measured：记 gate_conflict");
+                tracing::warn!(
+                    conflicts,
+                    "witness 未通过但 campaign measured：记 gate_conflict"
+                );
             }
         }
-        // Phase 2：target-scoped 覆盖增量 + append-only evidence/SP。
-        {
-            let specs = self
-                .specs_by_slot
-                .lock()
-                .map(|m| m.clone())
-                .unwrap_or_default();
-            let labels = self
-                .direction_prompt
-                .lock()
-                .map(|m| m.clone())
-                .unwrap_or_default();
-            let elite = read_elite(self.ctx.env.root());
-            let cur_round: u32 = self
-                .ctx
-                .env
-                .root()
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix('r'))
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-            let mut deltas: std::collections::BTreeMap<String, u64> =
-                std::collections::BTreeMap::new();
-            for r in results.iter().filter(|r| r.state == CampaignState::Measured) {
-                let Some(spec) = specs
-                    .iter()
-                    // 有精英时 slot 0 是字节复制（不占方向）；没有精英时 slot 0 也是新方向，
-                    // 必须同口径计算 target_delta，否则 measured_variants 会给它“免检通过”。
-                    .filter(|(slot, _)| Self::should_track_delta(**slot, elite.is_some()))
-                    .filter_map(|(_, s)| s.as_ref())
-                    .find(|s| labels.get(&r.id).map(|l| l == &s.label()).unwrap_or(false))
-                else {
-                    continue;
-                };
-                let cur = read_func_cov(
-                    &self
-                        .ctx
-                        .env
-                        .root()
-                        .join(format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id)),
-                );
-                // 没有 profile 就没有“增量证据”，不能把它记成 target_delta=0 去否决变体。
-                if cur.is_empty() {
-                    continue;
-                }
-                let prev = match elite.as_ref() {
-                    Some(e) => self
-                        .ctx
-                        .env
-                        .root()
-                        .parent()
-                        .map(|b| {
-                            b.join(format!(
-                                "r{}/fuzzers/fuzzer_{}/coverage/profile.json",
-                                cur_round.saturating_sub(1),
-                                e.harness_id
-                            ))
-                        })
-                        .map(|p| read_func_cov(&p))
-                        .unwrap_or_default(),
-                    // 无精英：基线取上一轮所有 profile 的逐函数最大值。
-                    None => Self::prev_round_func_cov(self.ctx.env.root(), cur_round),
-                };
-                let mut gain = 0u64;
-                for t in &spec.targets {
-                    let now = cur.get(&t.method).copied().unwrap_or(0);
-                    let before = prev.get(&t.method).copied().unwrap_or(0);
-                    gain += now.saturating_sub(before);
-                }
-                deltas.insert(r.id.clone(), gain);
-                let ev = ff_core::evidence::Evidence::new(
-                    format!("cov:{}:r{cur_round}", r.id),
-                    ff_core::evidence::EvidenceKind::CoverageDelta,
-                    ff_core::evidence::EvidenceScope::Target(spec.label()),
-                    format!("fuzzers/fuzzer_{}/coverage/profile.json", r.id),
-                    serde_json::json!({
-                        "gain": gain,
-                        "targets": spec.targets.iter().map(|t| t.key()).collect::<Vec<_>>()
-                    }),
-                    cur_round,
-                );
-                if let Ok(v) = serde_json::to_value(&ev) {
-                    append_jsonl(&self.ctx.env.root().join("state/evidence.jsonl"), &v);
-                }
-                let mut sp = ff_core::sp::Sp::new(
-                    format!("sp:{}:r{cur_round}", r.id),
-                    spec.label(),
-                    "target-delta",
-                    spec.direction.patch_instruction(),
-                    ff_core::sp::OracleSpec::Sanitizer,
-                );
-                sp.lifecycle = if !r.crashes.is_empty() {
-                    ff_core::sp::SpLifecycle::Reproduced
-                } else if gain == 0 {
-                    ff_core::sp::SpLifecycle::Refuted
-                } else {
-                    ff_core::sp::SpLifecycle::Fuzzed
-                };
-                if let Ok(v) = serde_json::to_value(&sp) {
-                    append_jsonl(&self.ctx.env.root().join("state/sp.jsonl"), &v);
-                }
-            }
-            let _ = std::fs::write(
-                self.ctx.env.root().join("state/target_delta.json"),
-                serde_json::to_vec_pretty(&deltas).unwrap_or_default(),
-            );
-            if let Ok(mut w) = self.witness.lock() {
-                for (id, g) in &deltas {
-                    w.insert(id.clone(), format!("target_delta={g}"));
-                }
-            }
-        }
+        // profile 尚未生成：这里只把每个变体记为 unknown（默认拒绝，不是默认放行）。
+        self.refresh_target_deltas();
         if let Ok(mut slot) = self.attribution.lock() {
             *slot = results.clone();
         }
+        // 新一次 campaign-set 之后，coverage 结果（以及基于它的变体校验）已经过期：
+        // 清掉 latch，让 Manager 重新进 CoveragePending（force 重算新 id 的 profile）。
+        self.coverage_attempted
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(format!(
             "跑了 {k} 路 campaign：测量成功 {measured} / 失败 {}，Repair 指令 {repairs} 份。归因表 `{}`。",
             k - measured,
@@ -4361,15 +4736,18 @@ fn check_guidance_consumption(root: &Path) -> Vec<(String, String)> {
 impl SubAgentRunner for RoundDispatcher {
     async fn dispatch(&self, agent: &str, task: &str) -> Result<String, String> {
         if self.round_budget_exhausted() {
-            let spent = self
-                .spent_tokens
-                .load(std::sync::atomic::Ordering::Relaxed);
+            let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
             return Err(format!(
                 "本轮 token 预算已用尽（{spent}/{}），不再派活",
                 self.cfg.max_round_tokens
             ));
         }
-        match agent.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        match agent
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
             "harness" | "harnessgeneratoragent" | "harness_generator" | "harnessagent" => {
                 self.harness_fanout(task).await
             }
@@ -4397,7 +4775,8 @@ impl SubAgentRunner for RoundDispatcher {
 
     fn round_failed(&self) -> bool {
         // 0 measured 是失败；跑过 >=2 次 campaign-set 仍没有有效变体也是失败（防活锁）。
-        self.measured_zero.load(std::sync::atomic::Ordering::Relaxed)
+        self.measured_zero
+            .load(std::sync::atomic::Ordering::Relaxed)
             || (self
                 .campaign_attempts
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -4502,10 +4881,12 @@ fn describe(outcome: &SessionOutcome) -> String {
         SessionOutcome::EpochsExhausted { .. } => "轮次耗尽".to_string(),
         SessionOutcome::GoalReached { .. } => "本轮目标达成".to_string(),
         SessionOutcome::Stopped { reason, .. } => format!("预算停止：{reason}"),
-        SessionOutcome::CompletedForced { .. } => "产物已齐，强制收工（模型无视 3 次 exit 邀请）".to_string(),
-        SessionOutcome::NoProgress { epochs, limit } => format!(
-            "无进展终止（连续 {limit} 个 epoch 没有新产物/验证变化，epochs={epochs}）"
-        ),
+        SessionOutcome::CompletedForced { .. } => {
+            "产物已齐，强制收工（模型无视 3 次 exit 邀请）".to_string()
+        }
+        SessionOutcome::NoProgress { epochs, limit } => {
+            format!("无进展终止（连续 {limit} 个 epoch 没有新产物/验证变化，epochs={epochs}）")
+        }
     }
 }
 
@@ -4596,9 +4977,9 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ff_core::budget::plan_budget;
     use crate::campaign::{CampaignResult, CampaignState};
     use crate::tool::{ShellOutput, ShellSpec};
+    use ff_core::budget::plan_budget;
     use ff_core::{FuzzForgeError, ToolCall, ToolRequest, ToolResponse};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -4637,14 +5018,23 @@ mod tests {
         };
         let s = r.render();
         assert!(s.contains("llm_error=2"), "{s}");
-        assert!(s.contains("k_requested=4 k_actual=3 k_reason=预算钳制"), "{s}");
-        assert!(s.contains("k_launched=4 k_variants=3 k_admitted=2 k_measured=1 k_exited_ok=2"), "{s}");
+        assert!(
+            s.contains("k_requested=4 k_actual=3 k_reason=预算钳制"),
+            "{s}"
+        );
+        assert!(
+            s.contains("k_launched=4 k_variants=3 k_admitted=2 k_measured=1 k_exited_ok=2"),
+            "{s}"
+        );
         assert!(s.contains("empty_mutations=1"), "{s}");
         assert!(s.contains("marker_eligible=false"), "{s}");
         assert!(s.contains("coverage_status=degraded"), "{s}");
         assert!(s.contains("guidance_set=not_attempted"), "{s}");
         assert!(s.contains("slot_guidance: 0002=g.md#deadbeef"), "{s}");
-        assert!(s.contains("witness: 0002=targets=3/3 anti=0 diff=true"), "{s}");
+        assert!(
+            s.contains("witness: 0002=targets=3/3 anti=0 diff=true"),
+            "{s}"
+        );
         assert!(s.contains("slot_status: 0002=empty_mutation"), "{s}");
         assert!(s.contains("round_status=failed"), "{s}");
         assert!(s.contains("round_reason=zero_measured"), "{s}");
@@ -4907,8 +5297,14 @@ mod tests {
                 json!({"path": format!("harnesses/harness_{id}.rs"),
                        "content": format!("use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\n// slot {id}\npub fn harness(_u: &mut Unstructured) {{}}\n")}),
             )]),
-            resp(vec![tc("compile_and_check_harness", json!({"harness_id": id}))]),
-            resp(vec![tc("exit", json!({"reason": format!("harness_{id} 覆盖 ArrayVec::push/truncate")}))]),
+            resp(vec![tc(
+                "compile_and_check_harness",
+                json!({"harness_id": id}),
+            )]),
+            resp(vec![tc(
+                "exit",
+                json!({"reason": format!("harness_{id} 覆盖 ArrayVec::push/truncate")}),
+            )]),
         ]
     }
 
@@ -4962,16 +5358,31 @@ mod tests {
         );
         let report = disp.run_round().await.expect("round");
 
-        assert_eq!(report.manager_outcome, "本轮目标达成", "{}", report.render());
-        assert_eq!(report.harness_files.len(), 2, "K=2 应产出两个 harness: {}", report.render());
+        assert_eq!(
+            report.manager_outcome,
+            "本轮目标达成",
+            "{}",
+            report.render()
+        );
+        assert_eq!(
+            report.harness_files.len(),
+            2,
+            "K=2 应产出两个 harness: {}",
+            report.render()
+        );
         assert_eq!(report.campaigns, 2);
         assert_eq!(report.measured, 1, "一路崩了，只该算 1 路测量成功");
-        assert_eq!(campaign.calls.lock().expect("calls").len(), 1, "campaign-set 只该调一次");
+        assert_eq!(
+            campaign.calls.lock().expect("calls").len(),
+            1,
+            "campaign-set 只该调一次"
+        );
         assert_eq!(report.attribution.len(), 2);
         assert_eq!(report.guidances.len(), 1);
 
         // 归因表与 Repair 指令都要落盘
-        let attr = std::fs::read_to_string(fx.base.join("out/attribution.md")).expect("attribution");
+        let attr =
+            std::fs::read_to_string(fx.base.join("out/attribution.md")).expect("attribution");
         assert!(attr.contains("| 0001 | Measured |"), "{attr}");
         assert!(attr.contains("| 0002 | Aborted |"), "{attr}");
         // 崩溃槽位必须产出一份带判定的报告：triage 成功走 triage 文件，否则退回通用 repair
@@ -4980,7 +5391,11 @@ mod tests {
             .expect("crash_reports")
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.file_name().map(|n| n.to_string_lossy().contains("0002")).unwrap_or(false))
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains("0002"))
+                    .unwrap_or(false)
+            })
             .collect();
         assert!(!entries.is_empty(), "崩溃槽位必须产出报告: {:?}", entries);
         let text = std::fs::read_to_string(&entries[0]).expect("report");
@@ -4998,16 +5413,25 @@ mod tests {
         std::fs::write(root.join("inputs/prev_guidance/g1.md"), "## 目标 API 组\n- `push`、`pop`、`retain`\n## 必需 helper\n- push\n## 期望参数值\n- 1\n").expect("w");
         // 输出目录里也放一份旧文件：它绝不该被当成"上一轮输入"
         std::fs::create_dir_all(root.join("coverage_guidance")).expect("dir2");
-        std::fs::write(root.join("coverage_guidance/old.md"), "## 目标 API 组\n- 待核对\n").expect("w2");
+        std::fs::write(
+            root.join("coverage_guidance/old.md"),
+            "## 目标 API 组\n- 待核对\n",
+        )
+        .expect("w2");
 
         let llm = Arc::new(RoleLlm::new());
-        let cmd = Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) });
+        let cmd = Arc::new(FakeCmd {
+            seen: Mutex::new(Vec::new()),
+        });
         let disp = RoundDispatcher::new(fx.cfg.clone(), llm, cmd, None).expect("d");
         let got = disp.load_prev_guidance();
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].0.contains("g1.md"), "{got:?}");
         assert!(got[0].1.contains("`pop`"), "{got:?}");
-        assert!(!got.iter().any(|(n, _)| n.contains("old.md")), "输出目录不能当输入");
+        assert!(
+            !got.iter().any(|(n, _)| n.contains("old.md")),
+            "输出目录不能当输入"
+        );
     }
 
     #[test]
@@ -5032,7 +5456,10 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         });
         let disp = RoundDispatcher::new(fx.cfg.clone(), llm, cmd, None).expect("dispatcher");
-        let err = disp.dispatch("executor", "跑一轮").await.expect_err("应报错");
+        let err = disp
+            .dispatch("executor", "跑一轮")
+            .await
+            .expect_err("应报错");
         assert!(err.contains("没有注入 CampaignRunner"), "{err}");
     }
 
@@ -5044,7 +5471,10 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         });
         let disp = RoundDispatcher::new(fx.cfg.clone(), llm, cmd, None).expect("dispatcher");
-        let err = disp.dispatch("builder", "给我盖楼").await.expect_err("应拒绝");
+        let err = disp
+            .dispatch("builder", "给我盖楼")
+            .await
+            .expect_err("应拒绝");
         assert!(err.contains("未知 agent"), "{err}");
     }
 
@@ -5115,24 +5545,25 @@ mod tests {
     async fn repair_that_fails_still_stops_the_round() {
         let fx = fixture("repair-fail", 1);
         let llm = Arc::new(
-            RoleLlm::new().with(
-                "manager",
-                vec![
-                    resp(vec![tc(
-                        "send_agent_task",
-                        json!({"agent_name": "harness", "task_description": "生成 harness"}),
-                    )]),
-                    resp(vec![tc(
-                        "send_agent_task",
-                        json!({"agent_name": "executor", "task_description": "跑 campaign"}),
-                    )]),
-                    resp(vec![tc(
-                        "send_agent_task",
-                        json!({"agent_name": "harness", "task_description": "再生成"}),
-                    )]),
-                ],
-            )
-            .with("harness_0001", harness_scripts("0001")),
+            RoleLlm::new()
+                .with(
+                    "manager",
+                    vec![
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "harness", "task_description": "生成 harness"}),
+                        )]),
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "executor", "task_description": "跑 campaign"}),
+                        )]),
+                        resp(vec![tc(
+                            "send_agent_task",
+                            json!({"agent_name": "harness", "task_description": "再生成"}),
+                        )]),
+                    ],
+                )
+                .with("harness_0001", harness_scripts("0001")),
         );
         let cmd = Arc::new(FakeCmd {
             seen: Mutex::new(Vec::new()),
@@ -5145,7 +5576,12 @@ mod tests {
         );
         let report = disp.run_round().await.expect("round");
         assert_eq!(report.measured, 0);
-        assert_eq!(report.manager_outcome, "预算停止：本轮 0 measured，按硬门止损（继续重生成只会烧预算）", "{}", report.render());
+        assert_eq!(
+            report.manager_outcome,
+            "预算停止：本轮 0 measured，按硬门止损（继续重生成只会烧预算）",
+            "{}",
+            report.render()
+        );
     }
 
     #[tokio::test]
@@ -5179,9 +5615,8 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         });
         let campaign = Arc::new(FakeCampaign::new("/src/array_string.rs:374:21"));
-        let disp = Arc::new(
-            RoundDispatcher::new(cfg, llm, cmd, Some(campaign)).expect("dispatcher"),
-        );
+        let disp =
+            Arc::new(RoundDispatcher::new(cfg, llm, cmd, Some(campaign)).expect("dispatcher"));
         let report = disp.run_round().await.expect("round");
         assert!(
             report.manager_outcome.contains("预算停止"),
@@ -5221,10 +5656,7 @@ mod tests {
 
         // coverage 在 HarnessPending 阶段不合法 → 被阶段门拒绝，不会真的跑
         assert!(
-            !report
-                .runs
-                .iter()
-                .any(|r| r.agent.contains("coverage")),
+            !report.runs.iter().any(|r| r.agent.contains("coverage")),
             "coverage 不该在本阶段被派出去: {:?}",
             report.runs
         );
@@ -5270,7 +5702,10 @@ mod tests {
         );
         let attr = std::fs::read_to_string(fx.base.join("out/attribution.md")).expect("attr");
         assert!(attr.contains("ContractPanic"), "{attr}");
-        assert!(fx.base.join("out/panic_sites.md").is_file(), "panic 站点表必须落盘");
+        assert!(
+            fx.base.join("out/panic_sites.md").is_file(),
+            "panic 站点表必须落盘"
+        );
     }
 
     #[tokio::test]
@@ -5328,8 +5763,15 @@ mod tests {
         write_harness_pair(&fx, "0001");
         write_harness_pair(&fx, "0002");
         let llm = Arc::new(RoleLlm::new());
-        let disp =
-            RoundDispatcher::new(fx.cfg.clone(), llm, Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }), None).expect("disp");
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            llm,
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
         let plans = disp.build_plans(&[("0001".to_string(), "key-1".to_string())]);
         assert_eq!(plans.len(), 1, "未准入的 0002 不能出现");
         assert_eq!(plans[0].id, "0001");
@@ -5344,8 +5786,15 @@ mod tests {
         std::fs::create_dir_all(&dirty).expect("merged");
         std::fs::write(dirty.join("dirty-seed"), b"xx").expect("seed");
         let llm = Arc::new(RoleLlm::new());
-        let disp =
-            RoundDispatcher::new(fx.cfg.clone(), llm, Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }), None).expect("disp");
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            llm,
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
         let plans = disp.build_plans(&[("0001".to_string(), "k".to_string())]);
         assert_eq!(plans.len(), 1);
         let n = std::fs::read_dir(&plans[0].corpus)
@@ -5388,7 +5837,9 @@ mod tests {
         let disp = RoundDispatcher::new(
             fx.cfg.clone(),
             Arc::new(RoleLlm::new()),
-            Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
             None,
         )
         .expect("disp");
@@ -5404,7 +5855,8 @@ mod tests {
             .join("fuzzers/fuzzer_0001/corpus/elite-seed")
             .is_file());
         let meta: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0001/lineage.json")).expect("meta"),
+            &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0001/lineage.json"))
+                .expect("meta"),
         )
         .expect("json");
         assert_eq!(meta["lineage"], "L-0009");
@@ -5417,7 +5869,8 @@ mod tests {
             .join("fuzzers/fuzzer_0002/corpus/elite-seed")
             .exists());
         let meta2: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0002/lineage.json")).expect("meta"),
+            &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0002/lineage.json"))
+                .expect("meta"),
         )
         .expect("json");
         assert_ne!(meta2["lineage"], "L-0009");
@@ -5432,8 +5885,11 @@ mod tests {
             let src = fx.cfg.out.join("harnesses");
             std::fs::create_dir_all(&src).expect("harnesses");
             // 两路源码必须不同：同源码槽位会被去重成 empty_mutation。
-            std::fs::write(src.join(format!("harness_{id}.rs")), format!("{body}// slot {id}\n"))
-                .expect("src");
+            std::fs::write(
+                src.join(format!("harness_{id}.rs")),
+                format!("{body}// slot {id}\n"),
+            )
+            .expect("src");
             std::thread::sleep(std::time::Duration::from_millis(10));
             let bin = fx
                 .cfg
@@ -5457,7 +5913,9 @@ mod tests {
         let disp = RoundDispatcher::new(
             fx.cfg.clone(),
             Arc::new(RoleLlm::new()),
-            Arc::new(FakeCmd { seen: Mutex::new(Vec::new()) }),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
             None,
         )
         .expect("disp");
@@ -5467,7 +5925,11 @@ mod tests {
         ]);
         assert_eq!(plans.len(), 2);
         for p in &plans {
-            assert!(p.corpus.join("seed_ops_mixed").is_file(), "{} 没吃到共享种子", p.id);
+            assert!(
+                p.corpus.join("seed_ops_mixed").is_file(),
+                "{} 没吃到共享种子",
+                p.id
+            );
             assert!(
                 p.corpus.join("shared-corpus-file").is_file(),
                 "{} 没吃到共享 corpus",
@@ -5520,7 +5982,11 @@ mod tests {
             SystemTime::now()
         ));
         std::fs::create_dir_all(&root).expect("root");
-        assert_eq!(per_slot_cost(&root), (350_000, true), "样本不足必须 assumed");
+        assert_eq!(
+            per_slot_cost(&root),
+            (350_000, true),
+            "样本不足必须 assumed"
+        );
         let state = root.join("state");
         std::fs::create_dir_all(&state).expect("state");
         std::fs::write(
@@ -5528,7 +5994,11 @@ mod tests {
             "{\"tokens\":100000}\n{\"tokens\":200000}\n{\"tokens\":900000}\n",
         )
         .expect("ledger");
-        assert_eq!(per_slot_cost(&root), (200_000, false), "p50 且 clamp 到区间内");
+        assert_eq!(
+            per_slot_cost(&root),
+            (200_000, false),
+            "p50 且 clamp 到区间内"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5609,11 +6079,7 @@ mod tests {
             unreached("arrayvec::array_string::ArrayString::try_push_str"),
         ];
         let specs = blocked_direction_specs(&blockers, &uncovered_apis);
-        assert!(
-            specs.len() >= 3,
-            "必须补足到 3 组，实际 {} 组",
-            specs.len()
-        );
+        assert!(specs.len() >= 3, "必须补足到 3 组，实际 {} 组", specs.len());
         let has_blocker_target = specs.iter().any(|spec| {
             spec.targets
                 .iter()
@@ -5623,15 +6089,25 @@ mod tests {
     }
 
     fn guidance_md(names: &[&str]) -> String {
-        let list = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、");
+        let list = names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join("、");
         format!("## 目标 API 组\n- {list}\n## 必需 helper\n- x\n## 期望参数值\n- 1\n")
     }
 
     #[test]
     fn guidance_specs_map_one_to_one_and_set_equals() {
         let g = vec![
-            ("harness_0001_s1_guidance.md".to_string(), guidance_md(&["push", "pop", "retain"])),
-            ("harness_0001_s2_guidance.md".to_string(), guidance_md(&["truncate", "insert", "remove"])),
+            (
+                "harness_0001_s1_guidance.md".to_string(),
+                guidance_md(&["push", "pop", "retain"]),
+            ),
+            (
+                "harness_0001_s2_guidance.md".to_string(),
+                guidance_md(&["truncate", "insert", "remove"]),
+            ),
         ];
         let specs = plan_direction_specs(&g, 4, true, &[], &[]);
         assert_eq!(specs.len(), 3, "{specs:?}");
@@ -5639,7 +6115,10 @@ mod tests {
         assert_eq!(specs[1].guidance, Some(1));
         assert!(guidance_matches_spec(&g[0].1, &specs[0]));
         assert!(guidance_matches_spec(&g[1].1, &specs[1]));
-        assert!(!specs[0].anti_targets.is_empty(), "anti-targets 必须来自其它方向");
+        assert!(
+            !specs[0].anti_targets.is_empty(),
+            "anti-targets 必须来自其它方向"
+        );
         assert_ne!(specs[0].fingerprint, specs[1].fingerprint);
     }
 
@@ -5648,7 +6127,10 @@ mod tests {
         let g = vec![("g1.md".to_string(), guidance_md(&["push", "pop", "retain"]))];
         let specs = plan_direction_specs(&g, 2, true, &[], &[]);
         let (plans, _, _) = plan_variants("elite", specs, 2);
-        assert!(plans[0].direction.is_none(), "slot0 必须是精英本体，不拿 guidance");
+        assert!(
+            plans[0].direction.is_none(),
+            "slot0 必须是精英本体，不拿 guidance"
+        );
         let d = plans[1].direction.as_ref().expect("variant");
         assert_eq!(d.guidance, Some(0), "变体必须精确绑定 guidance 0");
         assert!(guidance_matches_spec(&g[0].1, d));
@@ -5664,17 +6146,32 @@ mod tests {
         let extra = text.replace("`retain`", "`retain`、`swap_remove`");
         assert!(!guidance_matches_spec(&extra, spec), "多一个 API 必须拒绝");
         let missing = text.replace("、`retain`", "");
-        assert!(!guidance_matches_spec(&missing, spec), "少一个 API 必须拒绝");
+        assert!(
+            !guidance_matches_spec(&missing, spec),
+            "少一个 API 必须拒绝"
+        );
     }
 
     #[test]
     fn uncovered_specs_group_by_owner_and_do_not_overlap() {
         let mut apis = Vec::new();
         for m in ["fill_buf", "consume", "capacity"] {
-            apis.push(ApiId::new("io", "BufReader", m, "src/io/buf_reader.rs", true));
+            apis.push(ApiId::new(
+                "io",
+                "BufReader",
+                m,
+                "src/io/buf_reader.rs",
+                true,
+            ));
         }
         for m in ["flush", "write", "buffer"] {
-            apis.push(ApiId::new("io", "BufWriter", m, "src/io/buf_writer.rs", true));
+            apis.push(ApiId::new(
+                "io",
+                "BufWriter",
+                m,
+                "src/io/buf_writer.rs",
+                true,
+            ));
         }
         for m in ["poll_read", "poll_write"] {
             apis.push(ApiId::new("io", "Tiny", m, "src/io/tiny.rs", true));
@@ -5692,7 +6189,11 @@ mod tests {
         }
         let first_owners: std::collections::BTreeSet<&str> =
             specs[0].targets.iter().map(|t| t.owner.as_str()).collect();
-        assert_eq!(first_owners.len(), 1, "第一组仍是同 owner: {first_owners:?}");
+        assert_eq!(
+            first_owners.len(),
+            1,
+            "第一组仍是同 owner: {first_owners:?}"
+        );
         let all: Vec<String> = specs
             .iter()
             .flat_map(|s| s.targets.iter().map(|t| t.key()))
@@ -5718,7 +6219,13 @@ mod tests {
         assert_eq!(trait_id.owner_kind, "trait", "trait 方法必须标成 trait");
         let mut apis = Vec::new();
         for m in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
-            apis.push(ApiId::new("x", "arrayvec::ArrayString", m, "src/x.rs", true));
+            apis.push(ApiId::new(
+                "x",
+                "arrayvec::ArrayString",
+                m,
+                "src/x.rs",
+                true,
+            ));
         }
         let specs = uncovered_specs(&apis);
         assert_eq!(specs.len(), 3, "{specs:?}");
@@ -5812,8 +6319,14 @@ mod tests {
 
     #[test]
     fn slot_zero_tracks_delta_only_without_elite() {
-        assert!(RoundDispatcher::should_track_delta(0, false), "无精英时 slot 0 必须计增量");
-        assert!(!RoundDispatcher::should_track_delta(0, true), "有精英时 slot 0 是字节复制");
+        assert!(
+            RoundDispatcher::should_track_delta(0, false),
+            "无精英时 slot 0 必须计增量"
+        );
+        assert!(
+            !RoundDispatcher::should_track_delta(0, true),
+            "有精英时 slot 0 是字节复制"
+        );
         assert!(RoundDispatcher::should_track_delta(1, true));
         assert!(RoundDispatcher::should_track_delta(3, false));
     }
@@ -5826,7 +6339,13 @@ mod tests {
             },
             vec![
                 ApiId::new("src", "smallvec::SmallVec", "append", "src/lib.rs", true),
-                ApiId::new("src", "smallvec::SmallVec", "extend_fallback", "src/lib.rs", true),
+                ApiId::new(
+                    "src",
+                    "smallvec::SmallVec",
+                    "extend_fallback",
+                    "src/lib.rs",
+                    true,
+                ),
             ],
             Vec::new(),
         );
@@ -5852,8 +6371,14 @@ mod tests {
             prefer_crate_frame(Some("/x/src/lib.rs:904:5"), Some("/x/src/lib.rs:904:5")).as_deref(),
             Some("/x/src/lib.rs:904:5")
         );
-        assert_eq!(prefer_crate_frame(None, Some("/x/src/a.rs:1:2")).as_deref(), Some("/x/src/a.rs:1:2"));
-        assert_eq!(prefer_crate_frame(Some("/x/src/a.rs:1:2"), None).as_deref(), Some("/x/src/a.rs:1:2"));
+        assert_eq!(
+            prefer_crate_frame(None, Some("/x/src/a.rs:1:2")).as_deref(),
+            Some("/x/src/a.rs:1:2")
+        );
+        assert_eq!(
+            prefer_crate_frame(Some("/x/src/a.rs:1:2"), None).as_deref(),
+            Some("/x/src/a.rs:1:2")
+        );
         assert_eq!(prefer_crate_frame(None, None), None);
     }
 
@@ -5893,6 +6418,7 @@ mod tests {
             coverage_attempted: true,
             k_target: 2,
             k_admitted: 2,
+            k_actual: 1,
             measured_variants: 1,
             ..Default::default()
         });
@@ -5966,8 +6492,8 @@ mod tests {
     }
 
     #[test]
-    fn elite_only_round_is_not_no_measured_variant() {
-        // K 被预算钳到 1 时没有变体；不能因此每轮 degraded 形成死循环。
+    fn elite_only_round_is_not_complete() {
+        // 专家 R4：K 被预算钳到 1 时没有可验证变体，不许再以 complete 收尾。
         let v = decide_round(RoundInputs {
             harnesses_new: true,
             measured: 1,
@@ -5978,6 +6504,67 @@ mod tests {
             k_admitted: 1,
             measured_variants: 0,
             k_actual: 0,
+            ..Default::default()
+        });
+        assert_eq!(v.stage, Stage::CoverageDegraded, "{:?}", v);
+        assert_eq!(v.reason, "elite_only_no_variant");
+        assert!(v.marker_eligible, "degraded 仍要允许下一轮继续");
+    }
+
+    #[test]
+    fn zero_guidance_gain_is_not_complete() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 2,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 2,
+            k_actual: 1,
+            prev_guidance_present: true,
+            guidance_branch_gain: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(v.stage, Stage::CoverageDegraded, "{:?}", v);
+        assert_eq!(v.reason, "zero_guidance_gain");
+    }
+
+    #[test]
+    fn unmeasured_guidance_gain_is_not_complete() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 2,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 2,
+            k_actual: 1,
+            prev_guidance_present: true,
+            guidance_branch_gain: None,
+            ..Default::default()
+        });
+        assert_eq!(v.reason, "guidance_gain_unmeasured", "{:?}", v);
+    }
+
+    #[test]
+    fn explicit_zero_gain_round_can_complete() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 2,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            measured_variants: 2,
+            k_actual: 1,
+            prev_guidance_present: true,
+            guidance_branch_gain: Some(0),
+            zero_gain_allowed: true,
             ..Default::default()
         });
         assert_eq!(v.status, "complete", "{:?}", v);
@@ -6007,7 +6594,10 @@ mod tests {
         });
         assert_ne!(v.stage, Stage::RoundComplete, "0 measured 不许叫 complete");
         assert_eq!(v.status, "degraded");
-        assert!(v.marker_eligible, "candidate 仍要能进 findings（degraded 收尾）");
+        assert!(
+            v.marker_eligible,
+            "candidate 仍要能进 findings（degraded 收尾）"
+        );
         assert_eq!(v.reason, "candidate_crash_without_measured");
     }
 
@@ -6188,7 +6778,8 @@ mod tests {
         assert_ne!(g2, g3, "slot→guidance 映射必须精确");
         assert_eq!(report.guidance_set, "ok", "{}", report.render());
         assert_eq!(
-            report.witness_fail, 2,
+            report.witness_fail,
+            2,
             "两个变体都没调目标 API，必须被 witness 挡住: {}",
             report.render()
         );
@@ -6196,16 +6787,32 @@ mod tests {
 
     #[test]
     fn k_effective_excludes_elite_and_duplicates() {
-        let targets = vec![ApiId::new("io", "BufReader", "fill_buf", "src/io/buf_reader.rs", true)];
+        let targets = vec![ApiId::new(
+            "io",
+            "BufReader",
+            "fill_buf",
+            "src/io/buf_reader.rs",
+            true,
+        )];
         let a = DirectionSpec::new(
-            Direction::CoverageGap { api: "BufReader::fill_buf".into() },
+            Direction::CoverageGap {
+                api: "BufReader::fill_buf".into(),
+            },
             targets.clone(),
             Vec::new(),
         );
         let b = a.clone();
         let c = DirectionSpec::new(
-            Direction::CoverageGap { api: "BufWriter::flush".into() },
-            vec![ApiId::new("io", "BufWriter", "flush", "src/io/buf_writer.rs", true)],
+            Direction::CoverageGap {
+                api: "BufWriter::flush".into(),
+            },
+            vec![ApiId::new(
+                "io",
+                "BufWriter",
+                "flush",
+                "src/io/buf_writer.rs",
+                true,
+            )],
             Vec::new(),
         );
         let (plans, k, _) = plan_variants("elite", vec![a, b, c], 4);
@@ -6217,16 +6824,28 @@ mod tests {
         assert_eq!(fps.len() as u32, k - 1, "k_effective = 去重后的变体方向数");
     }
 
-
     // ---- Phase 2：blocker 驱动的 guidance 方向池 ----
 
     fn branch_apis() -> Vec<ApiId> {
         let mut apis = Vec::new();
         for m in ["fill_buf", "consume", "capacity"] {
-            apis.push(ApiId::new("io", "BufReader", m, "src/io/buf_reader.rs", true));
+            apis.push(ApiId::new(
+                "io",
+                "BufReader",
+                m,
+                "src/io/buf_reader.rs",
+                true,
+            ));
         }
         // 已覆盖的 BufWriter：组更大，但不在 blocker 池里，不能抢第一路。
-        for m in ["flush", "write", "buffer", "into_inner", "get_ref", "get_mut"] {
+        for m in [
+            "flush",
+            "write",
+            "buffer",
+            "into_inner",
+            "get_ref",
+            "get_mut",
+        ] {
             let mut api = ApiId::new("io", "BufWriter", m, "src/io/buf_writer.rs", false);
             api.branches_total = 4;
             api.branches_covered = 4;
@@ -6261,9 +6880,9 @@ mod tests {
         let specs = plan_direction_specs(&[], 2, false, &[], &apis);
         assert_eq!(specs.len(), 2, "首轮 k=2 需要 2 个新方向: {specs:?}");
         assert!(
-            specs.iter().all(|s| {
-                matches!(s.direction, Direction::CoverageGap { .. })
-            }),
+            specs
+                .iter()
+                .all(|s| { matches!(s.direction, Direction::CoverageGap { .. }) }),
             "首轮方向不能全是 fallback: {specs:?}"
         );
     }
@@ -6355,5 +6974,114 @@ mod tests {
             "全局层必须单独落账本，不能污染 K 路归因"
         );
     }
+    fn write_site_profile(out: &Path, id: &str, file: &str, line: u64, col: u64, count: u64) {
+        let dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
+        std::fs::create_dir_all(&dir).expect("cov dir");
+        let body = json!({
+            "crate_marker": "",
+            "functions": [{
+                "name": "krate::SmallVec::append",
+                "file": file,
+                "line": 1,
+                "count": count,
+                "lines_total": 1,
+                "lines_covered": 1,
+                "branches_total": 2,
+                "branches_covered": 0
+            }],
+            "branches": [{"file": file, "line": line, "col": col, "count": count}]
+        });
+        std::fs::write(
+            dir.join("profile.json"),
+            serde_json::to_vec_pretty(&body).expect("json"),
+        )
+        .expect("profile");
+    }
 
+    #[test]
+    fn variant_checks_are_tristate_and_site_level() {
+        let fx = fixture("delta", 2);
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        let mut api = ApiId::new("src", "krate::SmallVec", "append", "src/lib.rs", true);
+        api.branch_sites = vec!["src/lib.rs:10:5".to_string()];
+        let spec = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "krate::SmallVec::append".to_string(),
+            },
+            vec![api],
+            Vec::new(),
+        );
+        let label = spec.label();
+        disp.specs_by_slot
+            .lock()
+            .expect("specs")
+            .insert(1, Some(spec));
+        disp.direction_prompt
+            .lock()
+            .expect("dirs")
+            .insert("0001".to_string(), label);
+        *disp.attribution.lock().expect("attr") = vec![CampaignResult {
+            id: "0001".to_string(),
+            state: CampaignState::Measured,
+            execs: 1000,
+            coverage: Some(10),
+            features: Some(20),
+            corpus_files: 1,
+            crashes: Vec::new(),
+            panic_at: None,
+            class: None,
+            plateau: None,
+            gate_reason: None,
+        }];
+
+        // 1) 没有 profile：unknown，绝不计数（旧版这里会默认放行）。
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.cfg.out.join("state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        assert_eq!(checks["0001"]["status"], "unknown");
+        assert_eq!(disp.measured_variants(), 0);
+
+        // 2) 目标站点被真实覆盖：pass，计数为 1。
+        write_site_profile(&fx.cfg.out, "0001", "/x/src/lib.rs", 10, 5, 3);
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.cfg.out.join("state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        assert_eq!(checks["0001"]["status"], "pass", "{checks}");
+        assert_eq!(checks["0001"]["target_delta"], 1);
+        assert_eq!(disp.measured_variants(), 1);
+
+        // 3) 有 profile 但站点没覆盖：fail，不计数。
+        write_site_profile(&fx.cfg.out, "0001", "/x/src/lib.rs", 10, 5, 0);
+        disp.refresh_target_deltas();
+        let checks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.cfg.out.join("state/variant_checks.json")).expect("checks"),
+        )
+        .expect("json");
+        assert_eq!(checks["0001"]["status"], "fail", "{checks}");
+        assert_eq!(disp.measured_variants(), 0);
+    }
+
+    #[test]
+    fn branch_site_matching_uses_path_suffix() {
+        assert_eq!(
+            parse_branch_site("src/lib.rs:903:12"),
+            Some(("src/lib.rs".to_string(), 903, 12))
+        );
+        let mut set = std::collections::BTreeSet::new();
+        set.insert(("/home/x/src/src/lib.rs".to_string(), 903u64, 12u64));
+        assert!(site_hit(&set, "src/lib.rs", 903, 12));
+        assert!(!site_hit(&set, "src/lib.rs", 903, 13));
+    }
 }

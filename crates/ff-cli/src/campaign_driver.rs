@@ -48,7 +48,8 @@ impl CampaignArgs {
 }
 
 fn exe() -> Result<PathBuf, FuzzForgeError> {
-    std::env::current_exe().map_err(|e| FuzzForgeError::config(format!("取当前可执行文件失败: {e}")))
+    std::env::current_exe()
+        .map_err(|e| FuzzForgeError::config(format!("取当前可执行文件失败: {e}")))
 }
 
 /// 跑一条子命令并把输出接出去；返回是否成功。
@@ -71,8 +72,7 @@ fn union_coverage(out: &Path) -> Option<(usize, usize, usize)> {
             ))
         })
         .collect();
-    let mut raw: std::collections::BTreeSet<(String, u64, u64)> =
-        std::collections::BTreeSet::new();
+    let mut raw: std::collections::BTreeSet<(String, u64, u64)> = std::collections::BTreeSet::new();
     if let Ok(entries) = std::fs::read_dir(out.join("fuzzers")) {
         for entry in entries.flatten() {
             let path = entry.path().join("coverage/profile.json");
@@ -112,6 +112,72 @@ fn union_coverage(out: &Path) -> Option<(usize, usize, usize)> {
     });
     let _ = ff_store::atomic_write_json(&out.join("coverage/union.json"), &payload);
     Some((inside, denom_set.len(), raw.len()))
+}
+
+/// 跨轮累计并集（同一冻结分母）：回答“到目前为止总共打到了多少站点”。
+/// 逐轮并集是趋势，累计并集是总量——报告必须分开写，不能拿一个冒充另一个。
+fn cumulative_union(base: &Path) -> Option<(usize, usize, usize, usize)> {
+    let mut denom_set: std::collections::BTreeSet<(String, u64, u64)> =
+        std::collections::BTreeSet::new();
+    let first = round_dirs(base).into_iter().next()?;
+    let text = std::fs::read_to_string(
+        base.join(format!("r{first}"))
+            .join("coverage/denominator.json"),
+    )
+    .ok()?;
+    let denom: serde_json::Value = serde_json::from_str(&text).ok()?;
+    for b in denom.get("branches")?.as_array()? {
+        let arr = b.as_array()?;
+        if let (Some(f), Some(l), Some(c)) = (
+            arr.first().and_then(|x| x.as_str()),
+            arr.get(1).and_then(|x| x.as_u64()),
+            arr.get(2).and_then(|x| x.as_u64()),
+        ) {
+            denom_set.insert((f.to_string(), l, c));
+        }
+    }
+    if denom_set.is_empty() {
+        return None;
+    }
+    let mut raw: std::collections::BTreeSet<(String, u64, u64)> = std::collections::BTreeSet::new();
+    let mut rounds = 0usize;
+    for n in round_dirs(base) {
+        let dir = base.join(format!("r{n}")).join("fuzzers");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut any = false;
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("coverage/profile.json"))
+            else {
+                continue;
+            };
+            let Ok(profile) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(branches) = profile.get("branches").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            for b in branches {
+                if b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) == 0 {
+                    continue;
+                }
+                if let (Some(f), Some(l), Some(c)) = (
+                    b.get("file").and_then(|x| x.as_str()),
+                    b.get("line").and_then(|x| x.as_u64()),
+                    b.get("col").and_then(|x| x.as_u64()),
+                ) {
+                    raw.insert((f.to_string(), l, c));
+                    any = true;
+                }
+            }
+        }
+        if any {
+            rounds += 1;
+        }
+    }
+    let inside = raw.intersection(&denom_set).count();
+    Some((inside, denom_set.len(), rounds, raw.len()))
 }
 
 /// 未完成轮重试前，把上一 attempt 的产物整体移到 `<base>/attempts/r<n>-<unix>/`。
@@ -328,7 +394,11 @@ fn last_marker_time(base: &Path) -> Option<String> {
             std::fs::read_to_string(base.join(format!("r{n}/campaign_round_complete.json")))
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("completed_at").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                .and_then(|v| {
+                    v.get("completed_at")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
         })
         .max()
 }
@@ -358,7 +428,10 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
         }
     }
     let path = args.base.join("manifest.json");
-    let _ = std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap_or_default());
+    let _ = std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+    );
 }
 
 /// 机器可读判定：有 verdict 文件就**只**认它（缺失字段/坏 JSON = false）；
@@ -497,14 +570,22 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let marker_sha = std::fs::read_to_string(&marker)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("target_commit").and_then(|x| x.as_str()).map(|x| x.to_string()));
+            .and_then(|v| {
+                v.get("target_commit")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.to_string())
+            });
         // 续跑判定：sha 一致才跳过；不一致（或标记损坏）才删标记重跑。
         // 这两件事必须互斥——上一版把两段叠在一起，出现了"先打印跳过、再删标记"。
         if marker.is_file() {
             let marker_status = std::fs::read_to_string(&marker)
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s.to_string()));
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                });
             if marker_sha.as_deref() == Some(current_sha.as_str())
                 && marker_status.as_deref() == Some("complete")
             {
@@ -537,14 +618,16 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 "R{n} 归档上一 attempt 失败且目录仍存在：拒绝在脏目录继续"
             )));
         }
-        std::fs::create_dir_all(&out)
-            .map_err(|e| FuzzForgeError::io(&out, e))?;
+        std::fs::create_dir_all(&out).map_err(|e| FuzzForgeError::io(&out, e))?;
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
             .map_err(|e| FuzzForgeError::io(&out, e))?;
         // guidance 前递：上一轮 coverage_guidance -> 本轮 inputs/prev_guidance（只读输入）
         if n > 1 {
-            let prev = args.base.join(format!("r{}", n - 1)).join("coverage_guidance");
+            let prev = args
+                .base
+                .join(format!("r{}", n - 1))
+                .join("coverage_guidance");
             if let Ok(it) = std::fs::read_dir(&prev) {
                 for e in it.flatten() {
                     let p = e.path();
@@ -571,7 +654,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
         println!(
             "[campaign] ==== R{n}/{} start ====",
-            args.planned_rounds().map(|x| x.to_string()).unwrap_or_else(|| "∞".into())
+            args.planned_rounds()
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "∞".into())
         );
         // 进化：把上一轮选出的精英源码路径传给 agent-round（slot 0 原样保留）
         let elite_file = args.base.join("elite.json");
@@ -595,27 +680,31 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
             .collect();
         let round_deadline = round_timeout(&args);
-        let ok = match run_ff_env(&[
-            "agent-round".to_string(),
-            "--crate".to_string(),
-            args.crate_name.clone(),
-            "--src".to_string(),
-            work_src.display().to_string(),
-            "--out".to_string(),
-            out.display().to_string(),
-            "--k".to_string(),
-            args.k.to_string(),
-            "--slices".to_string(),
-            "1".to_string(),
-            "--fuzz-secs".to_string(),
-            args.fuzz_secs.to_string(),
-            "--agent-epochs".to_string(),
-            args.agent_epochs.to_string(),
-            "--manager-epochs".to_string(),
-            args.manager_epochs.to_string(),
-            "--max-round-tokens".to_string(),
-            args.max_round_tokens.to_string(),
-        ], &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat(), round_deadline)
+        let ok = match run_ff_env(
+            &[
+                "agent-round".to_string(),
+                "--crate".to_string(),
+                args.crate_name.clone(),
+                "--src".to_string(),
+                work_src.display().to_string(),
+                "--out".to_string(),
+                out.display().to_string(),
+                "--k".to_string(),
+                args.k.to_string(),
+                "--slices".to_string(),
+                "1".to_string(),
+                "--fuzz-secs".to_string(),
+                args.fuzz_secs.to_string(),
+                "--agent-epochs".to_string(),
+                args.agent_epochs.to_string(),
+                "--manager-epochs".to_string(),
+                args.manager_epochs.to_string(),
+                "--max-round-tokens".to_string(),
+                args.max_round_tokens.to_string(),
+            ],
+            &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat(),
+            round_deadline,
+        )
         .await
         {
             Ok(v) => v,
@@ -628,10 +717,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     "stage": "Timeout",
                     "marker_eligible": false,
                 });
-                let _ = ff_store::atomic_write_json(
-                    &out.join("round_verdict.json"),
-                    &verdict,
-                );
+                let _ = ff_store::atomic_write_json(&out.join("round_verdict.json"), &verdict);
                 return Err(e);
             }
         };
@@ -667,7 +753,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 否则真实的 confirmed 会被 coverage 单点故障挡在 marker 之外（验收 P1-1）。
         let cov_ok = run_ff(&cov, coverage_timeout()).await.unwrap_or(false);
         if !cov_ok {
-            tracing::warn!(round = n, "ff coverage 失败/无可用槽位：本轮继续做 findings，覆盖记 null");
+            tracing::warn!(
+                round = n,
+                "ff coverage 失败/无可用槽位：本轮继续做 findings，覆盖记 null"
+            );
         }
         if frozen_denominator.is_none() {
             let d = out.join("coverage/denominator.json");
@@ -683,19 +772,24 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .commit
             .clone()
             .unwrap_or_else(|| source_tree_sha(&args.src)); // 用原始源树，不受副本影响
-        if !run_ff(&[
-            "findings".to_string(),
-            "--out".to_string(),
-            out.display().to_string(),
-            "--src".to_string(),
-            work_src.display().to_string(),
-            "--crate".to_string(),
-            args.crate_name.clone(),
-            "--crate-version".to_string(),
-            args.crate_version.clone().unwrap_or_else(|| "unknown".to_string()),
-            "--commit".to_string(),
-            target_commit.clone(),
-        ], round_deadline)
+        if !run_ff(
+            &[
+                "findings".to_string(),
+                "--out".to_string(),
+                out.display().to_string(),
+                "--src".to_string(),
+                work_src.display().to_string(),
+                "--crate".to_string(),
+                args.crate_name.clone(),
+                "--crate-version".to_string(),
+                args.crate_version
+                    .clone()
+                    .unwrap_or_else(|| crate_version_of(&args.src)),
+                "--commit".to_string(),
+                target_commit.clone(),
+            ],
+            round_deadline,
+        )
         .await?
         {
             let _ = write_report(&args);
@@ -723,7 +817,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let verdict_status = std::fs::read_to_string(out.join("round_verdict.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s.to_string()));
+            .and_then(|v| {
+                v.get("status")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            });
         let marker_status = verdict_status.unwrap_or_else(|| {
             if rr.contains("round_status=degraded") {
                 "degraded".to_string()
@@ -738,8 +836,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "target_commit": target_commit,
             "completed_at": chrono_now(),
         });
-        std::fs::write(&marker, serde_json::to_vec_pretty(&marker_body).unwrap_or_default())
-            .map_err(|e| FuzzForgeError::io(&marker, e))?;
+        std::fs::write(
+            &marker,
+            serde_json::to_vec_pretty(&marker_body).unwrap_or_default(),
+        )
+        .map_err(|e| FuzzForgeError::io(&marker, e))?;
         write_manifest(&args, completed_rounds(&args.base));
         if marker_status != "complete" {
             // degraded 也写 marker，但绝不能当成“完成继续下一轮”：否则坏 lineage 向下传播。
@@ -751,7 +852,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
         println!(
             "[campaign] ==== R{n}/{} end ====",
-            args.planned_rounds().map(|x| x.to_string()).unwrap_or_else(|| "∞".into())
+            args.planned_rounds()
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "∞".into())
         );
     }
 
@@ -779,19 +882,16 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "null".to_string())
         };
-        let triage = if text.contains("triage: ") {
-            text.split("triage: ")
-                .nth(1)
-                .and_then(|s| s.lines().next())
-                .unwrap_or("")
-                .to_string()
-        } else {
-            "—".to_string()
-        };
+        // 专家 R6：triage 三态由产物判定——none / untriaged / done(N)。
+        let triage = triage_cell(&out);
         let denom = std::fs::read_to_string(out.join("coverage/denominator.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("branches").and_then(|b| b.as_array()).map(|a| a.len()))
+            .and_then(|v| {
+                v.get("branches")
+                    .and_then(|b| b.as_array())
+                    .map(|a| a.len())
+            })
             .map(|n| n.to_string())
             .unwrap_or_else(|| "—".to_string());
         let findings = std::fs::read_to_string(out.join("findings.md"))
@@ -811,7 +911,16 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         } else {
             budget_missing += 1;
         }
-        if let Ok(v) = get("tokens").parse::<u64>() {
+        // 专家 R6：合计必须用**归属**口径；`tokens` 是预算列，混用会把总成本算错。
+        let attributed_now = {
+            let v = get("tokens_attributed");
+            if v == "null" {
+                get("tokens")
+            } else {
+                v
+            }
+        };
+        if let Ok(v) = attributed_now.parse::<u64>() {
             total_tokens += v;
         } else {
             missing_rounds += 1;
@@ -827,8 +936,12 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         if let Ok(it) = std::fs::read_dir(out.join("fuzzers")) {
             for e in it.flatten() {
                 let cr = e.path().join("coverage/coverage_report.md");
-                let Ok(ct) = std::fs::read_to_string(&cr) else { continue };
-                let Some(l) = ct.lines().find(|l| l.contains("固定分母")) else { continue };
+                let Ok(ct) = std::fs::read_to_string(&cr) else {
+                    continue;
+                };
+                let Some(l) = ct.lines().find(|l| l.contains("固定分母")) else {
+                    continue;
+                };
                 let Some(n) = l.split("固定分母").nth(1).and_then(|rest| {
                     rest.chars()
                         .skip_while(|c| !c.is_ascii_digit())
@@ -836,7 +949,9 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
                         .collect::<String>()
                         .parse::<u64>()
                         .ok()
-                }) else { continue };
+                }) else {
+                    continue;
+                };
                 if best_cov.as_ref().map(|(b, _)| n > *b).unwrap_or(true) {
                     best_cov = Some((n, l.trim().to_string()));
                 }
@@ -849,10 +964,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             Some((inside, total, raw)) => format!("{inside}/{total}（raw={raw}）"),
             None => "null".to_string(),
         };
-        let attributed_cell = {
-            let v = get("tokens_attributed");
-            if v == "null" { get("tokens") } else { v }
-        };
+        let attributed_cell = attributed_now;
         rows.push((
             n,
             get("measured"),
@@ -898,6 +1010,11 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "\n**空转槽**：{empty_total} 个 measured 槽固定分母命中 0，不计入有效 K（见各轮 `empty_slots.json`）。\n"
         ));
     }
+    if let Some((inside, total, rounds, raw)) = cumulative_union(&args.base) {
+        md.push_str(&format!(
+            "\n**累计并集**：{inside}/{total}（跨 {rounds} 轮，raw={raw}）。逐轮并集是趋势，累计并集是总量，二者不是同一指标。\n"
+        ));
+    }
     let tokens_cell = if missing_rounds > 0 {
         format!("null（{missing_rounds} 轮缺测，未计入）")
     } else {
@@ -916,8 +1033,21 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         args.commit
             .clone()
             .unwrap_or_else(|| source_tree_sha(&args.src)),
-        args.crate_version.clone().unwrap_or_else(|| "unknown".to_string())
+        args.crate_version
+            .clone()
+            .unwrap_or_else(|| crate_version_of(&args.src))
     ));
+    let (distinct, slots) = distinct_programs(&args.base);
+    md.push_str(&format!(
+        "\n- 程序数：{distinct} 个不同二进制 / {slots} 个槽位（同二进制重复槽位已合并；覆盖并集仍按槽位计）\n"
+    ));
+    let (attempt_tokens, attempt_n) = attempts_tokens(&args.base);
+    if attempt_n > 0 {
+        md.push_str(&format!(
+            "\n- 归档 attempts：{attempt_n} 次失败/重跑，tokens(归属)={attempt_tokens}；总成本（含 attempts）={}\n",
+            total_tokens + attempt_tokens
+        ));
+    }
     if let Some(b) = args.total_budget {
         md.push_str(&format!(
             "\n- 总预算：{} tokens（已用 {}）\n",
@@ -944,7 +1074,11 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         .as_ref()
         .and_then(|v| v.get("hit_set"))
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let old_covered = if !old_hits.is_empty() {
         // Phase 1：ratchet 与 selection 用同一口径——denominator 的 branch-site 集合大小。
@@ -976,8 +1110,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         let id = cells[1].to_string();
         let execs: u64 = cells[3].replace(',', "").trim().parse().unwrap_or(0);
         let cov_dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
-        let hits = hit_set_from_structured(&denom_path, &cov_dir.join("profile.json"))
-            .unwrap_or_default();
+        let hits =
+            hit_set_from_structured(&denom_path, &cov_dir.join("profile.json")).unwrap_or_default();
         let covered = if hits.is_empty() {
             covered_from_text(&cov_dir.join("coverage_report.md")).unwrap_or(0)
         } else {
@@ -1024,16 +1158,24 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         );
         return Ok(());
     };
-    // F3b：ratchet——平局或退步时保留现任精英，不允许"平局换人"。
+    // F3b + 专家 R3：ratchet 以**总覆盖**为硬约束。
+    // 只要候选的总命中低于现任，就不许换人——哪怕它对现任有 novelty
+    // （实测：30 命中 novelty=10 顶掉了 42 命中的现任，冻结站点丢了 12 个）。
     if let Some(old) = &old {
-        let keep = cand.novelty == 0 && cand.covered <= old_covered;
-        if keep {
+        let regressed = cand.covered < old_covered;
+        let flat = cand.novelty == 0 && cand.covered <= old_covered;
+        if regressed || flat {
             let old_id = old
                 .get("harness_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("?");
+            let reason = if regressed {
+                "coverage_regression"
+            } else {
+                "no_novelty"
+            };
             println!(
-                "[campaign] R{round} 精英保持 harness_{old_id}（覆盖 {old_covered}；本轮最好 {} 无新增命中）",
+                "[campaign] R{round} 精英保持 harness_{old_id}（覆盖 {old_covered}；本轮最好 {}，{reason}）",
                 cand.covered
             );
             append_lineage(
@@ -1042,8 +1184,12 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                     "round": round,
                     "selected_harness": old_id,
                     "kept_incumbent": true,
+                    "reason": reason,
+                    "coverage_regression": regressed,
+                    "covered_old": old_covered,
+                    "covered_new": cand.covered,
                     "covered_branches": old_covered,
-                    "novelty": 0,
+                    "novelty": cand.novelty,
                     "best_candidate": cand.id,
                     "best_covered": cand.covered,
                 }),
@@ -1055,7 +1201,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     let src = out.join("harnesses").join(format!("harness_{id}.rs"));
     let corpus = out.join(format!("fuzzers/fuzzer_{id}")).join("corpus");
     let lineage = std::fs::read_to_string(
-        out.join(format!("fuzzers/fuzzer_{id}")).join("lineage.json"),
+        out.join(format!("fuzzers/fuzzer_{id}"))
+            .join("lineage.json"),
     )
     .ok()
     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1078,14 +1225,20 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         "hit_set": hit_vec,
     });
     let elite_file = args.base.join("elite.json");
-    std::fs::write(&elite_file, serde_json::to_vec_pretty(&elite).unwrap_or_default())
-        .map_err(|e| FuzzForgeError::io(&elite_file, e))?;
+    std::fs::write(
+        &elite_file,
+        serde_json::to_vec_pretty(&elite).unwrap_or_default(),
+    )
+    .map_err(|e| FuzzForgeError::io(&elite_file, e))?;
     append_lineage(
         &args.base,
         serde_json::json!({
             "round": round,
             "selected_harness": id,
             "kept_incumbent": false,
+            "coverage_regression": false,
+            "covered_old": old_covered,
+            "covered_new": cand.covered,
             "covered_branches": cand.covered,
             "novelty": cand.novelty,
             "execs": cand.execs,
@@ -1096,6 +1249,112 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         cand.covered, cand.novelty, cand.execs
     );
     Ok(())
+}
+
+/// 源码树 `Cargo.toml` 的 package.version（缺省时不再把 confirmed 卡在 unknown）。
+fn crate_version_of(src: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(src.join("Cargo.toml")) else {
+        return "unknown".to_string();
+    };
+    let mut in_pkg = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_pkg = t == "[package]";
+            continue;
+        }
+        if in_pkg && t.starts_with("version") {
+            if let Some(v) = t.split('=').nth(1) {
+                let v = v.trim().trim_matches('"').trim();
+                if !v.is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+/// triage 三态：没有任何崩溃 = none；有崩溃但没 triage = untriaged；否则 done(N)。
+fn triage_cell(out: &Path) -> String {
+    let mut triaged = 0usize;
+    if let Ok(it) = std::fs::read_dir(out.join("crash_reports")) {
+        for e in it.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("harness_") && n.ends_with("_triage.json") {
+                triaged += 1;
+            }
+        }
+    }
+    let mut crashes = 0usize;
+    if let Ok(it) = std::fs::read_dir(out.join("fuzzers")) {
+        for e in it.flatten() {
+            if let Ok(c) = std::fs::read_dir(e.path().join("crashes")) {
+                crashes += c
+                    .flatten()
+                    .filter(|f| f.path().is_file())
+                    .filter(|f| f.file_name().to_string_lossy().strip_prefix('.').is_none())
+                    .count();
+            }
+        }
+    }
+    if triaged > 0 {
+        format!("done({triaged})")
+    } else if crashes > 0 {
+        "untriaged".to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+/// 跨轮不同程序数（按二进制 sha 去重）与槽位数。
+fn distinct_programs(base: &Path) -> (usize, usize) {
+    let mut shas = std::collections::BTreeSet::new();
+    let mut slots = 0usize;
+    for n in round_dirs(base) {
+        let dir = base.join(format!("r{n}")).join("fuzzers");
+        let Ok(it) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in it.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_prefix("fuzzer_") else {
+                continue;
+            };
+            let bin = e.path().join(format!("harness_{id}"));
+            let Ok(bytes) = std::fs::read(&bin) else {
+                continue;
+            };
+            shas.insert(sha256_hex(&bytes));
+            slots += 1;
+        }
+    }
+    (shas.len(), slots)
+}
+
+/// 被归档 attempts 的真实成本（失败轮不是免费）。
+fn attempts_tokens(base: &Path) -> (u64, usize) {
+    let mut total = 0u64;
+    let mut n = 0usize;
+    let Ok(it) = std::fs::read_dir(base.join("attempts")) else {
+        return (0, 0);
+    };
+    for e in it.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let text = std::fs::read_to_string(e.path().join("round_report.md")).unwrap_or_default();
+        let v = text
+            .split("tokens_attributed=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u64>().ok());
+        if let Some(v) = v {
+            total += v;
+            n += 1;
+        }
+    }
+    (total, n)
 }
 
 fn read_elite_json(base: &Path) -> Option<serde_json::Value> {
@@ -1223,7 +1482,10 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), FuzzForgeError> {
         let it = std::fs::read_dir(from).map_err(|e| FuzzForgeError::io(from, e))?;
         for e in it.flatten() {
             let p = e.path();
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             if name == "target" || name == ".git" {
                 continue;
             }
@@ -1309,10 +1571,19 @@ mod tests {
         )
         .unwrap();
         for (id, branches) in [
-            ("0001", r#"[{"file":"/src/a.rs","line":1,"col":2,"count":1}]"#),
-            ("0002", r#"[{"file":"/src/a.rs","line":3,"col":4,"count":5},{"file":"/src/b.rs","line":9,"col":1,"count":1}]"#),
+            (
+                "0001",
+                r#"[{"file":"/src/a.rs","line":1,"col":2,"count":1}]"#,
+            ),
+            (
+                "0002",
+                r#"[{"file":"/src/a.rs","line":3,"col":4,"count":5},{"file":"/src/b.rs","line":9,"col":1,"count":1}]"#,
+            ),
         ] {
-            let dir = base.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
+            let dir = base
+                .join("fuzzers")
+                .join(format!("fuzzer_{id}"))
+                .join("coverage");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("profile.json"),
@@ -1322,13 +1593,13 @@ mod tests {
         }
         let (inside, total, raw) = union_coverage(&base).expect("union");
         assert_eq!((inside, total, raw), (2, 2, 3));
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(base.join("coverage/union.json")).unwrap())
-                .unwrap();
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(base.join("coverage/union.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(saved["out_of_denominator"], 1);
         let _ = std::fs::remove_dir_all(&base);
     }
-
 
     #[test]
     fn archive_attempt_moves_incomplete_round_dir() {
@@ -1343,7 +1614,6 @@ mod tests {
         assert!(archived.starts_with(base.join("attempts")));
         let _ = std::fs::remove_dir_all(&base);
     }
-
 
     #[test]
     fn marker_gate_prefers_verdict_json_and_fails_closed() {
@@ -1377,11 +1647,7 @@ mod tests {
         // verdict 存在但坏 JSON / 缺字段：fail-closed，不许退回文本。
         std::fs::write(d.join("round_verdict.json"), "not json").expect("bad");
         assert!(!round_marker_eligible(&d), "坏 verdict 必须拒绝");
-        std::fs::write(
-            d.join("round_verdict.json"),
-            r#"{"status":"complete"}"#,
-        )
-        .expect("nod");
+        std::fs::write(d.join("round_verdict.json"), r#"{"status":"complete"}"#).expect("nod");
         assert!(!round_marker_eligible(&d), "缺 marker_eligible 必须拒绝");
         // 没有 verdict 才退回文本判定（且必须显式 marker_eligible=true）。
         std::fs::remove_file(d.join("round_verdict.json")).expect("rm");
@@ -1476,5 +1742,23 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+    #[test]
+    fn crate_version_comes_from_manifest_when_flag_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "ff-ver-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"krate\"\nversion = \"1.2.3\"\nedition = \"2021\"\n",
+        )
+        .expect("toml");
+        assert_eq!(crate_version_of(&dir), "1.2.3");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"krate\"\n").expect("toml2");
+        assert_eq!(crate_version_of(&dir), "unknown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

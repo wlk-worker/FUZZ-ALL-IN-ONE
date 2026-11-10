@@ -61,7 +61,10 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
     if let Ok(it) = std::fs::read_dir(&dir) {
         for e in it.flatten() {
             let p = e.path();
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             if name.starts_with("harness_") && name.ends_with("_triage.md") {
                 triages.push(p);
             }
@@ -124,7 +127,11 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                         let ok = std::fs::read_to_string(&json_path)
                             .ok()
                             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                            .and_then(|v| v.get("verdict").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                            .and_then(|v| {
+                                v.get("verdict")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string())
+                            })
                             .map(|v| v == "candidate" || v == "library-bug")
                             .unwrap_or_else(|| {
                                 let md = dir.join(format!("harness_{}_triage.md", f.harness_id));
@@ -202,22 +209,60 @@ fn build_finding(
     injected: bool,
     triage_meta: &TriageMeta,
 ) -> Finding {
-    let crate_frame = triage_meta.crate_frame.as_deref();
-    let anchor = parse_field(triage_text, "- 机械锚点：").unwrap_or_default();
     let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
     let artifact = parse_field(triage_text, "- crash artifact：").unwrap_or_default();
-    let artifact_path = PathBuf::from(&artifact);
+    let mut artifact_path = PathBuf::from(&artifact);
+    if !artifact_path.is_file() {
+        // md 里的路径不可用时，退回本轮 crashes/ 里的第一个真实 artifact（仍然要过自证）。
+        if let Some(found) = first_crash_artifact(out, harness_id) {
+            artifact_path = found;
+        }
+    }
     let trigger_sha = sha256_file(&artifact_path).unwrap_or_default();
-    let bytes = std::fs::metadata(&artifact_path).map(|m| m.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(&artifact_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    // 专家 P0：不信 crash_reports 里 agent 可写的 md/js“结论”——
+    // 本进程用 gate 记录过 sha 的二进制重放 3 次，自己看栈顶、自己定 evidence_kind。
+    let self_replay = self_replay(out, harness_id, &artifact_path);
+    let (anchor, replays, evidence_kind, replay_ok) = match &self_replay {
+        Some(ev) => (
+            ev.anchor.clone(),
+            ev.replays.clone(),
+            classify_output_kind(&ev.output),
+            true,
+        ),
+        None => (
+            parse_field(triage_text, "- 机械锚点：").unwrap_or_default(),
+            Vec::new(),
+            classify_evidence_kind(triage_text, triage_meta).to_string(),
+            false,
+        ),
+    };
+    let crate_frame = match (&self_replay, triage_meta.crate_frame.as_deref()) {
+        (Some(ev), _) => {
+            if src
+                .map(|s| anchor_path_in_src(&ev.anchor, s))
+                .unwrap_or(false)
+            {
+                Some(ev.anchor.clone())
+            } else {
+                None
+            }
+        }
+        (None, m) => m.map(|x| x.to_string()),
+    };
 
     let harness_path = out
         .join("harnesses")
         .join(format!("harness_{harness_id}.rs"));
     let harness_sha = sha256_file(&harness_path).unwrap_or_default();
 
-    let binary_sha = read_binary_sha(out, harness_id);
+    let binary_sha = match &self_replay {
+        Some(ev) => ev.binary_sha.clone(),
+        None => read_binary_sha(out, harness_id),
+    };
 
-    let replays = parse_replays(triage_text);
     let verdict = parse_field(triage_text, "- 判定：`").unwrap_or_default();
     // 证据门：confirmed / confirmed-injected 都必须满足机械条件。
     // `--injected` 只说明"靶子 crate 被注入过缺陷"，不是一条 finding 的证据；
@@ -227,7 +272,9 @@ fn build_finding(
         Some(s) => anchor_path_in_src(&anchor, s),
         None => false,
     };
-    let replay_ok = replays.len() == 3
+    // self_replay 内部已经校验 3 次 exit!=0、栈顶一致、二进制 sha 与 gate 记录一致。
+    let replay_ok = replay_ok
+        && replays.len() == 3
         && replays.iter().all(|r| r.exit_code != 0)
         && replays
             .iter()
@@ -238,20 +285,15 @@ fn build_finding(
     let reproducible = anchor_in_src && bytes > 0 && replay_ok;
     // 晋升规则（验收 P0-2）：candidate 只有在“硬证据 + 锚点在 crate 源码”时才可
     // confirmed；ASan/算术溢出是硬证据，`unimplemented!`/harness 断言不是。
-    let crate_frame_in_src = match (crate_frame, src) {
+    let crate_frame_in_src = match (&crate_frame, src) {
         (Some(f), Some(s)) => anchor_path_in_src(f, s),
         _ => false,
     };
-    // Phase 3：证据种类先归一化，再看白名单（sanitizer / oracle-assert；
-    // contract-panic 只留 candidate）。
-    let evidence_kind = classify_evidence_kind(triage_text, triage_meta);
     // 唯一权威：normalize 后的 evidence_kind 白名单。禁止再从 md 原文兜底——
     // 那是 agent 可写目录里的文本，等于第二套白名单（专家复审 F1）。
-    let hard_evidence = is_hard_evidence(evidence_kind);
-    let promotable_candidate = verdict == "candidate"
-        && reproducible
-        && crate_frame_in_src
-        && hard_evidence;
+    let hard_evidence = is_hard_evidence(&evidence_kind);
+    let promotable_candidate =
+        verdict == "candidate" && reproducible && crate_frame_in_src && hard_evidence;
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
     // -> confirmed；其余 candidate 仍不计入 headline。
     let finding_triage = if injected {
@@ -261,9 +303,7 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
-    } else if (verdict == "library-bug" && hard_evidence || promotable_candidate)
-        && reproducible
-    {
+    } else if (verdict == "library-bug" && hard_evidence || promotable_candidate) && reproducible {
         // `library-bug` 文本同样来自 md；它不能绕过硬证据白名单（专家复审 F3）。
         FindingTriage::Confirmed
     } else {
@@ -273,9 +313,7 @@ fn build_finding(
     // api：锚点是 file:line，要反查所属函数；公开 API 再沿委派走一跳（尽力而为）
     // D10：若 panic 锚点在 core/std 里，用 backtrace 抓到的 crate 帧来解析 API
     let api_anchor = match crate_frame {
-        Some(f) if anchor.contains("/library/core/") || anchor.contains("/rustc/") => {
-            f.to_string()
-        }
+        Some(f) if anchor.contains("/library/core/") || anchor.contains("/rustc/") => f.to_string(),
         _ => anchor.clone(),
     };
     let (api_impl, api_public) = resolve_api(&api_anchor, src);
@@ -294,12 +332,16 @@ fn build_finding(
         repro_command: repro,
         replays,
         triage: finding_triage,
-        oracle_type: if evidence_kind == "oracle-assert" {
+        oracle_type: if self_replay
+            .as_ref()
+            .map(|e| e.output.contains("ORACLE:"))
+            .unwrap_or(false)
+        {
             "invariant".to_string()
         } else {
             "panic/asan".to_string()
         },
-        evidence_kind: evidence_kind.to_string(),
+        evidence_kind,
         cost_tokens,
         commit: commit.to_string(),
         harness_sha256: harness_sha,
@@ -562,9 +604,10 @@ fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, Option<String>) {
     let Some(src) = src else {
         return fallback;
     };
-    let Some((file, line)) = anchor.rsplit_once(':').and_then(|(f, l)| {
-        l.trim().parse::<usize>().ok().map(|n| (f.to_string(), n))
-    }) else {
+    let Some((file, line)) = anchor
+        .rsplit_once(':')
+        .and_then(|(f, l)| l.trim().parse::<usize>().ok().map(|n| (f.to_string(), n)))
+    else {
         return fallback;
     };
     // 锚点可能是绝对路径；也允许相对 crate 根
@@ -585,7 +628,11 @@ fn resolve_api(anchor: &str, src: Option<&Path>) -> (String, Option<String>) {
     let mut fn_name = None;
     for i in (0..line.min(lines.len())).rev() {
         let l = lines[i].trim();
-        if l.starts_with("fn ") || l.contains(" fn ") || l.starts_with("pub fn ") || l.starts_with("pub(crate) fn ") {
+        if l.starts_with("fn ")
+            || l.contains(" fn ")
+            || l.starts_with("pub fn ")
+            || l.starts_with("pub(crate) fn ")
+        {
             let name = l
                 .split("fn ")
                 .nth(1)
@@ -657,9 +704,7 @@ fn parse_replays(text: &str) -> Vec<FindingReplay> {
             .and_then(|s| s.split_whitespace().next())
             .and_then(|s| s.trim_end_matches(',').parse::<i32>().ok());
         // 栈顶必须归一化（线程 id/地址每次都变），否则会误判成非确定性
-        let top = ff_agents::triage::normalize_top(
-            c.split("top=").nth(1).map(|s| s.trim()),
-        );
+        let top = ff_agents::triage::normalize_top(c.split("top=").nth(1).map(|s| s.trim()));
         if let Some(exit) = exit {
             out.push(FindingReplay {
                 exit_code: exit,
@@ -679,8 +724,13 @@ fn valid_harness_id(id: &str) -> bool {
 }
 
 fn parse_harness_id(text: &str, path: &Path) -> Option<String> {
-    let raw = if let Some(line) = text.lines().find(|l| l.starts_with("# Repair 指令：harness_")) {
-        line.trim_start_matches("# Repair 指令：harness_").trim().to_string()
+    let raw = if let Some(line) = text
+        .lines()
+        .find(|l| l.starts_with("# Repair 指令：harness_"))
+    {
+        line.trim_start_matches("# Repair 指令：harness_")
+            .trim()
+            .to_string()
     } else {
         let name = path.file_name()?.to_string_lossy().to_string();
         name.strip_prefix("harness_")?
@@ -703,6 +753,170 @@ fn parse_field(text: &str, prefix: &str) -> Option<String> {
             v.trim_end_matches('`').to_string()
         })
         .filter(|v| !v.is_empty())
+}
+
+/// 本进程自证重放得到的证据。
+struct ReplayEvidence {
+    replays: Vec<FindingReplay>,
+    anchor: String,
+    output: String,
+    binary_sha: String,
+}
+
+/// 用 gate 记录过 sha 的二进制重放 3 次；任何一步对不上就返回 None（= 不可晋升）。
+fn self_replay(out: &Path, harness_id: &str, artifact: &Path) -> Option<ReplayEvidence> {
+    if !valid_harness_id(harness_id) {
+        return None;
+    }
+    let gate_text =
+        std::fs::read_to_string(out.join("gate").join(format!("{harness_id}.json"))).ok()?;
+    let gate: serde_json::Value = serde_json::from_str(&gate_text).ok()?;
+    if gate.get("admitted").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    if gate.get("evidence_eligible").and_then(|x| x.as_bool()) == Some(false) {
+        return None;
+    }
+    let gate_sha = gate
+        .get("key")
+        .and_then(|k| k.get("binary_sha256"))
+        .and_then(|x| x.as_str())?;
+    let bin = out
+        .join("fuzzers")
+        .join(format!("fuzzer_{harness_id}"))
+        .join(format!("harness_{harness_id}"));
+    let binary_sha = sha256_file(&bin)?;
+    if binary_sha != gate_sha {
+        return None;
+    }
+    let meta = std::fs::metadata(artifact).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mut replays = Vec::new();
+    let mut anchors = Vec::new();
+    let mut output = String::new();
+    for _ in 0..3 {
+        let (code, text) = run_replay(&bin, artifact)?;
+        if code == 0 {
+            return None;
+        }
+        let anchor = crash_anchor(&text)?;
+        anchors.push(anchor.clone());
+        output = text;
+        replays.push(FindingReplay {
+            exit_code: code,
+            stack_top: anchor,
+        });
+    }
+    if anchors
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != 1
+    {
+        return None;
+    }
+    Some(ReplayEvidence {
+        replays,
+        anchor: anchors.pop()?,
+        output,
+        binary_sha,
+    })
+}
+
+fn run_replay(bin: &Path, artifact: &Path) -> Option<(i32, String)> {
+    let mut cmd = if Path::new("/usr/bin/timeout").is_file() {
+        let mut c = std::process::Command::new("/usr/bin/timeout");
+        c.arg("-s").arg("KILL").arg("20").arg(bin).arg(artifact);
+        c
+    } else {
+        let mut c = std::process::Command::new(bin);
+        c.arg(artifact);
+        c
+    };
+    // 正常退出不允许被 leak/UB 默认选项污染成“崩溃”。
+    cmd.env("ASAN_OPTIONS", "detect_leaks=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1");
+    let out = cmd.output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some((out.status.code().unwrap_or(-1), text))
+}
+
+/// 从真实输出里取崩溃锚点：Rust panic 位置优先，其次 ASan/sanitizer frame。
+fn crash_anchor(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(idx) = line.find("panicked at ") {
+            if let Some(a) = normalize_anchor(&line[idx + "panicked at ".len()..]) {
+                return Some(a);
+            }
+        }
+    }
+    for line in text.lines() {
+        let l = line.trim();
+        if !l.starts_with('#') {
+            continue;
+        }
+        for token in l.split_whitespace().rev() {
+            if let Some(a) = normalize_anchor(token) {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+/// `/x/src/lib.rs:12:9` -> `/x/src/lib.rs:12`；没有行号返回 None。
+fn normalize_anchor(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_matches('\'').trim_end_matches(',');
+    let idx = raw.rfind(".rs:")?;
+    let file = &raw[..idx + 3];
+    let rest = &raw[idx + 3..];
+    let line: String = rest
+        .trim_start_matches(':')
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if line.is_empty() {
+        return None;
+    }
+    Some(format!("{file}:{line}"))
+}
+
+/// 只从**本进程重放输出**判定证据种类（md/json 里的自声明一律不采信）。
+fn classify_output_kind(text: &str) -> String {
+    if text.contains("AddressSanitizer")
+        || text.contains("MemorySanitizer")
+        || text.contains("ThreadSanitizer")
+        || (text.contains("runtime error:") && text.contains("UndefinedBehaviorSanitizer"))
+        || text.contains("LeakSanitizer")
+    {
+        return "sanitizer".to_string();
+    }
+    if text.contains("ORACLE:") {
+        return "oracle-assert".to_string();
+    }
+    if text.contains("panicked at") {
+        return "panic".to_string();
+    }
+    "unknown".to_string()
+}
+
+/// 本轮 `fuzzers/fuzzer_<id>/crashes/` 里的第一个 artifact。
+fn first_crash_artifact(out: &Path, harness_id: &str) -> Option<PathBuf> {
+    let dir = out
+        .join("fuzzers")
+        .join(format!("fuzzer_{harness_id}"))
+        .join("crashes");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    files.into_iter().next()
 }
 
 fn read_binary_sha(out: &Path, harness_id: &str) -> String {
@@ -816,7 +1030,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-
     fn parse(s: &str) -> Finding {
         serde_json::from_str(s).expect("finding json")
     }
@@ -841,13 +1054,22 @@ mod tests {
                 "commit":"c","harness_sha256":"h","binary_sha256":"b","round_id":"r","harness_id":"1"}}"#,
             "fuzz_targets/harness_0001.rs:11", p, 1
         );
-        assert!(!finding_evidence_ok(&parse(&base)), "崩在 harness 不该进 headline");
+        assert!(
+            !finding_evidence_ok(&parse(&base)),
+            "崩在 harness 不该进 headline"
+        );
 
         let empty = base.replace("\"bytes\":1", "\"bytes\":0");
-        assert!(!finding_evidence_ok(&parse(&empty)), "0 字节输入不该进 headline");
+        assert!(
+            !finding_evidence_ok(&parse(&empty)),
+            "0 字节输入不该进 headline"
+        );
 
         let ok = base.replace("fuzz_targets/harness_0001.rs:11", "/src/src/lib.rs:5");
-        assert!(finding_evidence_ok(&parse(&ok)), "crate 内锚点 + 非空输入应通过");
+        assert!(
+            finding_evidence_ok(&parse(&ok)),
+            "crate 内锚点 + 非空输入应通过"
+        );
         let _ = std::fs::remove_file(&p);
     }
 
@@ -899,7 +1121,11 @@ mod tests {
         let first = dedupe_confirmed(&d).map_err(|e| e.to_string())?;
         assert_eq!(first.examined, 2, "{first:?}");
         assert_eq!(first.kept, 1, "{first:?}");
-        assert_eq!(first.removed, vec!["r1-r1-0002".to_string()], "确定性：保留更小 id");
+        assert_eq!(
+            first.removed,
+            vec!["r1-r1-0002".to_string()],
+            "确定性：保留更小 id"
+        );
         assert!(d.join("findings/r1-0001.json").is_file());
         assert!(d.join("findings/r1-0002.json.deduped").is_file());
 
@@ -973,10 +1199,7 @@ mod tests {
         );
 
         let unknown_meta = TriageMeta::default();
-        assert_eq!(
-            classify_evidence_kind("普通 panic", &unknown_meta),
-            "panic"
-        );
+        assert_eq!(classify_evidence_kind("普通 panic", &unknown_meta), "panic");
     }
 
     #[test]
@@ -989,5 +1212,73 @@ mod tests {
         assert!(anchor_path_in_src(&anchor, &d));
         assert!(!anchor_path_in_src("fuzz_targets/harness_0001.rs:1", &d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn replay_anchor_parses_panic_and_asan_frames() {
+        let panic =
+            "thread 'main' panicked at src/lib.rs:12:5:\nnote: run with `RUST_BACKTRACE=1`\n";
+        assert_eq!(crash_anchor(panic).as_deref(), Some("src/lib.rs:12"));
+        let asan = "==1==ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x1 in foo /tmp/x/src/lib.rs:44:9\n";
+        assert_eq!(crash_anchor(asan).as_deref(), Some("/tmp/x/src/lib.rs:44"));
+        assert_eq!(crash_anchor("all good"), None);
+    }
+
+    #[test]
+    fn evidence_kind_comes_from_replay_output_not_md() {
+        assert_eq!(classify_output_kind("AddressSanitizer: SEGV"), "sanitizer");
+        assert_eq!(
+            classify_output_kind("ORACLE:Invariant: len <= cap"),
+            "oracle-assert"
+        );
+        assert_eq!(
+            classify_output_kind("thread 'x' panicked at a.rs:1:2"),
+            "panic"
+        );
+        assert_eq!(classify_output_kind("no crash here"), "unknown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_replay_binds_gate_sha_and_requires_three_crashes() {
+        use std::os::unix::fs::PermissionsExt;
+        let out = std::env::temp_dir().join(format!(
+            "ff-selfreplay-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        let fz = out.join("fuzzers/fuzzer_0001");
+        std::fs::create_dir_all(&fz).expect("fz");
+        std::fs::create_dir_all(out.join("gate")).expect("gate");
+        let bin = fz.join("harness_0001");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho \"thread 'main' panicked at /tmp/src/lib.rs:7:5:\" >&2\nexit 101\n",
+        )
+        .expect("bin");
+        let mut perm = std::fs::metadata(&bin).expect("meta").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&bin, perm).expect("chmod");
+        let artifact = out.join("crash_input");
+        std::fs::write(&artifact, b"boom").expect("artifact");
+        let sha = sha256_file(&bin).expect("sha");
+        std::fs::write(
+            out.join("gate/0001.json"),
+            format!(
+                r#"{{"admitted":true,"evidence_eligible":true,"key":{{"binary_sha256":"{sha}"}}}}"#
+            ),
+        )
+        .expect("gate json");
+        let ev = self_replay(&out, "0001", &artifact).expect("gate+sha+3 crashes verified");
+        assert_eq!(ev.replays.len(), 3);
+        assert!(ev.replays.iter().all(|r| r.exit_code != 0));
+        assert!(ev.anchor.ends_with("/tmp/src/lib.rs:7"), "{}", ev.anchor);
+        // gate 记录的 sha 与真实二进制不符 = 不可信，必须拒绝。
+        std::fs::write(
+            out.join("gate/0001.json"),
+            r#"{"admitted":true,"evidence_eligible":true,"key":{"binary_sha256":"deadbeef"}}"#,
+        )
+        .expect("gate json2");
+        assert!(self_replay(&out, "0001", &artifact).is_none());
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

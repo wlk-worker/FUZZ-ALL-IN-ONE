@@ -63,6 +63,18 @@ pub fn parse_execs(text: &str) -> Option<u64> {
             }
         }
     }
+    if best.is_none() {
+        // `-fork=N` 模式没有最终汇总行，只有 `#<execs>: cov: ...` 进度行。
+        // 不认它，global_layer.json 就会把 2100 万次执行记成 0（专家 R6 实测）。
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix('#') {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = digits.parse::<u64>() {
+                    best = Some(best.map_or(v, |b: u64| b.max(v)));
+                }
+            }
+        }
+    }
     best
 }
 
@@ -94,8 +106,7 @@ pub fn last_stat(text: &str, key: &str) -> Option<u64> {
 /// 解析 libFuzzer 最终汇总。解析不到返回 `None`，**不猜、不补 0**。
 pub fn final_stats(text: &str) -> FinalStats {
     let mut stats = FinalStats {
-        execs: parse_execs(text)
-            .or_else(|| last_stat(text, "number_of_executed_units")),
+        execs: parse_execs(text).or_else(|| last_stat(text, "number_of_executed_units")),
         coverage: last_metric(text, "cov:"),
         features: last_metric(text, "ft:"),
         elapsed_s: None,
@@ -103,10 +114,7 @@ pub fn final_stats(text: &str) -> FinalStats {
     for line in text.lines() {
         if let Some(idx) = line.find(" runs in ") {
             let secs = &line[idx + " runs in ".len()..];
-            let digits: String = secs
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
+            let digits: String = secs.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u64>() {
                 stats.elapsed_s = Some(v);
             }
@@ -195,9 +203,7 @@ pub fn normalize_top(top: Option<&str>) -> String {
                             break;
                         }
                     }
-                    if !digits.is_empty()
-                        && probe.next() == Some('=')
-                        && probe.next() == Some('=')
+                    if !digits.is_empty() && probe.next() == Some('=') && probe.next() == Some('=')
                     {
                         s.push_str("==<pid>==");
                         it = probe;
@@ -250,6 +256,10 @@ mod tests {
         assert_eq!(parse_execs(text), Some(1200));
         let one = "Done 42000 runs in 60 second(s)\n";
         assert_eq!(final_stats(one).execs, Some(42000));
+        // fork 模式：只有进度行，也要能读出执行数（不能记 0）。
+        let fork = "#12032568: cov: 226 ft: 1006 corp: 418 exec/s: 99833\n\
+                    #21295918: cov: 226 ft: 1015 corp: 425 exec/s: 106756\n";
+        assert_eq!(parse_execs(fork), Some(21295918));
         assert_eq!(final_stats(one).elapsed_s, Some(60));
         assert_eq!(final_stats("no stats"), FinalStats::default());
     }
@@ -267,7 +277,10 @@ mod tests {
         );
         assert_eq!(panic_location("nothing"), None);
         // 消息本身不能当成位置
-        assert_eq!(location_from_top(Some("panicked at capacity overflow:")), None);
+        assert_eq!(
+            location_from_top(Some("panicked at capacity overflow:")),
+            None
+        );
     }
 
     #[test]
@@ -291,7 +304,9 @@ mod tests {
     fn asan_summary_is_used_when_no_panic_line() {
         let text = "==5732==ERROR: AddressSanitizer: attempting double-free on 0x1 in thread T0\n    #0 0x1\nSUMMARY: AddressSanitizer: double-free\n";
         assert!(asan_summary(text).unwrap().contains("double-free"));
-        assert!(message_from_text(text).unwrap().contains("AddressSanitizer"));
+        assert!(message_from_text(text)
+            .unwrap()
+            .contains("AddressSanitizer"));
     }
 
     #[test]
@@ -306,5 +321,4 @@ mod tests {
         assert!(a.contains("==<pid>=="), "{a}");
         assert!(a.contains("<addr>"), "{a}");
     }
-
 }
