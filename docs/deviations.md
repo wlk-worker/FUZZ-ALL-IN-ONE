@@ -633,3 +633,18 @@ Test Results / Prompt Engineer）只读复审，结论：**方向偏在目标函
   发现目前也停在 candidate；语义 oracle / unsafe 不变式方向（专家 P2）尚未实现。
 - 尚无一条真实 confirmed 走通全链；下一里程碑是用注入靶/真实 crate 做正负对照。
 
+**D25 实测（smallvec-4，2026-11-10）**
+- R1：`bootstrap_round`，2 个 bootstrap、`measured_variants=0`、覆盖 13；不再虚报有效变体。
+- R2：**首个真实 pass 变体**：`variant_checks 0002=pass(target_delta=2)`，
+  `adherence=2/3`（witness 静态仍判 1/2，两者不一致正好证明 witness 只能做标注），
+  `guidance_consumed branches=+6/5`，`measured_variants=1`，`round_status=complete`，
+  精英 13→33（+21）。这正是专家要求的“非 bootstrap 有效变体”证据。
+- R3：变体 0002 `fail(target_delta=0)`、adherence 2/3 → RepairPending；repair 的
+  Harness 会话在 14 分钟内没有任何 epoch 日志（LLM 请求挂起），为避免继续烧 token
+  人工终止。campaign 级 1800s 超时未到，说明**单次 LLM 请求缺独立超时**，是新的
+  P1（不是本轮改动引入）。R3 无 verdict/marker，重跑会归档重做。
+
+**本轮结论**：证据链正负对照通过（真实 ASan confirmed；假 ASan+abort、假 panic+exit、
+预置 findings 全部被拒），准入不再误杀真实变体，R2 首次产出可复核的 delta>0。
+仍缺：一条真实 confirmed（本轮无 crash）；oracle/unsafe 方向；LLM 单请求超时。
+
