@@ -82,6 +82,32 @@ def ngrams(text, n=5):
     return {t[i:i + n] for i in range(max(0, len(t) - n + 1))}
 
 
+def harness_text(round_dir):
+    """下一轮所有 harness 源码拼起来（S2 泄漏 / S4 尝试率共用）。"""
+    out = []
+    for h in sorted(glob.glob(os.path.join(round_dir, "harnesses", "*.rs"))):
+        try:
+            out.append(open(h, errors="ignore").read())
+        except Exception:
+            pass
+    return "\n".join(out)
+
+
+def mentioned(text, key):
+    """目标是否被下一轮 harness 真调用过（不是只出现在注释里也难分清，按弱信号计）。"""
+    if not text:
+        return False
+    parts = [p for p in key.split("::") if p]
+    if len(parts) >= 2:
+        owner = parts[-2]
+        method = parts[-1]
+        if "%s::%s" % (owner, method) in text:
+            return True
+        if (".%s(" % method) in text or ("::%s(" % method) in text:
+            return True
+    return parts[-1] in text if parts else False
+
+
 def round_tokens(round_dir):
     try:
         with open(os.path.join(round_dir, "round_report.md"), errors="ignore") as f:
@@ -134,10 +160,11 @@ def main(base):
         except Exception as e:
             per_round.append({"round": r_no, "skipped": "bad_audit_file: %s" % e})
             continue
-        if audit.get("mode") != "ab-parity":
+        if audit.get("mode") not in ("ab-parity", "ab-paired"):
             per_round.append({"round": r_no, "skipped": "mode=%s" % audit.get("mode")})
             continue
         cov_next = covered_sites(n_dir)
+        htext_next = harness_text(n_dir)
         if not cov_next:
             # 下一轮还在跑（没有 profile）→ 这一对没有测量意义，跳过而不是记 0。
             per_round.append({"round": r_no, "skipped": "next_round_without_coverage"})
@@ -146,6 +173,7 @@ def main(base):
         for arm in ("real", "placebo"):
             slots = [s for s in audit.get("records", []) if s.get("arm") == arm]
             n_sites = hits = 0
+            n_targets = attempted = 0
             slot_fracs = []
             for s in slots:
                 sites = {x for x in (split_site(si) for si in s.get("real_sites", [])) if x}
@@ -156,12 +184,19 @@ def main(base):
                 n_sites += len(sites)
                 hits += h
                 slot_fracs.append(h / len(sites))
+                for key in s.get("real") or []:
+                    n_targets += 1
+                    if mentioned(htext_next, key):
+                        attempted += 1
             row["arms"][arm] = {
                 "slots": len(slots),
                 "sites": n_sites,
                 "hits": hits,
                 "rate": (hits / n_sites) if n_sites else None,
                 "mean_slot_rate": (sum(slot_fracs) / len(slot_fracs)) if slot_fracs else None,
+                "targets": n_targets,
+                "attempted": attempted,
+                "attempt_rate": (attempted / n_targets) if n_targets else None,
             }
             pooled[arm]["sites"] += n_sites
             pooled[arm]["hits"] += hits
@@ -276,6 +311,17 @@ def main(base):
     if new_branches is not None:
         lines.append("- 有效增益：每轮平均 **%+.2f** 个额外翻绿站点（Real − Placebo，按 slot 归一）" % new_branches)
 
+    lines += ["", "## S4 下一轮 harness 是否提到目标（尝试率）", "",
+              "| 轮 | Real 目标 | Real 提到 | Placebo(hidden) 目标 | Placebo 提到 |",
+              "|---|---|---|---|---|"]
+    for r in per_round:
+        if "skipped" in r or "arms" not in r:
+            continue
+        a, b = r["arms"]["real"], r["arms"]["placebo"]
+        fmt = lambda x: "-" if x["attempt_rate"] is None else "%.1f%% (%d/%d)" % (
+            100 * x["attempt_rate"], x["attempted"], x["targets"])
+        lines.append("| r%d→r%d | %d | %s | %d | %s |" % (
+            r["round"], r["next"], a["targets"], fmt(a), b["targets"], fmt(b)))
     lines += ["", "## S2 字面泄漏（guidance 5-gram 出现在下一轮 harness）", "",
               "| 轮 | 文件数 | 平均泄漏 | 最大泄漏 |", "|---|---|---|---|"]
     for x in leaks:
