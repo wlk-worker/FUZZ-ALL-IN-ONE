@@ -754,3 +754,43 @@ D19 实测：`FF_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 ff-cli �
 仍未实测：>=2h 无人值守长跑；真实 K 钳制事件（本轮 `k_actual=2` 无钳制）；
 真实协议 400 补槽（本轮 `llm_error=1` 但没有 transcript 可归因）。
 
+## Phase 0 审计：guidance A/B（2026-11-11 夜）
+
+### 要回答的问题
+
+前 11 轮（pltx-1）覆盖率到 83%，但"guidance 驱动进化"从未被**机械证明**：
+每轮的 `guidance_consumed` 只说明"目标站点里有几个下轮翻绿"，无法排除
+"不管给不给引导，这些站点都会被覆盖"。所以先做同轮对照，再决定要不要上静态 briefing。
+
+### 机制（`FF_AUDIT_GUIDANCE=1`，默认关）
+
+- 同轮按 slot 奇偶分两臂：**Real**（现状）/ **Placebo**（同形状、同条数，靶点换成
+  **已覆盖** API：`uncovered=false`、`branches_covered>0`，清掉 blocker 与 branch site）。
+- 只替换**渲染给 agent 的第 1 节**；方向规格（`directions.json`）、预算、分母、账本、
+  harness 生成 prompt 的其它部分全部不动。
+- 两臂都记录**真实**靶点与 branch sites 到 `<round>/state/audit_guidance.json`：
+  Placebo 臂的"真靶点被藏起来了"，正是 S1 的对照项。
+- 关闭时 `decide` 不被调用（8 个纯函数单测覆盖：臂交替、占位不含真靶点、
+  占位同条数、池子不足回退 Real、记录形状）。
+- 池子不足（已覆盖 API 少于真靶点数）时该 slot 回退 Real 并在记录里写
+  `covered_pool_exhausted`，不静默少写两条。
+
+### 分析口径（`scripts/audit_phase0.py`）
+
+- **S1 翻绿率**：slot 的 `real_sites` 在**下一轮**（所有 fuzzer 的 profile.json
+  并集，`count>0`）里被覆盖的比例；Real vs Placebo 两比例 z 检验。
+- **S3 有效增益**：每轮平均额外翻绿站点数（Real − Placebo，按 slot 归一）。
+- **S2 字面泄漏**：本轮 guidance 的字符 5-gram 出现在下一轮 harness 源码里的比例，
+  >30% 判"引导退化成抄写"。
+
+判据（跑之前就定死，避免事后找解释）：
+Real−Placebo ≥ 2 个额外翻绿站点且 S1 差值 ≥ 10pp 才算"引导内容有效"；
+若 <2 站点、或两臂无差异，则判定"引导内容不是瓶颈"→ 转做静态可达性 briefing。
+
+### 实测
+
+- `~/runs/audit-1`：image-tiff 0.11.3，K=6，3 轮 × 600s，6M tokens/轮。
+- r1 已验证接线：`mode=ab-parity`、6 槽 = 3 Real + 3 Placebo、Placebo 文件第 1 节
+  确实是 `未覆盖分支 0/1, blocker=unknown` 且无 branch 行；Real 文件带 branch 行与
+  真实 blocker；`guidance_restored=0`；6 份 guidance 已前递到 r2 的 `inputs/prev_guidance`。
+- 结果见 `~/runs/audit-1/audit/phase0.md`（脚本产出，含 S1/S2/S3 与 tokens）。

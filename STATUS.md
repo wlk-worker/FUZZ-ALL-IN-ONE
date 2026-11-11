@@ -1,90 +1,57 @@
-# 当前状态（2026-11-08 晚）
+# 当前状态（2026-11-11 夜）
 
 ## 代码
 
-- 本轮基于 `14fbefe`（P0-A 第 1 步），完成第 2 步 wrapper / lineage / M4 / M9（见 `git log` 顶部提交）。
-- `cargo test --workspace` = **309 passed / 0 failed / 4 ignored**（ff-agents 149、ff-cli 45、ff-core 12、ff-exec 30、ff-cov 28、ff-store 14、ff-llm 23、ff-testkit 7、doc 1）
-  ff-exec 28、ff-cov 30、ff-store 23、ff-llm 14、ff-testkit 7、doc 1）。
-- `cargo clippy --workspace --all-targets` = **0 error**。
-- 备份：`rustfuzz-src-backup.tgz` 在 Windows 工作目录（不含 `target/`）。
+- HEAD `8679198`（分支 `fix/campaign-truth`，共 173 个提交）。
+- `cargo test --workspace` = **477 passed / 0 failed / 3 ignored**
+  （ff-agents 258、ff-cli 80、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
+- `cargo clippy --workspace --all-targets` = **0 error**（只剩 2 条历史 unused-import 警告）。
+- 仓库历史上就不是 rustfmt-clean（`cargo fmt --check` 209 处 diff，多为旧文件），不强行全量格式化。
 
-## 本轮完成
+## 真实目标实测（非合成靶）
 
-1. **第 2 步 wrapper（V1）**：`compile_and_check_harness` 只接受 body
-   （`pub fn harness(&mut Unstructured)`），工具生成 `fuzz_target!` 入口；body 里拿不到 `data`，
-   `data[i]` 在类型层面编译不过。gate 判 `V1` + `evidence_eligible=true`；
-   旧写法的 `fuzz_target!` 仍可编译，但标 `Legacy`、`evidence_eligible=false`。
-   改动：`tool_rust.rs`（`detect_shape`/`wrap_body`/`body_contract`）、`gate.rs`（协议判定 + key）、
-   `prompt.rs`（只写 body）、`README.md`、`docs/rust-fuzzagent-spec.md`。
-2. **B5/M8 lineage**：`elite.json` 增加 `corpus_path` / `lineage`；下一轮 `build_plans`
-   按 `elite_slot`（slot 0）或源码逐字节相同判同一 lineage，把上一轮精英 corpus 复制进新槽，
-   并写 `fuzzers/fuzzer_<id>/lineage.json`（lineage / parent / inherited / copied）。
-   不再用会变的 slot id 找 corpus。测试：`build_plans_inherits_elite_corpus_by_lineage_not_slot_id`。
-3. **M4 完整**：`seed::accept_seeds`（seed × harness 校验）+ `write_accepted`（原子写）
-   成为唯一实现，`agent-round` 与 `campaign-set` 共用；`campaign-set` 也生成确定性
-   seeds/dictionary 并把本 harness 接受的种子灌进 corpus。
-4. **M9**：新增 `ff-core::fuzzlog` 作为 libFuzzer 日志唯一解析器（execs/cov/ft/elapsed/panic/
-   location/message/normalize_top）；`campaign_set`、`tool_rust`、`triage` 全部改为薄包装。
-   删除 ExecutorAgent 死代码：`executor_prompt`、`Ctx::run_agent` 的 Executor 分支、
-   `AgentKind::Executor`（enum + 白名单 + 测试引用）。`dispatch("executor")` 仍直接调 campaign_set。
-5. **种子提示**：`prompt.rs` 里“len 前缀 = 0/cap/cap+1”改成“末尾条数字节”；harness prompt
-   同步成 body 契约（不再教 model 写 `fuzz_target!`）。
-6. **P0-A 第 3 步 smoke（opt-in）**：`gate.rs` 增加 `SmokeConfig`/`SmokeReport` 与
-   `smoke_admit`；`FF_GATE_SMOKE=fast|full` 开启，fast=空 corpus、full=只灌本 harness 接受的种子；
-   判定 `stats_present && exit==0 && crashes==0 && execs>=min`，失败槽降为 `Quarantined` 并从白名单移除。
-   默认 off（避免把“空输入即崩的真缺陷”误隔离；那需要第 4 步归因）。`campaign-set` 与 `agent-round` 都已接线。
+| 运行 | crate | 轮数 | tokens | 分母 | 覆盖 | confirmed |
+|---|---|---|---|---|---|---|
+| `~/runs/tiff-1` | image-tiff 0.11.3 | 5（1 complete + 4 degraded） | 20.4M | 207 | 累计并集 **167/207（80.7%）** | 0 |
+| `~/runs/pltx-1` | pulldown-latex 0.8.0 | **11 轮全 complete**（17:51→22:14，4.4h 无人值守） | 45.3M | 237 | 精英 **197/237（83.1%）** | 0 |
+| `~/runs/tiff-mini` | image-tiff（smoke） | 4 | 18.0M | 215 | 精英 79 | 0 |
+| `~/runs/audit-1` | image-tiff（Phase 0 审计，K=6） | 3（进行中） | r1 1.85M | - | - | - |
 
-## P-gate 合成验收（真实二进制，非单测）
+candidate 共 6 个（tiff 5、pltx 1：`lex.rs:380` debug-only u32 乘法溢出，release 回绕），
+全部被证据闸门挡在 candidate，**未升级 confirmed**（`HARD_EVIDENCE_KINDS` 只认
+sanitizer / oracle-assert；debug-only panic 在 release harness 下不成立）。
 
-靶：`/home/wlk/runs/pgate/crate`（两个 core 传播缺陷，均不在 `panic!` 表里）。
+## 本轮完成（2026-11-11 夜）
 
-- **gate**：`out/gate/0001.json` = `protocol=V1`、`admitted=true`、`evidence_eligible=true`、
-  `admit_reason=structural_ok`；说明 wrapper 生成的入口被准入。
-- **已知洞回放**：`out` 的 campaign 在 19 execs 崩，artifact
-  `crash-4419035453cb…`；`ff triage` = **candidate**，3 次重放均 `exit=77`、
-  栈顶同为 `crate/src/lib.rs:51:19`，panic 原文 `removal index (is 0) should be < len (is 0)`。
-- **第二条 novel 路径**：`out2` 只走 `Buf::get`；campaign 1 exec 崩，`ff triage` = **candidate**，
-  3 次重放均 `exit=77`、锚点 `lib.rs:56`，原文 `index out of bounds: the len is 0 but the index is 0`。
-- **triage 精度**：单测 `labeled_fixture_precision_at_least_80_percent` 用 10 条带标签样本
-  （5 decode / 3 model / 2 library），要求 ≥80% 且当前 10/10。
+1. `169828a` guidance 新颖度：每轮 5-gram Jaccard 写 `state/guidance_novelty.json`（只观测）。
+2. `3d637b5` 信任修复：artifact 必须落在 `fuzzers/fuzzer_<id>/crashes/` 下且文件名合法；
+   canonical 种子必须用真实二进制验收一次，没有二进制就 fail closed。
+3. `8679198` Phase 0 审计开关（`FF_AUDIT_GUIDANCE=1`）+ 分析器
+   `scripts/audit_phase0.py`；顺带修 ticker 回归：有会话 `state=running` 且停更
+   ≥`FF_SESSION_STALL_SECS`（默认 120s）时不再续写轮级心跳，交给 driver 兜底 kill。
 
-> 注意：这是**流程验收**（gate/wrapper/campaign/triage 真跑通），不是对某个真实 crate 的漏洞发现。
-> “novel”指第二条表外路径，不是第三方库的未知漏洞。
+## 已确认的负面结果（别再重复踩）
 
+- **CodeQL 不做**：bundle 602MB、tiff 建库 30.9s 但 34/41 文件提取失败；对
+  tiff/bytes/arrayvec/smallvec + 阳性对照全部 **0 命中**；rust-queries 0.1.40
+  根本没有 OOB / copy_from_slice 查询。
+- **debug-only 溢出不是 release 漏洞**：`image.rs:373`、`lex.rs:380` 都是
+  `overflow-checks` 才 panic，harness 用 release 构建，闸门判 candidate 是对的。
+- **引导同质化**：pltx-1 r10/r11 guidance 5-gram 相似度 **92%**；41 个未覆盖站点里
+  2 跳可达只有 **12 个**——所以先做可达性信息，不是继续调提示词。
 
-## 本轮 watchdog / 进程回收 / T1（2026-11-08 晚）
+## 仍未做
 
-7. **watchdog**：LLM 单请求 90s（`FF_LLM_TIMEOUT_SECS`）、连续 3 次超时熔断；阶段硬超时
-   （harness 900s / seed 300s / coverage 480s，`FF_STAGE_*` 可覆盖）；30s 心跳 +
-   `state/agent_progress.jsonl` 每 epoch 进度；coverage 超时降级为 `_degraded.md` 并记
-   `coverage_degraded=true`；agent-round 失败也写 `round_report.md`（timeout/failed）。
-8. **进程树回收 + canonical 空输入 bug**：
-   - 实测准入探针 20s 超时只杀 bash、harness 孙进程存活 10 分钟；runner 改为 `pkill -9 -P` 子树回收
-     （`kill -pgid` 会误伤调用者进程组，已放弃）。
-   - `arbitrary 1.x` 对空输入返回 `Ok([0,0,0])`，`next_op` 会无限返回记录（OOM/hang）；
-     wrapper 增加 `if u.len() < 3 { return None; }`。
-9. **T1 stable-vec 0.4.2 已知 double-free 回放（known）**：
-   agent 生成 2 个 canonical harness；修复 next_op 后 campaign 19 execs 崩；
-   artifact `00 00 01 00 00 00 05 00 00`；3/3 重放 ASan `attempting double-free`；
-   triage=`candidate`。实验记录 `experiments/stable-vec-0.4.2/`（manifest/report/repro）。
-   **仍是 candidate**：需要人工对照 advisory 签字才升级 confirmed_known；ASan 栈未符号化到源码行。
+- **confirmed findings = 0**（唯一真正的短板）。
+- 跨轮 guidance 去重（防近亲繁殖）未实现。
+- 静态可达性 briefing v1 未实现，等 `audit-1` 的 S1/S3 数据决定要不要做。
+- 2h+ 长跑：pltx-1 已 4.4h / 11 轮全 complete，但 r12 在 `harness_fanout` 挂死
+  （已加会话卡死检测，尚未用长跑复现验证）。
+- `-merge=1` / deep preset / 真实 provider 400 补槽：仍未接。
 
-## 仍未做（明确记录）
+## 关键文档
 
-- **2h 无人值守**：没有在本轮跑满 2 小时的 campaign；短跑与合成靶只证明链路。
-- **真实协议 400 补槽**：仍是离线单测，未按需触发真实 provider 400。
-- **`-fork` / deep preset / `-merge=1`**：未接入；跨轮 corpus 目前是 lineage 复制，不是 libFuzzer merge。
-- **真实第三方 crate 的 Confirmed finding**：T1 已知 double-free 已到 `candidate`（3/3 ASan 重放），
-  待人工签字升级 `confirmed_known`；novel 仍为 0；triage 对“panic 落在 harness”仍判 harness-error，
-  断言型 oracle 需要在 harness 顶部写 `// ORACLE:`（已有通道，但没有真实样本）。
-- **post-commit 真实 LLM 短跑**：
-  · `accept-head12`（二进制 sha `df76bd95…`；源为 `969752e` + 当时未提交的 trait-hint prompt）：
-    measured=1、tokens=744,981、llm_error=0；body 协议、gate=`V1`、258,902 execs、cov 24/34、
-    guidance 1 份、round_status=complete。第一次 harness 会话烧满 16 epochs（372 行）仍编译失败，
-    编译重试会话再用 10 epochs 才通过。
-  · `accept-head13`（HEAD=`e41ecad` / 二进制 `beb5ba08…`，收紧 prompt 后）：首版 **126 行**，
-    单会话 14 epochs 编译通过（未触发第二次重试）；gate=`V1`、measured=1、120,924 execs、
-    2029 corpus 文件。coverage 阶段 LLM 调用再次长时间无进展（与 head10 同一现象），已 kill；
-    因此该轮没有 guidance/marker，round_status 未完成。
-- **smoke 默认未开启**：`FF_GATE_SMOKE` 未设置时 gate 只做结构/协议准入；开启 fast 会把
-  “空输入即崩”的 harness 直接隔离（包括真缺陷），需要第 4 步 attributor 才能安全默认开启。
+- `PROGRESS.md`：逐轮实验记录（含所有踩坑与撤回的结论）。
+- `docs/rust-fuzzagent-spec.md`：产品规格。
+- `docs/strategy-review-2026-11-08.md`：与 FuzzAgent 论文的差距复审。
+- `README.md`：入口与参数。
