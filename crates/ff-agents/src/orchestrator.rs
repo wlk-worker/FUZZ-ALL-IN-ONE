@@ -3638,6 +3638,39 @@ impl RoundDispatcher {
                 valid += 1;
             }
         }
+        // Phase 0 审计：度量本轮 guidance 与上一轮的字面重合（字符 5-gram Jaccard）。
+        // 只落盘、不改变行为；后续用它判断"引导是否同质化"。
+        {
+            let curr_texts: Vec<String> = rendered
+                .iter()
+                .map(|(n, _, _)| std::fs::read_to_string(gdir.join(n)).unwrap_or_default())
+                .collect();
+            let prev_dir = self.ctx.env.root().join("inputs/prev_guidance");
+            let mut prev_texts: Vec<String> = Vec::new();
+            if let Ok(it) = std::fs::read_dir(&prev_dir) {
+                for e in it.flatten() {
+                    if e.path().extension().map(|x| x == "md").unwrap_or(false) {
+                        prev_texts.push(std::fs::read_to_string(e.path()).unwrap_or_default());
+                    }
+                }
+            }
+            let max_sim = crate::evolve::max_guidance_similarity(&curr_texts, &prev_texts);
+            let novelty = serde_json::json!({
+                "max_similarity": max_sim,
+                "current": curr_texts.len(),
+                "previous": prev_texts.len(),
+            });
+            let _ = std::fs::write(
+                self.ctx.env.root().join("state/guidance_novelty.json"),
+                serde_json::to_vec_pretty(&novelty).unwrap_or_default(),
+            );
+            tracing::info!(
+                max_similarity = max_sim,
+                current = curr_texts.len(),
+                previous = prev_texts.len(),
+                "guidance 新颖度（5-gram Jaccard）"
+            );
+        }
         self.guidance_restored
             .store(restored, std::sync::atomic::Ordering::Relaxed);
         self.coverage_attempted

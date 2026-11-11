@@ -1616,3 +1616,74 @@ fn h() {
     }
 
 }
+
+/// 字符 5-gram 的 Jaccard 相似度（0.0–1.0）。
+///
+/// 用于 Phase 0 审计：度量本轮 guidance 与上一轮的字面重合。
+/// 只看可打印字符并折叠空白，避免格式差异掩盖内容重复。
+pub fn text_ngram_similarity(a: &str, b: &str) -> f64 {
+    fn grams(s: &str) -> std::collections::BTreeSet<Vec<char>> {
+        let chars: Vec<char> = s
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let mut out = std::collections::BTreeSet::new();
+        if chars.len() < 5 {
+            out.insert(chars);
+            return out;
+        }
+        for w in chars.windows(5) {
+            out.insert(w.to_vec());
+        }
+        out
+    }
+    let ga = grams(a);
+    let gb = grams(b);
+    if ga.is_empty() && gb.is_empty() {
+        return 1.0;
+    }
+    let inter = ga.intersection(&gb).count() as f64;
+    let union = ga.union(&gb).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// 本轮每份 guidance 与上一轮所有 guidance 的最大相似度（取全体的最大值）。
+pub fn max_guidance_similarity(current: &[String], previous: &[String]) -> f64 {
+    let mut max = 0.0f64;
+    for cur in current {
+        for prev in previous {
+            let s = text_ngram_similarity(cur, prev);
+            if s > max {
+                max = s;
+            }
+        }
+    }
+    max
+}
+
+#[cfg(test)]
+mod similarity_tests {
+    use super::*;
+
+    #[test]
+    fn identical_texts_are_one() {
+        assert!((text_ngram_similarity("abcde abcde", "abcdeabcde") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn disjoint_texts_are_zero() {
+        assert_eq!(text_ngram_similarity("abcde", "vwxyz"), 0.0);
+    }
+
+    #[test]
+    fn max_over_pairs() {
+        let cur = vec!["hello world guidance".to_string()];
+        let prev = vec!["completely different".to_string(), "hello world guidance".to_string()];
+        assert!((max_guidance_similarity(&cur, &prev) - 1.0).abs() < 1e-9);
+        assert_eq!(max_guidance_similarity(&cur, &[]), 0.0);
+    }
+}
