@@ -29,6 +29,18 @@ from collections import defaultdict
 
 SITE_RE = re.compile(r"(.*):(\d+):(\d+)$")
 
+# 单个 slot 最多计多少个位点：一个函数的 103 个 branch 会把整臂的率拽偏，
+# 抽样后两臂的"位点数"量级接近，率才可比。抽样是确定性的（排序后等距取）。
+MAX_SITES_PER_SLOT = 12
+
+
+def sample_sites(sites, cap=MAX_SITES_PER_SLOT):
+    sites = sorted(set(sites))
+    if len(sites) <= cap:
+        return sites
+    step = len(sites) / cap
+    return [sites[int(i * step)] for i in range(cap)]
+
 
 def site_key(path, line, col):
     """把绝对/相对路径统一成 `src/...:line:col`（与 guidance 落盘口径一致）。"""
@@ -136,9 +148,10 @@ def main(base):
             n_sites = hits = 0
             slot_fracs = []
             for s in slots:
-                sites = sorted({x for x in (split_site(si) for si in s.get("real_sites", [])) if x})
+                sites = {x for x in (split_site(si) for si in s.get("real_sites", [])) if x}
                 if not sites:
                     continue
+                sites = sample_sites(sites)
                 h = sum(1 for si in sites if si in cov_next)
                 n_sites += len(sites)
                 hits += h
@@ -236,7 +249,9 @@ def main(base):
     lines = ["# Phase 0 审计：guidance A/B（真靶点 vs 占位）", "",
              "- base: `%s`" % base,
              "- 轮次: %s" % ", ".join("r%d" % n for n, _ in rounds),
-             "- 口径: slot 的 real_sites 在下一轮覆盖并集里被覆盖的比例；两臂 prompt/预算/执行层相同。", ""]
+             "- 口径: slot 的 real_sites 在下一轮覆盖并集里被覆盖的比例；两臂 prompt/预算/执行层相同。",
+             "- 位点抽样: 每个 slot 最多计 %d 个位点（排序后等距），避免单个大函数把整臂的率拽偏。"
+             % MAX_SITES_PER_SLOT, ""]
 
     lines += ["| 轮 | Real 槽 | Real 翻绿 | Placebo 槽 | Placebo 翻绿 | 差值 |",
               "|---|---|---|---|---|---|"]
