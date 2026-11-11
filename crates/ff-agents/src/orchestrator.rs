@@ -1597,6 +1597,53 @@ fn write_heartbeat_bytes(path: &Path, bytes: &[u8]) {
     }
 }
 
+/// 会话心跳停更检测：`state/heartbeat_<Kind>_<id>.json` 里 `state == "running"`
+/// 且文件超过 `stall` 没更新 → 该会话卡死。轮级 `state/heartbeat.json` 不参与
+/// 判定（它就是被本函数保护的 ticker 写的）。
+fn stale_running_session(root: &Path, stall: Duration) -> Option<(String, u64)> {
+    let it = std::fs::read_dir(root.join("state")).ok()?;
+    for e in it.flatten() {
+        let path = e.path();
+        let name = match path.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        if !name.starts_with("heartbeat_") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if v.get("state").and_then(|s| s.as_str()) != Some("running") {
+            continue;
+        }
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if age >= stall.as_secs() {
+            return Some((name, age));
+        }
+    }
+    None
+}
+
+/// 会话卡死阈值：会话心跳每 30s 一次，默认 120s（连续 4 次没更新）判定卡死。
+/// 必须显著小于 driver 的轮级 stale（默认 300s），否则轮级心跳会先超时。
+fn session_stall() -> Duration {
+    let secs = std::env::var("FF_SESSION_STALL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n >= 60)
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
 /// 上一轮精英的 corpus 来源（campaign_driver 写 `<base>/elite.json`）。
 #[derive(Debug, Clone)]
 struct EliteInfo {
@@ -1763,11 +1810,24 @@ impl RoundDispatcher {
         // 否则 driver 的 stale 检查会把正常的长阶段误判成卡死（tiff-1 r1 实测 15:25→15:30）。
         // agent-round 是独立进程，任务随进程退出结束，不需要显式 abort。
         {
-            let hb = self.ctx.env.root().join("state/heartbeat.json");
+            let root = self.ctx.env.root().to_path_buf();
+            let hb = root.join("state/heartbeat.json");
+            let stall = session_stall();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(30));
                 loop {
                     tick.tick().await;
+                    // 有会话处于 running 且心跳停更 = 真卡死：停止续写轮级心跳，
+                    // 让 driver 的 stale 兜底 kill。否则 ticker 会把卡死掩盖成"还在跑"
+                    // （pltx-1 r12 的 fanout 挂死就是这样拖到 90 分钟超时的）。
+                    if let Some((name, age)) = stale_running_session(&root, stall) {
+                        tracing::warn!(
+                            session = %name,
+                            age_s = age,
+                            "会话心跳停更：暂停轮级心跳，等 driver 兜底"
+                        );
+                        continue;
+                    }
                     let body = serde_json::json!({"agent": "Round", "state": "running"});
                     write_heartbeat_bytes(&hb, &serde_json::to_vec(&body).unwrap_or_default());
                 }
@@ -3584,6 +3644,53 @@ impl RoundDispatcher {
                 .collect();
             specs[i].anti_targets = anti;
         }
+        // Phase 0 审计（FF_AUDIT_GUIDANCE=1 才启用）：同轮内把 direction 分两臂。
+        // Real = 现状；Placebo = 同形状同条数，但靶点换成已覆盖 API（0 未覆盖分支）。
+        // 只改「渲染给 agent 的第 1 节」，方向规格 / 预算 / 分母 / 账本全部不动。
+        let audit_on = crate::audit::enabled();
+        let audit_pool: Vec<ApiId> = if audit_on {
+            uncovered
+                .iter()
+                .filter(|a| !a.uncovered && a.branches_covered > 0)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut shown_specs: Vec<DirectionSpec> = Vec::with_capacity(specs.len());
+        let mut audit_slots: Vec<serde_json::Value> = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            if !audit_on {
+                shown_specs.push(spec.clone());
+                continue;
+            }
+            let d = crate::audit::decide(spec, &audit_pool, i);
+            audit_slots.push(crate::audit::slot_record(
+                i + 1,
+                &id,
+                &format!("harness_{id}_s{}_guidance.md", i + 1),
+                &d,
+                spec,
+            ));
+            shown_specs.push(d.shown);
+        }
+        if audit_on {
+            let round = self
+                .ctx
+                .env
+                .root()
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let rec = crate::audit::round_record(&round, &id, &audit_slots);
+            let placebo = rec.get("placebo").and_then(|v| v.as_u64()).unwrap_or(0);
+            match crate::audit::write_round(self.ctx.env.root(), &rec) {
+                Ok(()) => {
+                    tracing::info!(placebo, total = shown_specs.len(), "guidance A/B 审计已落盘")
+                }
+                Err(e) => tracing::warn!(error = %e, "审计落盘失败（不影响本轮）"),
+            }
+        }
         let directions = serde_json::json!({
             "harness_id": id,
             "specs": specs,
@@ -3595,7 +3702,7 @@ impl RoundDispatcher {
         );
         // B 段：确定性渲染（不依赖 LLM）。
         let mut rendered: Vec<(String, String, DirectionSpec)> = Vec::new();
-        for (i, spec) in specs.iter().enumerate() {
+        for (i, spec) in shown_specs.iter().enumerate() {
             let name = format!("harness_{id}_s{}_guidance.md", i + 1);
             let text = render_guidance(spec, &id, i + 1);
             if let Err(e) = std::fs::write(gdir.join(&name), text.as_bytes()) {
@@ -7739,5 +7846,49 @@ mod guidance_gain_tests {
     fn zero_gain_is_some_zero_not_none() {
         let consumed = vec![pair("a", "branches=+0/1 prose=1/1")];
         assert_eq!(sum_measured_guidance_gains(&consumed), Some(0));
+    }
+}
+
+
+#[cfg(test)]
+mod heartbeat_stall_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn set_old(p: &Path, secs: u64) {
+        let t = SystemTime::now() - Duration::from_secs(secs);
+        let f = std::fs::File::options().write(true).open(p).expect("open");
+        f.set_modified(t).expect("mtime");
+    }
+
+    #[test]
+    fn stale_running_session_flags_hung_and_ignores_finished() {
+        let root = std::env::temp_dir().join(format!("ff-hb-{}", std::process::id()));
+        let st = root.join("state");
+        std::fs::create_dir_all(&st).expect("dir");
+
+        // 已结束的会话再旧也不能判卡死（否则每轮收尾都会被误杀）。
+        let done = st.join("heartbeat_Harness_0001.json");
+        std::fs::write(&done, br#"{"agent":"Harness","state":"done"}"#).expect("w");
+        set_old(&done, 600);
+        assert!(stale_running_session(&root, Duration::from_secs(120)).is_none());
+
+        // 刚写过的 running 会话不算卡死。
+        let fresh = st.join("heartbeat_Harness_0002.json");
+        std::fs::write(&fresh, br#"{"agent":"Harness","state":"running"}"#).expect("w");
+        assert!(stale_running_session(&root, Duration::from_secs(120)).is_none());
+
+        // running 且停更 -> 必须检出。
+        set_old(&fresh, 600);
+        let got = stale_running_session(&root, Duration::from_secs(120)).expect("必须检出");
+        assert!(got.0.contains("0002"), "检出的会话名不对: {}", got.0);
+
+        // 轮级 heartbeat.json 不是会话，不能当卡死源。
+        let round = st.join("heartbeat.json");
+        std::fs::write(&round, br#"{"agent":"Round","state":"running"}"#).expect("w");
+        set_old(&round, 600);
+        std::fs::remove_file(&fresh).expect("rm");
+        assert!(stale_running_session(&root, Duration::from_secs(120)).is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 }
