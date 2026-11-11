@@ -4435,19 +4435,23 @@ impl RoundDispatcher {
         // canonical body 吃共享种子池（跳过 seed×harness 矩阵验证：这是效率来源）；
         // 旧写法 / 非 canonical body 仍走逐个二进制验收，避免跨协议污染。
         let mut canonical_ids: Vec<String> = Vec::new();
+        let mut canonical_bins: Vec<(String, PathBuf)> = Vec::new();
         let mut legacy_bins: Vec<(String, PathBuf)> = Vec::new();
         for id in candidates {
             let src = root.join("harnesses").join(format!("harness_{id}.rs"));
             let text = std::fs::read_to_string(&src).unwrap_or_default();
-            if crate::tool_rust::is_canonical_body(&text) {
-                canonical_ids.push(id.clone());
-                continue;
-            }
             let b = self
                 .ctx
                 .src
                 .join("fuzz/target/x86_64-unknown-linux-gnu/release")
                 .join(format!("harness_{id}"));
+            if crate::tool_rust::is_canonical_body(&text) {
+                canonical_ids.push(id.clone());
+                if b.is_file() {
+                    canonical_bins.push((id.clone(), b));
+                }
+                continue;
+            }
             if b.is_file() {
                 legacy_bins.push((id.clone(), b));
             }
@@ -4467,8 +4471,39 @@ impl RoundDispatcher {
                 matrix.entry(id.clone()).or_default();
             }
         }
-        for id in &canonical_ids {
-            matrix.insert(id.clone(), all_names.clone());
+        // canonical body 共享同一字节协议，但仍必须**至少用一个真实二进制验收一次**：
+        // 之前直接写 all_names 等于“没验证就全量放行”（安全专家 P0）。
+        // 没有可用二进制时 fail closed：名单为空，不灌种子。
+        if !canonical_ids.is_empty() {
+            if let Some((vid, vbin)) = canonical_bins.first() {
+                let acc = crate::seed::accept_seeds(
+                    self.ctx.toolbox.runner.as_ref(),
+                    &seeds,
+                    std::slice::from_ref(&(vid.clone(), vbin.clone())),
+                )
+                .await;
+                let verified: Vec<String> = acc.matrix.get(vid).cloned().unwrap_or_default();
+                let provenance = serde_json::json!({
+                    "verified_by": vid,
+                    "binary_sha256": sha256(&std::fs::read(vbin).unwrap_or_default()),
+                    "seeds_accepted": verified.len(),
+                });
+                let _ = std::fs::write(
+                    seeds.join("verified.json"),
+                    serde_json::to_vec_pretty(&provenance).unwrap_or_default(),
+                );
+                for id in &canonical_ids {
+                    matrix.insert(id.clone(), verified.clone());
+                }
+            } else {
+                tracing::warn!(
+                    canonical = canonical_ids.len(),
+                    "canonical harness 没有已构建的二进制：本轮不灌种子（fail closed）"
+                );
+                for id in &canonical_ids {
+                    matrix.insert(id.clone(), Vec::new());
+                }
+            }
         }
         let path = seeds.join("accepted.json");
         if let Err(e) = crate::seed::write_accepted(&seeds, &matrix) {

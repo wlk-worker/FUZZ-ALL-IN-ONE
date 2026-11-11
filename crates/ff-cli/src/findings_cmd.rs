@@ -235,8 +235,10 @@ fn build_finding(
 ) -> Finding {
     let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
     let artifact = parse_field(triage_text, "- crash artifact：").unwrap_or_default();
+    // md 是 agent 可写的：路径必须 canonicalize 到本轮 `fuzzers/fuzzer_<id>/crashes/`
+    // 之下、文件名是 crash-/leak-、且非空；绝对路径与 `..` 一律不认。
     let mut artifact_path = PathBuf::from(&artifact);
-    if !artifact_path.is_file() {
+    if !artifact_path.is_file() || valid_artifact(out, harness_id, &artifact_path).is_none() {
         // md 里的路径不可用时，退回本轮 crashes/ 里的第一个真实 artifact（仍然要过自证）。
         if let Some(found) = first_crash_artifact(out, harness_id) {
             artifact_path = found;
@@ -1220,6 +1222,31 @@ fn source_tree_sha(src: &Path) -> String {
     out
 }
 
+/// triage md 里的 artifact 路径校验：必须 canonicalize 到本轮
+/// `fuzzers/fuzzer_<id>/crashes/` 之下，且文件名是 `crash-*`/`leak-*`、大小 > 0。
+/// 不满足就退回 `first_crash_artifact`——绝不接受 md 里写的任意路径。
+fn valid_artifact(out: &Path, harness_id: &str, candidate: &Path) -> Option<PathBuf> {
+    let dir = out
+        .join("fuzzers")
+        .join(format!("fuzzer_{harness_id}"))
+        .join("crashes")
+        .canonicalize()
+        .ok()?;
+    let path = candidate.canonicalize().ok()?;
+    if !path.starts_with(&dir) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    if !(name.starts_with("crash-") || name.starts_with("leak-")) {
+        return None;
+    }
+    let len = std::fs::metadata(&path).ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    Some(path)
+}
+
 /// 本轮 `fuzzers/fuzzer_<id>/crashes/` 里的第一个 artifact。
 fn first_crash_artifact(out: &Path, harness_id: &str) -> Option<PathBuf> {
     let dir = out
@@ -1230,7 +1257,14 @@ fn first_crash_artifact(out: &Path, harness_id: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.is_file()
+                && p.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("crash-") || n.starts_with("leak-"))
+                    .unwrap_or(false)
+        })
         .collect();
     files.sort();
     files.into_iter().next()
@@ -1725,4 +1759,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+}
+
+#[cfg(test)]
+mod artifact_guard_tests {
+    use super::*;
+
+    #[test]
+    fn artifact_must_live_under_round_crashes() {
+        let out = std::env::temp_dir().join(format!("ff-artifact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let crashes = out.join("fuzzers/fuzzer_0001/crashes");
+        std::fs::create_dir_all(&crashes).expect("dir");
+        let real = crashes.join("crash-aaa");
+        std::fs::write(&real, b"boom").expect("write");
+        assert!(valid_artifact(&out, "0001", &real).is_some());
+        assert!(valid_artifact(&out, "0001", Path::new("/etc/passwd")).is_none());
+        assert!(valid_artifact(&out, "0001", &out.join("../outside")).is_none());
+        let empty = crashes.join("crash-empty");
+        std::fs::write(&empty, b"").expect("write");
+        assert!(valid_artifact(&out, "0001", &empty).is_none());
+        let _ = std::fs::remove_dir_all(&out);
+    }
 }
