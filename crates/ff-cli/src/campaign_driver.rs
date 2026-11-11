@@ -603,7 +603,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     let mut frozen_denominator: Option<PathBuf> = None;
 
     let started = std::time::Instant::now();
-    let mut degraded_streak = 0u32;
+    // 断点续跑时 streak 必须从已完成轮次恢复，否则重启即清零（实测 4 连 degraded 才停）。
+    let (mut degraded_streak, mut unmeasured_streak) = initial_streaks(&args.base);
     for n in 1..=u32::MAX {
         if let Some(total) = args.total_secs {
             if n > 1 && started.elapsed().as_secs() >= total {
@@ -900,20 +901,26 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("reason").and_then(|x| x.as_str()).map(|s| s.to_string()))
             .unwrap_or_default();
+        let kind = classify_degraded(&verdict_reason);
+        // 未判定（guidance 不可测）不是“没进展”，不计入停链 streak。
+        let unmeasured_next = if marker_status == "degraded" && kind == DegradedKind::Unmeasured {
+            unmeasured_streak + 1
+        } else {
+            unmeasured_streak
+        };
         let can_continue = marker_status == "degraded"
-            && degraded_streak < 2
-            && matches!(
-                verdict_reason.as_str(),
-                "no_measured_variant_after_repair"
-                    | "zero_guidance_gain"
-                    | "guidance_gain_unmeasured"
-                    | "elite_only_no_variant"
-            );
+            && match kind {
+                DegradedKind::NoProgress => degraded_streak < 2,
+                DegradedKind::Unmeasured => unmeasured_next < 3,
+                DegradedKind::Other => false,
+            };
         let marker_body = serde_json::json!({
             "round": n,
             "status": marker_status,
             "continued": can_continue,
             "reason": verdict_reason,
+            "degraded_streak": degraded_streak,
+            "unmeasured_streak": unmeasured_next,
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
             "completed_at": chrono_now(),
@@ -926,18 +933,31 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         write_manifest(&args, completed_rounds(&args.base));
         if marker_status != "complete" {
             if can_continue {
-                degraded_streak += 1;
+                match kind {
+                    DegradedKind::NoProgress => {
+                        degraded_streak += 1;
+                        unmeasured_streak = 0;
+                    }
+                    DegradedKind::Unmeasured => unmeasured_streak = unmeasured_next,
+                    DegradedKind::Other => {}
+                }
                 println!(
-                    "[campaign] R{n} degraded（{verdict_reason}）：按方向池继续下一轮（连续 degraded={degraded_streak}/2）"
+                    "[campaign] R{n} degraded（{verdict_reason}）：按方向池继续下一轮（连续 degraded={degraded_streak}/2，unmeasured={unmeasured_streak}/3）"
                 );
                 continue;
             }
             let _ = write_report(&args);
+            if kind == DegradedKind::Unmeasured && unmeasured_next >= 3 {
+                return Err(FuzzForgeError::State(format!(
+                    "R{n} 连续 {unmeasured_next} 轮 guidance 增量不可测：判定为度量管线故障（不是没有进展）；检查各轮 inputs/prev_guidance 与 harness_*_guidance.md 的 branches=+N 回填，修好后再续跑"
+                )));
+            }
             return Err(FuzzForgeError::State(format!(
                 "R{n} 状态为 {marker_status}（{verdict_reason}），停止进化链；重跑本命令会归档并重做该轮"
             )));
         }
         degraded_streak = 0;
+        unmeasured_streak = 0;
 
         println!(
             "[campaign] ==== R{n}/{} end ====",
@@ -1075,7 +1095,10 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             .map(|(_, l)| l)
             .unwrap_or_else(|| "null".to_string());
         let union_cell = match union_coverage(&out) {
-            Some((inside, total, raw)) => format!("{inside}/{total}（raw={raw}）"),
+            Some((inside, total, raw)) => format!(
+                "{inside}/{total}（raw={raw}，分母外{}）",
+                raw.saturating_sub(inside)
+            ),
             None => "null".to_string(),
         };
         let attributed_cell = attributed_now;
@@ -1123,6 +1146,8 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             "| r{n} | {st} | {m} | {v} | {t} | {b} | {e} | {d} | {u} | {c} | {tr} | {f} |\n"
         ));
     }
+    md.push_str("\n> `覆盖(并集/分母)` 括号里的“分母外N”是已覆盖但不在冻结分母中的分支（后续轮新链接进来的代码）；它不计入分子，避免把不可比的分支算成进展。\n");
+
     if empty_total > 0 {
         md.push_str(&format!(
             "\n**空转槽**：{empty_total} 个 measured 槽固定分母命中 0，不计入有效 K（见各轮 `empty_slots.json`）。\n"
@@ -1715,6 +1740,63 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
     }
 }
 
+/// degraded 的原因分三类：真的“测到了但没进展”、根本没测到、其它。
+///
+/// 只有 NoProgress 计入停链 streak；Unmeasured 计入 unmeasured_streak（度量管线问题），
+/// 连续 3 次说明 guidance 回填坏了，应报管线故障而不是“进化链停”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DegradedKind {
+    NoProgress,
+    Unmeasured,
+    Other,
+}
+
+fn classify_degraded(reason: &str) -> DegradedKind {
+    match reason {
+        "zero_guidance_gain" | "no_measured_variant_after_repair" | "elite_only_no_variant" => {
+            DegradedKind::NoProgress
+        }
+        "guidance_gain_unmeasured" => DegradedKind::Unmeasured,
+        _ => DegradedKind::Other,
+    }
+}
+
+/// 从已完成轮次的 marker 恢复连续 streak（断点续跑不能清零）。
+fn initial_streaks(base: &Path) -> (u32, u32) {
+    let mut degraded = 0u32;
+    let mut unmeasured = 0u32;
+    for n in round_dirs(base) {
+        let marker = base
+            .join(format!("r{n}"))
+            .join("campaign_round_complete.json");
+        let Ok(text) = std::fs::read_to_string(&marker) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        match v.get("status").and_then(|x| x.as_str()).unwrap_or("") {
+            "complete" => {
+                degraded = 0;
+                unmeasured = 0;
+            }
+            "degraded" => {
+                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+                match classify_degraded(reason) {
+                    DegradedKind::NoProgress => {
+                        degraded += 1;
+                        unmeasured = 0;
+                    }
+                    DegradedKind::Unmeasured => unmeasured += 1,
+                    DegradedKind::Other => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    (degraded, unmeasured)
+}
+
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
@@ -1951,6 +2033,51 @@ mod tests {
         assert_eq!(crate_version_of(&dir), "1.2.3");
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"krate\"\n").expect("toml2");
         assert_eq!(crate_version_of(&dir), "unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod streak_tests {
+    use super::*;
+
+    #[test]
+    fn classify_separates_unmeasured_from_no_progress() {
+        assert_eq!(classify_degraded("zero_guidance_gain"), DegradedKind::NoProgress);
+        assert_eq!(
+            classify_degraded("no_measured_variant_after_repair"),
+            DegradedKind::NoProgress
+        );
+        assert_eq!(classify_degraded("elite_only_no_variant"), DegradedKind::NoProgress);
+        assert_eq!(
+            classify_degraded("guidance_gain_unmeasured"),
+            DegradedKind::Unmeasured
+        );
+        assert_eq!(classify_degraded("something_else"), DegradedKind::Other);
+    }
+
+    #[test]
+    fn initial_streaks_reads_markers_back() {
+        let dir = std::env::temp_dir().join(format!("ff-streak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let write = |n: u32, status: &str, reason: &str| {
+            let out = dir.join(format!("r{n}"));
+            std::fs::create_dir_all(&out).expect("round dir");
+            std::fs::write(
+                out.join("campaign_round_complete.json"),
+                serde_json::json!({"round": n, "status": status, "reason": reason}).to_string(),
+            )
+            .expect("marker");
+        };
+        write(1, "complete", "bootstrap_round");
+        write(2, "degraded", "guidance_gain_unmeasured");
+        write(3, "degraded", "guidance_gain_unmeasured");
+        assert_eq!(initial_streaks(&dir), (0, 2));
+        write(4, "degraded", "zero_guidance_gain");
+        assert_eq!(initial_streaks(&dir), (1, 0));
+        write(5, "complete", "three_valid_guidances");
+        assert_eq!(initial_streaks(&dir), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

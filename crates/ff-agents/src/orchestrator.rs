@@ -242,6 +242,22 @@ fn verdict(
 /// 1. `coverage_degraded=true && guidances_new=0` 永远是 degraded，绝不是 complete；
 /// 2. complete 必须至少有 3 份本轮有效 guidance；
 /// 3. failed 轮不许写完成标记（marker_eligible=false）。
+/// 聚合 guidance 的实测增量：只累加带 `branches=+N` 的条目。
+///
+/// 返回 `None` 表示“全都没测到”，返回 `Some(0)` 表示“测到了但零增量”——
+/// 两者在判定里不同；旧实现把前者也吞成 `None`，导致 r3/r4 的实测增量被误判。
+pub(crate) fn sum_measured_guidance_gains(consumed: &[(String, String)]) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for (_, v) in consumed {
+        if let Some(rest) = v.split("branches=+").nth(1) {
+            if let Some(n) = rest.split('/').next().and_then(|x| x.parse::<u64>().ok()) {
+                total = Some(total.unwrap_or(0).saturating_add(n));
+            }
+        }
+    }
+    total
+}
+
 pub fn decide_round(i: RoundInputs) -> RoundVerdict {
     if !i.harnesses_new {
         return verdict(Stage::HarnessPending, "failed", false, "no_new_harness");
@@ -4307,20 +4323,10 @@ impl RoundDispatcher {
                     .any(|e| e.path().extension().map(|x| x == "md").unwrap_or(false))
             })
             .unwrap_or(false);
+        // 只对**有实测分支增量**的 guidance 求和；unmeasured / targets_unresolved
+        // 不再把整轮增量拖成 None（旧实现把 r4 的 7 条 +N 判成“不可测”）。
         let guidance_branch_gain = if prev_guidance_present && !consumed.is_empty() {
-            let mut total: Option<u64> = Some(0);
-            for (_, v) in &consumed {
-                if let Some(rest) = v.split("branches=+").nth(1) {
-                    let n = rest.split('/').next().and_then(|x| x.parse::<u64>().ok());
-                    match (total, n) {
-                        (Some(t), Some(n)) => total = Some(t + n),
-                        _ => total = None,
-                    }
-                } else {
-                    total = None;
-                }
-            }
-            total
+            sum_measured_guidance_gains(&consumed)
         } else {
             None
         };
@@ -4588,7 +4594,7 @@ impl RoundDispatcher {
                 sp.slices = 1;
                 sp.fork = 0;
                 sp.independent_corpus = true;
-                sp.max_execs = Some(budget.sp_max_execs);
+                sp.max_execs = None;
                 sp
             })
             .collect();
@@ -7275,7 +7281,7 @@ mod tests {
         assert_eq!(sp.fork, 0, "SP 绝不 fork");
         assert!(sp.independent_corpus);
         assert_eq!(sp.duration_secs, budget.sp_secs);
-        assert_eq!(sp.max_execs, Some(budget.sp_max_execs));
+        assert_eq!(sp.max_execs, None);
         assert_eq!(sp.corpus, plans[0].corpus, "SP 用回自己的独立 corpus");
         assert!(
             root.join("global_layer.json").is_file(),
@@ -7556,4 +7562,36 @@ mod tests {
         assert_eq!(checks["0001"]["reason"], "direction_without_targets");
     }
 
+}
+
+#[cfg(test)]
+mod guidance_gain_tests {
+    use super::*;
+
+    fn pair(k: &str, v: &str) -> (String, String) {
+        (k.to_string(), v.to_string())
+    }
+
+    #[test]
+    fn measured_gains_sum_even_when_some_are_unmeasured() {
+        let consumed = vec![
+            pair("a", "branches=+0/3 prose=3/3"),
+            pair("b", "unmeasured"),
+            pair("c", "branches=+2/1 prose=1/1"),
+            pair("d", "targets_unresolved"),
+        ];
+        assert_eq!(sum_measured_guidance_gains(&consumed), Some(2));
+    }
+
+    #[test]
+    fn all_unmeasured_yields_none() {
+        let consumed = vec![pair("a", "unmeasured"), pair("b", "targets_unresolved")];
+        assert_eq!(sum_measured_guidance_gains(&consumed), None);
+    }
+
+    #[test]
+    fn zero_gain_is_some_zero_not_none() {
+        let consumed = vec![pair("a", "branches=+0/1 prose=1/1")];
+        assert_eq!(sum_measured_guidance_gains(&consumed), Some(0));
+    }
 }
