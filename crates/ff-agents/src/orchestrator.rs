@@ -1578,8 +1578,22 @@ fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, budget: 
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
-    if let Err(error) = std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default()) {
-        tracing::warn!(path = %path.display(), %error, "写 heartbeat 失败：外部看门狗会看不到进展");
+    write_heartbeat_bytes(path, &serde_json::to_vec_pretty(&body).unwrap_or_default());
+}
+
+/// 心跳必须是原子写：轮级 ticker 与各 agent 会话会并发写同一个文件，
+/// 直接 `fs::write` 会让看门狗读到半截 JSON。临时文件 + rename 保证读者只见完整帧。
+fn write_heartbeat_bytes(path: &Path, bytes: &[u8]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_err() {
+        tracing::warn!(path = %path.display(), "写 heartbeat 临时文件失败：外部看门狗会看不到进展");
+        return;
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        tracing::warn!(path = %path.display(), %error, "rename heartbeat 失败：外部看门狗会看不到进展");
     }
 }
 
@@ -1745,6 +1759,20 @@ impl RoundDispatcher {
     /// 跑一轮：Manager 决定派谁，派活同步阻塞。
     pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FuzzForgeError> {
         let started_at = SystemTime::now();
+        // 轮级心跳：编译 / smoke / campaign_set 这些“没有 agent 会话”的阶段也必须写，
+        // 否则 driver 的 stale 检查会把正常的长阶段误判成卡死（tiff-1 r1 实测 15:25→15:30）。
+        // agent-round 是独立进程，任务随进程退出结束，不需要显式 abort。
+        {
+            let hb = self.ctx.env.root().join("state/heartbeat.json");
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tick.tick().await;
+                    let body = serde_json::json!({"agent": "Round", "state": "running"});
+                    write_heartbeat_bytes(&hb, &serde_json::to_vec(&body).unwrap_or_default());
+                }
+            });
+        }
         // 输入/输出分离：本轮输出目录必须从空开始。
         // 若里面已经有上一轮的文件（例如复用同一 out 目录），显式搬到 inputs/prev_guidance，
         // 绝不留在输出目录里冒充"本轮生成"（M5.5 就是这么作废的）。
