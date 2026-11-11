@@ -3657,6 +3657,13 @@ impl RoundDispatcher {
         } else {
             Vec::new()
         };
+        // 臂分配按"难度配对"（入口未打通/未覆盖分支数），不是按 slot 奇偶：
+        // audit-1 用奇偶时 Real 臂系统性拿到深靶点，r1→r2 的 Placebo 反而高 23.7pp。
+        let audit_arms: Vec<crate::audit::Arm> = if audit_on {
+            crate::audit::plan_arms(&specs)
+        } else {
+            Vec::new()
+        };
         let mut shown_specs: Vec<DirectionSpec> = Vec::with_capacity(specs.len());
         let mut audit_slots: Vec<serde_json::Value> = Vec::new();
         for (i, spec) in specs.iter().enumerate() {
@@ -3664,7 +3671,11 @@ impl RoundDispatcher {
                 shown_specs.push(spec.clone());
                 continue;
             }
-            let d = crate::audit::decide(spec, &audit_pool, i);
+            let arm = audit_arms
+                .get(i)
+                .copied()
+                .unwrap_or(crate::audit::Arm::Real);
+            let d = crate::audit::decide(spec, &audit_pool, i, arm);
             audit_slots.push(crate::audit::slot_record(
                 i + 1,
                 &id,

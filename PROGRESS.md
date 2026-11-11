@@ -764,8 +764,10 @@ D19 实测：`FF_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 ff-cli �
 
 ### 机制（`FF_AUDIT_GUIDANCE=1`，默认关）
 
-- 同轮按 slot 奇偶分两臂：**Real**（现状）/ **Placebo**（同形状、同条数，靶点换成
-  **已覆盖** API：`uncovered=false`、`branches_covered>0`，清掉 blocker 与 branch site）。
+- 同轮**按难度配对**分两臂：先按「入口是否从未被合成（`EntryNotSynthesized`）+
+  未覆盖分支数」排序，再两两配对；每对一份 Real 一份 Placebo（偶数对 Real→Placebo，
+  奇数对反过来），保证两臂难度分布一致。**Real**（现状）/ **Placebo**（同形状、同条数，
+  靶点换成**已覆盖** API：`uncovered=false`、`branches_covered>0`，清掉 blocker 与 branch site）。
 - 只替换**渲染给 agent 的第 1 节**；方向规格（`directions.json`）、预算、分母、账本、
   harness 生成 prompt 的其它部分全部不动。
 - 两臂都记录**真实**靶点与 branch sites 到 `<round>/state/audit_guidance.json`：
@@ -786,6 +788,22 @@ D19 实测：`FF_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 ff-cli �
 判据（跑之前就定死，避免事后找解释）：
 Real−Placebo ≥ 2 个额外翻绿站点且 S1 差值 ≥ 10pp 才算"引导内容有效"；
 若 <2 站点、或两臂无差异，则判定"引导内容不是瓶颈"→ 转做静态可达性 briefing。
+
+### 先导跑 `audit-1`（已废弃，只作教训）
+
+第一版用「slot 奇偶」分臂，跑到 r2 就发现设计有混淆：
+
+```
+r1→r2  Real 3 槽: 6/24 = 25.0%   Placebo 3 槽: 19/39 = 48.7%   差值 -23.7pp
+```
+
+原因不是"引导有害"，而是 `blocked_direction_specs` 先按 blocker 优先级排序，
+奇偶分臂让 **Real 臂系统性拿到深靶点**（`Image::check_chunk_type` 这类必须先
+`read_image` 才能到的），Placebo 臂的"被藏起来的真靶点"反而是 `Decoder::find_nth_ifd`
+这种浅的公开 API。两臂不可交换，差值是靶点难度的差，不是引导的差。
+
+修正：按难度配对（见上）。`audit-1` 只保留 r1 的接线证据（3 Real / 3 Placebo、
+Placebo 文件第 1 节为 `未覆盖分支 0/1, blocker=unknown`），实验重跑为 `audit-2`。
 
 ### 实测
 

@@ -126,6 +126,10 @@ def main(base):
             per_round.append({"round": r_no, "skipped": "mode=%s" % audit.get("mode")})
             continue
         cov_next = covered_sites(n_dir)
+        if not cov_next:
+            # 下一轮还在跑（没有 profile）→ 这一对没有测量意义，跳过而不是记 0。
+            per_round.append({"round": r_no, "skipped": "next_round_without_coverage"})
+            continue
         row = {"round": r_no, "next": n_no, "arms": {}}
         for arm in ("real", "placebo"):
             slots = [s for s in audit.get("records", []) if s.get("arm") == arm]
