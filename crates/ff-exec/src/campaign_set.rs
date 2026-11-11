@@ -275,6 +275,12 @@ pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
     // fork 只在全局共享 corpus 层、且 N>1 时出现；SP/独立 corpus 一律没有。
     if !spec.independent_corpus && spec.fork > 1 {
         args.push(format!("-fork={}", spec.fork));
+        // 全局层共享 corpus 一旦命中 crash 就整体退出，720s 预算直接作废
+        // （tiff-1 实测 r3 只跑 26s、r4 只有 615 execs）。fork 模式下让父进程继续，
+        // artifact 照常落盘；1000 次封顶只是防同一确定性 crash 无限重放。
+        args.push("-ignore_crashes=1000".to_string());
+        args.push("-ignore_ooms=1".to_string());
+        args.push("-ignore_timeouts=1".to_string());
     }
     // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
     args.push(spec.corpus.to_string_lossy().into_owned());
@@ -733,5 +739,42 @@ exit 0
         assert_eq!(spec.fork, 0);
         assert!(spec.independent_corpus);
         assert!(!fuzz_argv(&spec).iter().any(|a| a.starts_with("-fork")));
+    }
+    /// 全局 fork 层必须忽略已知 crash 继续跑；SP 层绝不能带 ignore_*。
+    #[test]
+    fn global_fork_argv_ignores_crashes() {
+        let global = CampaignSpec::new(
+            "0001",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/global/corpus",
+            "/work/global/crashes",
+        )
+        .shared_global(8);
+        let argv = fuzz_argv(&global);
+        assert!(argv.contains(&"-fork=8".to_string()), "{argv:?}");
+        assert!(
+            argv.contains(&"-ignore_crashes=1000".to_string()),
+            "{argv:?}"
+        );
+        assert!(argv.contains(&"-ignore_ooms=1".to_string()), "{argv:?}");
+        assert!(
+            argv.contains(&"-ignore_timeouts=1".to_string()),
+            "{argv:?}"
+        );
+
+        let sp = CampaignSpec::new(
+            "0002",
+            "/bin/fuzz",
+            "/work/fuzz",
+            "/work/sp/corpus",
+            "/work/sp/crashes",
+        )
+        .independent();
+        let sp_argv = fuzz_argv(&sp);
+        assert!(
+            !sp_argv.iter().any(|a| a.starts_with("-ignore_")),
+            "{sp_argv:?}"
+        );
     }
 }

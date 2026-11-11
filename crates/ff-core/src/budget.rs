@@ -209,8 +209,11 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
         };
     }
 
-    // SP 池子 = 本轮的 2/5；整数除法保证不超发。
-    let sp_total = round_secs.saturating_mul(SP_SHARE_NUM) / SP_SHARE_DEN;
+    // 全局层只拿 round/4（封顶 180s）；其余全给 SP。旧公式让全局层吃掉 3/5 的
+    // 轮预算，而全局层是**串行墙钟**、SP 是 12 路并行——结果是 SP 每路只剩 20s，
+    // 一轮 11 分钟里 fuzz 只占 6%。余数仍归全局层（见下方 global_secs 计算）。
+    let global_target = (round_secs / 4).min(180).max(1);
+    let sp_total = round_secs.saturating_sub(global_target);
     let per_sp = if k_effective == 0 {
         0
     } else {
@@ -379,5 +382,18 @@ mod tests {
     #[test]
     fn plan_is_deterministic() {
         assert_eq!(plan_budget(3_600, 3, 8), plan_budget(3_600, 3, 8));
+    }
+
+    #[test]
+    fn global_layer_is_capped_so_sp_slices_get_real_time() {
+        let plan = plan_budget(1_200, 1, 12);
+        assert_eq!(plan.round_secs, 1_200);
+        assert!(plan.global_secs <= 180, "global={}", plan.global_secs);
+        assert!(plan.sp_secs >= 40, "per_sp={}", plan.sp_secs);
+        assert_eq!(
+            plan.global_secs + plan.sp_secs * u64::from(plan.sp_count),
+            plan.round_secs
+        );
+        assert_invariants(&plan);
     }
 }

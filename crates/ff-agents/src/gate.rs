@@ -669,8 +669,18 @@ async fn run_smoke(
             report.execs = stats.execs;
             report.coverage = stats.coverage;
             report.features = stats.features;
+            // 只有 crash-*/leak-* 算崩溃；把 oom-/timeout-/slow-unit- 计成
+            // smoke crash 会把真实 harness 误隔离（tiff-1 的 fuzzer_0003 就是 oom）。
             report.crashes = std::fs::read_dir(&artifacts)
-                .map(|it| it.flatten().filter(|e| e.path().is_file()).count() as u64)
+                .map(|it| {
+                    it.flatten()
+                        .filter(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            e.path().is_file()
+                                && (name.starts_with("crash-") || name.starts_with("leak-"))
+                        })
+                        .count() as u64
+                })
                 .unwrap_or(0);
             if report.crashes > 0 {
                 // 证据不得静默消失：smoke 崩溃产物复制到 crash_reports/smoke_<id>/。

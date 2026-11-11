@@ -4607,7 +4607,23 @@ impl RoundDispatcher {
             max_execs = budget.sp_max_execs,
             "双层执行：SP 层（独立 corpus）"
         );
-        runner.run_set(sp_plans).await
+        let mut sp_results = runner.run_set(sp_plans).await?;
+        // 全局层的 crash 也要进账：并入同一二进制（base.id）的槽位结果，
+        // 供归因与补 triage 使用；按文件名（内容哈希）去重。
+        if let Some(g) = global_results.first() {
+            if let Some(target) = sp_results.iter_mut().find(|r| r.id == base.id) {
+                for c in &g.crashes {
+                    if !target
+                        .crashes
+                        .iter()
+                        .any(|x| x.file_name() == c.file_name())
+                    {
+                        target.crashes.push(c.clone());
+                    }
+                }
+            }
+        }
+        Ok(sp_results)
     }
 
     async fn run_campaign_set(&self) -> Result<String, String> {
@@ -4942,6 +4958,40 @@ impl RoundDispatcher {
             std::fs::write(&p, render_repair(r).as_bytes())
                 .map_err(|e| format!("写 Repair 指令失败: {e}"))?;
             repairs += 1;
+        }
+        // 全局层并入 base 槽位的 artifact 可能落在 Measured 槽上，而主循环只处理
+        // 非 Measured 槽；这里按 id 补一次 triage，保证证据不丢、也不重复调用。
+        for r in results.iter() {
+            for artifact in &r.crashes {
+                let triaged = repair_dir.join(format!("harness_{}_triage.json", r.id));
+                if triaged.is_file() {
+                    break;
+                }
+                let Some(binary) = binaries.get(&r.id) else {
+                    continue;
+                };
+                match self
+                    .triage_slot(
+                        &r.id,
+                        r.panic_at.as_deref(),
+                        binary,
+                        artifact,
+                        &table,
+                        &table_sha,
+                        &repair_dir,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        repairs += 1;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(harness = %r.id, error = %e, "补 triage 失败");
+                        break;
+                    }
+                }
+            }
         }
         // witness 失败但 campaign 仍然 measured：执行期与源码门控结论相反 -> gate_conflicts++。
         {
