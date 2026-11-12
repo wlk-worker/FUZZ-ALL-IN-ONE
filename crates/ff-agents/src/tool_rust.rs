@@ -241,22 +241,16 @@ pub fn is_canonical_body(source: &str) -> bool {
 
 /// 形态不合格时回灌给 agent 的契约（带最小示例，避免只报“找不到入口”）。
 pub fn body_contract() -> &'static str {
-    r#"harness 必须只写一个函数，并使用工具提供的 canonical 解码器（工具会生成 fuzz_target! 入口）：
+    r#"harness 必须只写一个函数（工具会生成 fuzz_target! 入口），签名固定：
 
 pub fn harness(u: &mut arbitrary::Unstructured<'_>) {
-    while let Some(op) = next_op(u) {
-        // 每 3 字节一条记录：op.code / op.a / op.b
-        match op.code % 16 {
-            0 => { /* push：先判 !is_full() */ }
-            // ...
-            _ => {}
-        }
-    }
+    // u 是任意字节：可能为空、可能不是 UTF-8、可能不是任何已知格式。
+    // 需要什么就自己从 u 里解码；目标要 &[u8] 就把整段交给它。
 }
 
 不要写 `fuzz_target!`、`#![no_main]`、`fn main` 或 `use libfuzzer_sys`；
 不要用 `data[i]`——入口层由工具生成，body 里没有 `data`。
-不要自己按字节重新分帧；所有 harness 共用 `next_op` 的 3 字节记录格式。"#
+工具提供的 `next_op` 只是可选的 3 字节 helper，用不用由你决定。"#
 }
 
 /// 并发 harness 会话会同时 read-modify-write `fuzz/Cargo.toml`；

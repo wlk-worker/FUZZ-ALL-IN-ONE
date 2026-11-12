@@ -1134,7 +1134,7 @@ pub fn render_guidance(spec: &DirectionSpec, harness_id: &str, seq: usize) -> St
         out.push_str("- （本方向没有具体 API 目标）\n");
     }
     out.push_str("\n## 必需 helper\n");
-    out.push_str("- 统一输入协议：`Unstructured`；每一步用 `next_op` 取操作码，禁止手写随机数。\n");
+    out.push_str("- 输入是任意字节：需要什么就从 `u` 里解码；`next_op` 只是可选的 3 字节 helper。\n");
     out.push_str("- 状态准备：构造对象后先做 0/1/2 次预置操作，再调用目标 API；失败路径用 `try_*`/空输入。\n");
     out.push_str("- 每个目标至少保留一条**成功路径**和一条**边界路径**，不要只测 panic。\n");
     out.push_str("\n## 期望参数值\n");

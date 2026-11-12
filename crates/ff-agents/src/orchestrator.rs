@@ -3209,8 +3209,9 @@ impl RoundDispatcher {
                         "seeds/accepted.json 缺失或损坏：本轮不灌种子（不回退全量）"
                     ),
                 }
-                // canonical 协议下，所有 harness 共享同一份增长语料（跨轮/跨 harness）。
-                if canonical {
+                // 所有 harness 共享同一份增长语料：语料只是字节，由各自的 harness 解释。
+                // （不再按 canonical 门控：否则不用 `next_op` 的 harness 会被饿死。）
+                {
                     let shared = crate::seed::shared_corpus_dir(root);
                     let n = crate::seed::merge_corpus(&shared, &corpus);
                     shared_copied = n;
@@ -4585,9 +4586,10 @@ impl RoundDispatcher {
         let root = self.ctx.env.root();
         let seeds = root.join("seeds");
         let _ = std::fs::create_dir_all(&seeds);
-        let task = "读 harnesses/ 下所有 harness 的输入解码协议，在 seeds/ 写 12-24 个结构化种子\
-                    （用 write_bin_to_file，hex 参数）；每个 ≤256 字节；用 bash 跑对应 harness 验证 exit=0，\
-                    崩掉的删掉；不要改其它目录。";
+        let task = "逐个读 harnesses/ 下 harness 的解码方式，优先从 SRC/ 的 tests|fixtures|testdata|\
+                    assets|examples 与源码 include_bytes! 里找真实样本，在 seeds/ 写 6-24 个种子\
+                    （用 write_bin_to_file，hex 参数）；用 bash 跑对应 harness 验证 exit=0；\
+                    崩掉的种子保留并报告，不要删；不要改其它目录。";
         match self.ctx.run_agent(AgentKind::Seed, task, "seeds").await {
             Ok(run) => self.record(run),
             Err(e) => tracing::warn!(error = %e, "SeedAgent 失败，继续用已有/确定性种子"),
@@ -4625,12 +4627,26 @@ impl RoundDispatcher {
         let mut total = all_names.len();
         let mut usable = all_names.len();
         if !legacy_bins.is_empty() {
-            let acc =
+            let acc = if crate::seed::batch_accept_enabled() {
+                crate::seed::accept_seeds_batch(
+                    self.ctx.toolbox.runner.as_ref(),
+                    &seeds,
+                    &legacy_bins,
+                    &root.join("state"),
+                )
+                .await
+            } else {
                 crate::seed::accept_seeds(self.ctx.toolbox.runner.as_ref(), &seeds, &legacy_bins)
-                    .await;
+                    .await
+            };
             total = acc.total;
             usable = acc.usable;
             matrix = acc.matrix;
+            // 3 字节 ops 种子只对调用 `next_op` 的 harness 有语义；非 canonical 槽不灌，
+            // 否则 accepted.json 会假装“有 27 个可用种子”（实测解析器全过、零信息）。
+            for list in matrix.values_mut() {
+                list.retain(|n| !crate::seed::is_op_seed(n));
+            }
             for (id, _) in &legacy_bins {
                 matrix.entry(id.clone()).or_default();
             }
@@ -4869,6 +4885,14 @@ impl RoundDispatcher {
         // 通用边界输入 -> seeds/。全程无 LLM。
         let seed_root = self.ctx.env.root();
         crate::seed::ensure(&self.ctx.src, &seed_root);
+        // 跨轮种子池：把历史轮次累积的种子拷进本轮 seeds/，与当轮生成的一起参与验收。
+        {
+            let pool = crate::seed::seed_pool_dir(&seed_root);
+            let n = crate::seed::pool_materialize(&pool, &seed_root.join("seeds"));
+            if n > 0 {
+                tracing::info!(files = n, dir = %pool.display(), "灌入跨轮种子池");
+            }
+        }
         let mut sweep = self.compile_sweep().await;
         // 编译淘汰也是 guidance 的 blocker 证据：必须带具体编译错误原文。
         for (id, error) in &sweep.failed {
@@ -4972,9 +4996,52 @@ impl RoundDispatcher {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err("所有 harness 都被 gate 隔离（见 gate/ 报告）".to_string());
         }
-        let plans = self.build_plans(&admitted);
+        let mut plans = self.build_plans(&admitted);
         if plans.is_empty() {
             return Err("准入后仍没有可跑的 harness".to_string());
+        }
+        // 物化完成后立刻用 libFuzzer 自己的 cmin 压一遍：一次批量 merge 换掉
+        // 之后每路 init 把上万个文件执行一遍的成本（实测 12k → 1k 选中）。
+        for plan in plans.iter_mut().filter(|_| crate::seed::compact_enabled()) {
+            let bin = self
+                .ctx
+                .env
+                .root()
+                .join("fuzzers")
+                .join(format!("fuzzer_{}", plan.id))
+                .join(format!("harness_{}", plan.id));
+            if !bin.is_file() {
+                continue;
+            }
+            let files = std::fs::read_dir(&plan.corpus)
+                .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
+                .unwrap_or(0);
+            // 少于 64 个文件时 merge 的收益抵不上启动开销。
+            if files < 64 {
+                continue;
+            }
+            match crate::seed::compact_corpus(self.ctx.toolbox.runner.as_ref(), &bin, &plan.corpus).await {
+                Ok(n) => {
+                    tracing::info!(harness = %plan.id, selected = n, "语料已最小化（batch merge）")
+                }
+                Err(e) => {
+                    tracing::warn!(harness = %plan.id, error = %e, "语料最小化失败，保留原样")
+                }
+            }
+        }
+        // 轮前语料快照：轮末用它 diff 出「本轮真正新增」的输入。
+        let mut corpus_snapshot: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for plan in &plans {
+            corpus_snapshot.insert(plan.id.clone(), crate::seed::corpus_key_set(&plan.corpus));
+        }
+        {
+            let dir = self.ctx.env.root().join("state");
+            let _ = std::fs::create_dir_all(&dir);
+            let body = serde_json::to_vec_pretty(&corpus_snapshot).unwrap_or_default();
+            let _ = std::fs::write(dir.join("corpus_snapshot.json"), body);
         }
         let k = plans.len();
         self.k_admitted
@@ -4992,23 +5059,40 @@ impl RoundDispatcher {
                 self.record_blocked_variant(variant);
             }
         }
-        // canonical harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
+        // 轮末：把「本轮新增且不在池里」的语料并入跨轮种子池。
+        // libFuzzer 只在输入带来新 feature 时才写进 corpus，所以「新增」本身就是覆盖增量证据；
+        // 这里只做内容去重 + 限流，不再重复验证。
+        {
+            let pool = crate::seed::seed_pool_dir(seed_root);
+            let (_, add_cap) = crate::seed::pool_limits();
+            let round = self.round_number();
+            let mut pooled = 0u64;
+            for plan in &plans {
+                let before = corpus_snapshot.get(&plan.id).cloned().unwrap_or_default();
+                pooled += crate::seed::pool_ingest(
+                    &pool,
+                    round,
+                    &before,
+                    &plan.corpus,
+                    add_cap,
+                    1 << 20,
+                );
+            }
+            if pooled > 0 {
+                tracing::info!(files = pooled, dir = %pool.display(), "新增语料已入种子池");
+            }
+        }
+        // 所有 harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
         let shared = crate::seed::shared_corpus_dir(seed_root);
         let mut shared_added = 0u64;
         for plan in &plans {
-            let source = seed_root
-                .join("harnesses")
-                .join(format!("harness_{}.rs", plan.id));
-            let text = std::fs::read_to_string(&source).unwrap_or_default();
-            if crate::tool_rust::is_canonical_body(&text) {
-                shared_added += crate::seed::merge_corpus(&plan.corpus, &shared);
-            }
+            shared_added += crate::seed::merge_corpus(&plan.corpus, &shared);
         }
         if shared_added > 0 {
             tracing::info!(
                 files = shared_added,
                 dir = %shared.display(),
-                "canonical corpus 已并入共享池"
+                "corpus 已并入共享池"
             );
         }
         let failed = sweep.failed.clone();

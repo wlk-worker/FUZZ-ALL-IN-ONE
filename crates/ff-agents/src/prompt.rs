@@ -73,8 +73,20 @@ pub fn harness_prompt(
 ## 本轮 target 契约（最高优先级，先读这个）
 {constraint}
 
-契约里的每一个 target 都必须在 harness 里**被真实调用**，并且覆盖它的两条边
-（边界内/边界外、空/满、inline/spilled 等）。只编译通过不算完成。
+契约里的每一个 target 都必须在 harness 里**被真实调用**，至少一次，且实参由输入派生。
+只编译通过不算完成。
+注意区分两个概念：「**panic 契约**」是**不许踩**的边界（踩到就是 harness 的错），
+「**覆盖目标**」才是要打到的 API 分支；不要为了「覆盖 panic 边」去构造必然 panic 的调用。
+
+## 输入
+`u` 是调用者给的**任意字节**：可能为空、可能不是 UTF-8、可能不是任何已知格式。
+字节没有预定义含义，也没有预置解码器——**你的 harness 就是解码器**。
+- 目标要 `&[u8]` / `&str` / `impl Read`：把剩余字节整段交给它
+  （`u.peek_bytes(u.len())` 或 `u.take_rest()`）。解析失败是正常的 fuzz 结果，不是错误，
+  不要因此提前 return。
+- 目标要状态机式的操作：你自己定义「字节 → 方法调用」的映射，宽度随意（1/2/3/4 字节都行），
+  3 字节没有任何特殊地位。工具提供的 `next_op` 只是可选 helper，用不用由你决定。
+- 目标要标量/元组/枚举：`u.arbitrary()` / `u.int_in_range(..)` 直接取。
 
 ## 路径
 - 源码树：`{src_root}`（用 `SRC/` 前缀访问，例如 `SRC/src/lib.rs`）
@@ -82,68 +94,35 @@ pub fn harness_prompt(
 - 本次编号：`{harness_id}` → 写 `harnesses/harness_{harness_id}.rs`
 
 ## 硬性要求
-1. 源码是**工具入口层下的一个函数**（入口由 `compile_and_check_harness` 生成；
-   你的文件里不要出现 `fuzz_target!` / `#![no_main]` / `fn main` / `use libfuzzer_sys`）。
-   所有 harness 共用 **canonical 输入协议 v1**：每 3 字节一条记录 `(code, a, b)`，
-   工具提供 `next_op(u) -> Option<Op>`，**不要自己重新分帧**：
-   ```rust
-   pub fn harness(u: &mut arbitrary::Unstructured<'_>) {{
-       while let Some(op) = next_op(u) {{
-           match op.code % 16 {{
-               // 用 op.a / op.b 驱动 API
-               _ => {{}}
-           }}
-       }}
-   }}
-   ```
+1. 源码是**工具入口层下的一个函数**（入口由 `compile_and_check_harness` 生成）；
+   签名固定为 `pub fn harness(u: &mut arbitrary::Unstructured<'_>)`。
+   你的文件里不要出现 `fuzz_target!` / `#![no_main]` / `fn main` / `use libfuzzer_sys`。
 2. **必须真的调用 crate 的 API**，不是空跑。先 `open('SRC/src/lib.rs')` 或
    `find_file('lib.rs')` 确认真实存在的类型与函数签名，再动手。
-3. **canonical 操作表**（所有 harness 用同一套语义；不支持的 op 一律 no-op，不许 panic）：
-
-   | code | 操作 | 安全前置（必须遵守） |
-   |---|---|---|
-   | 0 | push(b) | `!is_full()` |
-   | 1 | pop() | 无 |
-   | 2 | insert(a % (len+1), b) | `len < capacity && idx <= len` |
-   | 3 | remove(a % len) | `len > 0` |
-   | 4 | truncate(a % (len+1)) | 无 |
-   | 5 | clear() | 无 |
-   | 6 | extend_from_slice(&[a, b]) | `len + 2 <= capacity` |
-   | 7 | get(a % len) | `len > 0` |
-   | 8 | swap_remove(a % len) | `len > 0` |
-   | 9 | retain(|x| x != b) | 无 |
-   | 10 | drain(s..e) | `s,e` clamp 后 `s <= e <= len`；若用 remove 模拟，每次删**同一 s 位置**，禁止删后递增索引 |
-   | 11 | splice(s..e, [a, b]) | 同上，且 `len - (e-s) + 2 <= capacity`；不确定就 no-op |
-   | 12 | reserve(a as usize % 32) | 无 |
-   | 13 | shrink_to_fit() | 无 |
-   | 14 | sort() | 无 |
-   | 15 | reverse() | 无 |
-
-   **这些 guard 是硬要求**：种子是所有 harness 公用的；踩到文档契约 panic 会把共享种子污染成
-   harness-error。不支持的 API（例如某些类型没有 splice）就写 `_ => {{}}` 跳过该 op。
-   特别禁止把 drain/splice 写成 `while k < e {{ remove(k); k += 1; }}`——删除后索引前移，
-   终会删到 len 触发 `assert!(index < len)`；要么用库自带 drain/splice，要么每次删同一位置，要么 no-op。
-   也**不要用 `std::panic::set_hook` 静音 panic**：panic 必须留下 `panicked at`，否则 triage 无法归因。
-4. 首次提交控制在 **≤120 行 / 4 种操作**；编译通过后按 target 数扩展：
-   每个 target 至少一条调用 + 两侧边，3 个 target 时可到 ~180 行、6 种操作；不要为了短而空转。
-   循环自然由 `next_op` 结束，不要用 `arbitrary_len`、不要自己读长度前缀。
-5. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
-6. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
-   它会生成 `fuzz_target!` 入口和 `next_op` 解码器、写进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
+3. **实参只能来自输入**：不许把 `b\"...\"`、`&[0x..]`、`include_bytes!(\"/绝对路径\")` 之类的
+   常量直接喂给目标 API；需要合法格式时，从 `u` 的字节里现造，或让目标自己解析。
+4. **输入必须被读到**：任何输入（含 0 字节）都要至少发生一次目标调用，禁止
+   `if u.len() < N {{ return; }}` 这种「字节不够就什么都不做」。
+5. 不要违反文档里的前置条件（长度/索引/容量），那是 panic 契约；不支持的 API 就 no-op。
+   也不要用 `std::panic::set_hook` 静音 panic：panic 必须留下 `panicked at`，否则 triage 无法归因。
+6. 首次提交控制在 **≤120 行 / 4 种操作**；编译通过后按 target 数扩展：
+   每个 target 至少一条调用，3 个 target 时可到 ~180 行、6 种操作；不要为了短而空转。
+7. 单次输入的执行时间要短（目标 {campaign_budget_s}s 的 campaign 要跑到 1e5 量级 execs）。
+8. 编译命令由工具负责：`compile_and_check_harness(harness_id=\"{harness_id}\")`。
+   它会生成 `fuzz_target!` 入口、写进 `fuzz/fuzz_targets/`、注册 `[[bin]]` 并用 ASan 编译。
    没有 `pub fn harness` 会直接回传契约错误。
-7. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
+9. **编译失败时只修编译错误**（签名/类型/方法不存在/属性），**禁止**在同一回合扩展新功能、
    换 API 面、或重写整个文件。失败信息会原样回灌给你；改完立刻重新调用
    `compile_and_check_harness`。连续 2 次编译失败必须**缩小** harness（砍掉一半操作种类）。
    如果错误是 `E0599: no method/associated function ... trait is not in scope`，按编译器建议
    在文件顶部补 `use`（`std::iter::FromIterator` / `std::convert::TryFrom` /
    `std::borrow::{{Borrow, BorrowMut}}` / `std::clone::Clone`），**不要**改 API 调用本身。
-8. 「API 面清单」是**提示，不是白名单**；真实签名以源码为准。清单里没有但源码里真实存在的 API 可以用。
-9. **target 调用写法**（直接影响验收器能否识别，也影响实测依从性）：
-   - 静态调用写全类型 `SmallVec::from(..)` / `Type::method(..)`，不要只写类型别名限定
-     `SV4::from(..)`（虽然现在也认，但显式写全最稳）；
-   - 接收者显式注解：`let mut v: SmallVec<u8, 4> = SmallVec::new(); v.push_mut(1);`
-   - UFCS 也认：`<SmallVec<u8, 4>>::from(..)`；不要用泛型推断的临时值去调 target。
-
+10. 「API 面清单」是**提示，不是白名单**；真实签名以源码为准。清单里没有但源码里真实存在的 API 可以用。
+11. **target 调用写法**（直接影响验收器能否识别，也影响实测依从性）：
+    - 静态调用写全类型 `SmallVec::from(..)` / `Type::method(..)`，不要只写类型别名限定
+      `SV4::from(..)`（虽然现在也认，但显式写全最稳）；
+    - 接收者显式注解：`let mut v: SmallVec<u8, 4> = SmallVec::new(); v.push_mut(1);`
+    - UFCS 也认：`<SmallVec<u8, 4>>::from(..)`；不要用泛型推断的临时值去调 target。
 
 ## 流程（照做，别跳；你只有 12 轮左右）
 0. **读源码最多 4 个动作**（find_file / open / search_file / goto），第 5 个动作必须是
@@ -155,12 +134,12 @@ pub fn harness_prompt(
 3. `compile_and_check_harness`。失败就按诊断改，再编译。**改完必须重新编译**。
 4. 编译通过后做**一次 target 自检**（不是再跑 bash 乱试）：
    对照 target 契约逐个确认：这个 target 在 harness 里哪一行被调用？前置状态是什么？
-   参数覆盖了哪两侧？缺失的 target 补上再编译一次（最多补 2 次）；全部齐了再 `exit`。
+   参数覆盖了哪几侧？缺失的 target 补上再编译一次（最多补 2 次）；全部齐了再 `exit`。
 5. 不要用 bash 读代码或找文件：读用 open / search_file / find_file，bash 只留给编译。
 
 ## 完成后
 在 exit 的 reason 里写：harness 路径、用到的 API 列表，以及**每个 target 一行自检表**：
-`API | 调用位置 file:line | 前置状态 | 参数 | 覆盖的边`。缺 target 的轮次会被验收器判低依从性。
+`API | 调用位置 file:line | 前置状态 | 参数 | 覆盖的分支`。缺 target 的轮次会被验收器判低依从性。
 "
     )
 }
@@ -205,51 +184,83 @@ pub fn coverage_prompt(
     )
 }
 
-/// SeedAgent：读 harness 的字节解码协议 + crate 源码，批量生成结构化种子。
+/// SeedAgent：按每个 harness 的实际解码方式准备种子字节。
 ///
-/// 为什么需要 LLM：种子不是"随机字节"，而是**按 harness 协议编码的操作序列**；
-/// 要读到边界分支（容量满、len==cap、UTF-8 截断、迭代器结束），
-/// 必须先理解 harness 的字节布局，这正是模型读代码能做的事。
+/// 字节类目标的合法输入几乎都在 crate 仓库里（tests/fixtures/testdata、include_bytes!），
+/// 工具已经机械搬了一份到 `seeds/crate_*`；这里要 LLM 补的是这些样本覆盖不到的分支。
 pub fn seed_prompt(crate_name: &str, src_root: &str, out_root: &str) -> String {
     format!(
         "\
-你是 **SeedAgent**（Rust 版）。任务：为 `{crate_name}` 的 fuzz harness 生成**结构化种子**。
+你是 **SeedAgent**（Rust 版）。任务：为 `{crate_name}` 的 fuzz harness 准备**种子字节**。
 
 ## 路径
 - 源码树：`{src_root}`（用 `SRC/` 访问）
 - 产物目录：`{out_root}`（你只能写 `seeds/`）
 
 ## 输入
-- `{out_root}/harnesses/harness_*.rs`：本轮所有 harness。**先读它们的输入解码逻辑**
-  （每个字节/位如何映射到操作码、长度前缀、索引、终止条件）。
-- `SRC/` 的源码：找出能触发边界分支的 API 与期望参数（空、满、cap±1、UTF-8 边界、迭代器耗尽）。
+- `{out_root}/harnesses/harness_*.rs`：本轮所有 harness。**逐个读它的解码方式**：
+  它怎么从字节里取参数、什么时候提前返回、认什么格式。不同 harness 可以完全不同，
+  不要假设它们共用一种编码。
+- `{out_root}/seeds/crate_*`：工具已经从 crate 仓库的 `tests|fixtures|testdata|assets|examples`
+  和源码 `include_bytes!` 里机械搬来的真实样本。**先看这些**，它们是最有效的种子。
+- `SRC/` 的源码：找出能触发边界分支的 API 与期望参数。
 
-## 统一输入协议（所有 harness 共用，canonical v1）
-所有 harness 都调用工具生成的 `next_op`：输入按 **每 3 字节一条记录** 解码为
-`(code, a, b)`；不足 3 字节的尾部忽略。没有长度前缀，没有末尾长度字节。
-种子就是 3 字节记录的整数倍（可以是 0 字节 = 空输入）：
-- `code` 决定操作（0 push / 1 pop / 2 insert / 3 remove / 4 truncate / 5 clear /
-  6 extend / 7 get / 8 swap_remove / 9 retain / 10 drain / 11 splice /
-  12 reserve / 13 shrink_to_fit / 14 sort / 15 reverse）；
-- `a` 是索引/长度参数，`b` 是值；harness 会按 canonical 表做 clamp/guard。
-因为种子是**所有 harness 公用**的，不要针对某一个 harness 的私有编码写种子；
-按通用操作序列覆盖边界即可（空、1 条、满容量 push、insert 到 len、remove 0/len-1、
-drain 整段、retain 全删/全留、splice 边界）。
+## 写什么
+- harness 把输入整段交给 crate 解析（`&[u8]` / `&str` / `Read`）：种子就是**真实格式字节**，
+  长度由格式决定，没有统一上限（单文件别超过 1 MiB）。可以从 `seeds/crate_*` 截断/拼接/改字段，
+  也可以按源码里的格式说明拼；
+- harness 自己定义「字节 → 操作」的映射：按它的宽度（1/2/3/4 字节）编码操作序列；
+- 完全不知道格式时：写边界族（空、单字节、全 0、全 FF、交替、递增、UTF-8 边界、常见魔数前缀），
+  并在报告里说明你依据的是源码哪一段解码逻辑。**宁可不写，也不要编一个假装合法的格式。**
 
 ## 产物
-在 `seeds/` 写## 产物
-在 `seeds/` 写 **12–24 个**文件（文件名 `llm_<两位编号>`）。**用 `write_bin_to_file` 工具**，
+在 `seeds/` 写 **6–24 个**文件（文件名 `llm_<两位编号>`）。**用 `write_bin_to_file` 工具**，
 `hex` 参数就是原始输入字节的十六进制（如 `00ff10`）；`write_file` 只能写文本，写不了二进制。
-- 每个 ≤256 字节，且长度是 3 的整数倍；
-- 每个种子指向一个具体分支目标（例如：连续 9 条 code=0 把容量打满，再 code=2 插入）；
-- **不许让 harness 崩溃**：写完用 `bash` 跑
-  `'{out_root}/fuzzers/fuzzer_<id>/harness_<id>' seeds/<file>`（或编译产物路径），
-  exit 必须为 0；崩掉的种子立即删除或改写。
+- 每个种子要说明它瞄准的具体分支（例如：截断在 SOS 段之前、容量刚好打满）；
+- 写完用 `bash` 跑 `'{out_root}/fuzzers/fuzzer_<id>/harness_<id>' seeds/<file>` 验证；
+  正常路径应 exit=0。**崩掉的种子不要删**：保留文件，并在 exit 报告里写出文件名与崩溃行，
+  它可能是真的漏洞线索。
 - 不要修改 harness、不要写 seeds/ 以外的目录。
 
 ## 验收
-至少 8 个种子能让对应 harness 以 exit=0 跑完，且覆盖不同的边界目标。完成后 `exit`，
-报告里逐条写「文件名 → 目标分支 → 期望命中的 API」。
+至少 4 个种子能让对应 harness 以 exit=0 跑完（有 crate 自带样本时应显著更多），且覆盖不同分支。
+做不到就如实说明缺什么材料（例如 crate 里没有任何样本文件）。完成后 `exit`，报告里逐条写
+「文件名 → 目标分支 → 期望命中的 API」。
 "
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_prompt_does_not_impose_an_input_framing() {
+        let p = harness_prompt("demo", "/src", "/out", "0001", 600, "target: Demo::parse");
+        for forbidden in [
+            "canonical 输入协议",
+            "3 字节一条记录",
+            "不要自己重新分帧",
+            "canonical 操作表",
+            "长度前缀",
+        ] {
+            assert!(
+                !p.contains(forbidden),
+                "提示词仍在强制某种输入协议: {forbidden}"
+            );
+        }
+        assert!(p.contains("任意字节"), "{p}");
+        assert!(p.contains("本次编号：`0001`"), "{p}");
+        assert!(p.contains("SRC/"), "{p}");
+        assert!(p.contains("target: Demo::parse"), "契约必须注入: {p}");
+    }
+
+    #[test]
+    fn seed_prompt_does_not_cap_length_or_delete_crashes() {
+        let p = seed_prompt("demo", "/src", "/out");
+        assert!(!p.contains("3 的整数倍"), "{p}");
+        assert!(!p.contains("256 字节"), "{p}");
+        assert!(!p.contains("立即删除"), "{p}");
+        assert!(p.contains("crate_"), "种子提示应指向 crate 自带样本: {p}");
+    }
 }

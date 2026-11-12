@@ -75,6 +75,14 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     // 旧写法仍走 seed × harness 验收矩阵。
     let (_, auto_dict) = ff_agents::seed::ensure(&args.src, &env.root());
     let seeds_dir = env.root().join("seeds");
+    {
+        // 跨轮种子池：与 agent-round 同一套语义（池子按内容寻址，拷成 pool_<sha>）。
+        let pool = ff_agents::seed::seed_pool_dir(&env.root());
+        let n = ff_agents::seed::pool_materialize(&pool, &seeds_dir);
+        if n > 0 {
+            tracing::info!(files = n, dir = %pool.display(), "灌入跨轮种子池");
+        }
+    }
     let all_names = ff_agents::seed::seed_names(&seeds_dir);
     let mut canonical_ids: Vec<String> = Vec::new();
     let mut legacy_bins: Vec<(String, PathBuf)> = Vec::new();
@@ -95,11 +103,25 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     }
     let mut acceptance = if legacy_bins.is_empty() {
         ff_agents::seed::SeedAcceptance::default()
+    } else if ff_agents::seed::batch_accept_enabled() {
+        ff_agents::seed::accept_seeds_batch(
+            runner.as_ref(),
+            &seeds_dir,
+            &legacy_bins,
+            &env.root().join("state"),
+        )
+        .await
     } else {
-        ff_agents::seed::accept_seeds(&TokioRunner, &seeds_dir, &legacy_bins).await
+        ff_agents::seed::accept_seeds(runner.as_ref(), &seeds_dir, &legacy_bins).await
     };
     for id in &canonical_ids {
         acceptance.matrix.insert(id.clone(), all_names.clone());
+    }
+    // 3 字节 ops 种子只对调用 `next_op` 的 harness 有语义；非 canonical 槽不灌。
+    for (id, list) in acceptance.matrix.iter_mut() {
+        if !canonical_ids.iter().any(|x| x == id) {
+            list.retain(|n| !ff_agents::seed::is_op_seed(n));
+        }
     }
     if let Err(e) = ff_agents::seed::write_accepted(&seeds_dir, &acceptance.matrix) {
         tracing::warn!(error = %e, "写 seeds/accepted.json 失败（campaign-set 不灌种子）");
@@ -140,7 +162,6 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         let work = env.root().join("fuzzers").join(format!("fuzzer_{id}"));
         let corpus = work.join("corpus");
         std::fs::create_dir_all(&corpus).map_err(|e| FuzzForgeError::io(&corpus, e))?;
-        let canonical = canonical_ids.iter().any(|x| x == id);
         // 默认不读全局 corpus：显式 --base-corpus 才复制（跨 harness 并集是污染源）。
         let copied = match &args.base_corpus {
             Some(base) => snapshot_corpus(base, &corpus)?,
@@ -158,17 +179,33 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
                 }
             }
         }
-        // canonical 协议：所有 harness 共享同一份增长语料。
-        let shared_seeds = if canonical {
+        // 所有 harness 共享同一份增长语料：它只是字节，由各自 harness 解释。
+        let shared_seeds = {
             let shared = ff_agents::seed::shared_corpus_dir(&env.root());
             let n = ff_agents::seed::merge_corpus(&shared, &corpus);
             if n > 0 {
                 tracing::info!(harness = %id, files = n, "灌入共享 corpus");
             }
             n
-        } else {
-            0
         };
+        // 物化完成后用 libFuzzer 自己的 cmin 压一遍：一次批量 merge 换掉
+        // 之后把上万个文件逐个 init 的成本（慢目标还会因此超时）。
+        if ff_agents::seed::compact_enabled() {
+            let files = std::fs::read_dir(&corpus)
+                .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
+                .unwrap_or(0);
+            if files >= 64 {
+                let bin = binary_path(&args.src, id);
+                match ff_agents::seed::compact_corpus(runner.as_ref(), &bin, &corpus).await {
+                    Ok(n) => {
+                        tracing::info!(harness = %id, selected = n, "语料已最小化（batch merge）")
+                    }
+                    Err(e) => {
+                        tracing::warn!(harness = %id, error = %e, "语料最小化失败，保留原样")
+                    }
+                }
+            }
+        }
         tracing::info!(harness = %id, seeded = copied, seeds = seed_files, shared = shared_seeds, "campaign 槽位就绪");
         // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，/target 里的会被下一轮覆盖，
         // 所以 campaign 一编译完就把产物复制到 fuzzer 目录并记 sha（finding 的必需字段）。
@@ -275,15 +312,36 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             "所有 harness 都没通过准入（空输入即崩），详见 admission.md".to_string(),
         ));
     }
+    // 轮前快照：轮末据此 diff 出「本轮真正新增」的输入。
+    let corpus_snapshot: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        admitted
+            .iter()
+            .map(|s| (s.id.clone(), ff_agents::seed::corpus_key_set(&s.corpus)))
+            .collect();
     let outcomes = run_campaign_set(admitted).await?;
+    // 轮末：新增语料（libFuzzer 只写有 feature 增量的输入）并入跨轮种子池。
+    {
+        let pool = ff_agents::seed::seed_pool_dir(&env.root());
+        let (_, add_cap) = ff_agents::seed::pool_limits();
+        let mut pooled = 0u64;
+        for o in &outcomes {
+            let corpus = env
+                .root()
+                .join("fuzzers")
+                .join(format!("fuzzer_{}", o.id))
+                .join("corpus");
+            let before = corpus_snapshot.get(&o.id).cloned().unwrap_or_default();
+            pooled += ff_agents::seed::pool_ingest(&pool, 0, &before, &corpus, add_cap, 1 << 20);
+        }
+        if pooled > 0 {
+            tracing::info!(files = pooled, dir = %pool.display(), "新增语料已入种子池");
+        }
+    }
 
-    // 4) 轮末把 canonical harness 的 corpus 并入共享池（下一个 campaign 从同一份语料起步）。
+    // 4) 轮末把所有 harness 的 corpus 并入共享池（下一个 campaign 从同一份语料起步）。
     let shared = ff_agents::seed::shared_corpus_dir(&env.root());
     let mut merged_files = 0u64;
     for o in outcomes.iter().filter(|o| o.status.is_measured()) {
-        if !canonical_ids.iter().any(|id| id == &o.id) {
-            continue;
-        }
         let corpus = env
             .root()
             .join("fuzzers")
