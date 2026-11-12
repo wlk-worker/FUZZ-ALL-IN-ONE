@@ -100,6 +100,17 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；
 真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
 
+## 漏洞报告：`ff report`
+
+campaign 结束会自动生成 `<base>/findings-report.md`（也可手动
+`ff report --base <BASE>` 重新生成）。只有一个文件、两栏：
+
+- **一、确定的漏洞**：账本里 triage 为 confirmed / confirmed-injected；
+- **二、疑似漏洞（需人工判断）**：可复现但没有硬证据的 candidate。
+
+同一源码位置（`file:line`）的多次命中合并成一条，列出全部轮次、输入与复现命令。
+不写 json、不写裁决文件——人直接读这一份。
+
 ## 安全与隔离（读之前必须知道）
 
 - fuzz 目标会**执行不可信 crate 的代码**；当前实现只在文件系统层做写路径限制（只能写各自目录），

@@ -3,8 +3,8 @@
 ## 代码
 
 - 分支 `fix/campaign-truth`；本轮修复 guidance 前递断链、审计泄漏、归因口径、算术溢出证据类。
-- `cargo test --workspace` = **491 passed / 0 failed / 3 ignored**
-  （ff-agents 267、ff-cli 85、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
+- `cargo test --workspace` = **495 passed / 0 failed / 3 ignored**
+  （ff-agents 267、ff-cli 89、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
 - `cargo clippy --workspace --all-targets` = 0 error（仅 2 条历史 unused-import 警告）。
 
 ## 真实目标实测（非合成靶）
@@ -40,6 +40,16 @@ candidate 共 6 个（tiff 5、pltx 1），全部稳定复现 3/3，但被证据
   阳性对照全部 0 命中；rust-queries 0.1.40 没有 OOB / copy_from_slice 查询。
 - **引导同质化**：pltx-1 r10/r11 guidance 5-gram 相似度 92%——但这是**生成**相似度，
   且消费链本身是断的，不能作为结论。
+
+## 漏洞报告（`ff report`）
+
+campaign 结束自动写 `<base>/findings-report.md`，只有两栏：确定的漏洞 / 疑似漏洞。
+当前真实运行：
+
+| 运行 | 确定 | 疑似（合并后点数） |
+|---|---|---|
+| `tiff-1` | 0 | 1 个点（`image.rs:373`，5 次命中） |
+| `pltx-1` | 0 | 2 个点（`lex.rs:119`、`lex.rs:380`） |
 
 ## 仍未做
 

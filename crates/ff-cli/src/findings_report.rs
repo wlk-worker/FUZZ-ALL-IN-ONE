@@ -1,0 +1,407 @@
+//! 生成给人看的漏洞报告：`<base>/findings-report.md`。
+//!
+//! 只有两栏：
+//! - **确定的漏洞**：账本里 triage 为 confirmed / confirmed-injected；
+//! - **疑似漏洞（需人工判断）**：可复现但没有硬证据的 candidate。
+//!
+//! 同一源码位置（`file:line`）的多次命中合并成一个条目，列出全部轮次与输入。
+//! 不写 json、不写裁决文件、不做分桶之外的判断。
+
+use clap::Args;
+use ff_core::FuzzForgeError;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// `ff report` 的参数。
+#[derive(Debug, Clone, Args)]
+pub struct ReportArgs {
+    /// campaign 根目录（其下有 r1..rN）
+    #[arg(long, value_name = "PATH")]
+    pub base: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bucket {
+    Confirmed,
+    Suspected,
+}
+
+struct Hit {
+    round: u32,
+    anchor: String,
+    crate_name: String,
+    crate_version: String,
+    input: String,
+    repro: String,
+    expected: String,
+    replays: usize,
+    evidence: String,
+    api: String,
+    triage: String,
+}
+
+struct Group {
+    bucket: Bucket,
+    anchor: String,
+    api: String,
+    hits: Vec<Hit>,
+}
+
+/// 从重放栈顶取 `path:line` 锚点。
+fn anchor_of(stack_top: &str) -> String {
+    let t = stack_top.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let tail = t.rsplit(" at ").next().unwrap_or(t).trim().trim_end_matches(':');
+    if !(tail.contains(".rs:") || tail.starts_with("src/")) {
+        return String::new();
+    }
+    let parts: Vec<&str> = tail.rsplitn(3, ':').collect();
+    if parts.len() >= 2 && parts[parts.len() - 1].contains(".rs") {
+        // parts 反序：col, line, path
+        if parts.len() == 3 && parts[1].parse::<u32>().is_ok() {
+            return format!("{}:{}", parts[2], parts[1]);
+        }
+        if parts.len() == 2 && parts[0].parse::<u32>().is_ok() {
+            return format!("{}:{}", parts[1], parts[0]);
+        }
+    }
+    tail.to_string()
+}
+
+fn load(base: &Path) -> Result<Vec<(u32, Value)>, FuzzForgeError> {
+    if !base.is_dir() {
+        return Err(FuzzForgeError::config(format!(
+            "report 需要 campaign 根目录，`{}` 不存在",
+            base.display()
+        )));
+    }
+    let mut rounds: Vec<(u32, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(base)
+        .map_err(|e| FuzzForgeError::io(base, e))?
+        .flatten()
+    {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Some(rest) = name.strip_prefix('r') else {
+            continue;
+        };
+        let Ok(n) = rest.parse::<u32>() else {
+            continue;
+        };
+        rounds.push((n, p));
+    }
+    rounds.sort_by_key(|(n, _)| *n);
+
+    let mut out = Vec::new();
+    for (n, dir) in rounds {
+        let Ok(it) = std::fs::read_dir(dir.join("findings")) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = it
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+            .filter(|p| {
+                p.file_name()
+                    .map(|x| x.to_string_lossy() != "replay_candidates.json")
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        for p in files {
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            out.push((n, v));
+        }
+    }
+    Ok(out)
+}
+
+fn hit_of(round: u32, f: &Value) -> Hit {
+    let input = f
+        .get("trigger_input")
+        .and_then(|t| t.get("path"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
+    let top = f
+        .get("replays")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .and_then(|r| r.get("stack_top"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    Hit {
+        round,
+        crate_name: f
+            .get("crate_name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        crate_version: f
+            .get("crate_version")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        input,
+        repro: f
+            .get("repro_command")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        expected: f
+            .get("expected_vs_actual")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        replays: f
+            .get("replays")
+            .and_then(|r| r.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        evidence: f
+            .get("evidence_kind")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        api: f
+            .get("api_impl")
+            .and_then(|s| s.as_str())
+            .unwrap_or("?")
+            .to_string(),
+        triage: f
+            .get("triage")
+            .and_then(|s| s.as_str())
+            .unwrap_or("candidate")
+            .to_string(),
+        anchor: anchor_of(top),
+    }
+}
+
+fn group(hits: Vec<Hit>) -> Vec<Group> {
+    let mut map: BTreeMap<(bool, String), Group> = BTreeMap::new();
+    for h in hits {
+        let confirmed = matches!(h.triage.as_str(), "confirmed" | "confirmed-injected");
+        let key = (confirmed, h.anchor.clone());
+        map.entry(key)
+            .or_insert_with(|| Group {
+                bucket: if confirmed {
+                    Bucket::Confirmed
+                } else {
+                    Bucket::Suspected
+                },
+                anchor: h.anchor.clone(),
+                api: h.api.clone(),
+                hits: Vec::new(),
+            })
+            .hits
+            .push(h);
+    }
+    let mut out: Vec<Group> = map.into_values().collect();
+    for g in &mut out {
+        g.hits.sort_by_key(|h| h.round);
+    }
+    out.sort_by(|a, b| {
+        (a.bucket as u8)
+            .cmp(&(b.bucket as u8))
+            .then(a.anchor.cmp(&b.anchor))
+            .then(a.api.cmp(&b.api))
+    });
+    out
+}
+
+/// 渲染报告文本。
+pub fn render(base: &Path, groups: &[Group]) -> String {
+    let confirmed: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Confirmed).collect();
+    let suspected: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Suspected).collect();
+    let crate_name = groups
+        .iter()
+        .flat_map(|g| g.hits.iter())
+        .map(|h| h.crate_name.clone())
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "?".to_string());
+    let crate_version = groups
+        .iter()
+        .flat_map(|g| g.hits.iter())
+        .map(|h| h.crate_version.clone())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let hits_of = |rows: &[&Group]| rows.iter().map(|g| g.hits.len()).sum::<usize>();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# 漏洞报告：{} {}\n\n",
+        crate_name,
+        if crate_version.is_empty() { "" } else { &crate_version }
+    ));
+    out.push_str(&format!("- 来源：`{}`\n", base.display()));
+    out.push_str(&format!(
+        "- 确定：**{}** 条（{} 次命中）；疑似：**{}** 条（{} 次命中，按源码位置合并）\n",
+        confirmed.len(),
+        hits_of(&confirmed),
+        suspected.len(),
+        hits_of(&suspected)
+    ));
+    out.push_str(
+        "\n> 确定 = 账本里有硬证据（sanitizer / oracle）；疑似 = 可复现但证据不够硬，需人工判断。\n",
+    );
+    out.push_str("\n> 疑似条目多半是 panic 类。判断危害时，先按发布版语义重放（关掉\n> overflow-checks / debug-assertions）：只在调试断言下成立的应排除。\n");
+
+    let mut section = |title: &str, rows: &[&Group], empty: &str| {
+        out.push_str(&format!("\n## {title}\n\n"));
+        if rows.is_empty() {
+            out.push_str(empty);
+            out.push('\n');
+            return;
+        }
+        for (i, g) in rows.iter().enumerate() {
+            let h0 = &g.hits[0];
+            out.push_str(&format!(
+                "\n### {}. `{}`（{}）\n\n",
+                i + 1,
+                g.api,
+                if g.anchor.is_empty() { "-" } else { &g.anchor }
+            ));
+            out.push_str(&format!(
+                "- 证据类别：`{}`；重放：{}/3\n",
+                h0.evidence, h0.replays
+            ));
+            out.push_str(&format!(
+                "- 命中轮次：{}\n",
+                g.hits
+                    .iter()
+                    .map(|h| format!("r{}", h.round))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+            out.push_str(&format!("- 期望/实际：{}\n", h0.expected));
+            out.push_str(&format!("- 输入：`{}`\n", h0.input));
+            out.push_str(&format!("- 复现：`{}`\n", h0.repro));
+            if g.hits.len() > 1 {
+                out.push_str("- 同一点的其他输入：\n");
+                for h in &g.hits[1..] {
+                    out.push_str(&format!("  - `{}`\n", h.input));
+                }
+            }
+        }
+    };
+    section("一、确定的漏洞", &confirmed, "（无）");
+    section("二、疑似漏洞（需人工判断）", &suspected, "（无）");
+    out
+}
+
+/// 生成并写入 `<base>/findings-report.md`。
+pub fn run(args: ReportArgs) -> Result<(), FuzzForgeError> {
+    let raw = load(&args.base)?;
+    let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
+    let md = render(&args.base, &groups);
+    let path = args.base.join("findings-report.md");
+    ff_store::atomic::atomic_write(&path, md.as_bytes())?;
+    println!(
+        "report: 确定 {} / 疑似 {} → {}",
+        groups.iter().filter(|g| g.bucket == Bucket::Confirmed).count(),
+        groups.iter().filter(|g| g.bucket == Bucket::Suspected).count(),
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base(tag: &str) -> PathBuf {
+        let b = std::env::temp_dir().join(format!("ff-report-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::create_dir_all(&b).expect("base");
+        b
+    }
+
+    fn finding(b: &Path, triage: &str, top: &str) -> Value {
+        let input = b.join("in.bin");
+        std::fs::write(&input, b"x").expect("input");
+        json!({
+            "api_impl": "Image::from_reader",
+            "trigger_input": {"path": input.display().to_string(), "sha256": "a", "bytes": 1},
+            "expected_vs_actual": "expected exit=0",
+            "repro_command": "harness in.bin",
+            "replays": [
+                {"exit_code": -1, "stack_top": top},
+                {"exit_code": -1, "stack_top": top},
+                {"exit_code": -1, "stack_top": top}
+            ],
+            "triage": triage,
+            "evidence_kind": "unknown"
+        })
+    }
+
+    fn write(b: &Path, round: &str, name: &str, v: &Value) {
+        let d = b.join(round).join("findings");
+        std::fs::create_dir_all(&d).expect("dir");
+        std::fs::write(d.join(name), serde_json::to_vec(v).expect("json")).expect("write");
+    }
+
+    #[test]
+    fn two_sections_and_merge_by_anchor() {
+        let b = base("two");
+        let top = "thread '<unnamed>' panicked at /x/src/decoder/image.rs:373:20";
+        write(&b, "r1", "r1-0001.json", &finding(&b, "confirmed", top));
+        write(&b, "r2", "r2-0001.json", &finding(&b, "candidate", top));
+        let raw = load(&b).expect("load");
+        let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
+        assert_eq!(groups.len(), 2, "确定/疑似各一组，不跨桶合并");
+        let md = render(&b, &groups);
+        assert!(md.contains("## 一、确定的漏洞"));
+        assert!(md.contains("## 二、疑似漏洞"));
+        assert!(md.contains("Image::from_reader"));
+        assert!(md.contains("/x/src/decoder/image.rs:373"));
+    }
+
+    #[test]
+    fn same_bucket_merges_rounds_and_lists_inputs() {
+        let b = base("merge");
+        let top = "thread panicked at /x/src/a.rs:10:4";
+        write(&b, "r1", "r1-0001.json", &finding(&b, "candidate", top));
+        write(&b, "r3", "r3-0001.json", &finding(&b, "candidate", top));
+        let raw = load(&b).expect("load");
+        let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].hits.len(), 2);
+        let md = render(&b, &groups);
+        assert!(md.contains("r1、r3"), "{md}");
+        assert!(md.contains("其他输入"), "{md}");
+    }
+
+    #[test]
+    fn empty_run_says_none() {
+        let b = base("empty");
+        let raw = load(&b).expect("load");
+        assert!(raw.is_empty());
+        let md = render(&b, &[]);
+        assert!(md.contains("（无）"));
+    }
+
+    #[test]
+    fn writes_findings_report_file() {
+        let b = base("write");
+        let top = "thread panicked at src/a.rs:1:1";
+        write(&b, "r1", "r1-0001.json", &finding(&b, "candidate", top));
+        run(ReportArgs { base: b.clone() }).expect("run");
+        assert!(b.join("findings-report.md").is_file());
+        let md = std::fs::read_to_string(b.join("findings-report.md")).expect("md");
+        assert!(md.contains("疑似：**1** 条"), "{md}");
+    }
+}

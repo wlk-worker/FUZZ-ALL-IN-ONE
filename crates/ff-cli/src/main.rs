@@ -28,6 +28,7 @@ mod campaign_driver;
 mod campaign_runner;
 mod coverage_cmd;
 mod findings_cmd;
+mod findings_report;
 mod minimize_cmd;
 mod guidance_cmd;
 mod panic_cmd;
@@ -94,6 +95,8 @@ enum Command {
     Minimize(MinimizeCliArgs),
     /// 多轮驱动器：guidance 前递 + 分母冻结 + 每轮覆盖 + 断点续跑 + report.md
     Campaign(CampaignCliArgs),
+    /// 生成给人看的漏洞报告（确定 / 疑似 两栏），写 <base>/findings-report.md
+    Report(findings_report::ReportArgs),
     /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
     Triage(TriageCliArgs),
     /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
@@ -393,6 +396,7 @@ async fn main() -> ExitCode {
         Command::Guidances(args) => guidances_command(args).await,
         Command::PanicTable(args) => panic_cmd::run(&args.src, &args.out),
         Command::Campaign(args) => campaign_command(args).await,
+        Command::Report(args) => findings_report::run(args),
         Command::Minimize(args) => minimize_cmd::run(minimize_cmd::MinimizeArgs {
             out: args.out,
             src: args.src,
@@ -481,7 +485,8 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         )));
     }
     let (pk, pfs, pae, pme, pbudget) = preset;
-    campaign_driver::run(campaign_driver::CampaignArgs {
+    let base = args.base.clone();
+    let res = campaign_driver::run(campaign_driver::CampaignArgs {
         crate_name: args.crate_name,
         src: args.src,
         base: args.base,
@@ -495,7 +500,12 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         total_budget: args.total_budget,
         total_secs: args.total_secs,
     })
-    .await
+    .await;
+    // 收尾产物：给人看的漏洞报告（确定/疑似两栏）。失败只 warn，不改 campaign 结果。
+    if let Err(e) = findings_report::run(findings_report::ReportArgs { base: base.clone() }) {
+        tracing::warn!(error = %e, "findings-report 生成失败（campaign 结果不受影响）");
+    }
+    res
 }
 
 /// 日志初始化：默认 info，可用 `RUST_LOG` 覆盖；输出到 stderr 以免污染 status。
