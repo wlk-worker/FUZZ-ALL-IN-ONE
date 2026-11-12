@@ -198,7 +198,12 @@ struct Input {
 pub struct RoundStat {
     pub round: String,
     pub round_no: u32,
-    /// 有 `campaign_round_complete.json`（agent-round + coverage + findings 全成功）。
+    /// marker 的 `status`：complete / degraded / failed / missing。
+    /// **degraded 不算完成轮次**（与 campaign_driver 的 `completed_rounds` 口径一致）。
+    pub status: String,
+    /// marker 里的 reason（degraded/failed 时非空）。
+    pub reason: String,
+    /// `status == "complete"`。
     pub complete: bool,
     /// findings/*.json 的条数（含解析失败的）。
     pub findings: usize,
@@ -206,6 +211,45 @@ pub struct RoundStat {
     pub near_misses: usize,
     pub unclassified: usize,
     pub llm_error: usize,
+}
+
+/// 读一轮的状态：优先 `campaign_round_complete.json` 的 `status`/`reason`，
+/// 没有 marker 时退回 `round_verdict.json`；两处都没有 = `missing`（不算完成）。
+///
+/// 注意：只有 `status == "complete"` 才算完成——`degraded` 的轮次 findings 仍然有效，
+/// 但覆盖增益未被证实，不能在我的清单里显示成"完成"。
+fn round_status(dir: &Path) -> (String, String) {
+    let read = |name: &str| -> Option<serde_json::Value> {
+        let text = std::fs::read_to_string(dir.join(name)).ok()?;
+        serde_json::from_str(&text).ok()
+    };
+    if let Some(v) = read("campaign_round_complete.json") {
+        let status = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("complete")
+            .to_string();
+        let reason = v
+            .get("reason")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        return (status, reason);
+    }
+    if let Some(v) = read("round_verdict.json") {
+        let status = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("missing")
+            .to_string();
+        let reason = v
+            .get("reason")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        return (status, reason);
+    }
+    ("missing".to_string(), String::new())
 }
 
 /// 从 `findings.md` 里读计数行（缺失字段按 0）。
@@ -262,10 +306,13 @@ pub fn scan(
     let mut parse_errors = Vec::new();
     let mut round_stats: Vec<RoundStat> = Vec::new();
     for (n, dir) in rounds {
+        let (status, reason) = round_status(&dir);
         let mut stat = RoundStat {
             round: format!("r{n}"),
             round_no: n,
-            complete: dir.join("campaign_round_complete.json").is_file(),
+            complete: status == "complete",
+            status,
+            reason,
             ..RoundStat::default()
         };
         if let Ok(text) = std::fs::read_to_string(dir.join("findings.md")) {
@@ -467,8 +514,14 @@ pub fn read_decisions(base: &Path) -> (BTreeMap<String, Decision>, Vec<(usize, S
     let path = base.join("review_decisions.jsonl");
     let mut map = BTreeMap::new();
     let mut bad = Vec::new();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (map, bad);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        // 文件不存在 = 还没人裁决，合法；其它读错误必须可见。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (map, bad),
+        Err(e) => {
+            bad.push((0, format!("读裁决文件失败: {e}")));
+            return (map, bad);
+        }
     };
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -499,9 +552,14 @@ pub fn render_md(
     let mut out = String::new();
     out.push_str("# 人工核验清单（findings review）\n\n");
     out.push_str(&format!("- campaign: `{}`\n", base.display()));
+    let confirmed_injected = entries
+        .iter()
+        .filter(|e| e.bucket == Bucket::Confirmed && e.injected)
+        .count();
     out.push_str(&format!(
-        "- 计数：确定 **{}** / 待人工判定 **{}** / 无法判定 **{}**；解析失败 **{}** 条\n",
-        count(Bucket::Confirmed),
+        "- 计数：确定 **{}**（其中注入靶子 {}）/ 待人工判定 **{}** / 无法判定 **{}**；解析失败 **{}** 条\n",
+        count(Bucket::Confirmed).saturating_sub(confirmed_injected),
+        confirmed_injected,
         count(Bucket::Suspected),
         count(Bucket::Undecided),
         parse_errors.len()
@@ -518,7 +576,7 @@ pub fn render_md(
     );
 
     if !round_stats.is_empty() {
-        out.push_str("\n## 轮次覆盖\n\n| 轮 | 完成 | findings | candidate | near_misses | unclassified | llm_error |\n");
+        out.push_str("\n## 轮次覆盖\n\n| 轮 | 状态 | findings | candidate | near_misses | unclassified | llm_error |\n");
         out.push_str("|---|---|---|---|---|---|---|\n");
         let mut sum = [0usize; 5];
         for r in round_stats {
@@ -527,22 +585,24 @@ pub fn render_md(
             sum[2] += r.near_misses;
             sum[3] += r.unclassified;
             sum[4] += r.llm_error;
+            let state = if r.reason.is_empty() {
+                escape_md(&r.status)
+            } else {
+                format!("{}（{}）", escape_md(&r.status), escape_md(&r.reason))
+            };
             out.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} | {} |\n",
-                r.round,
-                if r.complete { "是" } else { "否" },
-                r.findings,
-                r.candidate,
-                r.near_misses,
-                r.unclassified,
-                r.llm_error
+                r.round, state, r.findings, r.candidate, r.near_misses, r.unclassified, r.llm_error
             ));
         }
         out.push_str(&format!(
             "| 合计 | - | {} | {} | {} | {} | {} |\n",
             sum[0], sum[1], sum[2], sum[3], sum[4]
         ));
-        out.push_str("\n> near_misses/unclassified 不进三桶，但必须可见；缺轮或“完成=否”说明清单不完整。\n");
+        out.push_str(
+            "\n> near_misses/unclassified 不进三桶，但必须可见；状态≠complete（degraded/failed/missing）\
+             表示该轮覆盖增益未被证实或轮次未完成，findings 仍有效，但清单不完整。\n",
+        );
     }
 
     for (bucket, title, hint) in [
@@ -628,7 +688,7 @@ pub fn render_md(
             if let Some(d) = &e.decision {
                 out.push_str(&format!(
                     "| {} | `{}` | `{}` | {} |\n",
-                    d.verdict,
+                    escape_md(&d.verdict),
                     e.id,
                     escape_md(&e.api_impl),
                     escape_md(&d.note)
@@ -788,8 +848,12 @@ pub fn append_report_line(base: &Path, summary: &ReviewSummary) {
         .collect::<Vec<_>>()
         .join("\n");
     let line = format!(
-        "\n- review: 确定 {} / 待人工判定 {} / 无法判定 {}（解析失败 {}）→ `review.md`\n",
-        summary.confirmed, summary.suspected, summary.undecided, summary.parse_errors
+        "\n- review: 确定 {}（其中注入 {}）/ 待人工判定 {} / 无法判定 {}（解析失败 {}）→ `review.md`\n",
+        summary.confirmed.saturating_sub(summary.confirmed_injected),
+        summary.confirmed_injected,
+        summary.suspected,
+        summary.undecided,
+        summary.parse_errors
     );
     if let Err(e) = ff_store::atomic::atomic_write(&path, format!("{filtered}{line}").as_bytes()) {
         tracing::warn!(error = %e, "写 report.md 的 review 行失败");
@@ -1065,8 +1129,45 @@ mod round_coverage_tests {
         assert_eq!(rounds[2].round, "r10", "轮次必须按数字排序");
         let md = render_md(&base, &entries, &errs, &rounds, &[], &[]);
         assert!(md.contains("轮次覆盖"), "{md}");
-        assert!(md.contains("| r10 | 否 |"), "{md}");
+        assert!(md.contains("| r10 | missing |"), "{md}");
         assert!(md.contains("near_misses"), "{md}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn degraded_round_is_not_marked_complete() {
+        let base = std::env::temp_dir().join(format!("ff-review-degraded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("r1")).expect("r1");
+        fs::write(
+            base.join("r1/campaign_round_complete.json"),
+            r#"{"status":"degraded","reason":"guidance_gain_unmeasured"}"#,
+        )
+        .expect("marker");
+        let (_, _, rounds) = scan(&base).expect("scan");
+        assert!(!rounds[0].complete, "degraded 不能算完成");
+        assert_eq!(rounds[0].status, "degraded");
+        let md = render_md(&base, &[], &[], &rounds, &[], &[]);
+        assert!(
+            md.contains("degraded（guidance_gain_unmeasured）"),
+            "清单必须显示状态与原因: {md}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round_verdict_is_used_when_marker_missing() {
+        let base = std::env::temp_dir().join(format!("ff-review-verdict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("r1")).expect("r1");
+        fs::write(
+            base.join("r1/round_verdict.json"),
+            r#"{"status":"failed","reason":"llm error"}"#,
+        )
+        .expect("verdict");
+        let (_, _, rounds) = scan(&base).expect("scan");
+        assert_eq!(rounds[0].status, "failed");
+        assert!(!rounds[0].complete);
         let _ = fs::remove_dir_all(&base);
     }
 

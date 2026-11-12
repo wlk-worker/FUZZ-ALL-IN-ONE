@@ -114,8 +114,9 @@ campaign 结束时会自动生成 `<base>/review.md`（也可以手动
 **不合并行**：同一锚点跨轮出现几次就列几行（`dup_group` 相同，供人工折叠），避免丢失复现命令。
 清单里每条 details 给出**完整 id**（裁决文件按全等匹配）；写错 id 或格式坏的行会进
 “裁决未生效”一节，不会静默不生效。
-清单顶部给出**每轮覆盖**（完成标记 / findings / candidate / near_misses / unclassified / llm_error），
-缺轮或“完成=否”会直接标出来，避免把不完整的清单当成全量。
+清单顶部给出**每轮覆盖**（marker 的 status/reason / findings / candidate / near_misses /
+unclassified / llm_error）。只有 `status=complete` 才算完成；`degraded`/`failed`/`missing`
+会连同原因直接标出来，避免把不完整的清单当成全量。
 人工裁决写 `<base>/review_decisions.jsonl`（append-only，一行一条），review 只读它做 join、
 永不改写；`review.json`/`review_status.json` 是派生视图。
 

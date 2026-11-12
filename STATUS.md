@@ -3,8 +3,8 @@
 ## 代码
 
 - 分支 `fix/campaign-truth`；本轮修复 guidance 前递断链、审计泄漏、归因口径、算术溢出证据类。
-- `cargo test --workspace` = **506 passed / 0 failed / 3 ignored**
-  （ff-agents 267、ff-cli 100、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
+- `cargo test --workspace` = **508 passed / 0 failed / 3 ignored**
+  （ff-agents 267、ff-cli 102、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
 - `cargo clippy --workspace --all-targets` = 0 error（仅 2 条历史 unused-import 警告）。
 
 ## 真实目标实测（非合成靶）
