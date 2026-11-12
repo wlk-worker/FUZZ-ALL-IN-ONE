@@ -47,6 +47,56 @@ impl CampaignArgs {
     }
 }
 
+/// 把 `r{n-1}/coverage_guidance` 前递到 `rN/inputs/prev_guidance`。
+///
+/// 历史 bug（2026-11-12 定位）：这里曾把 r1..r(n-1) 全池拷进来、同名只拷第一个；
+/// guidance 文件名是 `harness_<id>_s<n>_guidance.md`，而 harness id 每轮从 0001
+/// 重新编号 → 跨轮文件名相撞 → r3 之后消费的全是 r1 的 guidance
+/// （pltx-1 的 r3/r5/r11 实测 11/12 份 sha 等于 r1）。注释里承诺的
+/// `state/guidance_used.json` 过滤从未实现，不要再依赖它。
+fn forward_guidance(
+    base: &Path,
+    n: u32,
+    out: &Path,
+) -> Result<(), FuzzForgeError> {
+    if n <= 1 {
+        return Ok(());
+    }
+    let prev = base.join(format!("r{}", n - 1)).join("coverage_guidance");
+    let it = std::fs::read_dir(&prev).map_err(|e| {
+        FuzzForgeError::State(format!(
+            "R{n} 需要上一轮 guidance，但 `{}` 读不到：{e}",
+            prev.display()
+        ))
+    })?;
+    let dest_dir = out.join("inputs/prev_guidance");
+    for e in it.flatten() {
+        let p = e.path();
+        let is_md = p.extension().map(|x| x == "md").unwrap_or(false);
+        let is_meta = p
+            .file_name()
+            .map(|x| x.to_string_lossy() == "provenance.json")
+            .unwrap_or(false);
+        if is_md
+            && p.file_name()
+                .map(|x| x.to_string_lossy().starts_with('_'))
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        if (is_md && ff_agents::session::is_guidance_file(&p)) || is_meta {
+            if let Some(name) = p.file_name() {
+                // 覆盖写：目标目录里若残留旧的同名文件，用上一轮的正确内容纠正它。
+                std::fs::copy(&p, dest_dir.join(name)).map_err(|e| {
+                    FuzzForgeError::State(format!("R{n} 拷贝 guidance `{}` 失败：{e}", p.display()))
+                })?;
+            }
+        }
+    }
+    verify_forwarded_guidance(&prev, &dest_dir)
+        .map_err(|e| FuzzForgeError::State(format!("R{n} guidance 前递校验失败：{e}")))
+}
+
 /// 本轮输入必须与上一轮产物逐字节一致，否则"进化链"是假的。
 ///
 /// 只比 guidance 文件（`_degraded.md` 和 `provenance.json` 不参与）：
@@ -712,54 +762,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
             .map_err(|e| FuzzForgeError::io(&out, e))?;
-        // guidance 前递：**只前递上一轮**，并逐字节校验。
-        //
-        // 历史 bug（2026-11-12 定位）：这里曾把 r1..r(n-1) 全池拷进来、同名只拷第一个；
-        // guidance 文件名是 `harness_<id>_s<n>_guidance.md`，而 harness id 每轮从 0001
-        // 重新编号 → 跨轮文件名相撞 → r3 之后消费的全是 r1 的 guidance
-        // （pltx-1 的 r3/r5/r11 实测 11/12 份 sha 等于 r1）。注释里承诺的
-        // `state/guidance_used.json` 过滤从未实现，不要再依赖它。
-        if n > 1 {
-            let prev = args
-                .base
-                .join(format!("r{}", n - 1))
-                .join("coverage_guidance");
-            let it = std::fs::read_dir(&prev).map_err(|e| {
-                FuzzForgeError::State(format!(
-                    "R{n} 需要上一轮 guidance，但 `{}` 读不到：{e}",
-                    prev.display()
-                ))
-            })?;
-            for e in it.flatten() {
-                let p = e.path();
-                let is_md = p.extension().map(|x| x == "md").unwrap_or(false);
-                let is_meta = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy() == "provenance.json")
-                    .unwrap_or(false);
-                if is_md
-                    && p.file_name()
-                        .map(|n| n.to_string_lossy().starts_with('_'))
-                        .unwrap_or(true)
-                {
-                    continue;
-                }
-                if (is_md && ff_agents::session::is_guidance_file(&p)) || is_meta {
-                    if let Some(name) = p.file_name() {
-                        let dest = out.join("inputs/prev_guidance").join(name);
-                        std::fs::copy(&p, &dest).map_err(|e| {
-                            FuzzForgeError::State(format!(
-                                "R{n} 拷贝 guidance `{}` 失败：{e}",
-                                p.display()
-                            ))
-                        })?;
-                    }
-                }
-            }
-            verify_forwarded_guidance(&prev, &out.join("inputs/prev_guidance")).map_err(|e| {
-                FuzzForgeError::State(format!("R{n} guidance 前递校验失败：{e}"))
-            })?;
-        }
+        forward_guidance(&args.base, n, &out)?;
 
         println!(
             "[campaign] ==== R{n}/{} start ====",
@@ -2149,5 +2152,59 @@ mod streak_tests {
         std::fs::remove_file(dst.join("harness_0006_s1_guidance.md")).expect("rm");
         assert!(verify_forwarded_guidance(&prev, &dst).is_err(), "缺文件必须拒绝");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn guidance_text(tag: &str) -> String {
+        format!(
+            "## 目标 API 组\n- `a::{tag}1`、`a::{tag}2`、`a::{tag}3`\n## 必需 helper\n- h\n## 期望参数值\n- 1\n"
+        )
+    }
+
+    #[test]
+    fn forwarding_takes_previous_round_when_names_collide() {
+        // 回归：harness id 每轮重置 → 不同轮的 guidance 文件名完全相同。
+        // 前递必须取 r2 的内容，而不是先到先得的 r1。
+        let base = std::env::temp_dir().join(format!("ff-fwd2-{}", std::process::id()));
+        let r1 = base.join("r1/coverage_guidance");
+        let r2 = base.join("r2/coverage_guidance");
+        std::fs::create_dir_all(&r1).expect("r1");
+        std::fs::create_dir_all(&r2).expect("r2");
+        let name = "harness_0006_s1_guidance.md";
+        std::fs::write(r1.join(name), guidance_text("old")).expect("w1");
+        std::fs::write(r2.join(name), guidance_text("new")).expect("w2");
+        let out = base.join("r3");
+        std::fs::create_dir_all(out.join("inputs/prev_guidance")).expect("out");
+        // 目标目录里先放旧内容（模拟历史实现留下的脏文件）
+        std::fs::write(out.join("inputs/prev_guidance").join(name), guidance_text("old")).expect("w3");
+
+        forward_guidance(&base, 3, &out).expect("forward");
+        let got = std::fs::read_to_string(out.join("inputs/prev_guidance").join(name)).expect("read");
+        assert_eq!(got, guidance_text("new"), "必须用 r2 的内容覆盖旧文件");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forwarding_rejects_extra_stale_files() {
+        let base = std::env::temp_dir().join(format!("ff-fwd3-{}", std::process::id()));
+        let r2 = base.join("r2/coverage_guidance");
+        std::fs::create_dir_all(&r2).expect("r2");
+        let name = "harness_0006_s1_guidance.md";
+        std::fs::write(r2.join(name), guidance_text("new")).expect("w2");
+        let out = base.join("r3");
+        let dst = out.join("inputs/prev_guidance");
+        std::fs::create_dir_all(&dst).expect("out");
+        // 残留一个上一轮不存在的 guidance：文件名集合不一致，必须报错。
+        std::fs::write(dst.join("harness_0006_s9_guidance.md"), guidance_text("stale")).expect("w");
+        assert!(forward_guidance(&base, 3, &out).is_err(), "多余文件必须拒绝");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forwarding_without_previous_round_fails_loudly() {
+        let base = std::env::temp_dir().join(format!("ff-fwd4-{}", std::process::id()));
+        let out = base.join("r3");
+        std::fs::create_dir_all(&out).expect("out");
+        assert!(forward_guidance(&base, 3, &out).is_err(), "缺上一轮目录必须报错");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
