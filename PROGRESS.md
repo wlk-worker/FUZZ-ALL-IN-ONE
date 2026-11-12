@@ -812,6 +812,24 @@ panicked at src/decoder/image.rs:373:20: attempt to multiply with overflow
 sanitizer / oracle-assert，算术溢出 panic 不在其中。是否把它单列成一类 confirmed，
 是产品口径决定（见待办）。
 
+### 实测：溢出候选在 release 下无害，只有 index panic 有真实影响（2026-11-12）
+
+方法：把 fuzz 构建的 `[profile.release] overflow-checks` 关掉（并关 debug-assertions），
+用 ASan 重新编译同一个 harness，重放当初的 crash 输入。这样跑的就是 crate 发布时的语义。
+
+| 站点 | 类别 | 关闭 overflow-checks 后重放 | 危害 |
+|---|---|---|---|
+| `image.rs:373`（5 条） | u32 乘法溢出，用于 chunk 数校验比较 | **exit=0，无 panic、无 ASan** | release 静默回绕；下游 `chunk_offsets[chunk]` 是安全索引，最多 panic。未证明可利用 |
+| `lex.rs:380`（4 条） | usize 乘法溢出，用于十六进制字符码 | **exit=0，无 panic、无 ASan** | 解析出错误数值；后续 char 合法性检查会拒绝。未证明可利用 |
+| `lex.rs:119`（2 条） | slice index out of bounds | **exit=77，3/3 重放**（与 overflow-checks 无关） | 公开 API `push_mathml` / `write_mathml`（宏展开路径）可达 → **DoS panic**；不是内存安全 |
+
+结论：
+- **不要**开 `FF_CONFIRM_ARITHMETIC`：那等于把 9 条"发布版无害"的记录算成 confirmed；
+- 只有 `lex.rs:119` 有真实发布版影响（DoS）。要进 headline，应新增 `panic-dos` 类，
+  判据 = crate 帧 + 3/3 重放 + **公开入口可达**（harness 只用 `push_mathml`/`write_mathml`/`Parser`），
+  去重后 1 条（pulldown-latex）。
+- 探针只改了 run 副本里的 `fuzz/Cargo.toml`，跑完已逐字节恢复（两处 `profile` 计数为 0）。
+
 ## Phase 0 审计：guidance A/B（2026-11-11 夜）
 
 ### 要回答的问题
