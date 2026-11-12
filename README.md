@@ -100,26 +100,6 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；
 真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
 
-## 人工核验清单：`ff review`
-
-campaign 结束时会自动生成 `<base>/review.md`（也可以手动
-`ff review --base <BASE>` 重新生成）。所有 findings 按**证据**分三桶，工具不做最终定性：
-
-| 桶 | 判据 | 人要做什么 |
-|---|---|---|
-| 确定 | triage 为 confirmed，**且**证据类别过硬证据白名单（sanitizer / oracle-assert；或显式开 `FF_CONFIRM_ARITHMETIC`）。不达标的会降级并标注；`confirmed-injected` 单独标“注入靶子”，不计入真 crate 漏洞 | 复核证据链与三次重放 |
-| 待人工判定 | candidate + 3/3 非 0 重放 + 锚点在 `<base>/src` + 输入还在（可复现性由入库门槛保证，本次**未重跑**） | 判断危害；在发布版语义下重放（关 overflow-checks/debug-assertions） |
-| 无法判定 | 缺重放 / 缺输入 / 无锚点 / 锚点不在源码，每条带原因码 | 按原因码补证据或重跑 |
-
-**不合并行**：同一锚点跨轮出现几次就列几行（`dup_group` 相同，供人工折叠），避免丢失复现命令。
-清单里每条 details 给出**完整 id**（裁决文件按全等匹配）；写错 id 或格式坏的行会进
-“裁决未生效”一节，不会静默不生效。
-清单顶部给出**每轮覆盖**（marker 的 status/reason / findings / candidate / near_misses /
-unclassified / llm_error）。只有 `status=complete` 才算完成；`degraded`/`failed`/`missing`
-会连同原因直接标出来，避免把不完整的清单当成全量。
-人工裁决写 `<base>/review_decisions.jsonl`（append-only，一行一条），review 只读它做 join、
-永不改写；`review.json`/`review_status.json` 是派生视图。
-
 ## 安全与隔离（读之前必须知道）
 
 - fuzz 目标会**执行不可信 crate 的代码**；当前实现只在文件系统层做写路径限制（只能写各自目录），

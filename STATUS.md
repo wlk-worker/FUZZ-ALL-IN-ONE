@@ -3,8 +3,8 @@
 ## 代码
 
 - 分支 `fix/campaign-truth`；本轮修复 guidance 前递断链、审计泄漏、归因口径、算术溢出证据类。
-- `cargo test --workspace` = **508 passed / 0 failed / 3 ignored**
-  （ff-agents 267、ff-cli 102、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
+- `cargo test --workspace` = **491 passed / 0 failed / 3 ignored**
+  （ff-agents 267、ff-cli 85、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
 - `cargo clippy --workspace --all-targets` = 0 error（仅 2 条历史 unused-import 警告）。
 
 ## 真实目标实测（非合成靶）
@@ -40,19 +40,6 @@ candidate 共 6 个（tiff 5、pltx 1），全部稳定复现 3/3，但被证据
   阳性对照全部 0 命中；rust-queries 0.1.40 没有 OOB / copy_from_slice 查询。
 - **引导同质化**：pltx-1 r10/r11 guidance 5-gram 相似度 92%——但这是**生成**相似度，
   且消费链本身是断的，不能作为结论。
-
-## 人工核验清单（`ff review`）
-
-campaign 结束自动生成 `<base>/review.md` + `review.json`，按证据分三桶：
-
-| 桶 | 判据 | 当前真实运行 |
-|---|---|---|
-| 确定 | 硬证据（sanitizer / oracle-assert，或显式开算术溢出口径） | 0 |
-| 待人工判定 | 可复现 3/3 + 锚点在源码 + 输入在，但证据类别不硬 | tiff-1: 5 行（同一锚点跨轮，不合并）；pltx-1: 5 行（`lex.rs:119`/`lex.rs:380`） |
-| 无法判定 | 缺重放/缺输入/无锚点/锚点不在源码，带原因码 | 0 |
-
-按"危害"实测：两个溢出站点在发布版语义下（关 overflow-checks）重放 exit=0、无 ASan，
-属调试断言，不该上报；`lex.rs:119` 的 index panic 在发布版仍 3/3 复现且经公开 API 可达（DoS）。
 
 ## 仍未做
 

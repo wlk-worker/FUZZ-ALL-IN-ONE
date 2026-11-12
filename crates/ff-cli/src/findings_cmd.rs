@@ -424,7 +424,7 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
 }
 
 /// `FF_CONFIRM_ARITHMETIC` 开关：默认关（算术溢出只记 candidate）。
-pub(crate) fn arithmetic_confirmation_enabled() -> bool {
+fn arithmetic_confirmation_enabled() -> bool {
     match std::env::var("FF_CONFIRM_ARITHMETIC") {
         Ok(v) => {
             let v = v.trim();
@@ -599,7 +599,7 @@ pub fn run_dedupe(out: &Path) -> Result<(), FuzzForgeError> {
 }
 
 /// confirmed finding 的归一化 signature：api_impl + 第一次重放的归一化栈顶。
-pub(crate) fn normalized_finding_signature(finding: &Finding) -> String {
+fn normalized_finding_signature(finding: &Finding) -> String {
     let api = normalize_signature_part(&finding.api_impl);
     let top = finding
         .replays
@@ -637,7 +637,7 @@ fn normalize_top(s: &str) -> String {
 }
 
 /// 锚点是否落在 crate 源码树里（harness 自己的断言、fuzz_targets 都不算）。
-pub(crate) fn anchor_path_in_src(anchor: &str, src: &Path) -> bool {
+fn anchor_path_in_src(anchor: &str, src: &Path) -> bool {
     let file = anchor.rsplit_once(':').map(|(f, _)| f).unwrap_or(anchor);
     if file.contains("fuzz_targets") || file.contains("/harnesses/") {
         return false;
