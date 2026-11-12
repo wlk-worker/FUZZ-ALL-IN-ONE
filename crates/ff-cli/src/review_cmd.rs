@@ -1,23 +1,35 @@
-//! `ff review`：把所有轮次的 findings 归成**三个人工核验桶**。
+//! `ff review`：把所有轮次的 findings 整理成**人工核验清单**。
 //!
-//! 工具只做机械分类，不做"是不是漏洞"的最终判断：
+//! 工具只做机械分桶，不做"是不是漏洞"的最终判断。分桶依据是**账本里的证据**，
+//! 不是本次重新跑出来的结果（review 不执行任何重放）：
 //!
-//! 1. **confirmed（确定）**：账本里已经按硬证据晋升（sanitizer / oracle-assert，
-//!    或显式打开 `FF_CONFIRM_ARITHMETIC` 后的算术溢出）。人只需复核证据链；
-//! 2. **suspected（疑似）**：可复现（3 次重放都失败、锚点落在源码上、输入文件还在），
-//!    但证据类别不够硬（panic / 契约 panic / 算术溢出）。需要人判断危害；
-//! 3. **undecided（无法判定）**：缺重放、缺输入、锚点解析不出来——连"是不是漏洞"
-//!    都判不了，需要补证据或重跑。
+//! 1. **confirmed（确定）**：账本 triage 为 confirmed/confirmed-injected，**且**证据类别
+//!    通过硬证据白名单（`sanitizer` / `oracle-assert`，或显式开 `FF_CONFIRM_ARITHMETIC`）。
+//!    triage 说是 confirmed 但白名单不认的，**降级**到"待人工判定"并标注——本项目历史上
+//!    就有绕过白名单直通晋升的记录，review 不能再把它标成"确定"。
+//! 2. **suspected（待人工判定）**：可复现性由 `findings/` 入库门槛保证（3 次重放非 0、
+//!    栈顶一致）；这里再要求锚点能解析、锚点落在 `<base>/src` 里、输入文件还在。
+//!    需要人判断危害（尤其要在**发布版语义**下重放）。
+//! 3. **undecided（无法判定）**：缺重放 / 缺输入 / 锚点解析不出 / 锚点不在源码。
+//!    每条都带原因码，不并成一句"证据不足"。
 //!
-//! 产物：`<base>/review.md`（给人看的清单）与 `<base>/review.json`（机器可读）。
-//! 同一 API + 同一锚点的多条记录会合并（保留重放次数最多的那条）。
+//! 三条硬约束：
+//! - **不合并行**：同一锚点跨轮出现几次就列几行（加 `dup_group` 列供人工折叠），
+//!   合并会丢复现命令、也会让"可复现"被旧的"无法判定"顶掉。
+//! - **裁决只读**：人工裁决写 `<base>/review_decisions.jsonl`（append-only），
+//!   review 只读它做 join，**永不改写**；每次 review 全量覆盖的只是派生视图。
+//! - **不静默丢**：读失败/解析失败逐条计数并进 md，不能悄悄消失。
 
 use clap::Args;
-use ff_agents::findings::Finding;
+use ff_agents::findings::{is_hard_evidence_with, Finding};
 use ff_core::FuzzForgeError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use crate::findings_cmd::{
+    anchor_path_in_src, arithmetic_confirmation_enabled, normalized_finding_signature,
+};
 
 /// `ff review` 的参数。
 #[derive(Debug, Clone, Args)]
@@ -27,15 +39,12 @@ pub struct ReviewArgs {
     pub base: PathBuf,
 }
 
-/// 人工核验的三个桶。
+/// 三个机械分桶。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Bucket {
-    /// 已按硬证据晋升，人只需复核。
     Confirmed,
-    /// 可复现但证据不够硬：需要人判断危害。
     Suspected,
-    /// 证据不足，连是否漏洞都判不了。
     Undecided,
 }
 
@@ -43,78 +52,152 @@ impl Bucket {
     pub fn label(self) -> &'static str {
         match self {
             Bucket::Confirmed => "确定",
-            Bucket::Suspected => "疑似",
+            Bucket::Suspected => "待人工判定",
             Bucket::Undecided => "无法判定",
         }
     }
 }
 
-/// 清单里的一条（合并后的）。
+/// 无法判定/降级的原因码（每种对应不同的补救动作）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// 重放不是 3 次、或有成功退出（入库门槛本应拦住）。
+    MissingReplays,
+    /// 触发输入文件不在了。
+    ArtifactMissing,
+    /// 栈顶解析不出源码锚点。
+    NoAnchor,
+    /// 锚点解析出来了，但不在 `<base>/src` 里（core/std/harness）。
+    AnchorNotInSrc,
+    /// triage=confirmed 但证据类别不在硬证据白名单（含 evidence_kind 缺失/unknown）。
+    EvidenceNotWhitelisted,
+}
+
+impl Reason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Reason::MissingReplays => "missing_replays",
+            Reason::ArtifactMissing => "artifact_missing",
+            Reason::NoAnchor => "no_anchor",
+            Reason::AnchorNotInSrc => "anchor_not_in_src",
+            Reason::EvidenceNotWhitelisted => "evidence_not_whitelisted",
+        }
+    }
+}
+
+/// 人工裁决（读 `review_decisions.jsonl`；本程序只读不写）。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Decision {
+    #[serde(default)]
+    pub id: String,
+    /// confirmed / excluded / downgraded
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub at: String,
+}
+
+/// 清单里的一条（一次 finding 记录，不合并）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ReviewEntry {
+    /// 稳定身份：crate + 归一化锚点（无锚点退 trigger 输入 sha）。
+    pub id: String,
     pub bucket: Bucket,
+    pub reason: Option<Reason>,
+    /// triage=confirmed 但被白名单降级。
+    pub demoted: bool,
+    pub triage: String,
     pub api_impl: String,
     pub api_public: Option<String>,
     pub evidence_kind: String,
     pub anchor: String,
-    pub round_id: String,
+    pub anchor_in_src: bool,
+    pub round: String,
+    pub round_no: u32,
     pub harness_id: String,
     pub replays: usize,
     pub input: String,
     pub repro: String,
     pub expected_vs_actual: String,
+    /// 同组（同一崩溃签名）的展示用分组键；不用于合并。
+    pub dup_group: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
 }
 
-/// 单条 finding 的分桶规则（纯函数，便于测试）。
-pub fn classify(f: &Finding) -> Bucket {
-    if f.triage.counted() {
-        return Bucket::Confirmed;
-    }
-    if reproducible(f) {
-        Bucket::Suspected
-    } else {
-        Bucket::Undecided
-    }
+/// 一次 review 的汇总（给 campaign 打日志/回写用）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReviewSummary {
+    pub confirmed: usize,
+    pub suspected: usize,
+    pub undecided: usize,
+    pub parse_errors: usize,
+    pub decisions: usize,
+    pub md: String,
 }
 
-/// 可复现 = 3 次重放都非 0 退出 + 至少一条重放能解析出源码锚点 + 输入文件还在。
-fn reproducible(f: &Finding) -> bool {
-    f.replays.len() >= 3
-        && f.replays.iter().all(|r| r.exit_code != 0)
-        && f.replays.iter().any(|r| anchor_of(&r.stack_top).is_some())
-        && f.trigger_input.path.is_file()
+/// 容忍字段缺失的账本记录（不拿完整 `Finding` 当解析闸门，避免 schema 漂移丢条）。
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Record {
+    #[serde(default)]
+    crate_name: String,
+    #[serde(default)]
+    api_impl: String,
+    #[serde(default)]
+    api_public: Option<String>,
+    #[serde(default)]
+    evidence_kind: String,
+    #[serde(default)]
+    triage: String,
+    #[serde(default)]
+    replays: Vec<Replay>,
+    #[serde(default)]
+    trigger_input: Input,
+    #[serde(default)]
+    repro_command: String,
+    #[serde(default)]
+    expected_vs_actual: String,
+    #[serde(default)]
+    round_id: String,
+    #[serde(default)]
+    harness_id: String,
 }
 
-/// 从重放栈顶里取锚点：`... panicked at /path/src/x.rs:373:20` → `/path/src/x.rs:373:20`。
-fn anchor_of(stack_top: &str) -> Option<String> {
-    let t = stack_top.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let tail = t.rsplit(" at ").next().unwrap_or(t).trim();
-    if tail.contains(".rs:") || tail.starts_with("src/") {
-        Some(tail.to_string())
-    } else {
-        None
-    }
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Replay {
+    #[serde(default)]
+    exit_code: i32,
+    #[serde(default)]
+    stack_top: String,
 }
 
-/// 去重键：同一实现位置 + 同一证据类别视为同一条。
-fn dedupe_key(e: &ReviewEntry) -> String {
-    format!("{}|{}|{}", e.api_impl, e.evidence_kind, e.anchor)
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Input {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    sha256: String,
 }
 
-/// 扫描 `<base>/r*/findings/*.json`，合并成一条按桶排序的清单。
-pub fn scan(base: &Path) -> Result<Vec<ReviewEntry>, FuzzForgeError> {
+/// 扫描 `<base>/r*/findings/*.json`。返回条目 + 解析失败清单。
+pub fn scan(base: &Path) -> Result<(Vec<ReviewEntry>, Vec<(String, String)>), FuzzForgeError> {
     if !base.is_dir() {
         return Err(FuzzForgeError::config(format!(
             "review 需要 campaign 根目录，`{}` 不存在",
             base.display()
         )));
     }
-    let mut items: Vec<PathBuf> = Vec::new();
-    let rounds = std::fs::read_dir(base).map_err(|e| FuzzForgeError::io(base, e))?;
-    for e in rounds.flatten() {
+    let src_root = base.join("src");
+    let mut rounds: Vec<(u32, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(base)
+        .map_err(|e| FuzzForgeError::io(base, e))?
+        .flatten()
+    {
         let p = e.path();
         if !p.is_dir() {
             continue;
@@ -123,93 +206,244 @@ pub fn scan(base: &Path) -> Result<Vec<ReviewEntry>, FuzzForgeError> {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if !name.starts_with('r') || name[1..].chars().any(|c| !c.is_ascii_digit()) {
-            continue;
-        }
-        let dir = p.join("findings");
-        let Ok(it) = std::fs::read_dir(&dir) else {
+        let Some(rest) = name.strip_prefix('r') else {
             continue;
         };
-        for f in it.flatten() {
-            let fp = f.path();
-            if fp.extension().map(|x| x != "json").unwrap_or(true) {
-                continue;
-            }
-            if fp
-                .file_name()
-                .map(|n| n.to_string_lossy() == "replay_candidates.json")
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            items.push(fp);
+        let Ok(n) = rest.parse::<u32>() else {
+            continue;
+        };
+        rounds.push((n, p));
+    }
+    rounds.sort_by_key(|(n, _)| *n);
+
+    let mut entries = Vec::new();
+    let mut parse_errors = Vec::new();
+    for (n, dir) in rounds {
+        let fdir = dir.join("findings");
+        let Ok(it) = std::fs::read_dir(&fdir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = it
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+            .filter(|p| {
+                p.file_name()
+                    .map(|x| x.to_string_lossy() != "replay_candidates.json")
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    parse_errors.push((path.display().to_string(), format!("读失败: {e}")));
+                    continue;
+                }
+            };
+            let rec: Record = match serde_json::from_str(&text) {
+                Ok(r) => r,
+                Err(e) => {
+                    parse_errors.push((path.display().to_string(), format!("解析失败: {e}")));
+                    continue;
+                }
+            };
+            // dup_group 复用账本口径；完整 Finding 解析失败时退回 id。
+            let dup_group = serde_json::from_str::<Finding>(&text)
+                .map(|f| normalized_finding_signature(&f))
+                .unwrap_or_default();
+            entries.push(build_entry(rec, n, &src_root, dup_group));
         }
     }
-    items.sort();
-
-    let mut merged: BTreeMap<String, ReviewEntry> = BTreeMap::new();
-    for path in items {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let f: Finding = match serde_json::from_str(&text) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        let bucket = classify(&f);
-        let anchor = f
-            .replays
-            .iter()
-            .find_map(|r| anchor_of(&r.stack_top))
-            .unwrap_or_default();
-        let entry = ReviewEntry {
-            bucket,
-            api_impl: f.api_impl.clone(),
-            api_public: f.api_public.clone(),
-            evidence_kind: f.evidence_kind.clone(),
-            anchor,
-            round_id: f.round_id.clone(),
-            harness_id: f.harness_id.clone(),
-            replays: f.replays.len(),
-            input: f.trigger_input.path.display().to_string(),
-            repro: f.repro_command.clone(),
-            expected_vs_actual: f.expected_vs_actual.clone(),
-        };
-        let key = dedupe_key(&entry);
-        match merged.get(&key) {
-            Some(old) if old.replays >= entry.replays => {}
-            _ => {
-                merged.insert(key, entry);
-            }
-        }
-    }
-
-    let mut out: Vec<ReviewEntry> = merged.into_values().collect();
-    out.sort_by(|a, b| {
-        a.bucket
-            .cmp(&b.bucket)
-            .then(a.api_impl.cmp(&b.api_impl))
-            .then(a.anchor.cmp(&b.anchor))
-    });
-    Ok(out)
+    Ok((entries, parse_errors))
 }
 
-/// 渲染给人看的核验清单。
-pub fn render_md(base: &Path, entries: &[ReviewEntry]) -> String {
+fn build_entry(rec: Record, round_no: u32, src_root: &Path, dup_group: String) -> ReviewEntry {
+    let anchor = rec
+        .replays
+        .iter()
+        .find_map(|r| normalize_anchor(&r.stack_top, src_root))
+        .unwrap_or_default();
+    let in_src = !anchor.is_empty() && anchor_path_in_src(&anchor, src_root);
+    let (bucket, reason, demoted) = classify_parts(&rec, &anchor, in_src);
+    let id = entry_id(&rec, &anchor);
+    ReviewEntry {
+        id: id.clone(),
+        bucket,
+        reason,
+        demoted,
+        triage: rec.triage.clone(),
+        api_impl: rec.api_impl.clone(),
+        api_public: rec.api_public.clone(),
+        evidence_kind: rec.evidence_kind.clone(),
+        anchor,
+        anchor_in_src: in_src,
+        round: format!("r{round_no}"),
+        round_no,
+        harness_id: rec.harness_id.clone(),
+        replays: rec.replays.len(),
+        input: rec.trigger_input.path.clone(),
+        repro: rec.repro_command.clone(),
+        expected_vs_actual: rec.expected_vs_actual.clone(),
+        dup_group: if dup_group.is_empty() {
+            id
+        } else {
+            dup_group
+        },
+        decision: None,
+    }
+}
+
+/// 分桶判据（纯函数）。
+fn classify_parts(rec: &Record, anchor: &str, anchor_in_src: bool) -> (Bucket, Option<Reason>, bool) {
+    let counted = matches!(rec.triage.as_str(), "confirmed" | "confirmed-injected");
+    let hard = is_hard_evidence_with(&rec.evidence_kind, arithmetic_confirmation_enabled());
+    if counted {
+        return if hard {
+            (Bucket::Confirmed, None, false)
+        } else {
+            // 历史记录里 confirmed 可能来自白名单之前的直通晋升：不认它。
+            (
+                Bucket::Suspected,
+                Some(Reason::EvidenceNotWhitelisted),
+                true,
+            )
+        };
+    }
+    // candidate：入库门槛（3 次非 0 重放）已保证，这里仍是显式复核。
+    if rec.replays.len() < 3 || rec.replays.iter().any(|r| r.exit_code == 0) {
+        return (Bucket::Undecided, Some(Reason::MissingReplays), false);
+    }
+    if !Path::new(&rec.trigger_input.path).is_file() {
+        return (Bucket::Undecided, Some(Reason::ArtifactMissing), false);
+    }
+    if anchor.is_empty() {
+        return (Bucket::Undecided, Some(Reason::NoAnchor), false);
+    }
+    if !anchor_in_src {
+        return (Bucket::Undecided, Some(Reason::AnchorNotInSrc), false);
+    }
+    (Bucket::Suspected, None, false)
+}
+
+/// 稳定 id：crate + 归一化锚点；没有锚点就用触发输入 sha。
+fn entry_id(rec: &Record, anchor: &str) -> String {
+    let key = if !anchor.is_empty() {
+        format!("{}|{}", rec.crate_name, anchor)
+    } else if !rec.trigger_input.sha256.is_empty() {
+        format!("{}|input:{}", rec.crate_name, rec.trigger_input.sha256)
+    } else {
+        format!(
+            "{}|unknown:{}:{}",
+            rec.crate_name, rec.round_id, rec.harness_id
+        )
+    };
+    sha256_hex(key.as_bytes())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+/// 从重放栈顶提取并归一化锚点：`... panicked at /x/src/a.rs:56:39:` → `<base>/src/a.rs:56`
+/// 或相对形式 `src/a.rs:56`。
+fn normalize_anchor(raw: &str, src_root: &Path) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let tail = t.rsplit(" at ").next().unwrap_or(t).trim();
+    let tail = tail.trim_end_matches(':').trim();
+    if !(tail.contains(".rs:") || tail.starts_with("src/")) {
+        return None;
+    }
+    // 从右取 path:line[:col]；只保留到 line。
+    let mut it = tail.rsplitn(3, ':');
+    let last = it.next()?;
+    let mid = it.next();
+    let rest = it.next();
+    let (path, line) = match (rest, mid) {
+        // path:line:col（常见）与 path:line（部分 triage 记录）
+        (Some(p), Some(m)) => (p, m),
+        // 只有 file:line：rsplitn 只给出两段
+        (None, Some(p)) if last.parse::<u32>().is_ok() => (p, last),
+        _ => return None,
+    };
+    if path.is_empty() || line.parse::<u32>().is_err() {
+        return None;
+    }
+    let rel = relativize(path, src_root);
+    Some(format!("{rel}:{line}"))
+}
+
+/// 绝对路径在 `<base>/src` 下时改成 `src/...` 相对形式，避免 base 搬家后 id 变化。
+fn relativize(path: &str, src_root: &Path) -> String {
+    let root = src_root.canonicalize().unwrap_or_else(|_| src_root.to_path_buf());
+    let p = Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    };
+    let canon = abs.canonicalize().unwrap_or(abs);
+    match canon.strip_prefix(&root) {
+        // 相对 crate 根：crate 自己的源码在 `src/…`，strip 后已经带这一层，别再补前缀。
+        Ok(rest) => rest.display().to_string(),
+        Err(_) => path.to_string(),
+    }
+}
+
+/// 读 `review_decisions.jsonl`：一行一个裁决，同 id 后写的覆盖先写的。
+/// 文件不存在时返回空表（**不创建**，避免 review 写人工产物）。
+pub fn read_decisions(base: &Path) -> (BTreeMap<String, Decision>, Vec<(usize, String)>) {
+    let path = base.join("review_decisions.jsonl");
+    let mut map = BTreeMap::new();
+    let mut bad = Vec::new();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (map, bad);
+    };
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Decision>(line) {
+            Ok(d) if !d.id.is_empty() => {
+                map.insert(d.id.clone(), d);
+            }
+            Ok(_) => bad.push((i + 1, "缺少 id".to_string())),
+            Err(e) => bad.push((i + 1, format!("解析失败: {e}"))),
+        }
+    }
+    (map, bad)
+}
+
+/// 渲染 md。
+pub fn render_md(base: &Path, entries: &[ReviewEntry], parse_errors: &[(String, String)]) -> String {
     let count = |b: Bucket| entries.iter().filter(|e| e.bucket == b).count();
     let mut out = String::new();
     out.push_str("# 人工核验清单（findings review）\n\n");
     out.push_str(&format!("- campaign: `{}`\n", base.display()));
     out.push_str(&format!(
-        "- 计数：确定 **{}** / 疑似 **{}** / 无法判定 **{}**\n",
+        "- 计数：确定 **{}** / 待人工判定 **{}** / 无法判定 **{}**；解析失败 **{}** 条\n",
         count(Bucket::Confirmed),
         count(Bucket::Suspected),
-        count(Bucket::Undecided)
+        count(Bucket::Undecided),
+        parse_errors.len()
     ));
     out.push_str(
-        "\n> 工具只按证据机械分桶。“是不是漏洞、危害多大”由人判断；\n\
-         > 确定桶 = 只需复核证据链；疑似桶 = 需要判断危害；无法判定桶 = 需要补证据/重跑。\n",
+        "\n> 工具只按账本证据分桶，不执行重放、不做最终定性。\n\
+         > “可复现”指入库时 3 次重放一致（门槛保证），**本次未重跑**；\n\
+         > 待人工判定桶需要判断危害，并在发布版语义下重放（关 overflow-checks/debug-assertions）。\n\
+         > 人工裁决写 `review_decisions.jsonl`（append-only），本清单只读它做 join。\n",
+    );
+    out.push_str(
+        r#"> 一行一条：{"id":"<条目 id>","verdict":"confirmed|excluded|downgraded","note":"...","by":"...","at":"..."}
+"#,
     );
 
     for (bucket, title, hint) in [
@@ -220,14 +454,14 @@ pub fn render_md(base: &Path, entries: &[ReviewEntry]) -> String {
         ),
         (
             Bucket::Suspected,
-            "二、疑似（需要判断危害）",
-            "复核点：在**发布版语义**下是否真会出错（关掉 overflow-checks / debug-assertions 重放），\
-             以及可达入口是否是公开 API。只在调试断言下成立的，应降级而不是上报。",
+            "二、待人工判定（需要判断危害）",
+            "复核点：发布版语义下是否真会出错、可达入口是否公开 API。只在调试断言下成立的应降级。",
         ),
         (
             Bucket::Undecided,
-            "三、无法判定（证据不足）",
-            "复核点：缺重放/缺输入/锚点解析失败。需要补跑重放或检查 artifact 是否被清理。",
+            "三、无法判定（证据不足，按原因码补救）",
+            "missing_replays=补重放；artifact_missing=找回输入；no_anchor=重新 triage；\
+             anchor_not_in_src=疑似崩在 core/std/harness；evidence_not_whitelisted=原 confirmed 但证据不达标。",
         ),
     ] {
         let rows: Vec<&ReviewEntry> = entries.iter().filter(|e| e.bucket == bucket).collect();
@@ -238,156 +472,373 @@ pub fn render_md(base: &Path, entries: &[ReviewEntry]) -> String {
             out.push_str("- （空）\n");
             continue;
         }
-        out.push_str("| # | API | 证据 | 重放 | 轮次 | 锚点 | 输入 |\n");
-        out.push_str("|---|---|---|---|---|---|---|\n");
+        out.push_str("| # | API | 证据 | 重放 | 轮次 | 锚点 | 原因 | 裁决 |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|\n");
         for (i, e) in rows.iter().enumerate() {
             out.push_str(&format!(
-                "| {} | `{}` | {} | {}/3 | {} | `{}` | `{}` |\n",
+                "| {} | `{}` | {} | {}/3 | {} | `{}` | {} | {} |\n",
                 i + 1,
-                e.api_impl,
+                escape_md(&e.api_impl),
                 if e.evidence_kind.is_empty() {
                     "?"
                 } else {
                     &e.evidence_kind
                 },
                 e.replays,
-                e.round_id,
-                e.anchor,
-                e.input
+                e.round,
+                escape_md(&e.anchor),
+                match (e.reason, e.demoted) {
+                    (Some(r), true) => format!("{}（原 confirmed 降级）", r.code()),
+                    (Some(r), false) => r.code().to_string(),
+                    (None, _) => "-".to_string(),
+                },
+                decision_label(&e.decision)
             ));
         }
         out.push_str("\n<details><summary>复现命令与期望/实际</summary>\n\n");
         for e in &rows {
             out.push_str(&format!(
-                "- `{}`\n  - 期望/实际：{}\n  - 复现：`{}`\n",
-                e.api_impl, e.expected_vs_actual, e.repro
+                "- `{}`（id `{}`）\n  - 期望/实际：{}\n  - 复现：`{}`\n",
+                e.api_impl,
+                &e.id[..e.id.len().min(12)],
+                e.expected_vs_actual,
+                e.repro
             ));
         }
         out.push_str("\n</details>\n");
     }
+
+    // 人工裁决汇总（含未再出现的）
+    let decided: Vec<&ReviewEntry> = entries.iter().filter(|e| e.decision.is_some()).collect();
+    out.push_str(&format!("\n## 四、人工裁决已记录（{}）\n\n", decided.len()));
+    if decided.is_empty() {
+        out.push_str("- （空：`review_decisions.jsonl` 里没有能对上的 id）\n");
+    } else {
+        out.push_str("| 裁决 | id | API | 备注 |\n|---|---|---|---|\n");
+        for e in decided {
+            if let Some(d) = &e.decision {
+                out.push_str(&format!(
+                    "| {} | `{}` | `{}` | {} |\n",
+                    d.verdict,
+                    &e.id[..e.id.len().min(12)],
+                    escape_md(&e.api_impl),
+                    escape_md(&d.note)
+                ));
+            }
+        }
+    }
+
+    if !parse_errors.is_empty() {
+        out.push_str("\n## 解析失败（不计入三桶，但不能忽略）\n\n");
+        for (path, err) in parse_errors {
+            out.push_str(&format!("- `{path}`: {err}\n"));
+        }
+    }
     out
 }
 
-/// 写 `<base>/review.md` + `<base>/review.json`。
-pub fn run(args: ReviewArgs) -> Result<(), FuzzForgeError> {
-    let entries = scan(&args.base)?;
-    let md = render_md(&args.base, &entries);
+fn decision_label(d: &Option<Decision>) -> String {
+    match d {
+        None => "待裁决".to_string(),
+        Some(d) => {
+            let v = d.verdict.trim();
+            if v.is_empty() {
+                "已记录".to_string()
+            } else {
+                v.to_string()
+            }
+        }
+    }
+}
+
+fn escape_md(s: &str) -> String {
+    s.replace('|', "\\|").replace('`', "'")
+}
+
+/// 生成/刷新 `<base>/review.md`、`review.json`、`review_status.json`（原子写）。
+/// 人工裁决文件只读。
+pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
+    let (mut entries, parse_errors) = scan(&args.base)?;
+    let (decisions, bad_decisions) = read_decisions(&args.base);
+    for e in &mut entries {
+        e.decision = decisions.get(&e.id).cloned();
+    }
+    let summary = ReviewSummary {
+        confirmed: entries.iter().filter(|e| e.bucket == Bucket::Confirmed).count(),
+        suspected: entries.iter().filter(|e| e.bucket == Bucket::Suspected).count(),
+        undecided: entries.iter().filter(|e| e.bucket == Bucket::Undecided).count(),
+        parse_errors: parse_errors.len(),
+        decisions: decisions.len(),
+        md: args.base.join("review.md").display().to_string(),
+    };
+
+    let md = render_md(&args.base, &entries, &parse_errors);
     let md_path = args.base.join("review.md");
-    std::fs::write(&md_path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&md_path, e))?;
+    ff_store::atomic::atomic_write(&md_path, md.as_bytes())?;
+
     let payload = serde_json::json!({
+        "schema_version": 2,
         "base": args.base.display().to_string(),
-        "confirmed": entries.iter().filter(|e| e.bucket == Bucket::Confirmed).count(),
-        "suspected": entries.iter().filter(|e| e.bucket == Bucket::Suspected).count(),
-        "undecided": entries.iter().filter(|e| e.bucket == Bucket::Undecided).count(),
-        "entries": entries,
+        "criteria": {
+            "confirmed": "triage counted 且 evidence_kind 通过硬证据白名单",
+            "suspected": "candidate + 3/3 非零重放 + 锚点在 src + 输入存在（可复现性由入库门槛保证，未重跑）",
+            "undecided": "缺重放/缺输入/无锚点/锚点不在 src；含原 confirmed 但证据不达标的降级",
+        },
+        "counts": {
+            "confirmed": summary.confirmed,
+            "suspected": summary.suspected,
+            "undecided": summary.undecided,
+            "parse_errors": summary.parse_errors,
+            "decisions": summary.decisions,
+        },
+        "entries": &entries,
+        "parse_errors": parse_errors.iter().map(|(p, e)| serde_json::json!({"path": p, "error": e})).collect::<Vec<_>>(),
+        "decision_file": args.base.join("review_decisions.jsonl").display().to_string(),
+        "bad_decisions": bad_decisions.iter().map(|(n, e)| serde_json::json!({"line": n, "error": e})).collect::<Vec<_>>(),
     });
-    let json_path = args.base.join("review.json");
-    std::fs::write(
-        &json_path,
-        serde_json::to_vec_pretty(&payload).unwrap_or_default(),
-    )
-    .map_err(|e| FuzzForgeError::io(&json_path, e))?;
+    let json = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    ff_store::atomic::atomic_write(&args.base.join("review.json"), &json)?;
+    let status = serde_json::to_vec_pretty(&summary).unwrap_or_default();
+    ff_store::atomic::atomic_write(&args.base.join("review_status.json"), &status)?;
+
     println!(
-        "review: 确定 {} / 疑似 {} / 无法判定 {} → {}",
-        payload["confirmed"],
-        payload["suspected"],
-        payload["undecided"],
-        md_path.display()
+        "review: 确定 {} / 待人工判定 {} / 无法判定 {}（解析失败 {}）→ {}",
+        summary.confirmed,
+        summary.suspected,
+        summary.undecided,
+        summary.parse_errors,
+        summary.md
     );
-    Ok(())
+    Ok(summary)
+}
+
+/// 在 `report.md` 末尾追加/刷新一行 review 状态（幂等：先删旧行）。
+pub fn append_report_line(base: &Path, summary: &ReviewSummary) {
+    let path = base.join("report.md");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let filtered: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("- review:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = format!(
+        "\n- review: 确定 {} / 待人工判定 {} / 无法判定 {}（解析失败 {}）→ `review.md`\n",
+        summary.confirmed, summary.suspected, summary.undecided, summary.parse_errors
+    );
+    let _ = ff_store::atomic::atomic_write(&path, format!("{filtered}{line}").as_bytes());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ff_agents::findings::{FindingReplay, FindingTriage, TriggerInput};
+    use serde_json::json;
+    use std::fs;
 
-    fn finding(triage: FindingTriage, replays: usize, exit: i32) -> Finding {
-        let path = std::env::temp_dir().join(format!(
-            "ff-review-in-{}-{}-{}.bin",
-            std::process::id(),
-            replays,
-            exit
-        ));
-        std::fs::write(&path, b"x").expect("write input");
-        Finding {
-            crate_name: "tiff".into(),
-            crate_version: "0.11.3".into(),
-            api_impl: "Image::from_reader".into(),
-            api_public: Some("Image::from_reader".into()),
-            trigger_input: TriggerInput {
-                path,
-                sha256: "abc".into(),
-                bytes: 1,
+    /// 造一个带 crate 源码的 base：`src/src/decoder/image.rs` 存在，锚点校验才过。
+    fn fixture(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("ff-review-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/src/decoder")).expect("src");
+        fs::write(base.join("src/src/decoder/image.rs"), "pub fn f() {}\n").expect("w");
+        base
+    }
+
+    fn anchor_of_fixture(base: &Path, line: u32) -> String {
+        format!("{}/src/src/decoder/image.rs:{line}:9", base.display())
+    }
+
+    fn finding_json(
+        triage: &str,
+        evidence: Option<&str>,
+        replays: usize,
+        exit: i32,
+        anchor: Option<&str>,
+        input: &Path,
+    ) -> serde_json::Value {
+        let stack = anchor
+            .map(|a| format!("thread '<unnamed>' panicked at {a}"))
+            .unwrap_or_else(|| "panicked".to_string());
+        let mut v = json!({
+            "crate_name": "tiff",
+            "api_impl": "Image::from_reader",
+            "api_public": null,
+            "trigger_input": {
+                "path": input.display().to_string(),
+                "sha256": "deadbeef",
+                "bytes": 1
             },
-            expected_vs_actual: "expected exit=0".into(),
-            repro_command: "harness /tmp/x".into(),
-            replays: (0..replays)
-                .map(|_| FindingReplay {
-                    exit_code: exit,
-                    stack_top: "panicked at /x/src/decoder/image.rs:373:20".into(),
-                })
-                .collect(),
-            triage,
-            oracle_type: "panic".into(),
-            evidence_kind: "contract-panic".into(),
-            cost_tokens: None,
-            commit: "deadbeef".into(),
-            harness_sha256: "h".into(),
-            binary_sha256: "b".into(),
-            round_id: "r2".into(),
-            harness_id: "0002".into(),
+            "expected_vs_actual": "expected exit=0",
+            "repro_command": "harness input",
+            "replays": (0..replays).map(|_| json!({"exit_code": exit, "stack_top": stack})).collect::<Vec<_>>(),
+            "triage": triage,
+            "oracle_type": "panic",
+            "round_id": "r1",
+            "harness_id": "0001",
+            "cost_tokens": 1,
+            "commit": "c",
+            "harness_sha256": "h",
+            "binary_sha256": "b"
+        });
+        if let Some(e) = evidence {
+            v["evidence_kind"] = json!(e);
         }
+        v
+    }
+
+    fn write_round(base: &Path, round: &str, name: &str, value: &serde_json::Value) {
+        let dir = base.join(round).join("findings");
+        fs::create_dir_all(&dir).expect("findings");
+        fs::write(dir.join(name), serde_json::to_vec(value).expect("json")).expect("write");
     }
 
     #[test]
-    fn buckets_follow_evidence_not_vibes() {
-        assert_eq!(classify(&finding(FindingTriage::Confirmed, 3, -1)), Bucket::Confirmed);
-        assert_eq!(classify(&finding(FindingTriage::Candidate, 3, -1)), Bucket::Suspected);
-        // 只有 2 次重放：证据不足
-        assert_eq!(classify(&finding(FindingTriage::Candidate, 2, -1)), Bucket::Undecided);
-        // 重放成功退出（不可复现）
-        assert_eq!(classify(&finding(FindingTriage::Candidate, 3, 0)), Bucket::Undecided);
-    }
-
-    #[test]
-    fn anchor_is_extracted_from_replay_top() {
+    fn anchor_normalization_equivalence() {
+        let base = fixture("norm");
+        let src = base.join("src");
+        let abs = format!("{}/src/src/decoder/image.rs", base.display());
+        let want = "src/decoder/image.rs:56".to_string();
         assert_eq!(
-            anchor_of("thread '<unnamed>' panicked at /x/src/a.rs:10:4"),
-            Some("/x/src/a.rs:10:4".to_string())
+            normalize_anchor(&format!("thread  panicked at {abs}:56:39:"), &src),
+            Some(want.clone()),
+            "带列号/尾冒号/双空格必须归一化到同一个 key"
         );
-        assert_eq!(anchor_of(""), None);
-        assert_eq!(anchor_of("no anchor here"), None);
+        assert_eq!(normalize_anchor(&format!("{abs}:56"), &src), Some(want.clone()));
+        assert_eq!(
+            normalize_anchor("thread panicked at src/decoder/image.rs:56:39", &src),
+            Some(want),
+            "相对锚点与绝对锚点必须等价（base 搬家不影响 id）"
+        );
+        assert_eq!(normalize_anchor("panicked with no path", &src), None);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn scan_merges_duplicates_and_writes_report() {
-        let base = std::env::temp_dir().join(format!("ff-review-{}", std::process::id()));
-        let d1 = base.join("r1/findings");
-        let d2 = base.join("r2/findings");
-        std::fs::create_dir_all(&d1).expect("r1");
-        std::fs::create_dir_all(&d2).expect("r2");
-        let f = finding(FindingTriage::Candidate, 3, -1);
-        std::fs::write(
-            d1.join("r1-0001.json"),
-            serde_json::to_vec(&f).expect("json"),
-        )
-        .expect("w1");
-        // 同一 API+锚点+证据：必须合并
-        std::fs::write(
-            d2.join("r2-0001.json"),
-            serde_json::to_vec(&f).expect("json"),
-        )
-        .expect("w2");
-        let entries = scan(&base).expect("scan");
-        assert_eq!(entries.len(), 1, "重复 finding 必须合并: {entries:?}");
+    fn same_anchor_across_rounds_keeps_each_row() {
+        let base = fixture("nomerge");
+        let input = base.join("input.bin");
+        fs::write(&input, b"x").expect("input");
+        let a = anchor_of_fixture(&base, 373);
+        let f = finding_json("candidate", None, 3, -1, Some(&a), &input);
+        write_round(&base, "r1", "r1-0001.json", &f);
+        write_round(&base, "r2", "r2-0001.json", &f);
+        let (entries, errs) = scan(&base).expect("scan");
+        assert!(errs.is_empty());
+        assert_eq!(entries.len(), 2, "跨轮同名不得合并: {entries:?}");
+        assert_eq!(entries[0].id, entries[1].id, "同锚点必须同 id（裁决按 id 挂靠）");
         assert_eq!(entries[0].bucket, Bucket::Suspected);
-        let md = render_md(&base, &entries);
-        assert!(md.contains("一、确定是漏洞"));
-        assert!(md.contains("二、疑似"));
-        assert!(md.contains("三、无法判定"));
-        assert!(md.contains("Image::from_reader"));
-        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(entries[0].round, "r1");
+        assert_eq!(entries[1].round, "r2");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artifact_missing_becomes_undecided_with_reason() {
+        let base = fixture("artifact");
+        let gone = base.join("no-such-input.bin");
+        let a = anchor_of_fixture(&base, 373);
+        let f = finding_json("candidate", None, 3, -1, Some(&a), &gone);
+        write_round(&base, "r1", "r1-0001.json", &f);
+        let (entries, _) = scan(&base).expect("scan");
+        assert_eq!(entries[0].bucket, Bucket::Undecided);
+        assert_eq!(entries[0].reason, Some(Reason::ArtifactMissing));
+        let md = render_md(&base, &entries, &[]);
+        assert!(md.contains("artifact_missing"), "{md}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confirmed_with_unknown_evidence_is_demoted() {
+        let base = fixture("demote");
+        let input = base.join("input.bin");
+        fs::write(&input, b"x").expect("input");
+        let a = anchor_of_fixture(&base, 373);
+        let f = finding_json("confirmed", Some("unknown"), 3, -1, Some(&a), &input);
+        write_round(&base, "r1", "r1-0001.json", &f);
+        let (entries, _) = scan(&base).expect("scan");
+        assert_eq!(entries[0].bucket, Bucket::Suspected, "证据不达白名单不能算确定");
+        assert!(entries[0].demoted);
+        assert_eq!(entries[0].reason, Some(Reason::EvidenceNotWhitelisted));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confirmed_with_sanitizer_stays_confirmed() {
+        let base = fixture("hard");
+        let input = base.join("input.bin");
+        fs::write(&input, b"x").expect("input");
+        let a = anchor_of_fixture(&base, 373);
+        let f = finding_json("confirmed", Some("sanitizer"), 3, -1, Some(&a), &input);
+        write_round(&base, "r1", "r1-0001.json", &f);
+        let (entries, _) = scan(&base).expect("scan");
+        assert_eq!(entries[0].bucket, Bucket::Confirmed);
+        assert!(!entries[0].demoted);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_anchor_falls_back_to_input_sha() {
+        let base = fixture("nosha");
+        let input = base.join("input.bin");
+        fs::write(&input, b"x").expect("input");
+        let f = finding_json("candidate", None, 3, -1, None, &input);
+        write_round(&base, "r1", "r1-0001.json", &f);
+        let (entries, _) = scan(&base).expect("scan");
+        assert_eq!(entries[0].bucket, Bucket::Undecided);
+        assert_eq!(entries[0].reason, Some(Reason::NoAnchor));
+        assert!(!entries[0].id.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unparsable_json_is_counted_not_dropped() {
+        let base = fixture("badjson");
+        let dir = base.join("r1/findings");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(dir.join("r1-0001.json"), b"{not json").expect("w");
+        let (entries, errs) = scan(&base).expect("scan");
+        assert!(entries.is_empty());
+        assert_eq!(errs.len(), 1, "解析失败必须计数: {errs:?}");
+        let md = render_md(&base, &entries, &errs);
+        assert!(md.contains("解析失败"), "{md}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decisions_are_read_only_and_joined() {
+        let base = fixture("decide");
+        let input = base.join("input.bin");
+        fs::write(&input, b"x").expect("input");
+        let a = anchor_of_fixture(&base, 373);
+        let f = finding_json("candidate", None, 3, -1, Some(&a), &input);
+        write_round(&base, "r1", "r1-0001.json", &f);
+        let (entries, _) = scan(&base).expect("scan");
+        let id = entries[0].id.clone();
+        let decisions = base.join("review_decisions.jsonl");
+        let line = json!({"id": id, "verdict": "excluded", "note": "debug-only", "by": "wlk", "at": "2026-11-12"});
+        fs::write(&decisions, format!("{line}\n")).expect("decisions");
+        let before = fs::read_to_string(&decisions).expect("read");
+
+        run(ReviewArgs { base: base.clone() }).expect("run1");
+        run(ReviewArgs { base: base.clone() }).expect("run2");
+
+        assert_eq!(
+            fs::read_to_string(&decisions).expect("read again"),
+            before,
+            "review 不得改写人工裁决文件"
+        );
+        let md = fs::read_to_string(base.join("review.md")).expect("md");
+        assert!(md.contains("excluded"), "md 必须显示裁决: {md}");
+        assert!(md.contains("debug-only"));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(base.join("review.json")).expect("json"))
+                .expect("parse");
+        assert_eq!(json["schema_version"], 2);
+        assert_eq!(json["counts"]["decisions"], 1);
+        assert_eq!(json["entries"][0]["decision"]["verdict"], "excluded");
+        assert!(json["criteria"]["suspected"].is_string());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -417,7 +417,7 @@ async fn main() -> ExitCode {
                 })
             }
         }
-        Command::Review(args) => review_cmd::run(args),
+        Command::Review(args) => review_cmd::run(args).map(|_| ()),
         Command::Repair(args) => repair_command(args).await,
         Command::Replay(args) => replay_cmd::run(args).await,
         Command::Triage(args) => {
@@ -485,7 +485,8 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         )));
     }
     let (pk, pfs, pae, pme, pbudget) = preset;
-    campaign_driver::run(campaign_driver::CampaignArgs {
+    let base = args.base.clone();
+    let res = campaign_driver::run(campaign_driver::CampaignArgs {
         crate_name: args.crate_name,
         src: args.src,
         base: args.base,
@@ -499,7 +500,14 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         total_budget: args.total_budget,
         total_secs: args.total_secs,
     })
-    .await
+    .await;
+    // review 是派生视图：campaign 成功/失败都刷新一次；失败只 warn，不改退出码。
+    // 放在这里而不是 write_report 里，是为了覆盖 forward_guidance / select_elite 的 `?` 早退。
+    match review_cmd::run(review_cmd::ReviewArgs { base: base.clone() }) {
+        Ok(summary) => review_cmd::append_report_line(&base, &summary),
+        Err(e) => tracing::warn!(error = %e, "review 生成失败（campaign 结果不受影响）"),
+    }
+    res
 }
 
 /// 日志初始化：默认 info，可用 `RUST_LOG` 覆盖；输出到 stderr 以免污染 status。
