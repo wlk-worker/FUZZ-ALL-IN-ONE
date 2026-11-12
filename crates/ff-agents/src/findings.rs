@@ -54,9 +54,38 @@ pub enum FindingTriage {
 /// 其余（`panic`、`contract-panic`、空字符串等）只能留在 candidate。
 pub const HARD_EVIDENCE_KINDS: [&str; 2] = ["sanitizer", "oracle-assert"];
 
-/// `evidence_kind` 是否属于硬证据。
+/// 算术溢出证据：`attempt to multiply/add/... with overflow`。
+///
+/// 它**不是** sanitizer：panic 由 overflow-checks 触发（cargo-fuzz 的构建默认带
+/// debug-assertions，实测 `attempt to multiply with overflow` 稳定复现）。
+/// 默认不计入硬证据；`FF_CONFIRM_ARITHMETIC=1` 时才计入——"算术溢出算不算漏洞"
+/// 是产品口径选择（对标 UBSan 的 integer-overflow），不能由代码替用户决定。
+pub const ARITHMETIC_EVIDENCE_KIND: &str = "panic-arithmetic";
+
+/// `evidence_kind` 是否属于硬证据（不含算术溢出，保持历史语义）。
 pub fn is_hard_evidence(kind: &str) -> bool {
     HARD_EVIDENCE_KINDS.contains(&kind.trim())
+}
+
+/// 带口径开关的硬证据判定：`allow_arithmetic=false` 时与 [`is_hard_evidence`] 相同。
+pub fn is_hard_evidence_with(kind: &str, allow_arithmetic: bool) -> bool {
+    is_hard_evidence(kind) || (allow_arithmetic && kind.trim() == ARITHMETIC_EVIDENCE_KIND)
+}
+
+/// 重放输出里是否是 overflow-checks 触发的算术溢出 panic。
+pub fn is_arithmetic_overflow_panic(text: &str) -> bool {
+    const PATTERNS: [&str; 8] = [
+        "attempt to multiply with overflow",
+        "attempt to add with overflow",
+        "attempt to subtract with overflow",
+        "attempt to negate with overflow",
+        "attempt to divide with overflow",
+        "attempt to calculate the remainder with overflow",
+        "attempt to shift left with overflow",
+        "attempt to shift right with overflow",
+    ];
+    let lowered = text.to_lowercase();
+    PATTERNS.iter().any(|p| lowered.contains(p))
 }
 
 impl FindingTriage {
@@ -411,6 +440,20 @@ mod tests {
             round_id: "r1".to_string(),
             harness_id: "0001".to_string(),
         }
+    }
+
+    #[test]
+    fn arithmetic_overflow_is_opt_in_hard_evidence() {
+        assert!(is_arithmetic_overflow_panic(
+            "panicked at src/decoder/image.rs:373:20: attempt to multiply with overflow"
+        ));
+        assert!(!is_arithmetic_overflow_panic("panicked at capacity overflow"));
+        assert!(!is_hard_evidence(ARITHMETIC_EVIDENCE_KIND));
+        assert!(!is_hard_evidence_with(ARITHMETIC_EVIDENCE_KIND, false));
+        assert!(is_hard_evidence_with(ARITHMETIC_EVIDENCE_KIND, true));
+        // 原有两类不受开关影响
+        assert!(is_hard_evidence_with("sanitizer", false));
+        assert!(is_hard_evidence_with("oracle-assert", false));
     }
 
     #[test]

@@ -246,7 +246,7 @@ pub fn slot_record(
     })
 }
 
-/// 把 slot 记录包成一轮的审计文件内容。
+/// 把 slot 记录包成一轮的审计内容（**含真实靶点，只能写封存文件**）。
 pub fn round_record(
     round: &str,
     harness_id: &str,
@@ -265,6 +265,61 @@ pub fn round_record(
         "placebo": placebo,
         "records": slots,
     })
+}
+
+/// 写进轮目录（agent 可读）的版本：**删掉** `real` / `real_sites` /
+/// `real_branches_*`，只留 `arm` / `shown` / `difficulty`。
+///
+/// 不删的话，Placebo 臂"被藏起来的靶点"就写在 agent 能 `open` 的文件里；
+/// 分析要用的真实靶点在 `<base>/audit_sealed/`（沙箱读白名单只到轮目录）。
+pub fn public_round_record(
+    round: &str,
+    harness_id: &str,
+    slots: &[serde_json::Value],
+) -> serde_json::Value {
+    const SECRET_KEYS: [&str; 4] = [
+        "real",
+        "real_sites",
+        "real_branches_covered",
+        "real_branches_total",
+    ];
+    let stripped: Vec<serde_json::Value> = slots
+        .iter()
+        .map(|s| {
+            let mut obj = s.clone();
+            if let Some(map) = obj.as_object_mut() {
+                for k in SECRET_KEYS {
+                    map.remove(k);
+                }
+            }
+            obj
+        })
+        .collect();
+    let placebo = stripped
+        .iter()
+        .filter(|s| s.get("arm").and_then(|v| v.as_str()) == Some(Arm::Placebo.as_str()))
+        .count();
+    serde_json::json!({
+        "mode": "ab-paired",
+        "round": round,
+        "harness_id": harness_id,
+        "slots": stripped.len(),
+        "real": stripped.len().saturating_sub(placebo),
+        "placebo": placebo,
+        "records": stripped,
+    })
+}
+
+/// 封存记录：`<base>/audit_sealed/<round>.json`。轮目录之外，agent 读不到。
+pub fn write_sealed(
+    base: &Path,
+    round: &str,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    let dir = base.join("audit_sealed");
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec_pretty(value).unwrap_or_default();
+    std::fs::write(dir.join(format!("{round}.json")), bytes)
 }
 
 /// 写 `<round>/state/audit_guidance.json`（原子性不敏感：写坏只影响事后分析）。
@@ -486,5 +541,54 @@ mod tests {
         assert_eq!(round["placebo"], 1);
         assert_eq!(round["real"], 0);
         assert_eq!(round["mode"], "ab-paired");
+    }
+
+    #[test]
+    fn public_record_strips_real_targets_while_sealed_keeps_them() {
+        let real = spec(vec![
+            api("A", "push", true, 0, 4),
+            api("A", "pop", true, 1, 3),
+            api("A", "insert", true, 2, 5),
+        ]);
+        let covered: Vec<ApiId> = (0..4)
+            .map(|i| api("B", &format!("m{i}"), false, 1, 1))
+            .collect();
+        let d = decide(&real, &covered, 1, Arm::Placebo);
+        let rec = slot_record(2, "0007", "harness_0007_s2_guidance.md", &d, &real);
+        let slots = std::slice::from_ref(&rec);
+
+        let full = round_record("r3", "0007", slots);
+        assert_eq!(
+            full["records"][0]["real"].as_array().map(|a| a.len()),
+            Some(3),
+            "封存记录必须保留真实靶点"
+        );
+        let public = public_round_record("r3", "0007", slots);
+        for k in ["real", "real_sites", "real_branches_covered", "real_branches_total"] {
+            assert!(
+                public["records"][0].get(k).is_none(),
+                "agent 可读的记录不能带 {k}: {public}"
+            );
+        }
+        assert_eq!(public["records"][0]["arm"], "placebo");
+        assert_eq!(
+            public["records"][0]["shown"].as_array().map(|a| a.len()),
+            Some(3),
+            "shown 必须保留（否则分析无法复核）"
+        );
+        assert_eq!(public["mode"], "ab-paired");
+    }
+
+    #[test]
+    fn sealed_record_is_written_outside_round_dir() {
+        let base = std::env::temp_dir().join(format!("ff-sealed-{}", std::process::id()));
+        let rec = serde_json::json!({"records": [{"real": ["a::b"]}]});
+        write_sealed(&base, "r3", &rec).expect("write sealed");
+        let p = base.join("audit_sealed/r3.json");
+        assert!(p.is_file(), "封存文件必须落在 <base>/audit_sealed/ 下");
+        let got: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).expect("read")).expect("json");
+        assert_eq!(got["records"][0]["real"][0], "a::b");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

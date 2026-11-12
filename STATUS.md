@@ -1,57 +1,51 @@
-# 当前状态（2026-11-11 夜）
+# 当前状态（2026-11-12）
 
 ## 代码
 
-- HEAD `8679198`（分支 `fix/campaign-truth`，共 173 个提交）。
-- `cargo test --workspace` = **477 passed / 0 failed / 3 ignored**
-  （ff-agents 258、ff-cli 80、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
-- `cargo clippy --workspace --all-targets` = **0 error**（只剩 2 条历史 unused-import 警告）。
-- 仓库历史上就不是 rustfmt-clean（`cargo fmt --check` 209 处 diff，多为旧文件），不强行全量格式化。
+- 分支 `fix/campaign-truth`；本轮修复 guidance 前递断链、审计泄漏、归因口径、算术溢出证据类。
+- `cargo test --workspace` = **488 passed / 0 failed / 3 ignored**
+  （ff-agents 267、ff-cli 82、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
+- `cargo clippy --workspace --all-targets` = 0 error（仅 2 条历史 unused-import 警告）。
 
 ## 真实目标实测（非合成靶）
 
 | 运行 | crate | 轮数 | tokens | 分母 | 覆盖 | confirmed |
 |---|---|---|---|---|---|---|
-| `~/runs/tiff-1` | image-tiff 0.11.3 | 5（1 complete + 4 degraded） | 20.4M | 207 | 累计并集 **167/207（80.7%）** | 0 |
-| `~/runs/pltx-1` | pulldown-latex 0.8.0 | **11 轮全 complete**（17:51→22:14，4.4h 无人值守） | 45.3M | 237 | 精英 **197/237（83.1%）** | 0 |
+| `~/runs/tiff-1` | image-tiff 0.11.3 | 5（1 complete + 4 degraded） | 20.4M | 207 | 累计并集 167/207（80.7%） | 0 |
+| `~/runs/pltx-1` | pulldown-latex 0.8.0 | 11 全 complete（4.4h） | 45.3M | 237 | 精英 197/237（83.1%） | 0 |
 | `~/runs/tiff-mini` | image-tiff（smoke） | 4 | 18.0M | 215 | 精英 79 | 0 |
-| `~/runs/audit-1` | image-tiff（Phase 0 审计，K=6） | 3（进行中） | r1 1.85M | - | - | - |
+| `~/runs/audit-2` | image-tiff（Phase 0 审计） | r1/r2 complete，r3 degraded，r4 failed | 6.6M | 184 | — | 0 |
 
-candidate 共 6 个（tiff 5、pltx 1：`lex.rs:380` debug-only u32 乘法溢出，release 回绕），
-全部被证据闸门挡在 candidate，**未升级 confirmed**（`HARD_EVIDENCE_KINDS` 只认
-sanitizer / oracle-assert；debug-only panic 在 release harness 下不成立）。
+candidate 共 6 个（tiff 5、pltx 1），全部稳定复现 3/3，但被证据白名单挡在 candidate。
 
-## 本轮完成（2026-11-11 夜）
+## 2026-11-12 修复（本轮）
 
-1. `169828a` guidance 新颖度：每轮 5-gram Jaccard 写 `state/guidance_novelty.json`（只观测）。
-2. `3d637b5` 信任修复：artifact 必须落在 `fuzzers/fuzzer_<id>/crashes/` 下且文件名合法；
-   canonical 种子必须用真实二进制验收一次，没有二进制就 fail closed。
-3. `8679198` Phase 0 审计开关（`FF_AUDIT_GUIDANCE=1`）+ 分析器
-   `scripts/audit_phase0.py`；顺带修 ticker 回归：有会话 `state=running` 且停更
-   ≥`FF_SESSION_STALL_SECS`（默认 120s）时不再续写轮级心跳，交给 driver 兜底 kill。
+1. **guidance 前递断链（严重）**：`campaign_driver` 把 `r1..r(n-1)` 全池拷入、同名只拷第一份，
+   而 harness id 每轮重置 → 文件名跨轮相撞 → **r3 之后消费的全是 r1 的 guidance**
+   （pltx-1 r3/r5/r11 实测 11/12 份 sha 等于 r1）。改为只前递上一轮 + **逐字节校验**，
+   新增单测。所有"多轮 guidance 驱动进化"的旧结论因此作废（见 PROGRESS.md 纠正节）。
+2. **审计泄漏**：`state/audit_guidance.json` 不再写 `real`/`real_sites`；真实靶点写到
+   `<base>/audit_sealed/rN.json`（轮目录之外）；`coverage_guidance/directions.json`
+   只写实际展示的规格。
+3. **归因口径**：分析器按 `guidance_injected.json` 映射到下一轮 fuzzer，只把**本槽**覆盖
+   算作可归因；修正"每轮平均"被写成求和的问题；每槽最多 12 个位点。
+   audit-2 重算：Real 本槽 6/24、Placebo 本槽 **0/20**（r1→r2），r2→r3 因断链全 0。
+4. **算术溢出证据类（opt-in）**：实测 fuzz 构建**本来就带 overflow-checks**
+   （`attempt to multiply with overflow` 稳定复现），所以缺的是证据类别而不是构建口径。
+   新增 `panic-arithmetic`；`FF_CONFIRM_ARITHMETIC=1` 时才计入硬证据，默认仍是 candidate。
 
-## 已确认的负面结果（别再重复踩）
+## 已确认的负面结果
 
-- **CodeQL 不做**：bundle 602MB、tiff 建库 30.9s 但 34/41 文件提取失败；对
-  tiff/bytes/arrayvec/smallvec + 阳性对照全部 **0 命中**；rust-queries 0.1.40
-  根本没有 OOB / copy_from_slice 查询。
-- **debug-only 溢出不是 release 漏洞**：`image.rs:373`、`lex.rs:380` 都是
-  `overflow-checks` 才 panic，harness 用 release 构建，闸门判 candidate 是对的。
-- **引导同质化**：pltx-1 r10/r11 guidance 5-gram 相似度 **92%**；41 个未覆盖站点里
-  2 跳可达只有 **12 个**——所以先做可达性信息，不是继续调提示词。
+- **CodeQL 不做**：tiff 建库 30.9s（34/41 文件提取失败），对 tiff/bytes/arrayvec/smallvec +
+  阳性对照全部 0 命中；rust-queries 0.1.40 没有 OOB / copy_from_slice 查询。
+- **引导同质化**：pltx-1 r10/r11 guidance 5-gram 相似度 92%——但这是**生成**相似度，
+  且消费链本身是断的，不能作为结论。
 
 ## 仍未做
 
-- **confirmed findings = 0**（唯一真正的短板）。
-- 跨轮 guidance 去重（防近亲繁殖）未实现。
-- 静态可达性 briefing v1 未实现，等 `audit-1` 的 S1/S3 数据决定要不要做。
-- 2h+ 长跑：pltx-1 已 4.4h / 11 轮全 complete，但 r12 在 `harness_fanout` 挂死
-  （已加会话卡死检测，尚未用长跑复现验证）。
+- confirmed findings = 0（图片路径的 candidate 等待 `FF_CONFIRM_ARITHMETIC` 口径决定）。
+- 槽内配对 A/B 未跑（先把转发与泄漏修好；设计见 `docs/phase0-within-slot.md`，
+  但该文件仍未被评审入库）。
+- 静态可达性 briefing 未实现（41 个未覆盖站点里 2 跳可达仅 12 个）。
+- 2h+ 长跑在转发修好后需重测一次。
 - `-merge=1` / deep preset / 真实 provider 400 补槽：仍未接。
-
-## 关键文档
-
-- `PROGRESS.md`：逐轮实验记录（含所有踩坑与撤回的结论）。
-- `docs/rust-fuzzagent-spec.md`：产品规格。
-- `docs/strategy-review-2026-11-08.md`：与 FuzzAgent 论文的差距复审。
-- `README.md`：入口与参数。

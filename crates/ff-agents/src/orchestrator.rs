@@ -3693,18 +3693,31 @@ impl RoundDispatcher {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let rec = crate::audit::round_record(&round, &id, &audit_slots);
-            let placebo = rec.get("placebo").and_then(|v| v.as_u64()).unwrap_or(0);
-            match crate::audit::write_round(self.ctx.env.root(), &rec) {
-                Ok(()) => {
-                    tracing::info!(placebo, total = shown_specs.len(), "guidance A/B 审计已落盘")
-                }
+            let full = crate::audit::round_record(&round, &id, &audit_slots);
+            let public = crate::audit::public_round_record(&round, &id, &audit_slots);
+            let placebo = public.get("placebo").and_then(|v| v.as_u64()).unwrap_or(0);
+            // 真实靶点只进 <base>/audit_sealed/（轮目录之外，agent 读白名单够不到）。
+            match self.ctx.env.root().parent() {
+                Some(base) => match crate::audit::write_sealed(base, &round, &full) {
+                    Ok(()) => tracing::info!(
+                        placebo,
+                        total = shown_specs.len(),
+                        "guidance A/B 审计已封存到 audit_sealed/"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "封存审计落盘失败（不影响本轮）"),
+                },
+                None => tracing::warn!("封存审计无法落盘：轮目录没有父目录"),
+            }
+            match crate::audit::write_round(self.ctx.env.root(), &public) {
+                Ok(()) => {}
                 Err(e) => tracing::warn!(error = %e, "审计落盘失败（不影响本轮）"),
             }
         }
+        // 只写**实际展示**的规格：audit 模式下 Placebo 槽的真靶点不能出现在这里，
+        // 否则 agent 一 `open` directions.json 就知道被藏起来的目标是什么。
         let directions = serde_json::json!({
             "harness_id": id,
-            "specs": specs,
+            "specs": &shown_specs,
             "blockers": &blockers,
         });
         let _ = std::fs::write(

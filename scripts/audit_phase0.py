@@ -57,6 +57,54 @@ def split_site(s):
     return site_key(m.group(1), m.group(2), m.group(3))
 
 
+def covered_in(fuzzer_dir):
+    """单个 fuzzer 的已覆盖站点集合（count>0）。"""
+    out = set()
+    p = os.path.join(fuzzer_dir, "coverage", "profile.json")
+    try:
+        with open(p, errors="ignore") as f:
+            d = json.load(f)
+    except Exception:
+        return out
+    for b in d.get("branches") or []:
+        if (b.get("count") or 0) <= 0:
+            continue
+        f_ = b.get("file", "")
+        i = f_.rfind("/src/")
+        if i >= 0:
+            f_ = "src/" + f_[i + 5:]
+        out.add(site_key(f_, b.get("line", 0), b.get("col", 0)))
+    return out
+
+
+def fuzzer_profiles(round_dir):
+    out = {}
+    for d in sorted(glob.glob(os.path.join(round_dir, "fuzzers", "*"))):
+        name = os.path.basename(d)
+        if name.startswith("fuzzer_"):
+            out[name[len("fuzzer_"):]] = covered_in(d)
+    return out
+
+
+def load_audit(base, r_no, round_dir):
+    """优先读 <base>/audit_sealed/rN.json（含真实靶点），否则读轮目录里的公开记录。"""
+    sealed = os.path.join(base, "audit_sealed", "r%d.json" % r_no)
+    if os.path.isfile(sealed):
+        try:
+            with open(sealed, errors="ignore") as f:
+                return json.load(f), "sealed"
+        except Exception:
+            pass
+    pub = os.path.join(round_dir, "state", "audit_guidance.json")
+    if os.path.isfile(pub):
+        try:
+            with open(pub, errors="ignore") as f:
+                return json.load(f), "public"
+        except Exception:
+            pass
+    return None, None
+
+
 def covered_sites(round_dir):
     """本轮所有 fuzzer 覆盖并集（profile.json 里 count>0 的分支站点）。"""
     out = set()
@@ -150,21 +198,29 @@ def main(base):
     for idx in range(len(rounds) - 1):
         r_no, r_dir = rounds[idx]
         n_no, n_dir = rounds[idx + 1]
-        audit_path = os.path.join(r_dir, "state", "audit_guidance.json")
-        if not os.path.isfile(audit_path):
+        audit, source = load_audit(base, r_no, r_dir)
+        if audit is None:
             per_round.append({"round": r_no, "skipped": "no_audit_file"})
-            continue
-        try:
-            with open(audit_path, errors="ignore") as f:
-                audit = json.load(f)
-        except Exception as e:
-            per_round.append({"round": r_no, "skipped": "bad_audit_file: %s" % e})
             continue
         if audit.get("mode") not in ("ab-parity", "ab-paired"):
             per_round.append({"round": r_no, "skipped": "mode=%s" % audit.get("mode")})
             continue
         cov_next = covered_sites(n_dir)
         htext_next = harness_text(n_dir)
+        per_fuzzer = fuzzer_profiles(n_dir)
+        union_next = set().union(*per_fuzzer.values()) if per_fuzzer else set()
+        pre = set()
+        for d in glob.glob(os.path.join(r_dir, "fuzzers", "*")):
+            pre |= covered_in(d)
+        inj_p = os.path.join(n_dir, "state", "guidance_injected.json")
+        inj = {}
+        if os.path.isfile(inj_p):
+            try:
+                with open(inj_p, errors="ignore") as f:
+                    inj = json.load(f)
+            except Exception:
+                inj = {}
+        hid_of = "harness_%s" % audit.get("harness_id")
         if not cov_next:
             # 下一轮还在跑（没有 profile）→ 这一对没有测量意义，跳过而不是记 0。
             per_round.append({"round": r_no, "skipped": "next_round_without_coverage"})
@@ -173,6 +229,7 @@ def main(base):
         for arm in ("real", "placebo"):
             slots = [s for s in audit.get("records", []) if s.get("arm") == arm]
             n_sites = hits = 0
+            own_hits = other_hits = pre_hits = 0
             n_targets = attempted = 0
             slot_fracs = []
             for s in slots:
@@ -180,9 +237,15 @@ def main(base):
                 if not sites:
                     continue
                 sites = sample_sites(sites)
+                name = "%s_s%d_guidance.md" % (hid_of, s.get("slot", 0))
+                hid = inj.get(name)
+                own = per_fuzzer.get(hid, set()) if hid else set()
                 h = sum(1 for si in sites if si in cov_next)
                 n_sites += len(sites)
                 hits += h
+                own_hits += sum(1 for si in sites if si in own)
+                other_hits += sum(1 for si in sites if si in union_next and si not in own)
+                pre_hits += sum(1 for si in sites if si in pre)
                 slot_fracs.append(h / len(sites))
                 for key in s.get("real") or []:
                     n_targets += 1
@@ -192,6 +255,9 @@ def main(base):
                 "slots": len(slots),
                 "sites": n_sites,
                 "hits": hits,
+                "own_hits": own_hits,
+                "other_hits": other_hits,
+                "pre_hits": pre_hits,
                 "rate": (hits / n_sites) if n_sites else None,
                 "mean_slot_rate": (sum(slot_fracs) / len(slot_fracs)) if slot_fracs else None,
                 "targets": n_targets,
@@ -251,7 +317,8 @@ def main(base):
             - (r["arms"]["placebo"]["hits"] / max(1, r["arms"]["placebo"]["slots"]))
             for r in scored
         )
-        new_branches = extra
+        # 这是每轮平均，不是求和（历史版本把求和标成"每轮平均"，差了一倍）。
+        new_branches = extra / len(scored)
 
     total_tokens = sum(v for v in toks.values() if v)
     result = {
@@ -285,22 +352,24 @@ def main(base):
              "- base: `%s`" % base,
              "- 轮次: %s" % ", ".join("r%d" % n for n, _ in rounds),
              "- 口径: slot 的 real_sites 在下一轮覆盖并集里被覆盖的比例；两臂 prompt/预算/执行层相同。",
-             "- 位点抽样: 每个 slot 最多计 %d 个位点（排序后等距），避免单个大函数把整臂的率拽偏。"
-             % MAX_SITES_PER_SLOT, ""]
+             "- 位点抽样: 每个 slot 最多计 %d 个位点（排序后等距），避免单个大函数把整臂的率拽偏。" % MAX_SITES_PER_SLOT,
+             "- 归因: 只有 `本槽`（该 guidance 被注入到的那个 fuzzer）的覆盖能归因给引导；"
+             "并集里的其它覆盖是跨槽污染，单独列出。", ""]
 
-    lines += ["| 轮 | Real 槽 | Real 翻绿 | Placebo 槽 | Placebo 翻绿 | 差值 |",
-              "|---|---|---|---|---|---|"]
+    lines += ["| 轮 | Real 槽 | Real 翻绿 | Real 本槽 | Placebo 槽 | Placebo 翻绿 | Placebo 本槽 | 差值 |",
+              "|---|---|---|---|---|---|---|---|"]
     for r in per_round:
         if "skipped" in r:
             lines.append("| r%d | - | - | - | - | 跳过：%s |" % (r["round"], r["skipped"]))
             continue
         a, b = r["arms"]["real"], r["arms"]["placebo"]
         fmt = lambda x: "-" if x["rate"] is None else "%.1f%% (%d/%d)" % (100 * x["rate"], x["hits"], x["sites"])
+        own = lambda x: "%d/%d" % (x.get("own_hits", 0), x["sites"])
         d = "-"
         if a["rate"] is not None and b["rate"] is not None:
             d = "%+.1f pp" % (100 * (a["rate"] - b["rate"]))
-        lines.append("| r%d→r%d | %d | %s | %d | %s | %s |" % (
-            r["round"], r["next"], a["slots"], fmt(a), b["slots"], fmt(b), d))
+        lines.append("| r%d→r%d | %d | %s | %s | %d | %s | %s | %s |" % (
+            r["round"], r["next"], a["slots"], fmt(a), own(a), b["slots"], fmt(b), own(b), d))
     lines.append("")
     pr, pb = pooled["real"], pooled["placebo"]
     lines.append("- 合计 Real: **%d/%d**；Placebo: **%d/%d**" % (pr["hits"], pr["sites"], pb["hits"], pb["sites"]))

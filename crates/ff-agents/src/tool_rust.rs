@@ -90,6 +90,49 @@ pub fn register_bin(manifest: &str, id: &str) -> String {
     out
 }
 
+/// `FF_OVERFLOW_CHECKS=1` 时在 `fuzz/Cargo.toml` 打开 `[profile.release] overflow-checks`。
+///
+/// 为什么需要它：harness 用 `cargo fuzz build`（release），Rust 的整数溢出在 release
+/// 默认**回绕**而不是 panic；只有打开 overflow-checks，溢出才是可机械判定的崩溃
+/// （对标 UBSan 的 integer-overflow）。这决定 `image.rs:373`、`lex.rs:380` 这类
+/// candidate 能不能进证据链——是产品口径选择，不是代码 bug。
+pub fn overflow_checks_enabled(raw: Option<&str>) -> bool {
+    let Some(v) = raw else { return false };
+    let v = v.trim();
+    !(v.is_empty()
+        || v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off"))
+}
+
+/// 幂等地把 `overflow-checks = true` 写进 `[profile.release]`。
+pub fn ensure_overflow_checks(manifest: &str) -> String {
+    // 已有显式设置（true 或 false）就尊重它：重复插入同名键会让 TOML 解析失败。
+    if manifest
+        .lines()
+        .any(|l| l.trim().starts_with("overflow-checks"))
+    {
+        return manifest.to_string();
+    }
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in manifest.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && line.trim() == "[profile.release]" {
+            out.push_str("overflow-checks = true\n");
+            inserted = true;
+        }
+    }
+    if !inserted {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("\n[profile.release]\noverflow-checks = true\n");
+    }
+    out
+}
+
 /// 保证 `fuzz/Cargo.toml` 里有 `arbitrary` 依赖。
 ///
 /// 统一输入协议用 Rust Fuzzing Authority 的 `arbitrary`（cargo-fuzz 生态标准），
@@ -323,7 +366,13 @@ impl Tool for CompileHarnessTool {
         let manifest_text = std::fs::read_to_string(&manifest)
             .map_err(|e| ToolError::new(format!("读 Cargo.toml 失败: {e}")))?;
         let with_arb = ensure_arbitrary_dep(&manifest_text);
-        let patched = register_bin(&with_arb, &id);
+        let overflow = overflow_checks_enabled(std::env::var("FF_OVERFLOW_CHECKS").ok().as_deref());
+        let with_overflow = if overflow {
+            ensure_overflow_checks(&with_arb)
+        } else {
+            with_arb
+        };
+        let patched = register_bin(&with_overflow, &id);
         if patched != manifest_text {
             std::fs::write(&manifest, patched.as_bytes())
                 .map_err(|e| ToolError::new(format!("更新 Cargo.toml 失败: {e}")))?;
@@ -1618,4 +1667,51 @@ op 字节：0x00 push、0x01 insert
         assert!(!is_canonical_body(noncanonical));
     }
 
+}
+
+
+#[cfg(test)]
+mod overflow_checks_tests {
+    use super::*;
+
+    #[test]
+    fn env_switch_parses_truthy_values() {
+        assert!(!overflow_checks_enabled(None));
+        for v in ["", "0", "false", "OFF", " off "] {
+            assert!(!overflow_checks_enabled(Some(v)), "{v} 不该打开");
+        }
+        for v in ["1", "true", "on", " yes "] {
+            assert!(overflow_checks_enabled(Some(v)), "{v} 应该打开");
+        }
+    }
+
+    #[test]
+    fn appends_profile_release_when_absent() {
+        let m = "[package]\nname = \"tiff-fuzz\"\n";
+        let got = ensure_overflow_checks(m);
+        assert!(got.contains("[profile.release]"));
+        assert!(got.contains("overflow-checks = true"));
+        // 幂等
+        assert_eq!(ensure_overflow_checks(&got), got);
+    }
+
+    #[test]
+    fn inserts_into_existing_profile_release() {
+        let m = "[package]\nname = \"x\"\n\n[profile.release]\nlto = true\n";
+        let got = ensure_overflow_checks(m);
+        assert_eq!(got.matches("[profile.release]").count(), 1, "不能重复建表: {got}");
+        assert!(got.contains("overflow-checks = true"));
+        assert!(got.contains("lto = true"), "原有键必须保留: {got}");
+        let lines: Vec<&str> = got.lines().collect();
+        let i = lines.iter().position(|l| l.trim() == "[profile.release]").expect("表");
+        assert_eq!(lines[i + 1].trim(), "overflow-checks = true");
+    }
+
+    #[test]
+    fn respects_existing_overflow_checks_line() {
+        let m = "[profile.release]\noverflow-checks = false\n";
+        let got = ensure_overflow_checks(m);
+        // 已经有显式设置时不去覆盖（尊重调用方/目标 crate 的选择）
+        assert_eq!(got.matches("overflow-checks").count(), 1);
+    }
 }

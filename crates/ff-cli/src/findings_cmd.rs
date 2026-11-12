@@ -12,8 +12,8 @@
 //! round_id       ← 目录名
 
 use ff_agents::findings::{
-    is_hard_evidence, record, render_index, sha256_file, Finding, FindingReplay, FindingTriage,
-    TriggerInput,
+    is_arithmetic_overflow_panic, is_hard_evidence_with, record, render_index, sha256_file,
+    Finding, FindingReplay, FindingTriage, TriggerInput, ARITHMETIC_EVIDENCE_KIND,
 };
 use ff_core::FuzzForgeError;
 use ff_store::ledger::crash_signature;
@@ -323,7 +323,8 @@ fn build_finding(
     };
     // 唯一权威：normalize 后的 evidence_kind 白名单。禁止再从 md 原文兜底——
     // 那是 agent 可写目录里的文本，等于第二套白名单（专家复审 F1）。
-    let hard_evidence = is_hard_evidence(&evidence_kind);
+    // 算术溢出默认仍只算 candidate；`FF_CONFIRM_ARITHMETIC=1` 才按硬证据晋升。
+    let hard_evidence = is_hard_evidence_with(&evidence_kind, arithmetic_confirmation_enabled());
     let promotable_candidate =
         verdict == "candidate" && reproducible && crate_frame_in_src && hard_evidence;
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
@@ -422,7 +423,21 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
     meta
 }
 
-/// 证据种类归一化：sanitizer / oracle-assert / contract-panic / panic。
+/// `FF_CONFIRM_ARITHMETIC` 开关：默认关（算术溢出只记 candidate）。
+fn arithmetic_confirmation_enabled() -> bool {
+    match std::env::var("FF_CONFIRM_ARITHMETIC") {
+        Ok(v) => {
+            let v = v.trim();
+            !(v.is_empty()
+                || v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => false,
+    }
+}
+
+/// 证据种类归一化：sanitizer / oracle-assert / panic-arithmetic / contract-panic / panic。
 ///
 /// 硬证据只认**具体**模式：
 /// - sanitizer 只认 ASan 明确报告，不把裸 `overflow` 子串当内存错误
@@ -452,6 +467,9 @@ fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str 
     // （专家实测：无 source、无 ASan 的 oracle 键即可伪造 confirmed）。
     if trusted && meta.oracle.is_some() {
         return "oracle-assert";
+    }
+    if trusted && is_arithmetic_overflow_panic(triage_text) {
+        return ARITHMETIC_EVIDENCE_KIND;
     }
     if meta.attribution_kind.as_deref() == Some("library-contract")
         || triage_text.contains("未文档化")
@@ -1173,6 +1191,9 @@ fn classify_output_kind(text: &str) -> String {
     if text.contains("ORACLE:") {
         return "oracle-assert".to_string();
     }
+    if is_arithmetic_overflow_panic(text) {
+        return ARITHMETIC_EVIDENCE_KIND.to_string();
+    }
     if text.contains("panicked at") {
         return "panic".to_string();
     }
@@ -1534,8 +1555,8 @@ mod tests {
             "contract-panic"
         );
         // 契约 panic 只留 candidate：不能把调用方违反前置条件的 assert 当 confirmed。
-        assert!(!is_hard_evidence("contract-panic"));
-        assert!(is_hard_evidence("oracle-assert"));
+        assert!(!is_hard_evidence_with("contract-panic", false));
+        assert!(is_hard_evidence_with("oracle-assert", false));
         // capacity overflow 是库的既定错误语义，不是 sanitizer。
         assert_eq!(
             classify_evidence_kind("panicked at capacity overflow", &TriageMeta::default()),
@@ -1563,6 +1584,31 @@ mod tests {
 
         let unknown_meta = TriageMeta::default();
         assert_eq!(classify_evidence_kind("普通 panic", &unknown_meta), "panic");
+    }
+
+    #[test]
+    fn arithmetic_overflow_panic_gets_its_own_evidence_kind() {
+        let out = "thread '<unnamed>' panicked at src/decoder/image.rs:373:20:\n\
+                   attempt to multiply with overflow";
+        assert_eq!(classify_output_kind(out), "panic-arithmetic");
+        // 普通 panic 不受影响
+        assert_eq!(
+            classify_output_kind("panicked at src/x.rs:1:2: assertion failed"),
+            "panic"
+        );
+        // md 路径：只有结构化产者签名时才认算术溢出
+        let trusted = TriageMeta {
+            source: Some("triage-cmd".to_string()),
+            ..TriageMeta::default()
+        };
+        assert_eq!(
+            classify_evidence_kind("attempt to multiply with overflow", &trusted),
+            "panic-arithmetic"
+        );
+        assert_eq!(
+            classify_evidence_kind("attempt to multiply with overflow", &TriageMeta::default()),
+            "panic"
+        );
     }
 
     #[test]

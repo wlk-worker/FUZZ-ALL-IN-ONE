@@ -754,6 +754,64 @@ D19 实测：`FF_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 ff-cli �
 仍未实测：>=2h 无人值守长跑；真实 K 钳制事件（本轮 `k_actual=2` 无钳制）；
 真实协议 400 补槽（本轮 `llm_error=1` 但没有 transcript 可归因）。
 
+## 纠正：guidance 前递从 r3 起就是断的（2026-11-12）
+
+### 现象
+
+逐字节比对 `rN/inputs/prev_guidance` 与来源轮的 `coverage_guidance`：
+
+| 运行 | r2 的输入 | r3 的输入 | r5 / r11 的输入 |
+|---|---|---|---|
+| audit-2 | = r1（正确） | **= r1（应为 r2）** | r4 也 = r1 |
+| pltx-1 | = r1（正确） | **11/12 来自 r1** | 11/12 仍来自 r1 |
+
+### 根因
+
+`campaign_driver.rs` 的 guidance 前递把 `r1..r(n-1)` 全池拷进 `rN/inputs/prev_guidance`，
+同名文件只拷第一份（`if !dest.exists()`）。而 guidance 文件名是
+`harness_<id>_s<n>_guidance.md`，harness id **每轮从 0001 重新编号** → 跨轮文件名相撞，
+r1 永远先到先得。注释里承诺的 `state/guidance_used.json` 过滤在代码里**根本不存在**。
+
+### 影响（必须撤回的结论）
+
+- `pltx-1` r3–r11、`tiff-1` r3–r5、`tiff-mini` r3–r4 的 harness 看到的都是**第 1 轮**的 guidance；
+- "11 轮 guidance 驱动进化"、"r10/r11 guidance 92% 相似说明同质化"都不成立——
+  92% 是**生成**的相似度，消费链根本没变；
+- `guidance_consumed` 的 +0 大多是"反复拿旧靶点测"，不是"引导无效"；
+- `audit-2` 的 r2→r3 整行作废（r2 产出的 guidance 从未被消费）。
+
+### 修法（已提交）
+
+- 只前递 `r{n-1}`，不再池化；
+- 前递后**逐字节校验**：文件名集合必须相同、每个文件必须与上一轮产物一致，否则整轮失败；
+- 单测 `forwarded_guidance_must_match_previous_round_bytes`。
+
+### 同时修掉的测量缺陷
+
+1. `state/audit_guidance.json` 删掉 `real` / `real_sites`（Placebo 臂被藏起来的靶点
+   原本写在 agent 可读的文件里）；真实靶点改写到 `<base>/audit_sealed/rN.json`
+   （轮目录之外，`FileSandbox::resolve_read` 够不到）；`coverage_guidance/directions.json`
+   只写**实际展示**的规格。
+2. 分析器先按 `guidance_injected.json` 把 guidance 映射到下一轮的 fuzzer，只把**本槽**
+   覆盖算作可归因；并集覆盖单独列。audit-2 重算后：Real 本槽 6/24、Placebo 本槽 0/20
+   （r1→r2），r2→r3 因断链全 0；"Placebo 45%"里 9 个全是别的 fuzzer 的覆盖。
+3. `extra_branches_per_round` 之前把求和标成"每轮平均"，已改为真正的每轮平均。
+4. 每槽最多 12 个位点抽样，避免单个 103 分支函数决定整臂。
+
+### 关于 overflow-checks（实测修正）
+
+原先的记录说"这些 candidate 是 debug-only、release 会回绕"，**这个判断是错的**：
+`cargo fuzz build` 的产物带 debug-assertions，溢出本来就会 panic。实测
+`harness_0002 -runs=1 crash-5098bb…` 稳定复现：
+
+```
+panicked at src/decoder/image.rs:373:20: attempt to multiply with overflow
+```
+
+所以 candidate 卡住的不是构建口径，而是**证据类别**：`HARD_EVIDENCE_KINDS` 只认
+sanitizer / oracle-assert，算术溢出 panic 不在其中。是否把它单列成一类 confirmed，
+是产品口径决定（见待办）。
+
 ## Phase 0 审计：guidance A/B（2026-11-11 夜）
 
 ### 要回答的问题
