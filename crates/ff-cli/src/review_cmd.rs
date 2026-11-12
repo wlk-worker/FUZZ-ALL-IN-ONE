@@ -112,6 +112,8 @@ pub struct ReviewEntry {
     /// triage=confirmed 但被白名单降级。
     pub demoted: bool,
     pub triage: String,
+    /// `confirmed-injected`：注入靶子的地面真值已知，不能和真 crate 漏洞混计。
+    pub injected: bool,
     pub api_impl: String,
     pub api_public: Option<String>,
     pub evidence_kind: String,
@@ -134,10 +136,17 @@ pub struct ReviewEntry {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ReviewSummary {
     pub confirmed: usize,
+    /// 确定桶里属于**注入靶子**的条数（不计入真 crate 漏洞）。
+    pub confirmed_injected: usize,
     pub suspected: usize,
     pub undecided: usize,
     pub parse_errors: usize,
+    /// 能对上条目的裁决数。
     pub decisions: usize,
+    /// 裁决文件里对不上任何条目的 id 数（人写错 id 时必须可见）。
+    pub unmatched_decisions: usize,
+    /// 裁决文件里解析失败的行数。
+    pub bad_decisions: usize,
     pub md: String,
 }
 
@@ -324,6 +333,7 @@ fn build_entry(rec: Record, round_no: u32, src_root: &Path, dup_group: String) -
         reason,
         demoted,
         triage: rec.triage.clone(),
+        injected: rec.triage == "confirmed-injected",
         api_impl: rec.api_impl.clone(),
         api_public: rec.api_public.clone(),
         evidence_kind: rec.evidence_kind.clone(),
@@ -346,23 +356,14 @@ fn build_entry(rec: Record, round_no: u32, src_root: &Path, dup_group: String) -
 }
 
 /// 分桶判据（纯函数）。
+///
+/// 顺序很重要：**先做完整性检查**（重放/输入/锚点/源码），再看证据白名单。
+/// 否则一条 "confirmed 但锚点在 core/std、输入已删" 的记录会被标成
+/// "待人工判定（原 confirmed 降级）"，与“待人工判定 = 锚点在 src”的定义冲突。
 fn classify_parts(rec: &Record, anchor: &str, anchor_in_src: bool) -> (Bucket, Option<Reason>, bool) {
-    let counted = matches!(rec.triage.as_str(), "confirmed" | "confirmed-injected");
-    let hard = is_hard_evidence_with(&rec.evidence_kind, arithmetic_confirmation_enabled());
-    if counted {
-        return if hard {
-            (Bucket::Confirmed, None, false)
-        } else {
-            // 历史记录里 confirmed 可能来自白名单之前的直通晋升：不认它。
-            (
-                Bucket::Suspected,
-                Some(Reason::EvidenceNotWhitelisted),
-                true,
-            )
-        };
-    }
-    // candidate：入库门槛（3 次非 0 重放）已保证，这里仍是显式复核。
-    if rec.replays.len() < 3 || rec.replays.iter().any(|r| r.exit_code == 0) {
+    // 与入库门槛一致：必须恰好 3 次重放且都非 0（review 读的是目录里所有 json，
+    // 可能包含没走门禁的旧记录，所以要自己复核）。
+    if rec.replays.len() != 3 || rec.replays.iter().any(|r| r.exit_code == 0) {
         return (Bucket::Undecided, Some(Reason::MissingReplays), false);
     }
     if !Path::new(&rec.trigger_input.path).is_file() {
@@ -373,6 +374,19 @@ fn classify_parts(rec: &Record, anchor: &str, anchor_in_src: bool) -> (Bucket, O
     }
     if !anchor_in_src {
         return (Bucket::Undecided, Some(Reason::AnchorNotInSrc), false);
+    }
+    let counted = matches!(rec.triage.as_str(), "confirmed" | "confirmed-injected");
+    let hard = is_hard_evidence_with(&rec.evidence_kind, arithmetic_confirmation_enabled());
+    if counted && hard {
+        return (Bucket::Confirmed, None, false);
+    }
+    if counted {
+        // 历史记录里 confirmed 可能来自白名单之前的直通晋升：不认它，但保留标注。
+        return (
+            Bucket::Suspected,
+            Some(Reason::EvidenceNotWhitelisted),
+            true,
+        );
     }
     (Bucket::Suspected, None, false)
 }
@@ -478,6 +492,8 @@ pub fn render_md(
     entries: &[ReviewEntry],
     parse_errors: &[(String, String)],
     round_stats: &[RoundStat],
+    unmatched: &[String],
+    bad_decisions: &[(usize, String)],
 ) -> String {
     let count = |b: Bucket| entries.iter().filter(|e| e.bucket == b).count();
     let mut out = String::new();
@@ -548,7 +564,13 @@ pub fn render_md(
         ),
     ] {
         let rows: Vec<&ReviewEntry> = entries.iter().filter(|e| e.bucket == bucket).collect();
-        out.push_str(&format!("\n## {title}（{}）\n\n", rows.len()));
+        let injected_n = rows.iter().filter(|e| e.injected).count();
+        let extra = if bucket == Bucket::Confirmed && injected_n > 0 {
+            format!("，其中注入靶子 {injected_n}（不计入真 crate 漏洞）")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("\n## {title}（{}{extra}）\n\n", rows.len()));
         out.push_str(hint);
         out.push_str("\n\n");
         if rows.is_empty() {
@@ -561,7 +583,11 @@ pub fn render_md(
             out.push_str(&format!(
                 "| {} | `{}` | {} | {}/3 | {} | `{}` | {} | {} |\n",
                 i + 1,
-                escape_md(&display_api(&e.api_impl)),
+                escape_md(&format!(
+                    "{}{}",
+                    display_api(&e.api_impl),
+                    if e.injected { "（注入靶子）" } else { "" }
+                )),
                 if e.evidence_kind.is_empty() {
                     "?"
                 } else {
@@ -583,7 +609,7 @@ pub fn render_md(
             out.push_str(&format!(
                 "- `{}`（id `{}`）\n  - 期望/实际：{}\n  - 复现：`{}`\n",
                 e.api_impl,
-                &e.id[..e.id.len().min(12)],
+                e.id,
                 e.expected_vs_actual,
                 e.repro
             ));
@@ -603,11 +629,23 @@ pub fn render_md(
                 out.push_str(&format!(
                     "| {} | `{}` | `{}` | {} |\n",
                     d.verdict,
-                    &e.id[..e.id.len().min(12)],
+                    e.id,
                     escape_md(&e.api_impl),
                     escape_md(&d.note)
                 ));
             }
+        }
+    }
+
+    if !unmatched.is_empty() || !bad_decisions.is_empty() {
+        out.push_str("\n## 裁决未生效（id 对不上或格式坏，必须处理）\n\n");
+        for id in unmatched {
+            out.push_str(&format!(
+                "- 裁决 id `{id}` 对不上任何条目（请从上面 details 复制完整 id）\n"
+            ));
+        }
+        for (line, err) in bad_decisions {
+            out.push_str(&format!("- 裁决文件第 {line} 行解析失败：{err}\n"));
         }
     }
 
@@ -655,16 +693,37 @@ pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
     for e in &mut entries {
         e.decision = decisions.get(&e.id).cloned();
     }
+    let entry_ids: std::collections::BTreeSet<&str> =
+        entries.iter().map(|e| e.id.as_str()).collect();
+    let unmatched: Vec<String> = decisions
+        .keys()
+        .filter(|k| !entry_ids.contains(k.as_str()))
+        .cloned()
+        .collect();
+    let matched = decisions.len().saturating_sub(unmatched.len());
     let summary = ReviewSummary {
         confirmed: entries.iter().filter(|e| e.bucket == Bucket::Confirmed).count(),
+        confirmed_injected: entries
+            .iter()
+            .filter(|e| e.bucket == Bucket::Confirmed && e.injected)
+            .count(),
         suspected: entries.iter().filter(|e| e.bucket == Bucket::Suspected).count(),
         undecided: entries.iter().filter(|e| e.bucket == Bucket::Undecided).count(),
         parse_errors: parse_errors.len(),
-        decisions: decisions.len(),
+        decisions: matched,
+        unmatched_decisions: unmatched.len(),
+        bad_decisions: bad_decisions.len(),
         md: args.base.join("review.md").display().to_string(),
     };
 
-    let md = render_md(&args.base, &entries, &parse_errors, &round_stats);
+    let md = render_md(
+        &args.base,
+        &entries,
+        &parse_errors,
+        &round_stats,
+        &unmatched,
+        &bad_decisions,
+    );
     let md_path = args.base.join("review.md");
     ff_store::atomic::atomic_write(&md_path, md.as_bytes())?;
 
@@ -682,6 +741,9 @@ pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
             "undecided": summary.undecided,
             "parse_errors": summary.parse_errors,
             "decisions": summary.decisions,
+            "unmatched_decisions": summary.unmatched_decisions,
+            "bad_decisions": summary.bad_decisions,
+            "confirmed_injected": summary.confirmed_injected,
         },
         "rounds": &round_stats,
         "entries": &entries,
@@ -695,11 +757,15 @@ pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
     ff_store::atomic::atomic_write(&args.base.join("review_status.json"), &status)?;
 
     println!(
-        "review: 确定 {} / 待人工判定 {} / 无法判定 {}（解析失败 {}）→ {}",
+        "review: 确定 {}（注入 {}）/ 待人工判定 {} / 无法判定 {}（解析失败 {}；裁决 {}/未匹配 {}/坏行 {}）→ {}",
         summary.confirmed,
+        summary.confirmed_injected,
         summary.suspected,
         summary.undecided,
         summary.parse_errors,
+        summary.decisions,
+        summary.unmatched_decisions,
+        summary.bad_decisions,
         summary.md
     );
     Ok(summary)
@@ -708,8 +774,13 @@ pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
 /// 在 `report.md` 末尾追加/刷新一行 review 状态（幂等：先删旧行）。
 pub fn append_report_line(base: &Path, summary: &ReviewSummary) {
     let path = base.join("report.md");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            // report.md 还没写（例如 forward_guidance 早退）：建一份最小的，
+            // 至少让"review 跑过"这件事在产物里可见。
+            String::from("# campaign 报告\n")
+        }
     };
     let filtered: String = text
         .lines()
@@ -720,7 +791,18 @@ pub fn append_report_line(base: &Path, summary: &ReviewSummary) {
         "\n- review: 确定 {} / 待人工判定 {} / 无法判定 {}（解析失败 {}）→ `review.md`\n",
         summary.confirmed, summary.suspected, summary.undecided, summary.parse_errors
     );
-    let _ = ff_store::atomic::atomic_write(&path, format!("{filtered}{line}").as_bytes());
+    if let Err(e) = ff_store::atomic::atomic_write(&path, format!("{filtered}{line}").as_bytes()) {
+        tracing::warn!(error = %e, "写 report.md 的 review 行失败");
+    }
+}
+
+/// campaign 收尾：生成 review 并在 report.md 留一行。失败只 warn，不改 campaign 结果。
+pub fn finish_review(base: &Path) -> Result<ReviewSummary, FuzzForgeError> {
+    let summary = run(ReviewArgs {
+        base: base.to_path_buf(),
+    })?;
+    append_report_line(base, &summary);
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -836,7 +918,7 @@ mod tests {
         let (entries, _, _rounds) = scan(&base).expect("scan");
         assert_eq!(entries[0].bucket, Bucket::Undecided);
         assert_eq!(entries[0].reason, Some(Reason::ArtifactMissing));
-        let md = render_md(&base, &entries, &[], &[]);
+        let md = render_md(&base, &entries, &[], &[], &[], &[]);
         assert!(md.contains("artifact_missing"), "{md}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -893,7 +975,7 @@ mod tests {
         let (entries, errs, _rounds) = scan(&base).expect("scan");
         assert!(entries.is_empty());
         assert_eq!(errs.len(), 1, "解析失败必须计数: {errs:?}");
-        let md = render_md(&base, &entries, &errs, &[]);
+        let md = render_md(&base, &entries, &errs, &[], &[], &[]);
         assert!(md.contains("解析失败"), "{md}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -981,7 +1063,7 @@ mod round_coverage_tests {
         assert!(!rounds[1].complete);
         assert_eq!(rounds[1].findings, 0);
         assert_eq!(rounds[2].round, "r10", "轮次必须按数字排序");
-        let md = render_md(&base, &entries, &errs, &rounds);
+        let md = render_md(&base, &entries, &errs, &rounds, &[], &[]);
         assert!(md.contains("轮次覆盖"), "{md}");
         assert!(md.contains("| r10 | 否 |"), "{md}");
         assert!(md.contains("near_misses"), "{md}");
@@ -994,10 +1076,13 @@ mod round_coverage_tests {
         fs::write(base.join("report.md"), "# report\n\n- crate: `tiff`\n").expect("report");
         let s = ReviewSummary {
             confirmed: 0,
+            confirmed_injected: 0,
             suspected: 5,
             undecided: 1,
             parse_errors: 0,
             decisions: 0,
+            unmatched_decisions: 0,
+            bad_decisions: 0,
             md: "x".into(),
         };
         append_report_line(&base, &s);
@@ -1011,5 +1096,118 @@ mod round_coverage_tests {
         assert!(text.contains("待人工判定 5"));
         assert!(text.contains("- crate: `tiff`"), "原有内容必须保留");
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn base(tag: &str) -> PathBuf {
+        let b = std::env::temp_dir().join(format!("ff-review-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&b);
+        fs::create_dir_all(b.join("src/src/decoder")).expect("src");
+        fs::write(b.join("src/src/decoder/image.rs"), "pub fn f() {}\n").expect("w");
+        b
+    }
+
+    fn record(b: &Path, triage: &str, evidence: Option<&str>, anchor_in_src: bool, input: &Path) -> serde_json::Value {
+        let anchor = if anchor_in_src {
+            format!("{}/src/src/decoder/image.rs:373:9", b.display())
+        } else {
+            "/rustc/abc/library/core/src/ptr/mod.rs:550:1".to_string()
+        };
+        let mut v = json!({
+            "crate_name": "tiff",
+            "api_impl": "Image::from_reader",
+            "trigger_input": {"path": input.display().to_string(), "sha256": "aa", "bytes": 1},
+            "expected_vs_actual": "x",
+            "repro_command": "h i",
+            "replays": (0..3).map(|_| json!({"exit_code": -1, "stack_top": format!("panicked at {anchor}")})).collect::<Vec<_>>(),
+            "triage": triage,
+            "oracle_type": "panic",
+            "round_id": "r1",
+            "harness_id": "0001",
+            "cost_tokens": 1, "commit": "c", "harness_sha256": "h", "binary_sha256": "b"
+        });
+        if let Some(e) = evidence {
+            v["evidence_kind"] = json!(e);
+        }
+        v
+    }
+
+    fn write(b: &Path, name: &str, v: &serde_json::Value) {
+        let d = b.join("r1/findings");
+        fs::create_dir_all(&d).expect("d");
+        fs::write(d.join(name), serde_json::to_vec(v).expect("j")).expect("w");
+    }
+
+    #[test]
+    fn m2_incomplete_beats_whitelist() {
+        // counted + unknown evidence + 输入不存在：必须先报 artifact_missing，而不是降级到“待人工判定”。
+        let b = base("m2");
+        let gone = b.join("gone.bin");
+        let v = record(&b, "confirmed", Some("unknown"), true, &gone);
+        write(&b, "r1-0001.json", &v);
+        let (entries, _, _) = scan(&b).expect("scan");
+        assert_eq!(entries[0].bucket, Bucket::Undecided);
+        assert_eq!(entries[0].reason, Some(Reason::ArtifactMissing));
+        assert!(!entries[0].demoted);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn m3_injected_is_flagged_not_counted_as_real() {
+        let b = base("m3");
+        let input = b.join("in.bin");
+        fs::write(&input, b"x").expect("in");
+        let v = record(&b, "confirmed-injected", Some("sanitizer"), true, &input);
+        write(&b, "r1-0001.json", &v);
+        run(ReviewArgs { base: b.clone() }).expect("run");
+        let st: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(b.join("review_status.json")).expect("s"))
+                .expect("j");
+        assert_eq!(st["confirmed"], 1);
+        assert_eq!(st["confirmed_injected"], 1, "注入靶子必须单列");
+        let md = fs::read_to_string(b.join("review.md")).expect("md");
+        assert!(md.contains("注入靶子"), "{md}");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn m1_unmatched_decision_is_visible() {
+        let b = base("m1");
+        let input = b.join("in.bin");
+        fs::write(&input, b"x").expect("in");
+        let v = record(&b, "candidate", None, true, &input);
+        write(&b, "r1-0001.json", &v);
+        fs::write(b.join("review_decisions.jsonl"), "{\"id\":\"deadbeef\",\"verdict\":\"excluded\"}\n")
+            .expect("d");
+        run(ReviewArgs { base: b.clone() }).expect("run");
+        let md = fs::read_to_string(b.join("review.md")).expect("md");
+        assert!(md.contains("裁决未生效"), "{md}");
+        assert!(md.contains("deadbeef"), "未匹配的 id 必须点名: {md}");
+        let st: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(b.join("review_status.json")).expect("s"))
+                .expect("j");
+        assert_eq!(st["unmatched_decisions"], 1);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn finish_review_creates_report_and_is_idempotent() {
+        let b = base("finish");
+        let input = b.join("in.bin");
+        fs::write(&input, b"x").expect("in");
+        let v = record(&b, "candidate", None, true, &input);
+        write(&b, "r1-0001.json", &v);
+        finish_review(&b).expect("first");
+        assert!(b.join("report.md").is_file(), "report 缺失时必须补建");
+        finish_review(&b).expect("second");
+        let text = fs::read_to_string(b.join("report.md")).expect("report");
+        assert_eq!(text.matches("- review:").count(), 1, "{text}");
+        let _ = fs::remove_dir_all(&b);
     }
 }

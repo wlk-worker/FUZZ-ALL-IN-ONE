@@ -503,9 +503,8 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
     .await;
     // review 是派生视图：campaign 成功/失败都刷新一次；失败只 warn，不改退出码。
     // 放在这里而不是 write_report 里，是为了覆盖 forward_guidance / select_elite 的 `?` 早退。
-    match review_cmd::run(review_cmd::ReviewArgs { base: base.clone() }) {
-        Ok(summary) => review_cmd::append_report_line(&base, &summary),
-        Err(e) => tracing::warn!(error = %e, "review 生成失败（campaign 结果不受影响）"),
+    if let Err(e) = review_cmd::finish_review(&base) {
+        tracing::warn!(error = %e, "review 生成失败（campaign 结果不受影响）");
     }
     res
 }
