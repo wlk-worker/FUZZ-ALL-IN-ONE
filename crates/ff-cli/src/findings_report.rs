@@ -43,9 +43,22 @@ struct Hit {
 
 struct Group {
     bucket: Bucket,
+    /// 注入靶子：地面真值已知，必须和真 crate 漏洞分开显示。
+    injected: bool,
     anchor: String,
     api: String,
     hits: Vec<Hit>,
+}
+
+fn group_key(h: &Hit) -> (bool, bool, String) {
+    let confirmed = matches!(h.triage.as_str(), "confirmed" | "confirmed-injected");
+    let injected = h.triage == "confirmed-injected";
+    let anchor = if h.anchor.is_empty() {
+        format!("api:{}", h.api)
+    } else {
+        h.anchor.clone()
+    };
+    (confirmed, injected, anchor)
 }
 
 /// 从重放栈顶取 `path:line` 锚点。
@@ -137,12 +150,15 @@ fn hit_of(round: u32, f: &Value) -> Hit {
         .and_then(|p| p.as_str())
         .unwrap_or("")
         .to_string();
+    // 任一重放帧能解析出锚点就够：别只看第一帧（首帧可能只有 "panicked at"，没有位置）。
     let top = f
         .get("replays")
         .and_then(|r| r.as_array())
-        .and_then(|a| a.first())
-        .and_then(|r| r.get("stack_top"))
-        .and_then(|s| s.as_str())
+        .map(|a| {
+            a.iter()
+                .find_map(|r| r.get("stack_top").and_then(|s| s.as_str()))
+                .unwrap_or("")
+        })
         .unwrap_or("");
     Hit {
         round,
@@ -192,10 +208,12 @@ fn hit_of(round: u32, f: &Value) -> Hit {
 }
 
 fn group(hits: Vec<Hit>) -> Vec<Group> {
-    let mut map: BTreeMap<(bool, String), Group> = BTreeMap::new();
+    let mut map: BTreeMap<(bool, bool, String), Group> = BTreeMap::new();
     for h in hits {
-        let confirmed = matches!(h.triage.as_str(), "confirmed" | "confirmed-injected");
-        let key = (confirmed, h.anchor.clone());
+        let key = group_key(&h);
+        let confirmed = key.0;
+        let injected = key.1;
+        let anchor = h.anchor.clone();
         map.entry(key)
             .or_insert_with(|| Group {
                 bucket: if confirmed {
@@ -203,7 +221,8 @@ fn group(hits: Vec<Hit>) -> Vec<Group> {
                 } else {
                     Bucket::Suspected
                 },
-                anchor: h.anchor.clone(),
+                injected,
+                anchor,
                 api: h.api.clone(),
                 hits: Vec::new(),
             })
@@ -240,6 +259,8 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     let hits_of = |rows: &[&Group]| rows.iter().map(|g| g.hits.len()).sum::<usize>();
+    let injected_n = confirmed.iter().filter(|g| g.injected).count();
+    let src_root = base.join("src");
     let mut out = String::new();
     out.push_str(&format!(
         "# 漏洞报告：{} {}\n\n",
@@ -248,9 +269,14 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     ));
     out.push_str(&format!("- 来源：`{}`\n", base.display()));
     out.push_str(&format!(
-        "- 确定：**{}** 条（{} 次命中）；疑似：**{}** 条（{} 次命中，按源码位置合并）\n",
+        "- 确定：**{}** 条（{} 次命中{}）；疑似：**{}** 条（{} 次命中，按源码位置合并）\n",
         confirmed.len(),
         hits_of(&confirmed),
+        if injected_n > 0 {
+            format!("，其中注入靶子 {injected_n}")
+        } else {
+            String::new()
+        },
         suspected.len(),
         hits_of(&suspected)
     ));
@@ -268,11 +294,22 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
         }
         for (i, g) in rows.iter().enumerate() {
             let h0 = &g.hits[0];
+            let anchor_where = if g.anchor.is_empty() {
+                "（锚点未解析）".to_string()
+            } else if g.anchor.starts_with("src/")
+                || Path::new(&g.anchor).starts_with(&src_root)
+            {
+                String::new()
+            } else {
+                "（**不在 crate 源码里**，可能是 core/std/harness）".to_string()
+            };
             out.push_str(&format!(
-                "\n### {}. `{}`（{}）\n\n",
+                "\n### {}. `{}`（{}）{}{}\n\n",
                 i + 1,
                 g.api,
-                if g.anchor.is_empty() { "-" } else { &g.anchor }
+                if g.anchor.is_empty() { "-" } else { &g.anchor },
+                anchor_where,
+                if g.injected { " \u{3010}注入靶子\u{3011}" } else { "" }
             ));
             out.push_str(&format!(
                 "- 证据类别：`{}`；重放：{}/3\n",
@@ -352,6 +389,47 @@ mod tests {
         let d = b.join(round).join("findings");
         std::fs::create_dir_all(&d).expect("dir");
         std::fs::write(d.join(name), serde_json::to_vec(v).expect("json")).expect("write");
+    }
+
+    #[test]
+    fn anchor_prefers_any_parsable_frame() {
+        let top = "panicked at src/a.rs:10:4";
+        assert_eq!(anchor_of(top), "src/a.rs:10");
+        assert_eq!(anchor_of("panicked at src/a.rs:10"), "src/a.rs:10");
+        assert_eq!(anchor_of("panicked without position"), "");
+        assert_eq!(anchor_of(""), "");
+    }
+
+    #[test]
+    fn injected_is_tagged_and_counted_separately() {
+        let b = base("injected");
+        let top = "panicked at /x/src/decoder/image.rs:373:20";
+        write(&b, "r1", "r1-0001.json", &finding(&b, "confirmed-injected", top));
+        let raw = load(&b).expect("load");
+        let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
+        assert!(groups[0].injected);
+        let md = render(&b, &groups);
+        assert!(md.contains("注入靶子"), "{md}");
+        assert!(md.contains("其中注入靶子 1"), "{md}");
+    }
+
+    #[test]
+    fn no_anchor_does_not_merge_different_apis() {
+        let b = base("noanchor");
+        let mut a = finding(&b, "candidate", "panicked without position");
+        let mut c = finding(&b, "candidate", "panicked without position");
+        a["api_impl"] = json!("foo::a");
+        c["api_impl"] = json!("foo::b");
+        write(&b, "r1", "r1-0001.json", &a);
+        write(&b, "r1", "r1-0002.json", &c);
+        let raw = load(&b).expect("load");
+        let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
+        assert_eq!(
+            groups.len(),
+            2,
+            "无锚点时不能把不同 API 并成一条: {:?}",
+            groups.iter().map(|g| &g.api).collect::<Vec<_>>()
+        );
     }
 
     #[test]
