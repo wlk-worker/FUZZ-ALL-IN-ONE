@@ -112,6 +112,8 @@ campaign 结束时会自动生成 `<base>/review.md`（也可以手动
 | 无法判定 | 缺重放 / 缺输入 / 无锚点 / 锚点不在源码，每条带原因码 | 按原因码补证据或重跑 |
 
 **不合并行**：同一锚点跨轮出现几次就列几行（`dup_group` 相同，供人工折叠），避免丢失复现命令。
+清单顶部给出**每轮覆盖**（完成标记 / findings / candidate / near_misses / unclassified / llm_error），
+缺轮或“完成=否”会直接标出来，避免把不完整的清单当成全量。
 人工裁决写 `<base>/review_decisions.jsonl`（append-only，一行一条），review 只读它做 join、
 永不改写；`review.json`/`review_status.json` 是派生视图。
 

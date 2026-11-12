@@ -184,8 +184,41 @@ struct Input {
     sha256: String,
 }
 
-/// 扫描 `<base>/r*/findings/*.json`。返回条目 + 解析失败清单。
-pub fn scan(base: &Path) -> Result<(Vec<ReviewEntry>, Vec<(String, String)>), FuzzForgeError> {
+/// 每轮的覆盖情况（清单完整性；缺轮/未完成轮要让人看见）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RoundStat {
+    pub round: String,
+    pub round_no: u32,
+    /// 有 `campaign_round_complete.json`（agent-round + coverage + findings 全成功）。
+    pub complete: bool,
+    /// findings/*.json 的条数（含解析失败的）。
+    pub findings: usize,
+    pub candidate: usize,
+    pub near_misses: usize,
+    pub unclassified: usize,
+    pub llm_error: usize,
+}
+
+/// 从 `findings.md` 里读计数行（缺失字段按 0）。
+fn parse_findings_counts(text: &str) -> (usize, usize, usize, usize) {
+    let get = |key: &str| -> usize {
+        text.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    (
+        get("candidate="),
+        get("near_misses="),
+        get("unclassified="),
+        get("llm_error="),
+    )
+}
+
+/// 扫描 `<base>/r*/findings/*.json`。返回条目 + 解析失败清单 + 每轮覆盖情况。
+pub fn scan(
+    base: &Path,
+) -> Result<(Vec<ReviewEntry>, Vec<(String, String)>, Vec<RoundStat>), FuzzForgeError> {
     if !base.is_dir() {
         return Err(FuzzForgeError::config(format!(
             "review 需要 campaign 根目录，`{}` 不存在",
@@ -218,9 +251,24 @@ pub fn scan(base: &Path) -> Result<(Vec<ReviewEntry>, Vec<(String, String)>), Fu
 
     let mut entries = Vec::new();
     let mut parse_errors = Vec::new();
+    let mut round_stats: Vec<RoundStat> = Vec::new();
     for (n, dir) in rounds {
+        let mut stat = RoundStat {
+            round: format!("r{n}"),
+            round_no: n,
+            complete: dir.join("campaign_round_complete.json").is_file(),
+            ..RoundStat::default()
+        };
+        if let Ok(text) = std::fs::read_to_string(dir.join("findings.md")) {
+            let (candidate, near_misses, unclassified, llm_error) = parse_findings_counts(&text);
+            stat.candidate = candidate;
+            stat.near_misses = near_misses;
+            stat.unclassified = unclassified;
+            stat.llm_error = llm_error;
+        }
         let fdir = dir.join("findings");
         let Ok(it) = std::fs::read_dir(&fdir) else {
+            round_stats.push(stat);
             continue;
         };
         let mut files: Vec<PathBuf> = it
@@ -234,8 +282,9 @@ pub fn scan(base: &Path) -> Result<(Vec<ReviewEntry>, Vec<(String, String)>), Fu
             })
             .collect();
         files.sort();
-        for path in files {
-            let text = match std::fs::read_to_string(&path) {
+        for path in &files {
+            stat.findings += 1;
+            let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
                 Err(e) => {
                     parse_errors.push((path.display().to_string(), format!("读失败: {e}")));
@@ -255,8 +304,9 @@ pub fn scan(base: &Path) -> Result<(Vec<ReviewEntry>, Vec<(String, String)>), Fu
                 .unwrap_or_default();
             entries.push(build_entry(rec, n, &src_root, dup_group));
         }
+        round_stats.push(stat);
     }
-    Ok((entries, parse_errors))
+    Ok((entries, parse_errors, round_stats))
 }
 
 fn build_entry(rec: Record, round_no: u32, src_root: &Path, dup_group: String) -> ReviewEntry {
@@ -423,7 +473,12 @@ pub fn read_decisions(base: &Path) -> (BTreeMap<String, Decision>, Vec<(usize, S
 }
 
 /// 渲染 md。
-pub fn render_md(base: &Path, entries: &[ReviewEntry], parse_errors: &[(String, String)]) -> String {
+pub fn render_md(
+    base: &Path,
+    entries: &[ReviewEntry],
+    parse_errors: &[(String, String)],
+    round_stats: &[RoundStat],
+) -> String {
     let count = |b: Bucket| entries.iter().filter(|e| e.bucket == b).count();
     let mut out = String::new();
     out.push_str("# 人工核验清单（findings review）\n\n");
@@ -445,6 +500,34 @@ pub fn render_md(base: &Path, entries: &[ReviewEntry], parse_errors: &[(String, 
         r#"> 一行一条：{"id":"<条目 id>","verdict":"confirmed|excluded|downgraded","note":"...","by":"...","at":"..."}
 "#,
     );
+
+    if !round_stats.is_empty() {
+        out.push_str("\n## 轮次覆盖\n\n| 轮 | 完成 | findings | candidate | near_misses | unclassified | llm_error |\n");
+        out.push_str("|---|---|---|---|---|---|---|\n");
+        let mut sum = [0usize; 5];
+        for r in round_stats {
+            sum[0] += r.findings;
+            sum[1] += r.candidate;
+            sum[2] += r.near_misses;
+            sum[3] += r.unclassified;
+            sum[4] += r.llm_error;
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
+                r.round,
+                if r.complete { "是" } else { "否" },
+                r.findings,
+                r.candidate,
+                r.near_misses,
+                r.unclassified,
+                r.llm_error
+            ));
+        }
+        out.push_str(&format!(
+            "| 合计 | - | {} | {} | {} | {} | {} |\n",
+            sum[0], sum[1], sum[2], sum[3], sum[4]
+        ));
+        out.push_str("\n> near_misses/unclassified 不进三桶，但必须可见；缺轮或“完成=否”说明清单不完整。\n");
+    }
 
     for (bucket, title, hint) in [
         (
@@ -478,7 +561,7 @@ pub fn render_md(base: &Path, entries: &[ReviewEntry], parse_errors: &[(String, 
             out.push_str(&format!(
                 "| {} | `{}` | {} | {}/3 | {} | `{}` | {} | {} |\n",
                 i + 1,
-                escape_md(&e.api_impl),
+                escape_md(&display_api(&e.api_impl)),
                 if e.evidence_kind.is_empty() {
                     "?"
                 } else {
@@ -551,6 +634,15 @@ fn decision_label(d: &Option<Decision>) -> String {
     }
 }
 
+/// `api_impl` 是 `/path/src/x.rs:373` 这种路径时只显示末段，避免撑破表格。
+fn display_api(s: &str) -> String {
+    if s.contains('/') {
+        s.rsplit('/').next().unwrap_or(s).to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn escape_md(s: &str) -> String {
     s.replace('|', "\\|").replace('`', "'")
 }
@@ -558,7 +650,7 @@ fn escape_md(s: &str) -> String {
 /// 生成/刷新 `<base>/review.md`、`review.json`、`review_status.json`（原子写）。
 /// 人工裁决文件只读。
 pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
-    let (mut entries, parse_errors) = scan(&args.base)?;
+    let (mut entries, parse_errors, round_stats) = scan(&args.base)?;
     let (decisions, bad_decisions) = read_decisions(&args.base);
     for e in &mut entries {
         e.decision = decisions.get(&e.id).cloned();
@@ -572,7 +664,7 @@ pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
         md: args.base.join("review.md").display().to_string(),
     };
 
-    let md = render_md(&args.base, &entries, &parse_errors);
+    let md = render_md(&args.base, &entries, &parse_errors, &round_stats);
     let md_path = args.base.join("review.md");
     ff_store::atomic::atomic_write(&md_path, md.as_bytes())?;
 
@@ -591,6 +683,7 @@ pub fn run(args: ReviewArgs) -> Result<ReviewSummary, FuzzForgeError> {
             "parse_errors": summary.parse_errors,
             "decisions": summary.decisions,
         },
+        "rounds": &round_stats,
         "entries": &entries,
         "parse_errors": parse_errors.iter().map(|(p, e)| serde_json::json!({"path": p, "error": e})).collect::<Vec<_>>(),
         "decision_file": args.base.join("review_decisions.jsonl").display().to_string(),
@@ -723,7 +816,7 @@ mod tests {
         let f = finding_json("candidate", None, 3, -1, Some(&a), &input);
         write_round(&base, "r1", "r1-0001.json", &f);
         write_round(&base, "r2", "r2-0001.json", &f);
-        let (entries, errs) = scan(&base).expect("scan");
+        let (entries, errs, _rounds) = scan(&base).expect("scan");
         assert!(errs.is_empty());
         assert_eq!(entries.len(), 2, "跨轮同名不得合并: {entries:?}");
         assert_eq!(entries[0].id, entries[1].id, "同锚点必须同 id（裁决按 id 挂靠）");
@@ -740,10 +833,10 @@ mod tests {
         let a = anchor_of_fixture(&base, 373);
         let f = finding_json("candidate", None, 3, -1, Some(&a), &gone);
         write_round(&base, "r1", "r1-0001.json", &f);
-        let (entries, _) = scan(&base).expect("scan");
+        let (entries, _, _rounds) = scan(&base).expect("scan");
         assert_eq!(entries[0].bucket, Bucket::Undecided);
         assert_eq!(entries[0].reason, Some(Reason::ArtifactMissing));
-        let md = render_md(&base, &entries, &[]);
+        let md = render_md(&base, &entries, &[], &[]);
         assert!(md.contains("artifact_missing"), "{md}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -756,7 +849,7 @@ mod tests {
         let a = anchor_of_fixture(&base, 373);
         let f = finding_json("confirmed", Some("unknown"), 3, -1, Some(&a), &input);
         write_round(&base, "r1", "r1-0001.json", &f);
-        let (entries, _) = scan(&base).expect("scan");
+        let (entries, _, _rounds) = scan(&base).expect("scan");
         assert_eq!(entries[0].bucket, Bucket::Suspected, "证据不达白名单不能算确定");
         assert!(entries[0].demoted);
         assert_eq!(entries[0].reason, Some(Reason::EvidenceNotWhitelisted));
@@ -771,7 +864,7 @@ mod tests {
         let a = anchor_of_fixture(&base, 373);
         let f = finding_json("confirmed", Some("sanitizer"), 3, -1, Some(&a), &input);
         write_round(&base, "r1", "r1-0001.json", &f);
-        let (entries, _) = scan(&base).expect("scan");
+        let (entries, _, _rounds) = scan(&base).expect("scan");
         assert_eq!(entries[0].bucket, Bucket::Confirmed);
         assert!(!entries[0].demoted);
         let _ = fs::remove_dir_all(&base);
@@ -784,7 +877,7 @@ mod tests {
         fs::write(&input, b"x").expect("input");
         let f = finding_json("candidate", None, 3, -1, None, &input);
         write_round(&base, "r1", "r1-0001.json", &f);
-        let (entries, _) = scan(&base).expect("scan");
+        let (entries, _, _rounds) = scan(&base).expect("scan");
         assert_eq!(entries[0].bucket, Bucket::Undecided);
         assert_eq!(entries[0].reason, Some(Reason::NoAnchor));
         assert!(!entries[0].id.is_empty());
@@ -797,10 +890,10 @@ mod tests {
         let dir = base.join("r1/findings");
         fs::create_dir_all(&dir).expect("dir");
         fs::write(dir.join("r1-0001.json"), b"{not json").expect("w");
-        let (entries, errs) = scan(&base).expect("scan");
+        let (entries, errs, _rounds) = scan(&base).expect("scan");
         assert!(entries.is_empty());
         assert_eq!(errs.len(), 1, "解析失败必须计数: {errs:?}");
-        let md = render_md(&base, &entries, &errs);
+        let md = render_md(&base, &entries, &errs, &[]);
         assert!(md.contains("解析失败"), "{md}");
         let _ = fs::remove_dir_all(&base);
     }
@@ -813,7 +906,7 @@ mod tests {
         let a = anchor_of_fixture(&base, 373);
         let f = finding_json("candidate", None, 3, -1, Some(&a), &input);
         write_round(&base, "r1", "r1-0001.json", &f);
-        let (entries, _) = scan(&base).expect("scan");
+        let (entries, _, _rounds) = scan(&base).expect("scan");
         let id = entries[0].id.clone();
         let decisions = base.join("review_decisions.jsonl");
         let line = json!({"id": id, "verdict": "excluded", "note": "debug-only", "by": "wlk", "at": "2026-11-12"});
@@ -845,5 +938,78 @@ mod tests {
     fn missing_base_is_a_config_error() {
         let base = std::env::temp_dir().join("ff-review-not-exist-xyz");
         assert!(scan(&base).is_err());
+    }
+}
+
+#[cfg(test)]
+mod round_coverage_tests {
+    use super::*;
+    use std::fs;
+
+    fn base_with_rounds(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("ff-review-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/src")).expect("src");
+        fs::write(base.join("src/src/a.rs"), "pub fn f() {}\n").expect("w");
+        base
+    }
+
+    #[test]
+    fn incomplete_rounds_are_visible() {
+        let base = base_with_rounds("rounds");
+        fs::create_dir_all(base.join("r1/findings")).expect("r1");
+        fs::write(base.join("r1/campaign_round_complete.json"), "{}").expect("marker");
+        fs::write(
+            base.join("r1/findings.md"),
+            "findings_real=0  findings_injected=0  candidate=2  near_misses=3  unclassified=4  llm_error=1\n",
+        )
+        .expect("md");
+        fs::create_dir_all(base.join("r2")).expect("r2");
+        fs::create_dir_all(base.join("r10")).expect("r10");
+
+        let (entries, errs, rounds) = scan(&base).expect("scan");
+        assert!(entries.is_empty());
+        assert!(errs.is_empty());
+        assert_eq!(rounds.len(), 3);
+        assert_eq!(rounds[0].round, "r1");
+        assert!(rounds[0].complete);
+        assert_eq!(rounds[0].candidate, 2);
+        assert_eq!(rounds[0].near_misses, 3);
+        assert_eq!(rounds[0].unclassified, 4);
+        assert_eq!(rounds[0].llm_error, 1);
+        assert_eq!(rounds[1].round, "r2");
+        assert!(!rounds[1].complete);
+        assert_eq!(rounds[1].findings, 0);
+        assert_eq!(rounds[2].round, "r10", "轮次必须按数字排序");
+        let md = render_md(&base, &entries, &errs, &rounds);
+        assert!(md.contains("轮次覆盖"), "{md}");
+        assert!(md.contains("| r10 | 否 |"), "{md}");
+        assert!(md.contains("near_misses"), "{md}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn report_line_is_idempotent() {
+        let base = base_with_rounds("repline");
+        fs::write(base.join("report.md"), "# report\n\n- crate: `tiff`\n").expect("report");
+        let s = ReviewSummary {
+            confirmed: 0,
+            suspected: 5,
+            undecided: 1,
+            parse_errors: 0,
+            decisions: 0,
+            md: "x".into(),
+        };
+        append_report_line(&base, &s);
+        append_report_line(&base, &s);
+        let text = fs::read_to_string(base.join("report.md")).expect("read");
+        assert_eq!(
+            text.matches("- review:").count(),
+            1,
+            "重复调用不能追加多行: {text}"
+        );
+        assert!(text.contains("待人工判定 5"));
+        assert!(text.contains("- crate: `tiff`"), "原有内容必须保留");
+        let _ = fs::remove_dir_all(&base);
     }
 }
