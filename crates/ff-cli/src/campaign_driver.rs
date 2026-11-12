@@ -1267,6 +1267,12 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
     println!("[campaign] 报告：{}", path.display());
     println!("{md}");
+    // 收尾：把全部轮次的 findings 归成人工核验清单（失败不影响 campaign 结果）。
+    if let Err(e) = crate::review_cmd::run(crate::review_cmd::ReviewArgs {
+        base: args.base.clone(),
+    }) {
+        tracing::warn!(error = %e, "review 生成失败（不影响 campaign 结果）");
+    }
     Ok(())
 }
 

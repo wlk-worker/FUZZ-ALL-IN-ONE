@@ -100,6 +100,19 @@ ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
 API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；
 真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
 
+## 人工核验清单：`ff review`
+
+campaign 结束时会自动生成 `<base>/review.md`（也可以手动
+`ff review --base <BASE>` 重新生成）。所有 findings 按**证据**分三桶，工具不做最终定性：
+
+| 桶 | 判据 | 人要做什么 |
+|---|---|---|
+| 确定 | 已按硬证据晋升（sanitizer / oracle-assert；或显式开 `FF_CONFIRM_ARITHMETIC`） | 复核证据链与三次重放 |
+| 疑似 | 可复现（3/3 非 0 退出）+ 锚点在源码 + 输入还在，但证据类别不硬（panic / 契约 panic / 算术溢出） | 判断危害；并在**发布版语义**下重放（关掉 overflow-checks/debug-assertions） |
+| 无法判定 | 缺重放 / 缺输入 / 锚点解析失败 | 补证据或重跑 |
+
+同一实现位置 + 同一证据类别会合并成一条；`review.json` 是机器可读版本。
+
 ## 安全与隔离（读之前必须知道）
 
 - fuzz 目标会**执行不可信 crate 的代码**；当前实现只在文件系统层做写路径限制（只能写各自目录），

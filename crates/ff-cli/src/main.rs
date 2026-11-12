@@ -33,6 +33,7 @@ mod guidance_cmd;
 mod panic_cmd;
 mod repair_cmd;
 mod repair_runner;
+mod review_cmd;
 mod replay_cmd;
 mod triage_cmd;
 mod guidance_prompt;
@@ -94,6 +95,8 @@ enum Command {
     Minimize(MinimizeCliArgs),
     /// 多轮驱动器：guidance 前递 + 分母冻结 + 每轮覆盖 + 断点续跑 + report.md
     Campaign(CampaignCliArgs),
+    /// 汇总所有轮次的 findings，按证据分成确定 / 疑似 / 无法判定三桶（人工核验用）
+    Review(review_cmd::ReviewArgs),
     /// 对一个 crash artifact 做 3 次确定性重放并机械三分类
     Triage(TriageCliArgs),
     /// 在能跑的上一版 harness 上按 triage 报告打补丁，并做确定性验收
@@ -414,6 +417,7 @@ async fn main() -> ExitCode {
                 })
             }
         }
+        Command::Review(args) => review_cmd::run(args),
         Command::Repair(args) => repair_command(args).await,
         Command::Replay(args) => replay_cmd::run(args).await,
         Command::Triage(args) => {
