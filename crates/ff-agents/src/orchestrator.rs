@@ -2244,6 +2244,36 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
         out.push_str(&l);
         out.push('\n');
     }
+    // **注入 flock 串行化**（2026-11-20 评审 §5）：
+    // build.sh 开头会 `rm -rf cmake 目录` / `rm -f build/*.o`，而 k 路 harness
+    // 会**并发**跑同一个脚本（共享 `<base>/src/build`）→ 互相删对方的 cmake
+    // 临时文件与对象 → 实测报
+    //   `clang: error: no such file or directory: .../CMakeTmp/testCXXCompiler.cxx`
+    // 并留下 facts.json / compile_commands.json 缺失的残缺构建。
+    // 加了目录级 flock 后，所有调用者（我们的、agent 的）都被串行化。
+    if !out.contains("flock 9") {
+        let mut locked = String::with_capacity(out.len() + 200);
+        let mut injected = false;
+        for line in out.lines() {
+            locked.push_str(line);
+            locked.push('\n');
+            // 在第一个 `set -` 之后插（保证变量已定义前不会用到）
+            if !injected && line.trim_start().starts_with("set -") {
+                locked.push_str(
+                    "# 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
+                     _FF_LOCK_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
+                     exec 9>\"${_FF_LOCK_DIR}/.build.lock\"\n\
+                     if command -v flock >/dev/null 2>&1; then flock 9; fi\n",
+                );
+                injected = true;
+            }
+        }
+        if injected {
+            out = locked;
+            tracing::info!(path = %build_sh.display(), "build.sh 已注入 flock 串行化");
+        }
+    }
+
     if out != text && out.contains("undefined") {
         let _ = std::fs::write(build_sh, out);
         tracing::info!(path = %build_sh.display(), "build.sh 已补上 UBSan 参数");

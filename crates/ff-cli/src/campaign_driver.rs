@@ -1457,6 +1457,9 @@ pub struct PoolEntry {
     pub banked: u64,
     pub effective: u64,
     pub execs: u64,
+    /// `covered` 是否来自 edges 兜底（量纲不同，不进棘轮基线）。
+    #[serde(default)]
+    pub covered_from_edges: bool,
     /// libFuzzer 的 `cov:`（= edges）。
     ///
     /// **与 `covered` 是不同单位**：`covered` 是 llvm-cov 分支 ∩ 冻结分母，
@@ -1513,6 +1516,12 @@ pub fn read_pool(base: &Path) -> Vec<PoolEntry> {
         return Vec::new();
     }
     vec![PoolEntry {
+        // 旧 elite.json 没有 covered_unit：按 covered_branches > 0 推断量纲
+        covered_from_edges: old
+            .get("covered_unit")
+            .and_then(|v| v.as_str())
+            .map(|u| u == "edges")
+            .unwrap_or(false),
         // 旧 elite.json 没有 edges（本字段当天才加）→ 用 covered 兜底，
         // 让 elite_improved 至少不会因为缺字段就恒判「未改进」。
         edges: old.get("edges").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -1717,7 +1726,9 @@ pub fn write_elite_from_pool(
         "source_path": e.source_path,
         "corpus_path": e.corpus_path,
         "lineage": format!("r{}#{}", e.round, e.harness_id),
-        "covered_branches": e.covered,
+        // 池条目可能来自 edges 兜底 → 同样标注量纲
+        "covered_branches": if e.covered_from_edges { 0 } else { e.covered },
+        "covered_unit": if e.covered_from_edges { "edges" } else { "branches" },
         // **edges 必须一起写**：`elite_improved` 拿 libFuzzer 的 `cov:`（edges）
         // 跟 covered_branches（分支）比是量纲错误，恒为真（评审 P0）。
         // 两边都用 edges 才能判"本轮是否真的比精英强"。
@@ -1802,6 +1813,22 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                 .collect()
         })
         .unwrap_or_default();
+    // **量纲守卫**（2026-11-20 评审 3.2）：
+    // elite.json 的 `covered_unit` 若为 "edges"，说明上一轮用的是兜底值，
+    // 与今年的 branches 不同量纲 → **跳过覆盖回归判定**，只允许正常换人。
+    // 否则 `800(branches) < 7793(edges)` 会让精英永久冻结。
+    let old_unit_is_edges = old
+        .as_ref()
+        .and_then(|v| v.get("covered_unit"))
+        .and_then(|v| v.as_str())
+        .map(|u| u == "edges")
+        .unwrap_or(false);
+    if old_unit_is_edges {
+        tracing::warn!(
+            "上一轮精英的 covered 是 edges 兜底值（量纲不同）：本轮跳过覆盖回归判定"
+        );
+    }
+
     // **棘轮口径**（2026-11-19 对照实验结论）：
     //
     // 原来的 `hit_set ∩ 冻结分母` 有两个硬缺陷：
@@ -1896,6 +1923,13 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         execs: u64,
         /// libFuzzer 的 `cov:`（edges）——与 `covered` 不同单位，供 elite_improved 同口径比较。
         edges: u64,
+        /// **`covered` 是不是 edges 兜底值**（2026-11-20 评审 3.1）。
+        ///
+        /// 覆盖率不可用时会用 attribution 的 edges 兜底（否则整轮判空、链断）。
+        /// 但 edges 与"分支站点数"是**不同量纲**，一旦混进 `covered_branches`
+        /// 就会让棘轮永久错位：R1 兜底写入 7793(edges)，R2 覆盖率恢复后
+        /// 真分支只有 ~800 → `800 < 7793` → 精英**永远不再更换**。
+        covered_is_edges: bool,
         /// harness 源码行数（同覆盖下越短越好，防膨胀）。
         lines: u64,
         hits: std::collections::BTreeSet<String>,
@@ -1948,6 +1982,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         // execs 754K/824K/341K），却因为覆盖率失败被全部判空。
         // edges 是 libFuzzer 自报的真实信号，足以承担"排序权重"这个角色。
         let covered_report = covered_from_text(&cov_dir.join("coverage_report.md")).unwrap_or(0);
+        // 是否用了 edges 兜底（决定这个 cand 的 covered 是什么量纲）
+        let mut covered_is_edges_marker = false;
         let covered = if !hits.is_empty() {
             hits.len() as u64
         } else if covered_report > 0 {
@@ -1957,10 +1993,11 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             // 且打 WARN 让口径可见（不能悄悄混用）。
             let e = edges_of(&id, &out);
             if e > 0 {
+                covered_is_edges_marker = true; // ← 标记量纲，禁止污染棘轮基线
                 tracing::warn!(
                     harness = %id,
                     edges = e,
-                    "覆盖率不可用：用 attribution 的 edges 兜底（量纲与分支数不同，仅供排序）"
+                    "覆盖率不可用：用 attribution 的 edges 兜底（量纲不同，仅本轮排序，不进棘轮基线）"
                 );
             }
             e
@@ -2013,6 +2050,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             novelty,
             execs,
             edges: edges_of(&id, &out),
+            covered_is_edges: covered_is_edges_marker,
             lines: cand_lines,
             hits: hits.clone(),
         });
@@ -2034,6 +2072,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                 novelty,
                 execs,
                 edges: edges_of(&id, &out),
+                covered_is_edges: covered_is_edges_marker,
                 lines: cand_lines,
                 hits,
             });
@@ -2070,6 +2109,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                     banked: c.banked,
                     effective: c.effective,
                     execs: c.execs,
+                    covered_from_edges: c.covered_is_edges,
                     edges: c.edges,
                     hit_set: c.hits.clone(),
                     last_parent_round: -1,
@@ -2314,7 +2354,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     // （实测：30 命中 novelty=10 顶掉了 42 命中的现任，冻结站点丢了 12 个）。
     if let Some(old) = &old {
         // 棘轮比的是**有效覆盖**：剪枝轮卸掉的族已经在 banked 里补回来了。
-        let regressed = cand_metric(&cand) < old_covered;
+        // 量纲不同时不许判"退化"（会把 edges 基线当成 branches 基线）
+        let regressed = !old_unit_is_edges && cand_metric(&cand) < old_covered;
         // 换血脉也要过棘轮 —— **只允许换到更好的**。
         //
         // 原逻辑在 lineage_switch 时整条跳过棘轮，理由是"池选出的另一个个体
@@ -2326,7 +2367,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         // 更差的只能留在池里当候选，不能顶掉现任。
         // 换血脉时，候选的有效覆盖仍必须 ≥ 现任。`cand` 就是池选出的那个个体
         // （parent 只是它的来源标记），所以直接比 cand.effective。
-        let lineage_regressed = lineage_switch && cand_metric(&cand) < old_covered;
+        let lineage_regressed =
+            !old_unit_is_edges && lineage_switch && cand_metric(&cand) < old_covered;
         if lineage_regressed {
             tracing::warn!(
                 old = old_covered,
@@ -2424,7 +2466,12 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         "source_path": src.display().to_string(),
         "corpus_path": corpus.display().to_string(),
         "lineage": lineage,
-        "covered_branches": cand.covered,
+        // **兜底值不许进 covered_branches**（2026-11-20 评审 3.2）：
+        // edges 兜底时写 0，真值进 `edges_fallback`，并标注量纲。
+        // 否则下一轮棘轮会拿 branches(~800) 比 edges(7793) → 永远拒绝换人。
+        "covered_branches": if cand.covered_is_edges { 0 } else { cand.covered },
+        "covered_unit": if cand.covered_is_edges { "edges" } else { "branches" },
+        "edges_fallback": if cand.covered_is_edges { Some(cand.covered) } else { None::<u64> },
         // **主写入路径也必须写 edges**（2026-11-19 评审）：
         // 只给 write_elite_from_pool 加是不够的 —— 现任精英走的是这条路径，
         // 缺了 edges 就会让 `elite_improved` 的 `prev_edges > 0` 恒假、
@@ -3140,6 +3187,7 @@ mod pool_tests {
             banked: 0,
             effective: covered,
             execs: 1000,
+            covered_from_edges: false,
             edges: covered,
             hit_set,
             last_parent_round: -1,
