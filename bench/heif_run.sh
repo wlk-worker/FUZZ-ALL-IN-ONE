@@ -21,6 +21,14 @@ for i in $(seq 1 12); do
     --k 4 --fuzz-secs 600 --slices 6 --total-secs 10080 \
     --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
     >> "$B.log" 2>&1
-  echo "[heif] 退出 rc=$? $(date +%H:%M:%S)" >> "$NOTE"
+  rc=$?
+  echo "[heif] 退出 rc=$rc $(date +%H:%M:%S)" >> "$NOTE"
+  # **结构性 LLM 错误（余额/鉴权/参数）不要盲重试**：
+  # 2026-11-20 实测 402 Insufficient Balance 被重试 12 次，
+  # 每次 5 秒，白等且刷满日志。这类错误重试一万次也一样。
+  if grep -q 'HTTP 402\|Insufficient Balance\|invalid_api_key\|认证失败' "$B.log" 2>/dev/null; then
+    echo "[heif] 检测到结构性 LLM 错误（余额/鉴权），停止重试" >> "$NOTE"
+    break
+  fi
   sleep 5
 done

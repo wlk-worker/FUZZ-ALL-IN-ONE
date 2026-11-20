@@ -457,23 +457,53 @@ pub async fn prepare(
     let link_flags = facts.map(|f| f.link_flags).unwrap_or_default();
     // **优先用 compile_commands.json 的逐 TU 真实命令行**（2026-11-20）。
     // 退回 build_script（facts.json 口径）时会缺 per-TU 私有宏 → 链接失败。
-    let plan = discover_compile_db(src).and_then(|db| {
-        let units = plan_from_compile_db(&db, &stems)?;
-        tracing::info!(
-            db = %db.display(),
-            units = units.len(),
-            stems = stems.len(),
-            "覆盖率：使用 compile_commands.json 重建（逐 TU 真实宏）"
-        );
-        Some(units)
+    // **两种 None 必须分开报**（2026-11-20 评审 P-a）：
+    //   A) 真的没有 compile_commands.json
+    //   B) db 在，但没有任何 TU 的 stem 对得上（db 与 build/*.o 不同源）
+    // v6 就是 B，日志却断言 A（"找不到 compile_commands.json"），
+    // 靠着下一行 `ar` 报错才反推到真因。
+    let db_found = discover_compile_db(src);
+    let plan = db_found.as_ref().and_then(|db| {
+        let units = plan_from_compile_db(db, &stems);
+        match &units {
+            Some(u) => {
+                tracing::info!(
+                    db = %db.display(),
+                    units = u.len(),
+                    stems = stems.len(),
+                    "覆盖率：使用 compile_commands.json 重建（逐 TU 真实宏）"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    db = %db.display(),
+                    stems = stems.len(),
+                    "compile_commands.json 在，但没有任何 TU 的 stem 能对上（db 与 build/*.o 不同源？）"
+                );
+            }
+        }
+        units
     });
     let build = match &plan {
         Some(units) => build_script_from_plan(src, id, compiler, &inc, units, &link_flags)?,
         None => {
-            tracing::warn!(
-                "覆盖率：找不到 compile_commands.json，退回 facts.json 口径（可能缺私有宏 → 链接失败）"
-            );
-            build_script(src, id, compiler, &inc, &stems, &link_flags)?
+            if db_found.is_none() {
+                tracing::warn!(
+                    "覆盖率：找不到 compile_commands.json，退回 facts.json 口径（可能缺私有宏 → 链接失败）"
+                );
+            } else {
+                tracing::warn!(
+                    "覆盖率：db 在但计划为空，退回 facts.json 口径（可能缺私有宏 → 链接失败）"
+                );
+            }
+            // **`build_script_from_plan` 的静默 None 也要可见**（评审 P-b）
+            build_script(src, id, compiler, &inc, &stems, &link_flags).or_else(|| {
+                tracing::warn!(
+                    harness = %id,
+                    "覆盖率：fallback 也生成不出脚本（见上面的 find_source 未命中提示）"
+                );
+                None
+            })?
         }
     };
     let p = paths(src, cov_root, id);
