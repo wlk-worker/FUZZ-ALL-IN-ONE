@@ -3648,13 +3648,39 @@ impl RoundDispatcher {
                 })
                 .unwrap_or(false);
             if lib_exists {
-                match verify_build_artifacts(&self.ctx.src, true, true) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        // 库就在那儿但插桩没落地 —— 这是硬错误，不能带着跑
-                        return Err(format!(
-                            "库构建校验失败（插桩没落地，不能拿它 fuzz）：{e}"
-                        ));
+                // **校验失败先重建一次再判**（2026-11-20 评审）：原来直接 Err，
+                // 于是「脚本被我们改过 / 库是旧版」这种**可自愈**的状态会变成
+                // 永久卡死（ready 路径不会再派 Builder）。先重跑一次 build.sh，
+                // 新库 mtime 必然晚于脚本，再校验；仍失败才是真错误。
+                let first = verify_build_artifacts(&self.ctx.src, true, true);
+                if let Err(e1) = first {
+                    tracing::warn!(
+                        error = %e1,
+                        "库校验未通过：先重建一次 build.sh 再判（可自愈路径）"
+                    );
+                    let spec = crate::tool::ShellSpec {
+                        command: format!("bash '{}'", script.display()),
+                        cwd: self.ctx.src.clone(),
+                        timeout: std::time::Duration::from_secs(1800),
+                    };
+                    match self.ctx.toolbox.runner.run(&spec).await {
+                        Ok(o) if o.status == 0 => {
+                            if let Err(e2) = verify_build_artifacts(&self.ctx.src, true, true) {
+                                return Err(format!(
+                                    "库构建校验失败（重建后仍不达标，不能拿它 fuzz）：{e2}"
+                                ));
+                            }
+                            tracing::info!("重建后校验通过");
+                        }
+                        Ok(o) => {
+                            return Err(format!(
+                                "库构建校验失败且重建失败（exit={}）：{e1}",
+                                o.status
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!("库构建校验失败且重建执行失败（{e}）：{e1}"));
+                        }
                     }
                 }
             }
@@ -3770,15 +3796,23 @@ impl RoundDispatcher {
             ));
         }
         // Builder 刚写出来的脚本：先注入锁，再过 UBSan 校正
-        ensure_build_lock(&script);
-        ensure_collision_tolerance(&script);
+        // **三种改写合并成一个 dirty 标记**（2026-11-20 评审 P2）：
+        // 每个函数都会**写文件、顶高 mtime**，而紧接着的 `verify_build_artifacts`
+        // 要求"库必须新于 build.sh"。原来只有 ubsan 改动才重跑，于是：
+        //   Builder 编完库 → 我们补 flock/collision（脚本 mtime=now）
+        //   → ubsan 本来就对（不重跑）→ 库比脚本旧
+        //   → **下一轮入口校验必失败，且 ready 路径无修复路径 → 永久卡死**。
+        let dirty_lock = ensure_build_lock(&script);
+        let dirty_collision = ensure_collision_tolerance(&script);
         // Builder 刚写出来的脚本也立刻过一遍 UBSan 校正（不依赖模型照抄）。
         // **改了就必须重跑**：Builder 已经用旧脚本编过一次库，
         // 不重跑的话库仍是改前的（实测 `__ubsan` 恒为 0）。
-        if ensure_ubsan_flags_changed(&script) {
+        if ensure_ubsan_flags_changed(&script) || dirty_lock || dirty_collision {
             tracing::warn!(
-                step = "builder:ubsan_rebuild",
-                "build.sh 被补上 UBSan，必须重跑才能让插桩进库"
+                step = "builder:script_rebuild",
+                dirty_lock = dirty_lock,
+                dirty_collision = dirty_collision,
+                "build.sh 被改写（flock/collision/ubsan），必须重跑才能让产物新于脚本"
             );
             let spec = crate::tool::ShellSpec {
                 command: format!("bash '{}'", script.display()),
