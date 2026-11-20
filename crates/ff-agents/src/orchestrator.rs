@@ -3666,7 +3666,11 @@ impl RoundDispatcher {
         // facts.json，缺了每条 harness 都编不出来，但 ensure 阶段却认为没事
         // （2026-11-14 libarchive r1 实测：126 个 .o 与 libarchive.a 都编出来了，
         // 只差 facts.json，重启后不会再派 Builder 补）。
-        let ready = script.is_file() && facts.is_file();
+        // **`ready` 必须在自愈重建之后重算**（2026-11-20 评审 R-A）：
+        // 原来在这里算一次、到 `needs_build_script` 才用，中间的自愈重建
+        // 可能**新建出 facts.json** → 仍用旧值 ready=false → 会白派一次
+        // Builder（单次成本 20 万~60 万 token，虽然是真钱）。
+        let mut ready = script.is_file() && facts.is_file();
         // **早退路径也要有锁**（2026-11-20 评审）：`needs_build_script` 只看
         // `script_exists`（= script && facts 都在），于是 **Builder 越成功、
         // 越可能直接 return，拿不到锁** → k 路并发互删 cmake 目录。
@@ -3734,6 +3738,11 @@ impl RoundDispatcher {
                     }
                 }
             }
+        }
+        // 自愈重建可能刚刚补出 facts.json —— 重算，避免白派 Builder（R-A）
+        if script.is_file() && facts.is_file() && !ready {
+            tracing::info!("自愈重建后 script+facts 均已就绪：重算 ready=false→true，跳过 Builder");
+            ready = true;
         }
         if !crate::lang::needs_build_script(lang, ready) {
             // Rust 走 cargo fuzz build（自带库构建）；脚本与 facts 都在则直接复用。
