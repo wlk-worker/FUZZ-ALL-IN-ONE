@@ -67,6 +67,19 @@ pub fn find_source(src: &Path, stem: &str) -> Option<PathBuf> {
     walk(src, stem, 6)
 }
 
+/// 把 `box.cc` / `box.c` / `box.cpp` 归一成 `box`。
+///
+/// CMake/Ninja 的产物是 `<src>.o`（如 `box.cc.o`），`file_stem()` 只去掉 `.o`，
+/// 所以还要再剥一层源扩展名才能和"源文件名（不含扩展名）"对齐。
+fn normalize_stem(stem: &str) -> &str {
+    for ext in [".cc", ".cpp", ".cxx", ".c"] {
+        if let Some(s) = stem.strip_suffix(ext) {
+            return s;
+        }
+    }
+    stem
+}
+
 /// `build/*.o` → 源文件名（不含扩展名），排序稳定。
 pub fn object_stems(build_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -77,7 +90,16 @@ pub fn object_stems(build_dir: &Path) -> Vec<String> {
         let p = e.path();
         if p.extension().and_then(|s| s.to_str()) == Some("o") {
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                out.push(stem.to_string());
+                // **必须再剥一层源扩展名**（2026-11-20 实测）：
+                // CMake 产出的是 `box.cc.o`，`file_stem()` 只去掉 `.o` 得到
+                // `box.cc` —— 而 `find_source(src, "box.cc")` 找的是
+                // `box.cc.c/.cc/.cpp`，永远找不到。
+                // 同一个根因导致三处连锁失败：
+                //   ① plan_from_compile_db 里 stem 匹配不上（db 的 stem 是 "box"）
+                //      → units 为空 → 退回 fallback
+                //   ② fallback 的 find_source 全未命中 → 0 条编译行
+                //   ③ `ar rcs cov/*.o` → No such file or directory
+                out.push(normalize_stem(stem).to_string());
             }
         }
     }
@@ -258,7 +280,7 @@ pub fn plan_from_compile_db(
         let Some(stem) = std::path::Path::new(file)
             .file_stem()
             .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
+            .map(|s| normalize_stem(s).to_string())
         else {
             continue;
         };
@@ -740,6 +762,7 @@ pub fn build_script(
     s.push_str(&format!(
         "if [ \"$LIB_OK\" = 0 ]; then\n  trap 'rmdir \"{lk}\" 2>/dev/null || true' EXIT\n"
     ));
+    let mut compiled_lines = 0usize;
     for stem in stems {
         // 源码不一定在 `<src>/<stem>.c`（expat 在 lib/）。找不到就跳过该 TU，
         // 让其余 TU 仍然能产出覆盖率，而不是整条 coverage 直接失败。
@@ -753,6 +776,19 @@ pub fn build_script(
             srcfile.display(),
             cov_dir.display(),
         ));
+        compiled_lines += 1;
+    }
+    // **零编译行就是硬失败**（2026-11-20 实测）：find_source 全未命中时，
+    // 脚本里没有任何编译行却照样 `ar rcs cov/*.o` → 报
+    //   `ar: /…/cov/*.o: No such file or directory`
+    // → 4 个槽位全 skip → 覆盖率永远 null。
+    // 必须在生成阶段拦住，并说清"为什么一条都没有"。
+    if compiled_lines == 0 {
+        tracing::warn!(
+            stems = stems.len(),
+            "覆盖率跳过：没有任何 stem 能找到源文件（find_source 全未命中），拒绝生成空脚本"
+        );
+        return None;
     }
     s.push_str(&format!(
         "  rm -f '{lib}' && ar rcs '{lib}' '{}'/*.o\n",
@@ -820,6 +856,34 @@ pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Pa
 
 #[cfg(test)]
 mod tests {
+    /// 回归：`box.cc.o` → stem 必须是 `box`，不是 `box.cc`。
+    ///
+    /// 2026-11-20 实测根因：CMake 产出 `box.cc.o`，`file_stem()` 只去掉 `.o`，
+    /// 得到 `box.cc` → `find_source` 找 `box.cc.c/.cc/.cpp` 永远失败 →
+    /// ① plan 匹配不上退 fallback ② fallback 0 条编译行
+    /// ③ `ar rcs cov/*.o: No such file or directory` → 覆盖率永远 null。
+    #[test]
+    fn object_stems_strip_source_extension() {
+        let dir = std::env::temp_dir().join(format!("ffstem{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for n in ["box.cc.o", "alpha.c.o", "widget.cpp.o", "z.cxx.o", "plain.o"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let stems = object_stems(&dir);
+        assert_eq!(
+            stems,
+            vec![
+                "alpha".to_string(),
+                "box".to_string(),
+                "plain".to_string(),
+                "widget".to_string(),
+                "z".to_string(),
+            ],
+            "必须剥掉源扩展名"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// P2 回归：引号感知拆分。
     ///
     /// `split_whitespace` 会把 `-DNAME="a b"` 拆成两段 → 宏值错、路径断。
@@ -950,8 +1014,14 @@ mod tests {
     /// （2026-11-18 libheif 实测：四路全 skip，fuzz_cov_* 一个都不存在）。
     #[test]
     fn build_script_asserts_xc_and_xnone() {
+        // 必须用**真实存在的源文件**：`build_script` 现在会在
+        // "一个 stem 都找不到源文件"时返回 None（零编译行守卫，
+        // 2026-11-20：`ar rcs cov/*.o: No such file or directory` 的根因）。
+        let dir = std::env::temp_dir().join(format!("ffcov_xc_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("alpha.c"), "int f(void){return 0;}").unwrap();
         let s = build_script(
-            Path::new("/src"),
+            &dir,
             "0001",
             Path::new("/usr/bin/clang++"),   // ← 必须是 C++ 驱动，才能锁住 mangle 这个坑
             &[],

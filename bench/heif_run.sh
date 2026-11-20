@@ -1,7 +1,7 @@
 #!/bin/bash
 cd /home/wlk/rustfuzz || exit 1
 NOTE=/tmp/heif.log
-B=/home/wlk/runs/libheif-v5
+B=/home/wlk/runs/libheif-v6
 if pgrep -f 'ff-cli campai[g]n' > /dev/null 2>&1; then
   echo "[heif] $(date +%H:%M:%S) 已有 campaign 在跑，跳过" >> "$NOTE"; exit 0
 fi
