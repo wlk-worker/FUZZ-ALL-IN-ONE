@@ -479,10 +479,19 @@ fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
     if status >= 128 {
         return true;
     }
-    stderr.contains("ERROR: AddressSanitizer")
-        || stderr.contains("ERROR: UndefinedBehaviorSanitizer")
+    // **UBSan 的报错形态和 ASan 不一样**（2026-11-20 实测）：
+    // 不开 recover 时它只打
+    //   `<file>:<line>:<col>: runtime error: ...`
+    //   `SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ...`
+    // 既没有 `ERROR: UndefinedBehaviorSanitizer` 前缀，退出码还是 1。
+    // 原来两条判据都覆盖不到 → 一个 6/6 次稳定复现的 UB 报告被判成"没崩"
+    // （libheif v8 实测：heif_encoding.cc:53 的 invalid enum load 被丢弃）。
+    stderr.contains("runtime error:")
+        || stderr.contains("UndefinedBehaviorSanitizer")
+        || stderr.contains("ERROR: AddressSanitizer")
         || stderr.contains("AddressSanitizer: SEGV")
         || stderr.contains("AddressSanitizer: heap-")
+        || stderr.contains("AddressSanitizer: stack-")
         || stderr.contains("Assertion `")
 }
 

@@ -579,13 +579,18 @@ fn replay_with_timeout(
         })
     });
     let deadline = std::time::Instant::now() + limit;
-    let mut crashed = false;
+    // **退出状态先存起来，判定推迟到读完 stderr**（2026-11-20 实测 P0）：
+    // 原来 `crashed = !success() && code != Some(1)` 一刀切地把 exit=1 排除，
+    // 但 **UBSan 在 `-fno-sanitize-recover=all` 下的退出码就是 1** ——
+    // 于是一个 6/6 次稳定复现的 UB 报告被判成 `not_reproduced`：
+    //   heif_encoding.cc:53:29: runtime error: load of value 4294967295,
+    //   which is not a valid value for type 'heif_compression_format'
+    // 这正是"误伤"：真信号被丢掉。必须看 stderr 再定。
+    let exit_status;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // **不能只看 success()**：harness 自己 exit(1)、或 libFuzzer 非崩溃非零退出，
-                // 都不是崩溃证据（评审 P0-2 隐患 3）。
-                crashed = !status.success() && status.code() != Some(1);
+                exit_status = status;
                 break;
             }
             Ok(None) => {
@@ -602,7 +607,31 @@ fn replay_with_timeout(
     let buf = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    // 崩溃判定：
+    //   - 信号致死（code() == None）或 exit != 1 → 崩
+    //   - exit == 1：可能是 harness 自己 exit(1)，也可能是 sanitizer 报告
+    //     → **只有 stderr 里有 sanitizer 证据时才算崩**
+    let crashed = if exit_status.code() == Some(1) {
+        sanitizer_evidence(&buf)
+    } else {
+        !exit_status.success()
+    };
     Some((crashed, buf))
+}
+
+/// stderr 里有没有 sanitizer 的**确定性崩溃证据**。
+///
+/// 单独抽出来是因为 UBSan 的形态和 ASan 不同：UBSan 不开 recover 时
+/// 只打 `<file>:<line>:<col>: runtime error: ...` + `SUMMARY: UndefinedBehaviorSanitizer`，
+/// **没有** `==PID==ERROR:` 这种前缀，退出码是 1。
+fn sanitizer_evidence(stderr: &str) -> bool {
+    stderr.contains("runtime error:")
+        || stderr.contains("UndefinedBehaviorSanitizer")
+        || stderr.contains("ERROR: AddressSanitizer")
+        || stderr.contains("AddressSanitizer: SEGV")
+        || stderr.contains("AddressSanitizer: heap-")
+        || stderr.contains("AddressSanitizer: stack-")
+        || stderr.contains("Assertion `")
 }
 
 /// 纯判定：由"命中次数 / 不同栈顶数"决定 verdict（便于单测，不碰进程）。
@@ -1101,6 +1130,31 @@ pub fn parse_panic(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：UBSan 的报错形态必须被认成崩溃证据。
+    ///
+    /// 2026-11-20 libheif v8 实测：`-fno-sanitize-recover=all` 下 UBSan
+    /// **退出码就是 1**，而原来的判据 `code != Some(1)` 一刀切排除 exit=1
+    /// → 一个 6/6 次稳定复现的 UB 报告被判 `not_reproduced`（误伤）：
+    ///   heif_encoding.cc:53:29: runtime error: load of value 4294967295,
+    ///   which is not a valid value for type 'heif_compression_format'
+    #[test]
+    fn sanitizer_evidence_detects_ubsan_exit1() {
+        let ubsan = "\
+/home/x/src/libheif/api/libheif/heif_encoding.cc:53:29: runtime error: \
+load of value 4294967295, which is not a valid value for type 'heif_compression_format'\n\
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /home/x/src/libheif/api/libheif/heif_encoding.cc:53:29 in \n";
+        assert!(sanitizer_evidence(ubsan), "UBSan 报告必须被认成崩溃证据");
+
+        // ASan 形态
+        assert!(sanitizer_evidence("==123==ERROR: AddressSanitizer: heap-buffer-overflow"));
+        // assert 形态
+        assert!(sanitizer_evidence("harness: file.c:12: Assertion `x` failed."));
+
+        // 纯 harness 自己 exit(1)、无 sanitizer 文本 → 不算崩溃
+        assert!(!sanitizer_evidence("something went wrong\n"), "无 sanitizer 证据不能算崩");
+        assert!(!sanitizer_evidence(""));
+    }
+
     /// 回归：稳定复现的崩溃必须判 Confirmed。
     ///
     /// 这条正是本轮 P0 的病根——原来用未归一化的 `==PID== ERROR:` 当栈顶，
