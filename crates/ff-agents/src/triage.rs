@@ -306,6 +306,19 @@ pub fn triage_with(
                 "库内断言失败（assert/abort），位置 {anchor}：确定性崩溃，\
                  由调用方违约或库内部不变量被破坏"
             );
+        } else if let Some(anchor) = anchor_from_ubsan(&joined) {
+            // **UBSan 必须有自己的一条分支**（2026-11-21 实测）：
+            // UBSan 输出 `<file>:<line>:<col>: runtime error: ...`，
+            // 既没有 `panicked at` 也没有 `==PID==ERROR:` 前缀 → 原来落到
+            // `unclassified`、锚点写"无 panic 行"。
+            // 代价：libheif v11 唯一 3/3 稳定复现的确定性 UB
+            // （`heif_regions.cc:48` 的 memcpy(dst, nullptr, 0)）被丢掉；
+            // v8 的 `heif_encoding.cc:53` 也一样。
+            mechanical.anchor = anchor.clone();
+            mechanical.rationale = format!(
+                "UndefinedBehaviorSanitizer 报告，位置 {anchor}：确定性 UB，\
+                 需核查是否由文件输入驱动（若是则可能是真漏洞）"
+            );
         } else {
             mechanical.rationale = format!(
                 "非内存安全硬证据的确定性崩溃（{}），位置 {}：需人工核查可达性",
@@ -341,6 +354,50 @@ pub fn triage_with(
 }
 
 /// 机械三分类（不附加语义归因）。
+/// 从 UBSan 报告里取出 `<file>:<line>:<col>` 作为锚点。
+///
+/// 为什么需要独立函数（2026-11-21 实测）：UBSan 的输出形态和 ASan/panic 都不同：
+///   `/path/heif_encoding.cc:53:29: runtime error: load of value 65535, ...`
+///   `SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ...`
+/// 它**没有** `panicked at`、也没有 `==PID==ERROR:` 前缀 → 走不到任何既有分支
+/// → 判 `unclassified`、锚点写"无 panic 行"。
+///
+/// 实测代价：libheif v11 唯一一个 3/3 稳定复现的确定性 UB
+/// （`heif_regions.cc:48` 的 `memcpy(dst, nullptr, 0)`）就这样被丢掉了；
+/// v8 那个 `heif_encoding.cc:53` 也一样。
+///
+/// 只取**落在被测源码树里**的那一行（`owned` 过滤在调用方做）。
+pub fn anchor_from_ubsan(text: &str) -> Option<String> {
+    for line in text.lines() {
+        // 形态：`<path>:<line>:<col>: runtime error: ...`
+        let Some((head, _rest)) = line.split_once(": runtime error:") else {
+            continue;
+        };
+        // head 形如 `/a/b/c.cc:53:29`
+        let mut it = head.rsplitn(3, ':');
+        let col = it.next()?;
+        let lineno = it.next()?;
+        let path = it.next()?;
+        if !path.contains('/') {
+            continue;
+        }
+        if !lineno.chars().all(|c| c.is_ascii_digit()) || lineno.is_empty() {
+            continue;
+        }
+        if !col.chars().all(|c| c.is_ascii_digit()) || col.is_empty() {
+            continue;
+        }
+        let path = path.trim();
+        return Some(format!("{path}:{lineno}"));
+    }
+    None
+}
+
+/// 这条 stderr 是不是 UBSan 报告。
+pub fn is_ubsan_report(text: &str) -> bool {
+    text.contains("runtime error:") || text.contains("UndefinedBehaviorSanitizer")
+}
+
 fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageError> {
     if ev.replays.len() != 3 {
         return Err(TriageError(format!(
@@ -1279,6 +1336,34 @@ pub fn verify_fixed(measured: bool, execs: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：UBSan 报告必须能定锚（2026-11-21 实测）。
+    ///
+    /// UBSan 输出形态：`<file>:<line>:<col>: runtime error: ...`
+    /// 既没有 `panicked at` 也没有 `==PID==ERROR:` 前缀 → 原来落到
+    /// `unclassified`、锚点写"无 panic 行"。
+    #[test]
+    fn anchor_from_ubsan_extracts_location() {
+        let real = "/home/wlk/runs/libheif-v11/src/libheif/api/libheif/heif_encoding.cc:53:29: \
+                    runtime error: load of value 65535, which is not a valid value for type \
+                    'heif_compression_format'\n\
+                    SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior \
+                    /home/wlk/runs/libheif-v11/src/libheif/api/libheif/heif_encoding.cc:53:29 in \n";
+        assert!(crate::triage::is_ubsan_report(real));
+        assert_eq!(
+            crate::triage::anchor_from_ubsan(real).as_deref(),
+            Some("/home/wlk/runs/libheif-v11/src/libheif/api/libheif/heif_encoding.cc:53"),
+            "必须取出 file:line"
+        );
+
+        // 反例：普通 assert / ASan 报告不该被当 UBSan
+        let asan = "==123==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50\n";
+        assert!(!crate::triage::is_ubsan_report(asan));
+        assert!(crate::triage::anchor_from_ubsan(asan).is_none());
+
+        // 反例：没有路径的 runtime error 不能瞎定锚
+        assert!(crate::triage::anchor_from_ubsan("runtime error: division by zero").is_none());
+    }
+
     /// 回归：glibc 的 assert 失败行要能把 `file:line` 救回来。
     ///
     /// 原来 Signal 类崩溃在 `!is_hard_evidence()` 处提前返回，

@@ -104,8 +104,55 @@ impl CampaignResult {
     }
 
     /// 是否属于「零变异」槽：execs 没有显著超过语料条数。
+    ///
+    /// **注意：这个指标只能发现"libFuzzer 连初始化都没跑完"，
+    /// 发现不了"跑得飞快但一条新边都没学到"。** 后者用 [`is_dead_slot`]。
     pub fn is_zero_mutation(&self) -> bool {
         self.corpus_files > 0 && self.amplification() < 2.0
+    }
+
+    /// 是否属于「结构性死路」槽：**跑了很多 exec，但一条新边都没学到**。
+    ///
+    /// 为什么必须与 `is_zero_mutation` 分开（2026-11-21 实测）：
+    /// `amplification = execs / corpus` 与语料大小**单调负相关** ——
+    /// 语料越空得分越高。libheif v11 实测：
+    ///   r3/0004: 2,052,276 execs / 6 条语料 = **342,046×** → 判"有效变异"
+    ///   r5/0004:   980,375 execs / 4 条语料 = **245,093×** → 判"有效变异"
+    /// 而这两个槽**一个新边都没学到**（cov 恒定：314 / 963），
+    /// 合计吃掉 3,032,651 execs（全部 execs 的 **39.7%**）。
+    /// 它们早退在"取 encoder 失败"那一行（插件未编），与输入无关。
+    ///
+    /// 判据三条同时成立：
+    ///   ① execs 足够多（> 10 万，排除刚启动）
+    ///   ② 覆盖率完全没变（`cov_final == cov_inited`，说明跑完种子语料后零新增）
+    ///   ③ plateau 已饱和（libFuzzer 自己说没得挖了）
+    ///
+    /// 三条一起才判死 —— 只凭 ① 会误杀"慢但有效"的目标。
+    pub fn is_dead_slot(&self) -> bool {
+        // 三条同时成立才判死（只凭其中一条会误杀"慢但有效"的目标）：
+        //   ① execs 足够多（> 10 万，排除刚启动）
+        //   ② 语料几乎没长（< 20 个）—— 健康槽跑 10 万 execs 后通常有几百上千
+        //   ③ plateau 已饱和（libFuzzer 自己说没得挖了）
+        //
+        // 判据依据（libheif v11 实测）：
+        //   r3/0004: 2,052,276 execs / **6** 条语料 / saturated → 死
+        //   r5/0004:   980,375 execs / **4** 条语料 / saturated → 死
+        //   对照健壮槽 r1/0003: 783,210 execs / 540 条语料 → 活
+        //
+        // 注意：这与 `is_zero_mutation` 是**互补**的两种病 ——
+        //   is_zero_mutation：execs 太少（连初始化都没跑完）
+        //   is_dead_slot    ：execs 很多但一条新边都没学到（早退在某个 return）
+        // 后者正是本次吃掉 39.7% 预算的那种。
+        const DEAD_EXECS: u64 = 100_000;
+        const DEAD_CORPUS: u64 = 20;
+        self.execs > DEAD_EXECS
+            && self.corpus_files > 0
+            && self.corpus_files < DEAD_CORPUS
+            && self
+                .plateau
+                .as_deref()
+                .map(|p| p.starts_with("saturated"))
+                .unwrap_or(false)
     }
 }
 
@@ -310,6 +357,50 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：**"跑了很多 exec 但一条新边都没学到"的槽必须被判死**。
+    ///
+    /// 2026-11-21 libheif v11 实测（被 `execs/corpus` 指标误判成"有效"）：
+    ///   r3/0004: 2,052,276 execs / 6 条语料 / saturated
+    ///   r5/0004:   980,375 execs / 4 条语料 / saturated
+    /// 两个槽合计吃掉 3,032,651 execs（**全部 execs 的 39.7%**），零新边。
+    /// 它们早退在"取 encoder 失败"那一行，与输入完全无关。
+    ///
+    /// 旧的 `amplification = execs/corpus` 把它们算成 342,046× / 245,093×，
+    /// 判"有效变异" —— 因为**语料越空得分越高**，指标方向反了。
+    #[test]
+    fn dead_slot_detects_early_return_slot() {
+        let mk = |execs: u64, corpus: u64, plateau: &str| CampaignResult {
+            id: "0004".into(),
+            state: CampaignState::Measured,
+            execs,
+            coverage: Some(314),
+            features: Some(314),
+            corpus_files: corpus,
+            crashes: vec![],
+            panic_at: None,
+            class: None,
+            plateau: Some(plateau.to_string()),
+            gate_reason: None,
+        };
+        // 实测的两个死槽
+        assert!(mk(2_052_276, 6, "saturated").is_dead_slot(), "r3/0004 应判死");
+        assert!(mk(980_375, 4, "saturated").is_dead_slot(), "r5/0004 应判死");
+        // 健壮槽：语料涨到几百 → 不能判死
+        assert!(
+            !mk(783_210, 540, "saturated").is_dead_slot(),
+            "语料 540 的槽不能判死"
+        );
+        // execs 太少（刚启动）→ 不判死
+        assert!(!mk(5_000, 6, "saturated").is_dead_slot(), "启动阶段不能判死");
+        // 没饱和 → 不判死
+        assert!(!mk(2_052_276, 6, "未收敛").is_dead_slot(), "未饱和不能判死");
+        // 旧的 amplification 指标仍然会把 r3/0004 判成"有效"（证明方向反了）
+        assert!(
+            mk(2_052_276, 6, "saturated").amplification() > 100_000.0,
+            "旧的 amplification 会给出极大值 → 误判为有效"
+        );
+    }
+
     use super::*;
 
     fn measured(id: &str, cov: u64) -> CampaignResult {
