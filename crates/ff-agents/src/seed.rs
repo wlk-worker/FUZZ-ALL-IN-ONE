@@ -457,6 +457,54 @@ pub struct SeedAcceptance {
     pub matrix: std::collections::BTreeMap<String, Vec<String>>,
     pub total: usize,
     pub usable: usize,
+    /// 能让某个 harness 崩掉的种子（`harness_id/seed_name`）。
+    ///
+    /// 这些**不进** matrix（会崩的种子不该灌进 corpus），但必须落盘：
+    /// seed prompt 承诺「崩掉的种子不要删，它可能是真的漏洞线索」，
+    /// 崩溃输入本身就是最有价值的信号。落点见 [`SEED_CRASH_DIR`]。
+    pub crashed: Vec<String>,
+}
+
+/// 崩溃种子的落点（相对轮目录）。
+/// 这次退出算不算"真崩溃"。
+///
+/// 判据（任一成立）：
+/// - **信号致死**：`exit >= 128`（128+11=SIGSEGV、128+6=SIGABRT…）；
+/// - **sanitizer 明确报告**：ASan/UBSan 报告或 `Assertion ... failed`。
+///
+/// **不算**：`exit == 1`（libFuzzer 的 usage/超时/oom 都走 1）、
+/// 纯 `ERROR: LeakSanitizer`（harness 没释放，是 harness 的错）、
+/// 以及任何无 sanitizer 报告的普通非零。
+fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
+    if status >= 128 {
+        return true;
+    }
+    stderr.contains("ERROR: AddressSanitizer")
+        || stderr.contains("ERROR: UndefinedBehaviorSanitizer")
+        || stderr.contains("AddressSanitizer: SEGV")
+        || stderr.contains("AddressSanitizer: heap-")
+        || stderr.contains("Assertion `")
+}
+
+pub const SEED_CRASH_DIR: &str = "crash_reports";
+
+/// 把崩溃种子拷进 `<round>/crash_reports/`，并返回落盘路径。
+///
+/// 命名带 `seed_` 前缀：`crash-*` 是 libFuzzer 自己的 artifact 前缀，
+/// 两者混在一起会让 `crash_reports` 的消费方（findings/triage）误判来源。
+fn record_seed_crash(seeds_dir: &Path, harness_id: &str, name: &str, src: &Path) -> Option<PathBuf> {
+    let round = seeds_dir.parent()?;
+    let dir = round.join(SEED_CRASH_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let base = Path::new(name)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "seed".to_string());
+    let dst = dir.join(format!("seed_{harness_id}_{base}"));
+    match std::fs::copy(src, &dst) {
+        Ok(_) => Some(dst),
+        Err(_) => None,
+    }
 }
 
 /// 逐 harness 验证 `seeds/` 下的普通文件，得到 seed × harness 矩阵。
@@ -475,6 +523,16 @@ pub async fn accept_seeds(
     let Ok(it) = std::fs::read_dir(seeds_dir) else {
         return out;
     };
+    // 总时限：每个种子最坏要等 10s 超时，几百个种子会把一轮拖到几十分钟，
+    // 而验收只是"挑哪些种子喂进 corpus"，不是测量本身 → 到点收手。
+    let budget = std::time::Duration::from_secs(
+        std::env::var("FF_SEED_ACCEPT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(180),
+    );
+    let started = std::time::Instant::now();
+    let mut seen = 0usize;
     for e in it.flatten() {
         let path = e.path();
         if !path.is_file() {
@@ -484,11 +542,38 @@ pub async fn accept_seeds(
         if name == "accepted.json" || name.ends_with(".tmp") {
             continue;
         }
+        if started.elapsed() > budget {
+            tracing::warn!(
+                step = "seed:accept:budget",
+                done = seen,
+                total = out.total,
+                "种子验收超时收手（已接受的结果保留）"
+            );
+            break;
+        }
+        seen += 1;
+        if seen % 25 == 0 {
+            tracing::info!(
+                step = "seed:accept:progress",
+                done = seen,
+                usable = out.usable,
+                "种子验收进行中"
+            );
+        }
         out.total += 1;
         let mut any = false;
         for (id, bin) in bins {
             let spec = crate::tool::ShellSpec {
-                command: format!("'{}' '{}' 2>&1", bin.display(), path.display()),
+                // **accept_seeds 也要关 ASLR**（2026-11-20 评审 P0-1）：
+                // 实测同一 seed 重放 40 次：ASLR ON 有 10/40 假崩（25%），
+                // `setarch -R` 后 0/40。这里没加 guard → 518 个"seed 崩溃"里
+                // 绝大多数是 ASan 在高熵 ASLR 下启动即 SIGSEGV 的噪声。
+                command: format!(
+                    "{}'{}' '{}' 2>&1",
+                    crate::gate::aslr_off_prefix(),
+                    bin.display(),
+                    path.display()
+                ),
                 cwd: bin.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 timeout: std::time::Duration::from_secs(10),
             };
@@ -496,6 +581,15 @@ pub async fn accept_seeds(
                 if o.status == 0 {
                     out.matrix.entry(id.clone()).or_default().push(name.clone());
                     any = true;
+                } else if is_real_crash_exit(o.status, &o.stderr) {
+                    // **只有真崩溃才记**（2026-11-19 实测）：
+                    // 原来任何非零退出都落盘，于是 libheif 11 轮堆了 **14,757** 个
+                    // `crash_reports/seed_*`，抽样重放 exit=0 全都不复现 ——
+                    // 绝大多数是超时（kill → 非零）、exit=1、或纯 LSan 泄漏。
+                    // 这些噪声埋掉了真信号，也让 findings 永远为 0。
+                    if record_seed_crash(seeds_dir, id, &name, &path).is_some() {
+                        out.crashed.push(format!("{id}/{name}"));
+                    }
                 }
             }
         }
@@ -522,6 +616,102 @@ pub fn seed_pool_dir(root: &Path) -> PathBuf {
     } else {
         root.join("seed_pool")
     }
+}
+
+/// 外部种子目录：`FF_SEED_DIR` 优先（绝对路径，或相对 base），否则 `<base>/seed_extra/`。
+pub fn seed_extra_dir(base: &Path) -> PathBuf {
+    if let Ok(v) = std::env::var("FF_SEED_DIR") {
+        let v = v.trim();
+        if !v.is_empty() {
+            let p = PathBuf::from(v);
+            return if p.is_absolute() { p } else { base.join(p) };
+        }
+    }
+    base.join("seed_extra")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    // 复用现有实现（seed.rs 里已有内容寻址用的哈希）。
+    crate::gate::sha256_hex(bytes)
+}
+
+/// 外部种子合并结果（写进 `state/seed_extra.json` 供审计）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SeedExtraReport {
+    pub copied: usize,
+    pub skipped_dup: usize,
+    pub skipped_empty: usize,
+    pub skipped_big: usize,
+    pub capped: usize,
+    pub dir: String,
+}
+
+/// 把外部种子目录并进本轮 `seeds/`。
+///
+/// 内容寻址命名 `extra_<sha256>`：同一个文件重复放、改名放，都只进一份；
+/// 与 `seeds/` 里已有文件按 sha 比对（不按名字），避免 pool_/crate_ 前缀冲突。
+pub fn merge_seed_extra(base: &Path, seeds_dir: &Path) -> SeedExtraReport {
+    let dir = seed_extra_dir(base);
+    let mut rep = SeedExtraReport {
+        dir: dir.display().to_string(),
+        ..Default::default()
+    };
+    let Ok(it) = std::fs::read_dir(&dir) else {
+        return rep;
+    };
+    let max_files: usize = std::env::var("FF_SEED_EXTRA_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    const MAX_BYTES: u64 = 1024 * 1024;
+    if std::fs::create_dir_all(seeds_dir).is_err() {
+        return rep;
+    }
+    // 已有种子的内容指纹：按 sha 去重，不按文件名。
+    let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Ok(rd) = std::fs::read_dir(seeds_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                if let Ok(b) = std::fs::read(&p) {
+                    known.insert(sha256_hex(&b));
+                }
+            }
+        }
+    }
+    let mut entries: Vec<_> = it.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let p = e.path();
+        // 不跟随符号链接、不递归子目录：避免把无关文件或环带进来。
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if rep.copied + rep.skipped_dup >= max_files {
+            rep.capped += 1;
+            continue;
+        }
+        if meta.len() == 0 {
+            rep.skipped_empty += 1;
+            continue;
+        }
+        if meta.len() > MAX_BYTES {
+            rep.skipped_big += 1;
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let sha = sha256_hex(&bytes);
+        if !known.insert(sha.clone()) {
+            rep.skipped_dup += 1;
+            continue;
+        }
+        let dst = seeds_dir.join(format!("extra_{sha}"));
+        if std::fs::write(&dst, &bytes).is_ok() {
+            rep.copied += 1;
+        }
+    }
+    rep
 }
 
 /// 把池子里的种子拷进本轮 `seeds/`（命名 `pool_<sha>`；已存在则跳过）。
@@ -673,7 +863,11 @@ pub async fn compact_corpus(
     std::fs::create_dir_all(&out).map_err(|e| format!("建 selection 目录失败: {e}"))?;
     let spec = crate::tool::ShellSpec {
         command: format!(
-            "'{}' -merge=1 '{}' '{}' 2>&1",
+            // 必须与 fuzz 调用一样关 ASLR：ASan 在高熵 ASLR 下有约 15% 概率
+            // 启动即 SIGSEGV（exit=139）。fuzz 那边（campaign_set.rs）早加了，
+            // merge 是漏网的（2026-11-18 libheif 实测轮末 merge exit=139）。
+            "{}'{}' -merge=1 '{}' '{}' 2>&1",
+            crate::gate::aslr_off_prefix(),
             bin.display(),
             out.display(),
             corpus.display()
@@ -815,7 +1009,10 @@ pub async fn accept_seeds_batch(
         }
         let spec = crate::tool::ShellSpec {
             command: format!(
-                "'{}' -merge=1 '{}' '{}' 2>&1",
+                // **batch merge 也要关 ASLR**（评审 P0-1）：同 compact_corpus，
+                // 漏了会让 -merge=1 有 ~12.5% 概率 exit=139 被误判成崩溃。
+                "{}'{}' -merge=1 '{}' '{}' 2>&1",
+                crate::gate::aslr_off_prefix(),
                 bin.display(),
                 sel.display(),
                 staging.display()
@@ -830,6 +1027,9 @@ pub async fn accept_seeds_batch(
         };
         let run = runner.run(&spec).await;
         let ok = matches!(&run, Ok(o) if o.status == 0);
+        // 诚实性说明：`-merge=1` 会静默跳过让目标崩溃的输入，且不告诉我们
+        // 跳过了哪些。所以批量模式**看不见**崩溃种子；要拿到这个信号必须走
+        // `FF_SEED_ACCEPT=single`（逐种子验证）。这里不假装"没有崩溃"。
         let picked = if ok {
             let mut picked: Vec<String> = Vec::new();
             if let Ok(it) = std::fs::read_dir(&sel) {
@@ -874,6 +1074,35 @@ pub fn write_accepted(
     std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
+
+    #[test]
+    fn seed_extra_dedupes_by_content() {
+        let base = std::env::temp_dir().join(format!("ff_extra_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let extra = base.join("seed_extra");
+        let seeds = base.join("seeds");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&seeds).unwrap();
+        // 三份内容：两份相同（不同文件名）、一份空、一份正常
+        std::fs::write(extra.join("a.webp"), b"RIFFxxxxWEBPVP8L").unwrap();
+        std::fs::write(extra.join("b.webp"), b"RIFFxxxxWEBPVP8L").unwrap();
+        std::fs::write(extra.join("empty.bin"), b"").unwrap();
+        std::fs::write(extra.join("c.bin"), b"hello").unwrap();
+        let rep = merge_seed_extra(&base, &seeds);
+        assert_eq!(rep.copied, 2, "去重后应只拷 2 份：{rep:?}");
+        assert_eq!(rep.skipped_dup, 1, "{rep:?}");
+        assert_eq!(rep.skipped_empty, 1, "{rep:?}");
+        let files: Vec<String> = std::fs::read_dir(&seeds)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(files.iter().all(|f| f.starts_with("extra_")), "{files:?}");
+        // 再跑一次：全部按内容判重
+        let rep2 = merge_seed_extra(&base, &seeds);
+        assert_eq!(rep2.copied, 0, "第二次应全部判重：{rep2:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
 #[cfg(test)]
 mod tests {

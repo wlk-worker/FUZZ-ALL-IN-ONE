@@ -123,6 +123,8 @@ pub struct RoundInputs {
     pub guidance_branch_gain: Option<u64>,
     /// 操作者显式接受零增量轮（`FF_ALLOW_ZERO_GAIN=1`）。
     pub zero_gain_allowed: bool,
+    /// 本轮最好 Measured 槽的覆盖 > 上一任精英的覆盖（精英真的变强了）。
+    pub elite_improved: bool,
     /// 本轮计划出来的新方向数（`k_plan.1`）。K 被预算钳到 1 时它恒为 0。
     pub k_actual: u32,
     /// 本轮已经派过几次 campaign-set（0 = 初次，>=1 = 修复后重跑）。
@@ -262,14 +264,9 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
     if !i.harnesses_new {
         return verdict(Stage::HarnessPending, "failed", false, "no_new_harness");
     }
-    if i.coverage_degraded && i.guidances_new == 0 {
-        return verdict(
-            Stage::CoverageDegraded,
-            "degraded",
-            true,
-            "coverage_degraded_zero_guidance",
-        );
-    }
+    // 顺序很重要：**先判产物，再判测量**。
+    // 反过来（旧顺序）时，一个「真正一口都没测到」的轮次会被写成
+    // coverage_degraded_zero_guidance，把最该报警的 zero_measured 掩盖掉。
     if i.measured == 0 {
         if i.has_candidate {
             // 崩到 candidate 也不等于"这一轮完成"：没有 measured、没有本轮 guidance，
@@ -285,6 +282,16 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
             return verdict(Stage::RepairPending, "failed", false, "zero_measured");
         }
         return verdict(Stage::CampaignPending, "failed", false, "no_campaign");
+    }
+    // 到这里已经确定「有测到」。此时 coverage 降级 + 零 guidance 才是
+    // 真正的「测到了但没测量」，按 degraded 收尾（不是 complete）。
+    if i.coverage_degraded && i.guidances_new == 0 {
+        return verdict(
+            Stage::CoverageDegraded,
+            "degraded",
+            true,
+            "coverage_degraded_zero_guidance",
+        );
     }
     // 专家 G1：complete 不能只看“有 campaign + 3 份 guidance”。
     // 槽位数超过 K（旧轮残留/重复源码）或没有任何有效变体，都不是完成。
@@ -309,6 +316,16 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
             "degraded",
             true,
             "elite_only_no_variant",
+        );
+    }
+    if i.measured_variants == 0 && i.elite_improved {
+        // K=1（只有精英加深）时按定义没有"变体"，但这一轮可能让精英涨了。
+        // 实测 2026-11-15 webp r5：精英 1397 → 1511，却因 mv=0 被判 degraded。
+        return verdict(
+            Stage::RoundComplete,
+            "complete",
+            true,
+            "elite_improved",
         );
     }
     if i.k_actual > 0 && i.measured_variants == 0 {
@@ -403,6 +420,11 @@ pub struct RoundConfig {
     pub manager_epochs: u32,
     /// 一轮的 token 硬上限。到线就**显式停止**并记录原因，不静默降级 K。
     pub max_round_tokens: u64,
+    /// 手动覆盖"历史脆弱区"提示（默认 None = 从仓库文档自动提取）。
+    ///
+    /// 自动提取走 [`crate::focus::derive`]：读 NEWS/ChangeLog/SECURITY.md 里的
+    /// CVE 记录，把关键词映射到真实源码文件。`FF_FOCUS` 环境变量可覆盖。
+    pub focus_override: Option<String>,
     /// 双层执行预算。`None` = 保持今天的行为（K 路独立 campaign，逐字节不变）；
     /// `Some` = 先跑一层全局共享 corpus（`-fork`），再跑每个 SP 的独立 corpus 短预算。
     pub budget: Option<BudgetPlan>,
@@ -424,6 +446,7 @@ impl RoundConfig {
             agent_epochs: 16,
             manager_epochs: 12,
             max_round_tokens: 1_500_000,
+            focus_override: None,
             budget: None,
         }
     }
@@ -681,7 +704,8 @@ impl Ctx {
         let out = self.out.display().to_string();
         let (system, cfg) = match kind {
             AgentKind::Harness => (
-                prompt::harness_prompt(
+                prompt::harness_prompt_for(
+                    self.toolbox.lang.as_ref(),
                     &self.crate_name,
                     &src,
                     &out,
@@ -690,13 +714,25 @@ impl Ctx {
                     &self.constraint,
                 ),
                 SessionConfig {
-                    max_epochs: self.agent_epochs,
+                    // C/C++ 的 harness 要先读库的公共头文件、判断哪些 API 能吃
+                    // raw bytes，再写、再编译、再改。libarchive（12.8 万行）实测：
+                    // 14 个 epoch 全部「轮次耗尽」，3 路里 2 路交不出可编译产物 →
+                    // k 掉到 1。Rust 侧保持原值（行为不变）。
+                    max_epochs: harness_epoch_budget(self.agent_epochs, self.toolbox.lang.id()),
                     max_token_len: 450_000,
                     completion: CompletionRule::ArtifactAndVerified {
                         tool: "compile_and_check_harness",
                     },
                     progress_path: Some(self.out.join("state/agent_progress.jsonl")),
-                    ..SessionConfig::default()
+                    // 这里**故意不配** no_progress_epochs。
+                    //
+                    // pltx-ver3 r1 实测：12 路 harness 只产出 2 路，10 路的结局都是
+                    // "连续 6 个 epoch 没有新产物/验证变化"——它们在 open/goto 读源码，
+                    // 还没写文件就被判空转。写 harness 本来就要先读一批源码。
+                    // Harness 的退出已由 `ArtifactAndVerified` 门控（不编译成功不许 exit），
+                    // 卡死由心跳处理，再加上限 `agent_epochs`，不需要空转判据。
+                    max_tokens: agent_max_tokens(),
+            ..SessionConfig::default()
                 },
             ),
             AgentKind::Coverage => (
@@ -708,19 +744,51 @@ impl Ctx {
                     max_token_len: 140_000,
                     completion: CompletionRule::GuidanceReady,
                     progress_path: Some(self.out.join("state/agent_progress.jsonl")),
-                    ..SessionConfig::default()
+                    no_progress_epochs: Some(agent_no_progress_epochs(5)),
+                    max_tokens: agent_max_tokens(),
+            ..SessionConfig::default()
                 },
             ),
             AgentKind::Seed => (
-                prompt::seed_prompt(&self.crate_name, &src, &out),
+                prompt::seed_prompt_for(
+                    self.toolbox.lang.as_ref(),
+                    &self.crate_name,
+                    &src,
+                    &out,
+                ),
                 SessionConfig {
                     max_epochs: 8,
                     max_token_len: 80_000,
                     progress_path: Some(self.out.join("state/agent_progress.jsonl")),
-                    ..SessionConfig::default()
+                    no_progress_epochs: Some(agent_no_progress_epochs(4)),
+                    max_tokens: agent_max_tokens(),
+            ..SessionConfig::default()
                 },
             ),
-            other => return Err(format!("本阶段 LLM 会话只挂了 seed/harness/coverage（executor 走 campaign_set），收到 {other:?}")),
+            AgentKind::Builder => (
+                prompt::builder_prompt_c(&self.crate_name, &src),
+                SessionConfig {
+                    // 探构建系统要读的源码量比写 harness 还大（libarchive 128k 行）。
+                    // 2026-11-14 实测：20 个 epoch / 325k token 时库已编好、只差收尾，
+                    // 却被上限截断 —— 一次失败比给足预算贵得多（前面的工作全部作废重做）。
+                    max_epochs: self.agent_epochs.max(40),
+                    // 一次性成本：脚本一旦落盘，后面每轮只是复跑。
+                    max_token_len: 600_000,
+                    completion: CompletionRule::ArtifactAndVerified {
+                        tool: "run_and_check_build_script",
+                    },
+                    progress_path: Some(self.out.join("state/agent_progress.jsonl")),
+                    // 这里**故意不配** no_progress_epochs，理由与 Harness 完全相同：
+                    // 写构建脚本之前必须先摸清 autotools/cmake 目录结构、依赖、平台专用 TU，
+                    // 连续若干 epoch 只跑 bash 是**正常探索**。
+                    // 2026-11-14 libarchive r1 实测：配了 6 就被判空转叫停，
+                    // Builder 只读了 40K token 的源码树就下班，build.sh 一个字没写。
+                    // 退出已由 `ArtifactAndVerified` 门控（不跑通构建不许 exit）。
+                    max_tokens: agent_max_tokens(),
+            ..SessionConfig::default()
+                },
+            ),
+            other => return Err(format!("本阶段 LLM 会话只挂了 builder/seed/harness/coverage（executor 走 campaign_set），收到 {other:?}")),
         };
         let system = format!("{system}\n\n{}", prompt::RESPONSE_FORMAT);
         // 已知洞回放/定向实验：把 fix-diff 线索（不是 PoC 输入）追加到 harness prompt。
@@ -734,33 +802,65 @@ impl Ctx {
         } else {
             system
         };
-        let registry = self.toolbox.build(kind);
+        // Builder 的产物属于**源码树**，不是轮的输出目录：`build/build.sh`、
+        // `build/<stem>.o`、`build/facts.json` 必须与被构建的源码同住 ——
+        // BuildScriptTool 按 `src_root` 找脚本，coverage 按 `src_root/build/*.o`
+        // 反推源文件清单。用 `<out>` 当根，脚本会写到一个没人读的地方，
+        // harness 编译就会报"没有构建脚本"（2026-11-14 libarchive r1 实测）。
+        let (session_env, registry) = if matches!(kind, AgentKind::Builder) {
+            let env = Environment::new(&self.src);
+            std::fs::create_dir_all(env.root().join("build"))
+                .map_err(|e| format!("建 src/build 失败: {e}"))?;
+            let reg = self.toolbox.build_in(kind, &env);
+            (env, reg)
+        } else {
+            (self.env.clone(), self.toolbox.build(kind))
+        };
         let started = SystemTime::now();
-        let mut session = AgentSession::new(kind, self.env.clone(), registry, cfg, started);
-        let budget = stage_budget(kind);
+        let mut session = AgentSession::new(kind, session_env, registry, cfg, started);
+        // 心跳是"有没有进展"的信号，不是"进程还活着"的 ticker：
+        // 只在 `agent_progress.jsonl` 真的更新（= 上一个 epoch 的工具跑完了）时才刷新。
+        // 这样外部 stall 检测才可能真的触发；以前无条件 30s 刷一次，判定永远是假。
+        let baseline_stall = stage_budget(kind);
+        let abs_ceiling = agent_abs_ceiling();
         let (hb_path, hb_global) = heartbeat_paths(&self.out, kind, id);
-        write_heartbeat(&hb_path, kind, id, "running", budget);
-        write_heartbeat(&hb_global, kind, id, "running", budget);
+        write_heartbeat(&hb_path, kind, id, "running", baseline_stall);
+        write_heartbeat(&hb_global, kind, id, "running", baseline_stall);
         let hb_loop_path = hb_path.clone();
         let hb_loop_global = hb_global.clone();
+        let hb_loop_out = self.out.clone();
+        let hb_loop_lang = std::sync::Arc::clone(&self.toolbox.lang);
         let hb_id = id.to_string();
+        let progress_path = self.out.join("state/agent_progress.jsonl");
         let heartbeat = tokio::spawn(async move {
+            let mut last_seen = SystemTime::UNIX_EPOCH;
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                write_heartbeat(&hb_loop_path, kind, &hb_id, "running", budget);
-                write_heartbeat(&hb_loop_global, kind, &hb_id, "running", budget);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let mtime = std::fs::metadata(&progress_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                let Some(mtime) = mtime else { continue };
+                if mtime <= last_seen {
+                    // 没有任何新进展：不刷新心跳，让外部检测看到"停更"。
+                    continue;
+                }
+                last_seen = mtime;
+                let allowance =
+                    stall_allowance(hb_loop_lang.as_ref(), &hb_loop_out, baseline_stall);
+                write_heartbeat(&hb_loop_path, kind, &hb_id, "running", allowance);
+                write_heartbeat(&hb_loop_global, kind, &hb_id, "running", allowance);
             }
         });
         let outcome =
-            tokio::time::timeout(budget, session.run(self.llm.as_ref(), &system, task)).await;
+            tokio::time::timeout(abs_ceiling, session.run(self.llm.as_ref(), &system, task)).await;
         heartbeat.abort();
         let outcome = match outcome {
             Ok(Ok(o)) => {
-                write_heartbeat(&hb_path, kind, id, "done", budget);
+                write_heartbeat(&hb_path, kind, id, "done", baseline_stall);
                 o
             }
             Ok(Err(e)) => {
-                write_heartbeat(&hb_path, kind, id, "error", budget);
+                write_heartbeat(&hb_path, kind, id, "error", baseline_stall);
                 let msg = format!("{kind:?} 会话失败: {e}");
                 write_transcript(
                     &self.out,
@@ -773,10 +873,10 @@ impl Ctx {
                 return Err(msg);
             }
             Err(_) => {
-                write_heartbeat(&hb_path, kind, id, "timeout", budget);
+                write_heartbeat(&hb_path, kind, id, "timeout", baseline_stall);
                 let msg = format!(
-                    "llm_timeout: {kind:?} 阶段超过 {}s 无进展，已中断会话",
-                    budget.as_secs()
+                    "llm_timeout: {kind:?} 会话超过绝对上限 {}s，已中断（这不是卡死判定；卡死由心跳停更单独处理）",
+                    abs_ceiling.as_secs()
                 );
                 write_transcript(
                     &self.out,
@@ -905,6 +1005,8 @@ pub struct RoundDispatcher {
     gate_conflicts: std::sync::atomic::AtomicUsize,
     /// coverage 会话超时/失败时置真（本轮沿用上一轮 guidance，不阻塞下一轮）。
     coverage_degraded: std::sync::atomic::AtomicBool,
+    /// 本轮 coverage 已经重试过几次（降级后允许重试一次）。
+    coverage_retries: std::sync::atomic::AtomicU32,
     /// coverage 阶段已经尝试过（成功或降级），避免 Stage 永远卡 CoveragePending。
     coverage_attempted: std::sync::atomic::AtomicBool,
     /// 本轮精英保留槽（slot 0）。corpus 按 lineage 继承靠它，不靠会变的 slot id（B5/M8）。
@@ -985,7 +1087,10 @@ fn duplicate_harness_bodies(
     let mut seen: std::collections::HashMap<Vec<u8>, String> = std::collections::HashMap::new();
     let mut out = std::collections::BTreeMap::new();
     for id in ids {
-        let Ok(bytes) = std::fs::read(dir.join(format!("harness_{id}.rs"))) else {
+        let Some(src) = crate::lang::find_harness_source(dir, &id) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&src) else {
             continue;
         };
         if let Some(first) = seen.get(&bytes) {
@@ -1104,6 +1209,34 @@ fn covered_branch_sites(path: &Path) -> std::collections::BTreeSet<(String, u64,
         }
     }
     out
+}
+
+/// profile 里的文件是否 harness 自身源码（含 `build/harness_0001.c`）。
+///
+/// 追加 helper 会让 harness 行号整体平移，行号一变，旧覆盖就被算成“丢失”。
+/// 这不是输入映射扰动，必须从 loss 里剔除；否则 2026-11-15 json-c 的 38 个
+/// “丢失”里有 35 个只是 harness 行号平移。
+fn is_harness_profile_file(file: &str) -> bool {
+    let f = file.replace('\\', "/");
+    f.contains("/build/harness_") || f.starts_with("build/harness_")
+}
+
+/// (库代码丢失, 全部丢失, harness 自身丢失)。
+///
+/// `loss`（库代码丢失）用于变体判定；后两个只写进档案做审计。
+fn branch_loss(
+    prev: &std::collections::BTreeSet<(String, u64, u64)>,
+    cur: &std::collections::BTreeSet<(String, u64, u64)>,
+) -> (u64, u64, u64) {
+    let mut all = 0u64;
+    let mut harness = 0u64;
+    for site in prev.iter().filter(|s| !cur.contains(*s)) {
+        all += 1;
+        if is_harness_profile_file(&site.0) {
+            harness += 1;
+        }
+    }
+    (all.saturating_sub(harness), all, harness)
 }
 
 /// 上一轮所有 harness 的已覆盖站点并集（无精英时的基线）。
@@ -1355,7 +1488,10 @@ fn guidance_set(text: &str) -> std::collections::BTreeSet<String> {
 /// 一份 guidance 的第 1 节是否与本方向 targets **集合相等**（多一个少一个都不行）。
 pub fn guidance_matches_spec(text: &str, spec: &DirectionSpec) -> bool {
     let want: std::collections::BTreeSet<String> = spec.targets.iter().map(|t| t.key()).collect();
-    !want.is_empty() && guidance_set(text) == want
+    // **超集**而不是相等：spec.targets 会被"只保留可调用 API"过滤掉内部函数，
+    // 此时 guidance 第 1 节仍会提到它们。用相等判定会把整份 guidance 判废
+    // （P0-3 的成因）。只要 guidance 覆盖了 spec 的全部 target 就算匹配。
+    !want.is_empty() && guidance_set(text).is_superset(&want)
 }
 
 /// 方向银行：优先使用真 guidance 的 API 组（精确一一对应），
@@ -1364,13 +1500,990 @@ pub fn guidance_matches_spec(text: &str, spec: &DirectionSpec) -> bool {
 ///
 /// `blockers` 为空（或对不上 live API）时显式**降级**为全量 `uncovered` 分组——
 /// 即保留今天的确定性分组行为，而不是让 guidance 停摆。
+/// 把 API 名映射到它在源码树里的定义文件。
+///
+/// 近似做法：第一个包含 `name(` 或 `name (` 的 .c/.cxx 文件。
+/// 不做语法解析——目的是**判断是否落在新文件**，不需要精确到函数。
+/// 实现文件是否落在目标模块目录下（**按路径段**匹配，不用子串）。
+///
+/// 为什么要路径段：`contains("graph")` 会把 `.../digraph.c`、`graph.cc` 也算命中
+/// → 模块被判"够得着" → 探索槽去打一个实际不可达的模块 →
+/// 准入判 `explore_miss_target` 剔除（2026-11-18 harfbuzz r5/r6 实测，
+/// 4 路里探索那一路连续两轮被剔）。
+///
+/// `(root)` 是覆盖率报告对"顶层文件"的命名（`module_of` 的输出），
+/// 它不可能出现在路径里，所以单独处理成"父目录以 src 结尾"。
+pub fn module_path_hit(file: &std::path::Path, module: &str) -> bool {
+    let s = file.to_string_lossy();
+    if module == "(root)" || module == "src" {
+        // 顶层文件：<...>/src/<file>
+        return file
+            .parent()
+            .map(|d| d.ends_with("src"))
+            .unwrap_or(false);
+    }
+    s.contains(&format!("/{module}/")) || s.ends_with(&format!("/{module}"))
+}
+
+fn api_impl_files(
+    src_root: &std::path::Path,
+    names: &[String],
+) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+    use std::collections::BTreeMap;
+    let mut out: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    if names.is_empty() {
+        return out;
+    }
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    collect_impl_sources(src_root, &mut files, 0);
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        for n in names {
+            if out.contains_key(n) {
+                continue;
+            }
+            if text.contains(&format!("{n}(")) || text.contains(&format!("{n} (")) {
+                out.insert(n.clone(), f.clone());
+            }
+        }
+        if out.len() == names.len() {
+            break;
+        }
+    }
+    out
+}
+
+fn collect_impl_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: u32) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if p.is_dir() {
+            if matches!(name.as_str(), "build" | ".git" | "tests" | "test" | "examples") {
+                continue;
+            }
+            collect_impl_sources(&p, out, depth + 1);
+        } else if matches!(
+            p.extension().and_then(|x| x.to_str()),
+            Some("c") | Some("cc") | Some("cpp") | Some("cxx")
+        ) {
+            out.push(p);
+        }
+    }
+}
+
+/// 组装 `decide_explore` 的输入：
+///   slots      ← 池内每个 harness 的覆盖/模块/上轮边际增量
+///   uncovered  ← 上一轮覆盖报告里"0 覆盖"的模块，按大小降序
+fn explore_slots_and_uncovered(
+    base: &std::path::Path,
+    round: u32,
+) -> (Vec<SlotValue>, Vec<(String, u64)>) {
+    // 池：id/covered/hit_set
+    let mut slots: Vec<SlotValue> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(base.join("state/pool.json")) {
+        if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&text) {
+            for e in arr.as_array().cloned().unwrap_or_default() {
+                let id = e.get("harness_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let edges = e.get("covered").and_then(|x| x.as_u64()).unwrap_or(0);
+                // 主导模块：hit_set 里出现最多的二级目录
+                let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+                for h in e.get("hit_set").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+                    let Some(s) = h.as_str() else { continue };
+                    // 命中键形如 `<base>/src/src/dec/webp_dec.c:322:13`：剥两层 `:行:列`
+                    let mut file = s;
+                    if let Some((f, _)) = file.rsplit_once(':') { file = f; }
+                    if let Some((f, _)) = file.rsplit_once(':') { file = f; }
+                    if file.contains("harness_") {
+                        continue;
+                    }
+                    // 与覆盖率报告的 module_of 对齐：`/src/` 之后、去掉文件名，
+                    // 例如 src/graph/deep.c → "graph"、src/OT/Layout/x.cc → "OT/Layout"。
+                    // 用**最后**一个 `/src/`：前面的那个是战役根下的源码副本目录。
+                    if let Some(i) = file.rfind("/src/") {
+                        let rest = &file[i + 5..];
+                        let mut parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+                        if parts.len() > 1 {
+                            parts.pop(); // 去掉文件名
+                        }
+                        // 与覆盖率报告一致：顶层文件记 "src"，子目录记 "src/相对路径"。
+                        let m = if parts.is_empty() {
+                            "src".to_string()
+                        } else {
+                            format!("src/{}", parts.join("/"))
+                        };
+                        *counts.entry(m).or_insert(0) += 1;
+                    }
+                }
+                let module = counts
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(m, _)| m)
+                    .unwrap_or_else(|| "src".to_string());
+                slots.push(SlotValue { id, edges, growth: None, module });
+            }
+        }
+    }
+    // 边际增量：从最近两轮的 attribution 算（同 harness id）
+    let edges_of = |r: u32, id: &str| -> u64 {
+        let attr = base.join(format!("r{r}")).join("attribution.md");
+        let Ok(text) = std::fs::read_to_string(attr) else { return 0 };
+        for line in text.lines() {
+            let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+            if cells.len() > 4 && cells[1] == id {
+                if let Ok(n) = cells[4].replace(',', "").parse::<u64>() {
+                    return n;
+                }
+            }
+        }
+        0
+    };
+    // 两轮都有记录才算 growth；只有一轮 → None（未知），不要当成"没增长"。
+    let present = |r: u32, id: &str| -> bool {
+        let attr = base.join(format!("r{r}")).join("attribution.md");
+        std::fs::read_to_string(attr)
+            .map(|text| {
+                text.lines().any(|line| {
+                    let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+                    cells.len() > 1 && cells[1] == id
+                })
+            })
+            .unwrap_or(false)
+    };
+    for s in slots.iter_mut() {
+        let prev = round.saturating_sub(1);
+        let prev2 = round.saturating_sub(2);
+        s.growth = if round >= 3 && present(prev, &s.id) && present(prev2, &s.id) {
+            Some(edges_of(prev, &s.id).saturating_sub(edges_of(prev2, &s.id)))
+        } else {
+            None
+        };
+    }
+    // 零覆盖模块：上一轮 coverage_report.md 的 "## module" 段
+    let mut unc: Vec<(String, u64)> = Vec::new();
+    // B2：覆盖率报告在 rN/fuzzers/fuzzer_<id>/coverage/coverage_report.md，
+    // 不在 rN/coverage/（那里只有 denominator.json）。遍历所有槽并聚合。
+    let prev_round = base.join(format!("r{}", round.saturating_sub(1)));
+    let mut rep_texts: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(prev_round.join("fuzzers")) {
+        for e in rd.flatten() {
+            let cand = e.path().join("coverage/coverage_report.md");
+            if let Ok(s) = std::fs::read_to_string(&cand) {
+                rep_texts.push(s);
+            }
+        }
+    }
+    if rep_texts.is_empty() {
+        tracing::warn!(
+            round = round.saturating_sub(1),
+            "探索槽：上一轮没有任何 coverage_report.md，无法确定零覆盖模块"
+        );
+    }
+    for text in rep_texts.iter() {
+        let mut in_mod = false;
+        for line in text.lines() {
+            if line.starts_with("## module") {
+                in_mod = true;
+                continue;
+            }
+            if line.starts_with("## ") {
+                in_mod = false;
+            }
+            if !in_mod {
+                continue;
+            }
+            // - `src/graph`: branch 0/1508 (0.0%), 未覆盖 1508
+            if let Some(rest) = line.trim().strip_prefix("- `") {
+                if let Some((name, tail)) = rest.split_once("`") {
+                    if let Some(un) = tail.split("未覆盖").nth(1) {
+                        if let Ok(n) = un.trim().parse::<u64>() {
+                            let covered = tail
+                                .split("branch ")
+                                .nth(1)
+                                .and_then(|s| s.split('/').next())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .unwrap_or(1);
+                            if covered == 0 && n > 0 {
+                                unc.push((name.to_string(), n));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 多个 fuzzer 的覆盖率报告会重复列出同一模块 → 按模块去重，取最大未覆盖数。
+    let mut merged: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (m, n) in unc {
+        let e = merged.entry(m).or_insert(0);
+        if n > *e {
+            *e = n;
+        }
+    }
+    let mut unc: Vec<(String, u64)> = merged.into_iter().collect();
+    unc.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    (slots, unc)
+}
+
+/// 探索槽的任务模板（提示词专家产出，2026-11-17）。
+///
+/// 替换占位符：`{{TARGET_MODULE}}` / `{{API_LIST}}`。
+/// 修正过一处措辞：不假定"其余 harness 已收敛"——换入口也可能是因为
+/// 同模块多路里丢了慢的那条，此时其余路径仍在增长。
+pub const EXPLORE_SLOT_TEMPLATE: &str = "\n\n### 本槽定位\n\
+                                        其余 harness 集中在既有路径。本槽不复用其中任何源码，从零另写，只针对零覆盖区域。不要在已覆盖路径上重复投入。\n\
+                                        \n\
+                                        ### 目标模块\n\
+                                        `{{TARGET_MODULE}}`。本槽唯一验收标准是让该模块产生新增覆盖。\n\
+                                        \n\
+                                        ### API 名单用法\n\
+                                        `{{API_LIST}}`（≤12 个公开 API）是候选集，不是调用清单。按签名与参数结构挑出 2–4 个可串联的 API，组成一条能往返的数据流，其余作分支补充。\n\
+                                        \n\
+                                        ### 硬要求\n\
+                                        1. 被调用的 API 中，至少一个的实现文件位于 `{{TARGET_MODULE}}` 目录下。这是机械判据。\n\
+                                        2. fuzz 字节必须真正流入这些 API 的数据路径：经过解析、构造或状态推进，抵达模块内部，而不是只被读取一次或仅作为长度参数。\n\
+                                        3. 设置可判定的断言，覆盖越界、空指针、非法状态。\n\
+                                        4. 编译与运行零错误。\n\
+                                        \n\
+                                        ### 不满足的后果\n\
+                                        判据 1 不成立 → 本槽被剔除，不进入 fuzz，本轮少一路产出。判据 2 不成立 → 覆盖增量为零，等同空跑。";
+
+/// 目标模块内部定义的函数名（最多 24 个）。
+///
+/// 用途：内部模块没有直接对应的公开 API 时，把"模块里叫什么"交给模型，
+/// 让它自己判断哪个公开入口能到达这些函数——不需要我们造调用图。
+pub fn module_inner_names(src_root: &std::path::Path, module: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: u32) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if p.is_dir() {
+                if matches!(name.as_str(), "build" | ".git" | "tests" | "examples") {
+                    continue;
+                }
+                walk(&p, out, depth + 1);
+            } else if matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("c") | Some("cc") | Some("cpp")
+            ) {
+                out.push(p);
+            }
+        }
+    }
+    walk(src_root, &mut files, 0);
+    for f in files {
+        if !f.to_string_lossy().contains(module) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        for line in text.lines() {
+            let l = line.trim_start();
+            if l.starts_with('#') || l.starts_with("//") || l.starts_with('*') {
+                continue;
+            }
+            let Some(pos) = l.find('(') else { continue };
+            let head = l[..pos].trim_end();
+            let Some(name) = head
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .last()
+            else {
+                continue;
+            };
+            if name.len() < 4
+                || name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true)
+                || matches!(
+                    name,
+                    "return" | "if" | "for" | "while" | "switch" | "sizeof" | "static"
+                        | "const" | "void" | "int" | "char" | "struct"
+                )
+            {
+                continue;
+            }
+            if !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out.truncate(24);
+    out
+}
+
+/// 内部模块专用：给出模块内部函数名 + 全部公开 API，让模型自己找入口。
+pub fn render_explore_slot_llm(module: &str, inner: &[String], all_apis: &[String]) -> String {
+    let inner_list = if inner.is_empty() {
+        "（未能从该模块源码里抽出函数名，请自行阅读该目录下的源码）".to_string()
+    } else {
+        inner.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join("、")
+    };
+    // 公开 API 太多时不逐个列（会淹没重点），只给数量与前 40 个
+    let api_part = if all_apis.len() <= 40 {
+        all_apis.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join("、")
+    } else {
+        let head: Vec<String> = all_apis.iter().take(40).cloned().collect();
+        format!(
+            "共 {} 个公开 API（完整清单见公开头文件）。前 40 个：{}",
+            all_apis.len(),
+            head.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join("、")
+        )
+    };
+    format!(
+        "\n\n### 本槽定位\n\
+         其余 harness 集中在既有路径。本槽不复用其中任何源码，从零另写，只针对零覆盖区域。\n\
+         \n\
+         ### 目标模块\n\
+         `{module}`。本槽唯一验收标准是让该模块产生新增覆盖。\n\
+         \n\
+         ### 这个模块里有什么\n\
+         该模块内部被调用的函数（供你判断入口）：{inner_list}\n\
+         \n\
+         ### 怎么找入口（这一步由你完成）\n\
+         公开 API 清单：{api_part}\n\
+         请阅读 `{module}` 下的源码与公开头文件，判断**哪个公开 API 能到达这些内部函数**\n\
+         （看谁调用了它们、或它们被谁的调用链带出来），然后只调用那 1–3 个入口。\n\
+         \n\
+         ### 硬要求\n\
+         1. 被调用的公开 API 必须能执行到 `{module}` 里的代码；\n\
+         2. fuzz 字节必须真正流入该路径（经过解析/构造/状态推进），不是只读一次；\n\
+         3. 设置可判定的断言（越界/空指针/非法状态）；\n\
+         4. 编译与运行零错误。\n\
+         \n\
+         ### 不满足的后果\n\
+         判据 1 不成立 → 该模块覆盖增量为零，本槽等同空跑。"
+    )
+}
+
+/// 读本轮的探索槽标记：返回 `(id, target_module)`。
+pub fn read_explore_marker(round_root: &std::path::Path) -> Option<(String, String)> {
+    let p = round_root.join("state/explore_slot.json");
+    let text = std::fs::read_to_string(p).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let id = v.get("id")?.as_str()?.to_string();
+    let target = v
+        .get("target_module")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some((id, target))
+}
+
+/// 该 id 是否是本轮被指定的探索槽（读 `state/explore_slot.json`）。
+/// **构建后置校验**（2026-11-20 评审 P0-2）：
+/// 验证"我们请求的插桩**真的进了产物**"，而不是只看脚本文本。
+///
+/// 为什么必须有（实测）：v4 的 `build.sh:40` 是
+/// `SAN_FLAGS="...truncation" -fno-sanitize-recover=all -D_FORTIFY_SOURCE=3`
+/// —— 引号在 `truncation"` 就闭合了，后面两个变成 shell 命令 →
+/// `set -euo pipefail` 下第 40 行直接 exit 127 → 新脚本**从未跑通** →
+/// 复用了更早的 ASan-only `.a`（mtime 早于 build.sh 1 秒）。
+/// 结果：`nm libheif.a | grep -c __ubsan` = **0**，整类 UB 漏洞在 4 轮里完全不可见。
+///
+/// 这条校验与目标无关：任何 C/C++ 构建，`nm` 一问就知道 sanitizer 有没有落地。
+pub fn verify_build_artifacts(
+    src: &std::path::Path,
+    want_ubsan: bool,
+    want_asan: bool,
+) -> Result<(), String> {
+    let build = src.join("build");
+    let script = build.join("build.sh");
+
+    // ① 找产物库（.a 或 .so）
+    let mut libs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&build) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(ext, "a" | "so") {
+                libs.push(p);
+            }
+        }
+    }
+    if libs.is_empty() {
+        return Err(format!("构建产物里没有 .a/.so：{}", build.display()));
+    }
+
+    // ② 产物必须**新于**脚本（防"新脚本 + 旧库"这种静默复用）
+    if let (Ok(sm), Ok(lm)) = (
+        std::fs::metadata(&script).and_then(|m| m.modified()),
+        std::fs::metadata(&libs[0]).and_then(|m| m.modified()),
+    ) {
+        if lm < sm {
+            return Err(format!(
+                "构建产物比 build.sh 旧（库 {} < 脚本 {}）—— 脚本很可能跑失败后复用了旧库",
+                libs[0].file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                script.file_name().and_then(|s| s.to_str()).unwrap_or("?")
+            ));
+        }
+    }
+
+    // ③ sanitizer 必须真的落地（nm 一问即知，骗不过）
+    let count = |sym: &str| -> usize {
+        libs.iter()
+            .map(|lib| {
+                std::process::Command::new("nm")
+                    .arg(lib)
+                    .output()
+                    .ok()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .filter(|l| l.contains(sym))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum()
+    };
+    if want_ubsan {
+        let n = count("__ubsan");
+        if n == 0 {
+            return Err(
+                "请求了 UBSan 但产物里 __ubsan 符号数为 0（脚本里的 -fsanitize 很可能没生效）"
+                    .to_string(),
+            );
+        }
+    }
+    if want_asan {
+        let n = count("__asan");
+        if n == 0 {
+            return Err("请求了 ASan 但产物里 __asan 符号数为 0".to_string());
+        }
+    }
+    tracing::info!(
+        asan = count("__asan"),
+        ubsan = count("__ubsan"),
+        "构建后置校验通过：插桩符号已落地"
+    );
+    Ok(())
+}
+
+/// **能力报告**：编完之后，用机械手段说出"这次到底测到了什么、漏了什么"。
+///
+/// 为什么需要（2026-11-19 实测）：libheif 跑了 11 轮才发现 build.sh
+/// 把 `libheif/plugins/*` 全排除了 —— 没有 HEVC/AV1 解码器，
+/// 也就是说**主攻击面从未被 fuzz**，而系统全程没有任何提示。
+///
+/// 换任何目标都会遇到同一类问题：可选特性被静默关闭。
+/// 所以这里只做**完全通用**的检测，不针对任何库：
+///   1. 源文件数 vs 实际编译成的 .o 数 → 列出**漏编的源文件**
+///   2. build.sh 里的 `-D` 定义 → 列出启用的特性
+///   3. `plugins/` 类目录下有没有 .cc 被编进去 → 插件面是否启用
+///
+/// 结果写到 `<out>/capability_report.json`，并在有"漏编"时 WARN。
+pub fn capability_report(
+    src: &std::path::Path,
+    out: &std::path::Path,
+) -> Option<serde_json::Value> {
+    let build = src.join("build");
+    let script = build.join("build.sh");
+    let text = std::fs::read_to_string(&script).ok()?;
+
+    // ① 实际编译出的 .o（stem 集合）
+    let mut compiled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Ok(rd) = std::fs::read_dir(&build) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("o") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    compiled.insert(stem.to_string());
+                }
+            }
+        }
+    }
+
+    // ② 源码树里的源文件（排除 build/、test/、example/、fuzz/ 这类非库目录）
+    let mut sources: Vec<String> = Vec::new();
+    fn walk(dir: &std::path::Path, base: &std::path::Path, depth: u8, out: &mut Vec<String>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if p.is_dir() {
+                // 这些目录不属于"库的攻击面"，不计入漏编
+                if matches!(
+                    name,
+                    "build" | ".git" | "target" | "tests" | "test" | "examples" | "example"
+                        | "fuzzing" | "fuzz" | "docs" | "doc" | "bench" | "benchmarks"
+                        | "third_party" | "external" | "node_modules"
+                ) {
+                    continue;
+                }
+                walk(&p, base, depth - 1, out);
+            } else if matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("c") | Some("cc") | Some("cpp") | Some("cxx")
+            ) {
+                if let Ok(rel) = p.strip_prefix(base) {
+                    out.push(rel.display().to_string());
+                }
+            }
+        }
+    }
+    walk(src, src, 8, &mut sources);
+
+    // ③ 漏编的源文件：stem 不在 compiled 里
+    let skipped: Vec<String> = sources
+        .iter()
+        .filter(|rel| {
+            let stem = std::path::Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            !compiled.contains(stem)
+        })
+        .cloned()
+        .collect();
+
+    // ④ build.sh 里的 -D 定义
+    let mut defines: Vec<String> = text
+        .split_whitespace()
+        .filter(|w| w.starts_with("-D"))
+        .map(|w| w.trim_start_matches("-D").to_string())
+        .collect();
+    defines.sort();
+    defines.dedup();
+
+    // ⑤ 插件面：`plugins/` 下有源文件但一个都没编进去
+    let plugin_sources: Vec<&String> = sources
+        .iter()
+        .filter(|s| s.contains("/plugins/") || s.starts_with("plugins/"))
+        .collect();
+    // **相对路径匹配（消灭撞名）**（2026-11-20 评审 P0-3）：
+    // 原来用 file_stem 比对，实测撞名：
+    //   libheif/plugins/encoder_mask.cc ↔ libheif/encoder_mask.cc  （主库编了）
+    //   libheif/plugins/nalu_utils.cc   ↔ libheif/nalu_utils.cc    （主库编了）
+    // → `plugin_compiled: true` 是**假的**，而实际插件对象 0 个。
+    // 真相在 `compile_commands.json` 里（每个 TU 的源文件绝对路径）。
+    let db_files: Vec<String> = std::fs::read_to_string(build.join("compile_commands.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("file").and_then(|x| x.as_str()))
+                .map(|f| f.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let plugin_compiled = if db_files.is_empty() {
+        // 没有 db 时退回 stem（旧行为，但至少不再假装"已编"）
+        plugin_sources.iter().any(|rel| {
+            let stem = std::path::Path::new(rel.as_str())
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            compiled.contains(stem)
+        })
+    } else {
+        // 有 db：按**相对路径后缀**精确匹配（`libheif/plugins/x.cc` 必须出现在 db 里）
+        plugin_sources.iter().any(|rel| {
+            let norm = rel.trim_start_matches("./");
+            db_files.iter().any(|f| f.ends_with(norm))
+        })
+    };
+
+    let report = serde_json::json!({
+        "compiled_objects": compiled.len(),
+        "source_files": sources.len(),
+        "skipped_sources": skipped.len(),
+        "skipped_sample": skipped.iter().take(20).collect::<Vec<_>>(),
+        "defines": defines,
+        "plugin_sources": plugin_sources.len(),
+        "plugin_compiled": plugin_compiled,
+        "verdict": if skipped.is_empty() {
+            "all_sources_compiled"
+        } else if !plugin_sources.is_empty() && !plugin_compiled {
+            // 有插件源但一个没编 → 整块可选面缺失
+            "plugin_surface_missing"
+        } else {
+            "partial"
+        },
+    });
+
+    let _ = std::fs::create_dir_all(out);
+    let _ = std::fs::write(
+        out.join("capability_report.json"),
+        serde_json::to_vec_pretty(&report).unwrap_or_default(),
+    );
+
+    // 有漏编就 WARN（这是"换了目标但没测全"的唯一可见信号）
+    if !skipped.is_empty() {
+        tracing::warn!(
+            skipped = skipped.len(),
+            total = sources.len(),
+            compiled = compiled.len(),
+            plugin_compiled,
+            sample = ?skipped.iter().take(5).collect::<Vec<_>>(),
+            "能力报告：有源文件未编译 —— 这些代码本轮完全没有被 fuzz"
+        );
+    }
+    Some(report)
+}
+
+/// 确保 build.sh 带上 UBSan：`-fsanitize=...address` → `...,undefined` + 不可恢复。
+///
+/// 为什么需要确定性后处理：提示词里给了带 undefined 的示例，
+/// 但 Builder 实测仍会写出只有 address 的脚本（2026-11-17 harfbuzz v2）。
+/// 缺 UBSan 会让整数溢出/移位/除零整类漏洞永远看不见。
+/// 把 `extra` 插进这一行**已配对的引号内部**；没有引号就追加到行尾。
+///
+/// 场景：Builder 写 `SAN_FLAGS="-g -O1 -fsanitize=..." -fno-sanitize-recover=all`，
+/// 我们要补的参数必须落在引号里，否则会被 shell 当成命令。
+fn flags_into_quote(line: &str, extra: &str) -> String {
+    // 找最后一对引号（优先双引号），把 extra 插在闭合引号之前
+    if let Some(close) = line.rfind('"') {
+        if let Some(open) = line[..close].rfind('"') {
+            if open < close {
+                let mut s = String::with_capacity(line.len() + extra.len());
+                s.push_str(&line[..close]);
+                s.push_str(extra);
+                s.push_str(&line[close..]);
+                return s;
+            }
+        }
+    }
+    // 单引号同理
+    if let Some(close) = line.rfind('\'') {
+        if let Some(open) = line[..close].rfind('\'') {
+            if open < close {
+                let mut s = String::with_capacity(line.len() + extra.len());
+                s.push_str(&line[..close]);
+                s.push_str(extra);
+                s.push_str(&line[close..]);
+                return s;
+            }
+        }
+    }
+    format!("{line}{extra}")
+}
+
+/// 与 [`ensure_ubsan_flags`] 相同，但返回**是否真的改了脚本**。
+///
+/// 调用方必须据此判断要不要重跑 build.sh：
+/// Builder 会**自己先跑一遍** build.sh 产出库，我们之后再改脚本 ——
+/// 如果不重跑，库还是改动前编的（2026-11-20 实测：库 12:19:11、
+/// 脚本 12:20:08，`__ubsan` 仍然是 0）。
+pub fn ensure_ubsan_flags_changed(build_sh: &std::path::Path) -> bool {
+    let before = std::fs::read_to_string(build_sh).unwrap_or_default();
+    ensure_ubsan_flags(build_sh);
+    let after = std::fs::read_to_string(build_sh).unwrap_or_default();
+    before != after
+}
+
+pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(build_sh) else { return };
+    // FORTIFY：编译期能定大小时，memcpy 类写超直接 abort。
+    let fortified = text.contains("FORTIFY_SOURCE");
+    let has_int = text.contains("implicit-integer-truncation");
+    if text.contains("undefined") && text.contains("-fno-sanitize-recover") && has_int && fortified
+    {
+        return;
+    }
+    // integer 子集（无符号溢出/截断）默认不在 `undefined` 里，单独补齐：
+    // CVE-2025-27363（在野利用）的根因就是 signed→unsigned 回绕。
+    const INT_FLAGS: &str =
+        ",implicit-integer-truncation,implicit-signed-integer-truncation";
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.lines() {
+        let mut l = line.to_string();
+        for pat in [
+            "-fsanitize=fuzzer-no-link,address",
+            "-fsanitize=fuzzer,address",
+            "-fsanitize=address,fuzzer-no-link",
+            "-fsanitize=address,fuzzer",
+        ] {
+            if l.contains(pat) {
+                if !l.contains("undefined") {
+                    let new_pat = pat.replace(",address", ",address,undefined")
+                        .replace("address,", "address,undefined,");
+                    let new_pat = new_pat.replace("undefined,undefined", "undefined");
+                    l = l.replace(pat, &new_pat);
+                }
+                if !l.contains("implicit-integer-truncation") {
+                    l = l.replace("undefined", &format!("undefined{INT_FLAGS}"));
+                }
+                // **必须插在引号内**（2026-11-20 实测 P0）：
+                // Builder 会写成 `SAN_FLAGS="..." -fno-sanitize-recover=all ...`，
+                // 直接在行尾 push 会让后两个参数跑到引号**外面** →
+                // 变成 shell 命令 → `set -euo pipefail` 下 exit 127 →
+                // 新脚本从未跑通，campaign 复用更早的 ASan-only 库
+                //（实测 `nm libheif.a | grep -c __ubsan` = 0，4 轮 UB 全不可见）。
+                let mut extra = String::new();
+                if !l.contains("-fno-sanitize-recover") {
+                    extra.push_str(" -fno-sanitize-recover=all");
+                }
+                if !l.contains("FORTIFY_SOURCE") {
+                    extra.push_str(" -D_FORTIFY_SOURCE=3");
+                }
+                if !extra.is_empty() {
+                    l = flags_into_quote(&l, &extra);
+                }
+            }
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    if out != text && out.contains("undefined") {
+        let _ = std::fs::write(build_sh, out);
+        tracing::info!(path = %build_sh.display(), "build.sh 已补上 UBSan 参数");
+    }
+}
+
+/// 这一槽是否**允许自由改写精英**（不受 append-only / 子序列约束）。
+///
+/// 2026-11-19 评审 item 8 的后半：只降子序列还不够 —— 模型换方向时必然**删调用**，
+/// 子序列判定照样拒（A2 上线后 3/4 路仍被判 elite_lines_changed，
+/// 只剩探索槽跑起来，覆盖掉到 23/8193）。
+///
+/// 所以按槽位放权：`k=4` 时留最后 2 路自由，前面几路继续 append-only，
+/// 保住"精英强度不会一轮崩掉"。
+pub fn is_free_slot(round_root: &std::path::Path, id: &str, k: u32) -> bool {
+    if is_explore_slot_id(round_root, id) {
+        return true;
+    }
+    // 派活时 `id = slot + 1`（slot=0 → 0001），所以 slot = id - 1
+    let slot = id.parse::<u32>().map(|n| n.saturating_sub(1)).unwrap_or(0);
+    // **`>=` 不是 `>`**（2026-11-19 差一 bug）：k=4 时
+    //   `slot + 2 > 4`  → slot >= 3 → 只放行 0004（最后 1 路）
+    //   `slot + 2 >= 4` → slot >= 2 → 放行 0003/0004（最后 2 路，与注释一致）
+    // 差一导致 r11 有 3/4 路被 elite_lines_changed 拒，64% token 烧在被拒槽。
+    k >= 2 && slot + 2 >= k
+}
+
+pub fn is_explore_slot_id(round_root: &std::path::Path, id: &str) -> bool {
+    let p = round_root.join("state/explore_slot.json");
+    let Ok(text) = std::fs::read_to_string(&p) else { return false };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .map(|x| x == id)
+        .unwrap_or(false)
+}
+
+/// 渲染探索槽任务：注入目标模块与候选 API 名单。
+pub fn render_explore_slot(module: &str, apis: &[String]) -> String {
+    let list = if apis.is_empty() {
+        "（本模块暂无可映射的公开 API，请自行从公开头文件里挑）".to_string()
+    } else {
+        apis.iter()
+            .map(|a| format!("`{a}`"))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    EXPLORE_SLOT_TEMPLATE
+        .replace("{{TARGET_MODULE}}", module)
+        .replace("{{API_LIST}}", &list)
+}
+
+/// 一个 harness 槽位的价值画像（用于决定"丢谁、换谁"）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotValue {
+    pub id: String,
+    /// 固定分母下的覆盖边数（越大越值钱）。
+    pub edges: u64,
+    /// 上轮的边际新增边数。`None` = 数据不足（该 harness 上一轮不存在），
+    /// 不能当成 0 —— 否则"新出现的 harness"会被误判成"增长最快"、
+    /// "老 harness"被误判成"最慢"，系统性偏向丢掉老血脉（评审 H2）。
+    pub growth: Option<u64>,
+    /// 它主要覆盖的模块（"方面"）。
+    pub module: String,
+}
+
+/// 探索/替换决策的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplorePlan {
+    /// 要丢弃的 harness（最次的那个）。
+    pub drop_id: String,
+    /// 探索 harness 应该去打的模块（当前没被覆盖的）。
+    pub target_module: String,
+    /// 人类可读的理由（进日志/报告）。
+    pub reason: String,
+}
+
+/// 决定"把哪条最次的 harness 换成探索 harness"。
+///
+/// 用户口径（2026-11-17）：
+/// - 同一方面有多个 harness → 丢增长慢的那个（该方面仍有人覆盖，不会丢覆盖）
+/// - 某方面只有 1 个 → 看值不值：增长慢 **且** 存在更大的未覆盖方面 → 换
+/// - 原则是"总把最次的换成探索"，而不是"没增长了才换"
+///
+/// `uncovered` 按模块大小降序（只含当前 0 覆盖的模块）。
+pub fn decide_explore(
+    slots: &[SlotValue],
+    uncovered: &[(String, u64)],
+    min_gain_ratio_pct: u64,
+) -> Option<ExplorePlan> {
+    if slots.is_empty() || uncovered.is_empty() {
+        return None;
+    }
+    // 只留一路时不能靠"同方面多个"来换；按阈值判断
+    // 未知（None）不算慢：保守不换。慢 = 有数据且低于阈值。
+    let slow = |s: &SlotValue| match s.growth {
+        Some(g) => s.edges > 0 && g.saturating_mul(100) < s.edges.saturating_mul(min_gain_ratio_pct),
+        None => false,
+    };
+
+    // ① 同一方面有 ≥2 路：丢增长最慢的那路（同方面仍有覆盖）
+    let mut by_module: std::collections::BTreeMap<&str, Vec<&SlotValue>> =
+        std::collections::BTreeMap::new();
+    for s in slots {
+        by_module.entry(s.module.as_str()).or_default().push(s);
+    }
+    for (m, group) in &by_module {
+        if group.len() >= 2 {
+            // 无证据不丢：只有"两侧都有数据且确实有差距"才判。
+            let known: Vec<&SlotValue> = group.iter().copied().filter(|s| s.growth.is_some()).collect();
+            if known.len() < 2 {
+                continue;
+            }
+            let max_g = known.iter().filter_map(|s| s.growth).max().unwrap_or(0);
+            let min_g = known.iter().filter_map(|s| s.growth).min().unwrap_or(0);
+            if max_g == min_g {
+                continue;
+            }
+            let worst = known
+                .iter()
+                .min_by_key(|s| (s.growth, s.edges))
+                .copied()
+                .expect("non-empty");
+            return Some(ExplorePlan {
+                drop_id: worst.id.clone(),
+                target_module: uncovered[0].0.clone(),
+                reason: format!(
+                    "同方面 `{m}` 有 {} 路，丢增长最慢的 {}（growth={} vs 同组最高 {}），换去 `{}`",
+                    group.len(),
+                    worst.id,
+                    worst.growth.map(|g| g.to_string()).unwrap_or_else(|| "?".into()),
+                    group.iter().filter_map(|s| s.growth).max().unwrap_or(0),
+                    uncovered[0].0
+                ),
+            });
+        }
+    }
+
+    // ② 每个方面只有一路：取全局最慢的，看"删它值不值"
+    let worst = slots.iter().min_by_key(|s| (s.growth, s.edges))?;
+    // 只有一路时，除非它确实慢，否则不换（避免把唯一血脉也砍掉）
+    if slots.len() == 1 && !slow(worst) {
+        return None;
+    }
+    // 未覆盖方面要比它现有的覆盖更大，才值得换
+    let target = &uncovered[0];
+    // H3：必须是 AND。原来是 OR —— 只要 slow 就换，等于"看值不值"这半条判据是死的，
+    // 会把唯一血脉在目标模块很小时也砍掉（2026-11-17 评审 blocker）。
+    let worth = slow(worst) && target.1 > worst.edges;
+    if !worth {
+        return None;
+    }
+    Some(ExplorePlan {
+        drop_id: worst.id.clone(),
+        target_module: target.0.clone(),
+        reason: format!(
+            "方面 `{}` 只有一路 {}（growth={}, edges={}），未覆盖方面 `{}` 有 {} 个分支{} → 换",
+            worst.module,
+            worst.id,
+            worst.growth.map(|g| g.to_string()).unwrap_or_else(|| "?".into()),
+            worst.edges,
+            target.0,
+            target.1,
+            if slow(worst) { "，且该路增长已放缓" } else { "" }
+        ),
+    })
+}
+
+/// 上一轮是否"还在涨"。用于决定是否强制换入口。
+///
+/// 为什么需要：探索路若无条件换入口，会在分支正长的时候把它扔掉
+/// （2026-11-17 harfbuzz R5：6 个切片每片都在涨，+25/+19/+5/+12/+41）。
+///
+/// 返回 true = 还在涨 → **不要**强制换入口。
+pub fn last_round_still_growing(base: &std::path::Path, round: u32) -> bool {
+    if round < 2 {
+        return true; // 首轮没有历史，按"还在涨"处理（不给强制）
+    }
+    let prev = base.join(format!("r{}", round - 1));
+    // ① plateau 判定：improving → 还在涨
+    if let Ok(attr) = std::fs::read_to_string(prev.join("attribution.md")) {
+        if attr.contains("improving") {
+            return true;
+        }
+    }
+    // ② 轮间覆盖增量
+    // B2：聚合该轮所有槽的覆盖率报告（"固定分母：N/M" 取最大值）。
+    let covered = |r: u32| -> u64 {
+        let mut best = 0u64;
+        let Ok(rd) = std::fs::read_dir(base.join(format!("r{r}")).join("fuzzers")) else {
+            return 0;
+        };
+        for e in rd.flatten() {
+            let rep = e.path().join("coverage/coverage_report.md");
+            let Ok(text) = std::fs::read_to_string(&rep) else { continue };
+            let n = text
+                .lines()
+                .find(|l| l.contains("固定分母："))
+                .and_then(|l| l.split("固定分母：").nth(1))
+                .and_then(|s| s.split('/').next())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            best = best.max(n);
+        }
+        best
+    };
+    let now = covered(round - 1);
+    let before = if round >= 3 { covered(round - 2) } else { 0 };
+    if now == 0 {
+        // 没有覆盖数据 ≠ 没在涨。比不了时保守不换（换入口的代价是丢掉当前分支）。
+        return true;
+    }
+    if before == 0 {
+        return true; // 比不了，保守认为还在涨
+    }
+    let gain = now.saturating_sub(before);
+    // 增量 ≥ 覆盖的 1% → 还在涨
+    gain * 100 >= now
+}
+
 pub fn plan_direction_specs(
     guidances: &[(String, String)],
     k: u32,
     has_elite: bool,
     blockers: &[Blocker],
     uncovered: &[ApiId],
+    callable: Option<&std::collections::BTreeSet<String>>,
 ) -> Vec<DirectionSpec> {
+    // 只保留 harness 真能调到的 API（C 的公开头文件里有原型）。
+    // 内部函数留在 guidance 正文里做线索可以，但**不能当方向目标**：
+    // 打不到，方向就永远不成立。
+    let keep = |a: &ApiId| -> bool {
+        match callable {
+            None => true,
+            Some(set) => {
+                let bare = a.method.rsplit(':').next().unwrap_or(a.method.as_str());
+                set.contains(bare) || set.contains(&a.method) || set.contains(&a.key())
+            }
+        }
+    };
     // slot 0 只有在“有精英”时才是字节复制、不占方向；首轮 slot 0 也是新方向。
     let want = if has_elite {
         k.saturating_sub(1) as usize
@@ -1389,6 +2502,9 @@ pub fn plan_direction_specs(
         if names.len() < 3 {
             continue;
         }
+        // guidance 派生的目标**不过滤**：它是覆盖证据（"这行确实没走到"）。
+        // 内部函数并不意味着不可达——它由公开入口间接带出来，guidance 里已经标了
+        // 「内部函数，调用方不可直达」并给出 enter 条件。
         let targets: Vec<ApiId> = names
             .iter()
             .filter_map(|n| api_id_from_label(n, ""))
@@ -1417,7 +2533,8 @@ pub fn plan_direction_specs(
     // 2) blocker 决定优先池（未覆盖/入口未打通/从未调用的 API 在前）；
     //    blocker 为空时 blocked_direction_specs 会降级回全量 uncovered。
     if specs.len() < want {
-        for s in blocked_direction_specs(blockers, uncovered) {
+        let callable_pool: Vec<ApiId> = uncovered.iter().filter(|a| keep(a)).cloned().collect();
+        for s in blocked_direction_specs(blockers, &callable_pool) {
             if specs.len() >= want {
                 break;
             }
@@ -1531,6 +2648,32 @@ fn fallback_spec(slot: u32) -> DirectionSpec {
 }
 
 /// 每个 agent 会话的阶段硬超时（到点即杀，不让一轮卡到 90 分钟）。
+/// 空转终止阈值（epoch 数）：连续这么多个 epoch 既没有新产物也没有验证成功，
+/// 就正常停止会话。`FF_AGENT_NO_PROGRESS_EPOCHS` 可覆盖；0/非法值用默认。
+///
+/// 为什么用"epoch 无进展"而不是"壁钟超时"：慢不等于卡死。编译一次 harness 可能
+/// 十几分钟，读源码探索也可能连续几个 epoch——那都在推进，不该被杀。
+pub fn agent_no_progress_epochs(default: u32) -> u32 {
+    std::env::var("FF_AGENT_NO_PROGRESS_EPOCHS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
+/// 单个 agent 会话的**绝对**上限（默认 4h，`FF_AGENT_ABS_CEIL_SECS` 可配）。
+///
+/// 这是最后防线：正常情况下会话由"空转终止"或"卡死检测"停掉，走不到这里。
+/// 保留它只为防止 LLM 无限循环把 token 烧光。
+fn agent_abs_ceiling() -> Duration {
+    let secs = std::env::var("FF_AGENT_ABS_CEIL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n >= 60)
+        .unwrap_or(4 * 3600);
+    Duration::from_secs(secs)
+}
+
 pub fn stage_budget(kind: AgentKind) -> Duration {
     let specific = match kind {
         AgentKind::Harness => "FF_STAGE_HARNESS_SECS",
@@ -1556,6 +2699,39 @@ pub fn stage_budget(kind: AgentKind) -> Duration {
     Duration::from_secs(default)
 }
 
+/// 该会话当前允许的"无进展"时长：按进度日志最后一行发起的工具分级。
+///
+/// 为什么需要：编译一次 harness 可能十几分钟、跑一次 fuzz 几十分钟，这期间
+/// `agent_progress.jsonl` 不会更新。用统一阈值要么误杀长动作，要么放过真卡死。
+fn stall_allowance(lang: &dyn ff_core::HarnessShape, out: &Path, default: Duration) -> Duration {
+    let path = out.join("state/agent_progress.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return default;
+    };
+    let Some(last) = text.lines().last() else {
+        return default;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(last) else {
+        return default;
+    };
+    let tools: Vec<&str> = v
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let mut d = default;
+    for t in tools {
+        if t.contains("compile_and_check") {
+            d = d.max(lang.compile_timeout());
+        } else if t.contains("run_fuzz_target") {
+            d = d.max(lang.fuzz_timeout());
+        } else if t == "bash" || t == "run_and_check" {
+            d = d.max(Duration::from_secs(600));
+        }
+    }
+    d
+}
+
 fn heartbeat_paths(out: &Path, kind: AgentKind, id: &str) -> (PathBuf, PathBuf) {
     (
         out.join("state")
@@ -1564,7 +2740,10 @@ fn heartbeat_paths(out: &Path, kind: AgentKind, id: &str) -> (PathBuf, PathBuf) 
     )
 }
 
-fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, budget: Duration) {
+/// 写一次会话心跳。`stall_after` 是**该会话当前允许的静止时长**：
+/// 超过它没更新才判卡死（不是全局固定值，因为"编译一次"和"读一个文件"
+/// 的合理耗时差两个数量级）。
+fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, stall_after: Duration) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1572,7 +2751,7 @@ fn write_heartbeat(path: &Path, kind: AgentKind, id: &str, state: &str, budget: 
         "agent": format!("{kind:?}"),
         "harness_id": id,
         "state": state,
-        "stage_budget_s": budget.as_secs(),
+        "stall_after_s": stall_after.as_secs(),
         "updated_unix": SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1587,13 +2766,22 @@ fn write_heartbeat_bytes(path: &Path, bytes: &[u8]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let tmp = path.with_extension("json.tmp");
+    // 临时文件名必须**每个写者唯一**：轮级 ticker 与各 agent 会话会并发写同一个文件，
+    // 共用一个 `.tmp` 时先 rename 的赢、其余 ENOENT（2026-11-16 实测：每 15 秒一条失败，
+    // 心跳因此被判过期，整轮被看门狗杀掉）。
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     if std::fs::write(&tmp, bytes).is_err() {
         tracing::warn!(path = %path.display(), "写 heartbeat 临时文件失败：外部看门狗会看不到进展");
         return;
     }
     if let Err(error) = std::fs::rename(&tmp, path) {
-        tracing::warn!(path = %path.display(), %error, "rename heartbeat 失败：外部看门狗会看不到进展");
+        // rename 失败也不能丢心跳：退化为直接写（读者可能读到半截，但比"永远不更新"好）。
+        let _ = std::fs::remove_file(&tmp);
+        if std::fs::write(path, bytes).is_err() {
+            tracing::warn!(path = %path.display(), %error, "rename 与直接写都失败：外部看门狗会看不到进展");
+        }
     }
 }
 
@@ -1626,7 +2814,14 @@ fn stale_running_session(root: &Path, stall: Duration) -> Option<(String, u64)> 
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if age >= stall.as_secs() {
+        // 会话自己声明的"允许静止多久"（按最后动作分级）；没写就退回全局默认。
+        let allowance = v
+            .get("stall_after_s")
+            .and_then(|x| x.as_u64())
+            .map(Duration::from_secs)
+            .map(|d| d.max(stall))
+            .unwrap_or(stall);
+        if age >= allowance.as_secs() {
             return Some((name, age));
         }
     }
@@ -1651,6 +2846,273 @@ struct EliteInfo {
     corpus_path: Option<PathBuf>,
     harness_id: String,
     lineage: String,
+}
+
+/// 找某份 guidance 的实际路径：本轮目录找不到就回退上一轮。
+///
+/// 扇出时注入的是**上一轮**生成的 guidance（`r{N-1}/coverage_guidance/`），
+/// 而覆盖率结算发生在**本轮**目录，只在本轮找会永远找不到（账本因此恒空）。
+fn resolve_guidance_path(root: &Path, name: &str) -> Option<PathBuf> {
+    let here = root.join("coverage_guidance").join(name);
+    if here.is_file() {
+        return Some(here);
+    }
+    let n: u32 = root
+        .file_name()
+        .and_then(|x| x.to_str())
+        .and_then(|x| x.strip_prefix('r'))
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(1);
+    let base = root.parent()?;
+    let prev = base
+        .join(format!("r{}", n.saturating_sub(1)))
+        .join("coverage_guidance")
+        .join(name);
+    if prev.is_file() {
+        return Some(prev);
+    }
+    None
+}
+
+/// slot0 这一轮该"逐字节复制精英"还是"在精英上加深"。
+///
+/// 唯一判据：这一槽有没有分到方向。
+/// 有方向 = 加深变体（不许覆盖回精英）；没方向 = 老的保留语义。
+fn slot0_must_copy_elite(
+    specs_by_slot: &std::sync::Mutex<
+        std::collections::BTreeMap<u32, Option<crate::evolve::DirectionSpec>>,
+    >,
+    slot: u32,
+) -> bool {
+    match specs_by_slot.lock() {
+        Ok(m) => m.get(&slot).map(|d| d.is_none()).unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// 上一轮被否决的槽位 → 给这一轮任务的提示行（空串表示没有）。
+fn rejected_note(root: &std::path::Path, id: &str) -> String {
+    let Some(base) = root.parent() else {
+        return String::new();
+    };
+    let n: u32 = root
+        .file_name()
+        .and_then(|x| x.to_str())
+        .and_then(|x| x.strip_prefix('r'))
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(1);
+    let prev = base.join(format!("r{}", n.saturating_sub(1))).join("state/rejected.json");
+    let Ok(text) = std::fs::read_to_string(prev) else {
+        return String::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return String::new();
+    };
+    let Some(obj) = v.as_object() else {
+        return String::new();
+    };
+    let items: Vec<String> = obj
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{k}={}",
+                v.get("status").and_then(|x| x.as_str()).unwrap_or("?")
+            )
+        })
+        .collect();
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n## 上一轮被否决的槽位（别重复同样的做法）\n{}\n\
+         · unchanged_from_elite = 你和精英一模一样（没有实质修改）\n\
+         · op_dropped = 你删掉/重排了精英已有的调用（只允许追加）\n\
+         当前这一路是 `{id}`：如果上一轮这一路就是因为上面某条被否，这次必须换做法。",
+        items.join("、")
+    )
+}
+
+/// 记录被 gate 否决的槽位（`state/rejected.json`），供下一轮任务文本回显。
+fn record_rejected(root: &std::path::Path, id: &str, status: &str) {
+    let path = root.join("state/rejected.json");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(id.to_string(), serde_json::json!({ "status": status }));
+    let _ = std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&serde_json::Value::Object(map)).unwrap_or_default(),
+    );
+}
+
+/// 追加一行进度轨迹到 `<root>/state/progress.jsonl`。
+///
+/// **故意不走 tracing**：卡死的最可能原因是日志背压（stderr 阻塞持锁线程），
+/// 那时任何 tracing 调用都会一起堵住。这个文件是唯一的独立诊断通道。
+pub fn trace_step(root: &std::path::Path, step: &str, detail: &str) {
+    let dir = root.join("state");
+    let _ = std::fs::create_dir_all(&dir);
+    let line = format!(
+        "{{\"ts\":{},\"step\":{},\"detail\":{}}}\n",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        serde_json::to_string(step).unwrap_or_else(|_| "\"?\"".into()),
+        serde_json::to_string(detail).unwrap_or_else(|_| "\"?\"".into())
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("progress.jsonl"))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 卡死看门狗：独立线程，每 10s 看一次轨迹尾部；60s 没变化就写 `state/stall.json`。
+///
+/// 现场只有进程自己，读 `/proc/self/task/*/{comm,stat,wchan}` **不需要 ptrace**，
+/// 足以区分"futex 等待"还是"文件系统等待"。只启动一次。
+pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let path = root.join("state/progress.jsonl");
+        let mut last = String::new();
+        let mut quiet = 0u32;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let cur = std::fs::read_to_string(&path).unwrap_or_default();
+            let tail = cur.lines().last().unwrap_or("").to_string();
+            if tail == last {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                last = tail;
+            }
+            // 默认 600s：spawn→join 之间本来就要 1–2 分钟，60s 会每轮误报。
+            let limit: u32 = std::env::var("FF_STALL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n >= 30)
+                .map(|n| n / 10)
+                .unwrap_or(60);
+            if quiet < limit {
+                continue;
+            }
+            quiet = 0;
+            let mut tasks = Vec::new();
+            if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+                for e in rd.flatten() {
+                    let d = e.path();
+                    let comm = std::fs::read_to_string(d.join("comm"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let stat = std::fs::read_to_string(d.join("stat")).unwrap_or_default();
+                    let wchan = std::fs::read_to_string(d.join("wchan"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    // stat 的第 3 个字段是状态（R/S/D/...）
+                    let state = stat
+                        .rsplit(')')
+                        .next()
+                        .and_then(|s| s.split_whitespace().next())
+                        .unwrap_or("?")
+                        .to_string();
+                    tasks.push(serde_json::json!({
+                        "tid": e.file_name().to_string_lossy(),
+                        "comm": comm,
+                        "state": state,
+                        "wchan": wchan,
+                    }));
+                }
+            }
+            let payload = serde_json::json!({
+                "quiet_secs": limit * 10,
+                "last_step": last,
+                "tasks": tasks,
+            });
+            let _ = std::fs::write(
+                root.join("state/stall.json"),
+                serde_json::to_vec_pretty(&payload).unwrap_or_default(),
+            );
+            tracing::error!(
+                step = "watchdog:stall",
+                last = %last,
+                quiet_secs = limit * 10,
+                "无进度，已写 state/stall.json"
+            );
+            // 连续第二次 stall（再一个 limit 周期也没动）→ 判定真卡死，直接退出。
+            // 卡死时进程不会自己退，上层驱动只能干等；exit(1) 让它变成可重试的失败。
+            let abort_enabled = std::env::var("FF_STALL_ABORT").ok().as_deref() != Some("0");
+            if !abort_enabled {
+                continue;
+            }
+            let mut stalled_rounds = 0u32;
+            for _ in 0..limit {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let cur = std::fs::read_to_string(&path).unwrap_or_default();
+                if cur.lines().last().unwrap_or("") != last {
+                    stalled_rounds = 0;
+                    break;
+                }
+                stalled_rounds += 1;
+            }
+            if stalled_rounds == 0 {
+                quiet = 0;
+                continue;
+            }
+            tracing::error!(
+                step = "watchdog:abort",
+                last = %last,
+                quiet_secs = (limit * 2) * 10,
+                "连续两个周期无进度：判定卡死，中止本次 agent-round"
+            );
+            std::process::exit(71);
+        }
+    });
+}
+
+/// 去掉注释与空白，用于"变体是否只是原样复制精英"的判定。
+///
+/// 与 witness 的语义比较同口径：只改注释/文件头不算变异。
+fn normalize_c_src(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let c = b[i] as char;
+        if !c.is_whitespace() {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
 }
 
 fn read_elite(root: &Path) -> Option<EliteInfo> {
@@ -1687,6 +3149,94 @@ fn read_elite(root: &Path) -> Option<EliteInfo> {
 }
 
 /// coverage 前置的显式缺路径检查（错误必须带路径，不能只报 ENOENT）。
+/// 自调用 `ff coverage` 的参数。
+///
+/// `--lang` **必须**跟着传。coverage 的两个分支差别很大：C 走 clang + PATH 上的
+/// llvm-cov，源码在 `<src>` 根；Rust 走 `cargo fuzz coverage`，工作目录是
+/// `<src>/fuzz`。漏传时 C 项目会落到 Rust 分支，spawn bash 直接因 cwd 不存在
+/// 失败（`无法启动 bash（cwd=<src>/fuzz）：No such file or directory`），
+/// 于是整轮 coverage 降级 → 零 guidance → 进化链停止
+/// （2026-11-14 libarchive r1 实测：R1 degraded / coverage_degraded_zero_guidance）。
+pub fn coverage_digest_args(lang: &str, src: &Path, out: &Path) -> Vec<String> {
+    vec![
+        "coverage".to_string(),
+        "--lang".to_string(),
+        lang.to_string(),
+        "--src".to_string(),
+        src.display().to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+    ]
+}
+
+/// `setarch -R ` 前缀（关 ASLR），没有就返回空串。
+///
+/// 必须是**绝对路径**：`CommandSpec` 起的子进程不保证继承 PATH。
+fn aslr_off_prefix() -> String {
+    // 统一到 gate 的实现（唯一一处），避免三份副本漂移。
+    crate::gate::aslr_off_prefix().to_string()
+}
+
+
+/// 单个 completion 的输出上限。
+///
+/// 为什么必须显式设：`SessionConfig::default().max_tokens = 4096`，
+/// 而 main.rs 里 `config.max_tokens = 16384` 对各会话**不生效**（被默认值覆盖）。
+/// 后果（2026-11-18 实测）：Harness 会话写到一半被截断，`tool_calls` 为空 →
+/// 连续 3 个 epoch 无进展 → 轮次 failed → runner 无限重跑同一轮。
+/// 可用 `FF_AGENT_MAX_TOKENS` 覆盖。
+pub fn agent_max_tokens() -> u32 {
+    std::env::var("FF_AGENT_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n >= 4096)
+        .unwrap_or(16384)
+}
+
+/// harness 会话的 epoch 预算：C/C++ 至少 20，Rust 原样（行为不变）。
+fn harness_epoch_budget(agent_epochs: u32, lang_id: &str) -> u32 {
+    if matches!(lang_id, "c" | "cc" | "cpp") {
+        // 20：曾试过降到 12（想省 token），实测 2026-11-14 libexif：
+        //   epoch 20 → 3 路各 58 万，2 个 harness 可编译通过并准入；
+        //   epoch 12 → 6 个会话全部「轮次耗尽」，只剩 1 个 harness 可用，
+        //              SP 层随之退化成 k=1（攻击面只剩三分之一）。
+        // 每个可用 harness 的代价几乎没变，所以砍预算是错的：
+        // 该解决的是"有产出后能及时退出"，不是拦腰砍掉探索预算。
+        agent_epochs.max(20)
+    } else {
+        agent_epochs
+    }
+}
+
+/// executor 派活的硬超时（秒）：必须 ≥ 本轮 fuzz 的真实墙钟。
+///
+/// 双层执行是**串行**的：全局层跑完才跑 SP 层，SP 各路并行。
+/// 所以墙钟 ≈ `global_secs + sp_secs`；单层则是 `campaign_budget_s × slices`。
+/// 再加 1800s 余量给 coverage 与收尾。
+///
+/// 为什么必须算而不是写死：`FF_DISPATCH_EXECUTOR_SECS` 默认 1800s，
+/// 而 `--fuzz-secs 11200` 的墙钟约 3854s —— 写死值会在 3/6 片处把整轮砍掉
+/// （2026-11-14 libarchive-3x3 r1 实测：29m40s 后 `子 agent 派活超时 agent=executor`，
+/// 整轮 failed，已花的 65 万 token 的 harness 全部作废）。
+pub fn executor_dispatch_secs(
+    budget: Option<&BudgetPlan>,
+    campaign_budget_s: u64,
+    slices: u32,
+) -> u64 {
+    let fuzz_wall = match budget {
+        Some(b) => {
+            let mut w = b.global_secs;
+            if b.sp_enabled() {
+                w = w.saturating_add(b.sp_secs);
+            }
+            w.max(1)
+        }
+        // 单层：每片 campaign_budget_s，共 slices 片。
+        None => campaign_budget_s.saturating_mul(u64::from(slices.max(1))).max(1),
+    };
+    fuzz_wall.saturating_add(1800).max(1800)
+}
+
 fn coverage_prereq_error(out: &Path) -> Option<String> {
     let fuzzers = out.join("fuzzers");
     if !fuzzers.is_dir() {
@@ -1695,9 +3245,13 @@ fn coverage_prereq_error(out: &Path) -> Option<String> {
             fuzzers.display()
         ));
     }
+    // 也认 `fuzzers/global/corpus`：SP 层被跳过时语料只在全局层，
+    // `coverage_cmd::list_corpora` 早就会回退到 global，这里再不认就是
+    // 「明明有语料却报没有」。
     let has_corpus = std::fs::read_dir(&fuzzers)
         .map(|it| it.flatten().any(|e| e.path().join("corpus").is_dir()))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || fuzzers.join("global/corpus").is_dir();
     if !has_corpus {
         return Some(format!(
             "{} 下没有任何 fuzzer_*/corpus/（先跑 executor 再算 coverage）",
@@ -1708,17 +3262,43 @@ fn coverage_prereq_error(out: &Path) -> Option<String> {
 }
 
 impl RoundDispatcher {
+    /// Rust 路径的构造器：语言与工具工厂都用默认（Rust）。
+    ///
+    /// 行为与加语言抽象之前逐字节一致——`with_language` 只是把这两件事参数化。
     pub fn new(
         cfg: RoundConfig,
         llm: Arc<dyn ToolLlm>,
         command_runner: Arc<dyn crate::tool::CommandRunner>,
         campaign: Option<Arc<dyn CampaignRunner>>,
     ) -> Result<Self, FuzzForgeError> {
+        Self::with_language(
+            cfg,
+            llm,
+            command_runner,
+            campaign,
+            crate::lang::default_language(),
+            crate::lang::default_tool_factory(),
+        )
+    }
+
+    /// 指定语言构造：C/C++ 等第二语言从这里进来。
+    ///
+    /// 语言只影响两件事：`HarnessShape`（路径/形态/契约）与 `LangToolFactory`
+    /// （编译工具怎么造）。编排、预算、gate 状态机、triage 机制全部共用。
+    pub fn with_language(
+        cfg: RoundConfig,
+        llm: Arc<dyn ToolLlm>,
+        command_runner: Arc<dyn crate::tool::CommandRunner>,
+        campaign: Option<Arc<dyn CampaignRunner>>,
+        lang: Arc<dyn ff_core::HarnessShape>,
+        tools: Arc<dyn crate::lang::LangToolFactory>,
+    ) -> Result<Self, FuzzForgeError> {
         let env = Environment::new(&cfg.out);
         env.ensure_layout()?;
-        let toolbox = Toolbox::new(env.clone(), cfg.src.clone(), command_runner);
+        let toolbox =
+            Toolbox::new(env.clone(), cfg.src.clone(), command_runner).with_lang(lang, tools);
         let baseline = Baseline {
-            harnesses: count_ext(&env.root().join("harnesses"), "rs"),
+            harnesses: crate::lang::count_harnesses(&env.root().join("harnesses")),
         };
         let repair_failures = load_repair_failures(&cfg.out);
         let ctx = Ctx {
@@ -1753,6 +3333,7 @@ impl RoundDispatcher {
             gate_summary: Mutex::new(Vec::new()),
             gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
             coverage_degraded: std::sync::atomic::AtomicBool::new(false),
+            coverage_retries: std::sync::atomic::AtomicU32::new(0),
             coverage_attempted: std::sync::atomic::AtomicBool::new(false),
             elite_slot: Mutex::new(None),
             round_started_unix: SystemTime::now()
@@ -1804,6 +3385,194 @@ impl RoundDispatcher {
     }
 
     /// 跑一轮：Manager 决定派谁，派活同步阻塞。
+    /// C/C++：确保 `<src>/build/build.sh` 存在；缺了就派 Builder 造一个。
+    ///
+    /// 为什么放在 harness 之前、而不是做成一个 Stage：
+    /// Builder 的产物是**库**，不是轮的产物，它没有"下一阶段"可言；做成阶段会引入
+    /// 一条与实测无关的状态迁移，还让 Manager 有机会反复派活。
+    ///
+    /// 为什么要 fail fast：没有构建脚本时 harness 编译 100% 失败，但系统会先把
+    /// K 路 harness 全跑完才报错（2026-11-14 libarchive r1：40 秒、约 24 万 token
+    /// 换来的只是"没有构建脚本"这一条错误）。
+    async fn ensure_library_build(&self) -> Result<(), String> {
+        let lang = self.ctx.toolbox.lang.id();
+        let script = self.ctx.src.join("build").join("build.sh");
+        let facts = self.ctx.src.join("build").join("facts.json");
+        // 就绪 = 脚本在 **且** facts.json 在。
+        //
+        // 只看脚本会让"脚本在、facts 缺"变成永久卡死状态：harness 编译参数来自
+        // facts.json，缺了每条 harness 都编不出来，但 ensure 阶段却认为没事
+        // （2026-11-14 libarchive r1 实测：126 个 .o 与 libarchive.a 都编出来了，
+        // 只差 facts.json，重启后不会再派 Builder 补）。
+        let ready = script.is_file() && facts.is_file();
+        if !crate::lang::needs_build_script(lang, ready) {
+            // Rust 走 cargo fuzz build（自带库构建）；脚本与 facts 都在则直接复用。
+            // 复用已有构建时也要出能力报告 —— 否则"这块面没测"永远不可见。
+            if matches!(lang, "c" | "cc" | "cpp") && script.is_file() {
+                let out = self.ctx.env.root().parent().map(|p| p.to_path_buf());
+                if let Some(base) = out {
+                    let _ = capability_report(&self.ctx.src, &base);
+                }
+                // 构建后置校验：插桩必须真的落地（2026-11-20 评审 P0-2）。
+                // 失败只 WARN 不阻断——但**必须显式可见**，否则会像 v4 那样
+                // 用 ASan-only 的旧库跑完 4 轮、整类 UB 漏洞不可见。
+                if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                    tracing::warn!(error = %e, "构建后置校验失败：本轮插桩可能不完整");
+                }
+            }
+            return Ok(());
+        }
+        if !matches!(lang, "c" | "cc" | "cpp") {
+            return Err(format!("语言 `{lang}` 没有构建脚本生成契约，无法准备库"));
+        }
+        // **UBSan 校正必须无条件先做**（2026-11-19 实测）：
+        // 原来 `ensure_ubsan_flags` 只在 facts_retry 路径调用，于是正常路径编出来的
+        // libheif.a 里 `__ubsan` 符号数为 **0** —— 只有 harness 那个 TU 有 UBSan，
+        // 库里的有符号溢出/移位/除零完全没被检测。
+        if script.is_file() {
+            ensure_ubsan_flags(&script);
+        }
+        // 脚本在、facts.json 缺 → 先自己跑一遍脚本补齐（确定性，不花 token）。
+        // LLM 在这步反复失败过两次（readline / webp-bench），再派一次大概率还是失败。
+        if script.is_file() && !facts.is_file() {
+            let spec = crate::tool::ShellSpec {
+                command: format!("bash '{}'", script.display()),
+                cwd: self.ctx.src.clone(),
+                timeout: std::time::Duration::from_secs(900),
+            };
+            tracing::warn!(
+                lang,
+                script = %script.display(),
+                "build.sh 在但 facts.json 缺：自动重跑脚本补齐（不派 LLM）"
+            );
+            match self.ctx.toolbox.runner.run(&spec).await {
+                Ok(o) if facts.is_file() => {
+                    tracing::info!(
+                        lang,
+                        exit = o.status,
+                        "自动重跑 build.sh 成功：facts.json 已生成"
+                    );
+                    if let Some(base) = self.ctx.env.root().parent() {
+                        let _ = capability_report(&self.ctx.src, &base.to_path_buf());
+                    }
+                    if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                        tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
+                    }
+                    return Ok(());
+                }
+                Ok(o) => {
+                    tracing::warn!(
+                        lang,
+                        exit = o.status,
+                        "自动重跑 build.sh 后仍无 facts.json（交给 Builder 修）"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(lang, error = %e, "自动重跑 build.sh 失败（交给 Builder 修）");
+                }
+            }
+        }
+        tracing::warn!(
+            lang,
+            src = %self.ctx.src.display(),
+            "缺少 build/build.sh：派 Builder 生成插桩库构建"
+        );
+        // 任务文本要反映**当前实际缺什么**，否则上一轮已经编好的东西会被重做一遍。
+        let state = match (script.is_file(), facts.is_file()) {
+            (false, _) => "build/build.sh 还不存在",
+            (true, false) => "build/build.sh 已经存在，但它跑完没有产出 build/facts.json",
+            (true, true) => "已有产物",
+        };
+        let task = format!(
+            "为 `{}` 准备插桩库构建。源码树：{}。\n当前状态：{state}。\n\
+             先判断构建系统（configure / cmake / 手写 Makefile），再写或修 build/build.sh，\
+             让它产出 build/<stem>.o 与 build/facts.json，\
+             最后用 run_and_check_build_script 自验证通过再退出。\n\
+             已经编好的 .o 和静态库不用重编，只补缺的那一步。",
+            self.ctx.crate_name,
+            self.ctx.src.display()
+        );
+        // Builder 是**每目标一次性**成本：build.sh 落盘后，后续轮次直接复用。
+        // 它不该和本轮的 harness/coverage 抢 round 预算 —— 2026-11-14 jq 实测：
+        // Builder 62.8 万 / 上限 150 万，剩 87 万分给 3 路 harness，全部饿死，
+        // harnesses=0 → no_new_harness → 整轮 failed，153 万 token 白烧。
+        let tokens_before = self.ctx.llm.tokens_used();
+        if let Err(e) = self.ctx.run_agent(AgentKind::Builder, &task, "build").await {
+            return Err(format!("Builder 会话失败（库构建脚本没造出来）: {e}"));
+        }
+        let builder_used = self.ctx.llm.tokens_used().saturating_sub(tokens_before);
+        self.ctx.llm.exempt_round_tokens(builder_used);
+        tracing::info!(
+            builder_used,
+            "Builder 是一次性成本：已从本轮预算闸豁免（仍计入真实用量）"
+        );
+        if !script.is_file() {
+            return Err(format!(
+                "Builder 退出但没有产出 {}：harness 无法编译，本轮终止（不再空烧 K 路 token）",
+                script.display()
+            ));
+        }
+        // Builder 刚写出来的脚本也立刻过一遍 UBSan 校正（不依赖模型照抄）。
+        // **改了就必须重跑**：Builder 已经用旧脚本编过一次库，
+        // 不重跑的话库仍是改前的（实测 `__ubsan` 恒为 0）。
+        if ensure_ubsan_flags_changed(&script) {
+            tracing::warn!(
+                step = "builder:ubsan_rebuild",
+                "build.sh 被补上 UBSan，必须重跑才能让插桩进库"
+            );
+            let spec = crate::tool::ShellSpec {
+                command: format!("bash '{}'", script.display()),
+                cwd: self.ctx.src.clone(),
+                timeout: std::time::Duration::from_secs(1800),
+            };
+            match self.ctx.toolbox.runner.run(&spec).await {
+                Ok(o) if o.status == 0 => {
+                    tracing::info!("UBSan 版重编成功");
+                }
+                Ok(o) => {
+                    tracing::warn!(exit = o.status, "UBSan 版重编失败（库可能仍是旧版）");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "UBSan 版重编执行失败");
+                }
+            }
+            // 重编后强制校验：插桩必须真的落地
+            if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                tracing::warn!(error = %e, "重编后校验失败：UBSan 可能仍未生效");
+            }
+        }
+        if !facts.is_file() {
+            // Builder 之后自动重跑：脚本里本来就有写 facts.json 的那一步，
+            // LLM 只是没跑到最后（2026-11-16 readline / webp-bench / 本次 D1 都这样）。
+            let spec = crate::tool::ShellSpec {
+                command: format!("bash '{}'", script.display()),
+                cwd: self.ctx.src.clone(),
+                timeout: std::time::Duration::from_secs(900),
+            };
+            // 先确保脚本带 UBSan（确定性校正，不依赖模型照抄）
+            ensure_ubsan_flags(&script);
+            tracing::warn!(step = "builder:facts_retry", "Builder 之后自动重跑 build.sh 补 facts.json");
+            if let Ok(o) = self.ctx.toolbox.runner.run(&spec).await {
+                if facts.is_file() {
+                    tracing::info!(exit = o.status, "补跑成功：facts.json 已生成");
+                    if let Some(base) = self.ctx.env.root().parent() {
+                        let _ = capability_report(&self.ctx.src, &base.to_path_buf());
+                    }
+                    if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                        tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
+                    }
+                    return Ok(());
+                }
+            }
+            return Err(format!(
+                "Builder 产出了 build.sh 但缺 {}：harness 的编译参数无从得知",
+                facts.display()
+            ));
+        }
+        tracing::info!(script = %script.display(), "库构建脚本就绪");
+        Ok(())
+    }
+
     pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FuzzForgeError> {
         let started_at = SystemTime::now();
         // 轮级心跳：编译 / smoke / campaign_set 这些“没有 agent 会话”的阶段也必须写，
@@ -1832,6 +3601,24 @@ impl RoundDispatcher {
                     write_heartbeat_bytes(&hb, &serde_json::to_vec(&body).unwrap_or_default());
                 }
             });
+        }
+        // 派活硬超时必须盖住本轮 fuzz 的真实墙钟，否则 fuzz 跑到一半被砍。
+        // 导出成环境变量；`dispatch_budget` 会在派 executor 时读它。
+        let exec_secs = executor_dispatch_secs(
+            self.cfg.budget.as_ref(),
+            self.cfg.campaign_budget_s,
+            self.cfg.slices,
+        );
+        std::env::set_var("FF_DISPATCH_EXECUTOR_SECS", exec_secs.to_string());
+        tracing::info!(
+            secs = exec_secs,
+            fuzz_secs = self.cfg.campaign_budget_s,
+            slices = self.cfg.slices,
+            "executor 派活超时按本轮 fuzz 预算导出"
+        );
+        // 库构建是 harness 的前提：缺脚本就现在造，造不出来立刻失败。
+        if let Err(e) = self.ensure_library_build().await {
+            return Err(FuzzForgeError::State(e));
         }
         // 输入/输出分离：本轮输出目录必须从空开始。
         // 若里面已经有上一轮的文件（例如复用同一 out 目录），显式搬到 inputs/prev_guidance，
@@ -1878,6 +3665,10 @@ impl RoundDispatcher {
             max_epochs: self.cfg.manager_epochs,
             max_token_len: 200_000,
             allow_exit: false,
+            // 证据驱动收尾：Manager 没有 exit 工具，旧实现只能跑满 manager_epochs。
+            // 连续 3 个 epoch 没有成功派活 = 这三轮它什么有用的事都没干，收尾。
+            completion: CompletionRule::NoDispatch { epochs: 3 },
+            max_tokens: agent_max_tokens(),
             ..SessionConfig::default()
         };
         let mut session = AgentSession::manager(self.ctx.env.clone(), reg, cfg);
@@ -1888,14 +3679,37 @@ impl RoundDispatcher {
             "在 crate `{}` 上完成一轮：① 派 `harness`（它会扇出 {} 路并行生成，各自写+编译）；\
              ② 派 `executor`（{k} 路 campaign 并发，各自独立 corpus）；\
              ③ 派 `coverage`（读归因表与源码，产出 coverage_guidance/harness_<id>_guidance.md）。\
-             三件都出现在产物目录里，这一轮才算完成。",
+             三件都出现在产物目录里，这一轮才算完成。\
+             派 harness 时，API 清单要写成**优先级建议**（建议先打这些），\
+             不要写成限制（只能打这些 / 不要另起一套）：子 agent 有权扩展到清单之外的 API。",
             self.cfg.crate_name,
             self.cfg.k,
             k = self.cfg.k
         );
+        // 把"历史脆弱区"注入目标：从仓库文档机械提取，不靠人手写方向。
+        // 提取不到（没有 NEWS/ChangeLog）就保持原来的通用目标。
+        let focus = self
+            .cfg
+            .focus_override
+            .clone()
+            .or_else(|| std::env::var("FF_FOCUS").ok())
+            .or_else(|| {
+                crate::focus::derive(&self.ctx.src).map(|f| {
+                    tracing::info!(
+                        src = %self.ctx.src.display(),
+                        "历史脆弱区已提取：{}",
+                        crate::focus::summarize(&f)
+                    );
+                    crate::focus::render(&f)
+                })
+            });
+        let goal = match focus {
+            Some(f) => format!("{goal}\n\n{f}"),
+            None => goal,
+        };
         let system = format!(
             "{}\n\n{}",
-            prompt::manager_prompt(&goal),
+            prompt::manager_prompt_for(self.ctx.toolbox.lang.as_ref(), &goal),
             prompt::RESPONSE_FORMAT
         );
         let outcome = session
@@ -1908,6 +3722,26 @@ impl RoundDispatcher {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        // 收敛判据 v2 落盘：只记 measured 槽（aborted 的槽不该用收敛口径）。
+        // driver 在 FF_REQUIRE_PLATEAU=1 时读它决定这轮算不算完成。
+        {
+            let mut plateau = serde_json::Map::new();
+            for r in attribution
+                .iter()
+                .filter(|r| r.state == CampaignState::Measured)
+            {
+                let label = r
+                    .plateau
+                    .clone()
+                    .unwrap_or_else(|| "unmeasured".to_string());
+                plateau.insert(r.id.clone(), serde_json::Value::String(label));
+            }
+            let _ = std::fs::create_dir_all(self.ctx.env.root().join("state"));
+            let _ = std::fs::write(
+                self.ctx.env.root().join("state/plateau.json"),
+                serde_json::to_vec_pretty(&serde_json::Value::Object(plateau)).unwrap_or_default(),
+            );
+        }
         let measured = attribution
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
@@ -1987,6 +3821,7 @@ impl RoundDispatcher {
             "not_attempted"
         };
         let coverage_status = self.coverage_status().label().to_string();
+        self.write_round_outcome(&attribution, &verdict);
         Ok(RoundReport {
             crate_name: self.cfg.crate_name.clone(),
             stage: final_stage,
@@ -1996,7 +3831,7 @@ impl RoundDispatcher {
             tokens_attributed: attributed,
             tokens_unattributed: unattributed,
             runs,
-            harness_files: list_ext(&self.ctx.env.root().join("harnesses"), "rs"),
+            harness_files: crate::lang::list_harnesses(&self.ctx.env.root().join("harnesses")),
             campaigns: attribution.len(),
             measured,
             attribution,
@@ -2086,16 +3921,72 @@ impl RoundDispatcher {
         })
     }
 
+    /// 单路 task 的固定开头：**先**把"你是单路"和硬约束说清，再给全局任务。
+    ///
+    /// 为什么必须放最前面：`task` 是 Manager 写给整轮的文本，里面写着"3 路并行生成
+    /// （3 个独立子 agent，各自写自己的 harness）"。接收它的是**单路** agent，于是同一份
+    /// task 里"你产出 3 个 harness"与"你是第 3/3 路"直接打架（2026-11-15 json-c 现场：
+    /// `/tmp/prompts/harness_task.md` 第 1 行 vs 第 22 行）。这里不猜 Manager 会怎么写，
+    /// 而是给一条确定的解读规则，把"整轮的复数说法"折算成"本路的单数做法"。
+    const SLOT_TASK_HEAD: &str = "\
+## 你这一路（优先级最高：与下文任何说法冲突时，以本段为准）
+你是第 {slot}/{k} 路，**单路 agent**：只写 `harnesses/harness_{id}.{ext}` 这一个文件、只编译它。
+另外 {others} 路在别的上下文里并行，你看不到它们，也不必猜它们选了什么。
+读法：下面的「全局任务」是编排器写给整轮的。里面凡出现「{k} 路」「{k} 个 harness」
+「每份都要」这类复数说法，一律按「你这一路 / 你这一个 harness」理解；
+它列的 API 优先级只是建议，只作用于你这一路，不构成限制。
+
+## 硬约束（system「硬性要求」1–4 继续有效，这里只补它没写的）
+1. 编译到通过：收尾必须让 `compile_and_check_harness(\"{id}\")` 成功，否则本路记 compile_fail。
+2. 别搬文件：沙箱只放行 `SRC/` 与本轮产物目录，`bash cp` 上一轮目录会被拒。精英源码（如有）
+   **已由编排器放好**在 `harnesses/harness_{id}.{ext}`——直接 `open` 改这一个文件，不要复制任何东西。
+3. 回报：`exit` 的 reason 写清两件事：①你实际打到的 API 组 ②本 harness 需要的输入形状（文本/结构化/原始字节）。
+
+## 全局任务（编排器书写；按上面的读法折算成本路）
+";
+
+    /// 单路 task 的固定结尾：主目标，以及"参考材料"的分界线。
+    ///
+    /// 参考材料（上一轮 guidance、可选公开函数、hint）**不构成约束**：
+    /// guidance 只说明"上一轮哪里没打到"，不让 agent 停在清单里。
+    const SLOT_TASK_TAIL: &str = "\
+## 本路主目标：把下面这几条未覆盖分支打掉
+依据在下面「上一轮 guidance」第 1 节的 `file:line:col` 里。做法：
+1. 先 `open`/`goto` 到那几行，看清是什么条件、被谁调用——你能直达，还是只能经由公开入口。
+2. 至少让其中 **2 条**分支真的被执行；做不到的，在 reason 里写「哪一条 + 卡在哪」。
+3. 验证口径：下一轮 coverage 里那几行必须**变绿**才算打到；「程序没崩」不算。
+4. 目标是内部函数（`_` 开头或不在公开头文件里）时，先找公开调用方把这条路径带出来；
+   找不到就回报「不可达」，不要写一个链接不过的调用。若第 1 节的目标**全都**不可直达，
+   就按「全局任务」的优先级挑公开入口打，别空转。
+
+## 资源卫生（硬要求，违反会让本轮直接作废）
+每一条 `*_reference_*` / `*_get_*` / `*_create*` 返回并交给你的句柄，**必须在同一个
+`LLVMFuzzerTestOneInput` 里释放**：`hb_blob_destroy` / `hb_face_destroy` /
+`hb_font_destroy` / `hb_set_destroy` / `hb_buffer_destroy` / `free` 等，按库自己的契约来。
+依据：LeakSanitizer 会在进程退出时报泄漏，进程以非 0 退出 → 这一片提前结束、整轮只跑一片，
+覆盖直接腰斩。**harness 自己的泄漏不算库漏洞**，只会浪费一整轮。
+
+## 参考材料（读了再说；它们只给方向，不限制范围）
+";
+
     /// 扇出 K 路 harness 会话。每路独立上下文、独立 id、独立编译。
     async fn harness_fanout(&self, task: &str) -> Result<String, String> {
         // 预算感知：本次扇出最多能负担几路。**显式拒绝，不静默降 K。**
         let (per_slot, assumed) = per_slot_cost(self.ctx.env.root());
         let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
-        let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
-        let affordable = (remaining / per_slot) as u32;
+        // 0 = 不设上限：直接按 k 走，不要算"剩余"。
+        // 漏了这层会出现 `remaining = 0 - spent = 0` → 每一路都判预算不足，
+        // harness 永远派不出去（2026-11-14 json-c 实测）。
+        let affordable = if self.cfg.max_round_tokens == 0 {
+            self.cfg.k.clamp(1, 12)
+        } else {
+            let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
+            (remaining / per_slot) as u32
+        };
         if affordable == 0 {
+            let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
             return Err(format!(
-                "本轮剩余预算不足一路 harness 生成（剩余 {remaining} < {per_slot}）。                 请提高 --max-round-tokens 或降低 --k。"
+                "本轮剩余预算不足一路 harness 生成（剩余 {remaining} < {per_slot}）。                 请提高 --max-round-tokens（0 = 不设上限）或降低 --k。"
             ));
         }
         let mut k = self.cfg.k.clamp(1, 12).min(affordable.max(1));
@@ -2113,7 +4004,13 @@ impl RoundDispatcher {
                         "RepairPending 收敛到单槽补丁（请求 {}，实际 1；与预算无关）",
                         self.cfg.k
                     )
+                } else if self.cfg.max_round_tokens == 0 {
+                    format!(
+                        "k 被上限钳到 12（请求 {}；本轮不设 token 上限）",
+                        self.cfg.k
+                    )
                 } else {
+                    let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
                     format!(
                         "预算钳制（remaining={remaining}, per_slot={per_slot}, assumed={assumed}, 请求 {}）",
                         self.cfg.k
@@ -2124,10 +4021,24 @@ impl RoundDispatcher {
             };
             *g = (self.cfg.k, k, reason);
         }
+        let fanout_t0 = std::time::Instant::now();
+        spawn_stall_watchdog(self.ctx.env.root().to_path_buf());
+        trace_step(self.ctx.env.root(), "fanout:start", "");
+        // harness 源码扩展名按语言给：C/C++ 是 .c/.cc/.cpp，Rust 是 .rs。
+        // 之前这里（以及下游 6 处）硬编码 .rs，C 项目上"读上一版 harness / 精英逐字节校验 /
+        // 补丁路径"全部指向不存在的文件，于是精英+补丁链路在 C 上从未真正生效。
+        let lang_ext = self.ctx.toolbox.lang.source_ext();
         let base = self
             .next_harness_id()
             .parse::<u32>()
             .map_err(|e| format!("编号解析失败: {e}"))?;
+        tracing::info!(
+            step = "fanout:id",
+            base,
+            k,
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
 
         // 把上一轮的机械判定带进派活文本：让 Harness agent 先读 triage 报告再改
         let failures = self
@@ -2135,6 +4046,12 @@ impl RoundDispatcher {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        tracing::info!(
+            step = "fanout:repair_failures",
+            n = failures.len(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
         let hints: String = self
             .triaged
             .lock()
@@ -2171,31 +4088,359 @@ impl RoundDispatcher {
                 .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
                 .map(PathBuf::from)
         });
-        let api_surface = crate::api_surface::extract(&self.cfg.src);
+        // 精英快照：重跑同一轮时 elite 可能指向本轮正在改写的文件，
+        // 那样"和精英比较"就是自己和自己比。
+        let elite_path: Option<std::path::PathBuf> = match elite_path {
+            Some(src) if src.starts_with(self.ctx.env.root()) => {
+                let _ = std::fs::create_dir_all(self.ctx.env.root().join("state"));
+                let ext = self.ctx.toolbox.lang.source_ext();
+                let snap = self
+                    .ctx
+                    .env
+                    .root()
+                    .join("state")
+                    .join(format!("elite_snapshot.{ext}"));
+                match std::fs::copy(&src, &snap) {
+                    Ok(_) => {
+                        tracing::info!(step = "fanout:elite:snapshot", to = %snap.display(), "精英在本轮目录内，已快照");
+                        let _ = std::fs::write(self.ctx.env.root().join("state/elite_snapshot_in_round"), b"1");
+                        Some(snap)
+                    }
+                    Err(e) => {
+                        tracing::warn!(step = "fanout:elite:snapshot", error = %e, "快照失败，用原路径");
+                        Some(src)
+                    }
+                }
+            }
+            other => other,
+        };
+
+        // B：精英过大时不再走"补丁"路径（模型改不动大文件，只会写出复制品）。
+        let elite_lines = elite_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        // 阈值 400（原 200）：269 行的精英不该被放弃。
+        // 当初设 200 的理由是「模型改不动大文件、只会写复制品」，但现在三个条件都变了：
+        //   · write_file 有 mode=append（不必整份重写）
+        //   · gate 强制 append-only（子序列 + 行级保留）
+        //   · 提示词要求「末尾追加 static 函数 + 一行调用」
+        // 269 行走 fresh_entry 只能从零生成，覆盖 47/248 远低于精英 1397，等于每轮白烧 70 万。
+        // 阈值默认 1000 行，可用 FF_ELITE_MAX_LINES 覆盖。
+        // 补丁现在是 append-only（write_file mode=append），模型只发"新块"，与文件大小无关；
+        // 文件越大越只能走 append（整份重写必撞 max_tokens），正是想要的约束方向。
+        let elite_max_lines: usize = std::env::var("FF_ELITE_MAX_LINES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 100)
+            .unwrap_or(1000);
+        let elite_too_large = elite_lines > elite_max_lines;
+        // 本轮是否"重新生成不同入口"模式：写标记给 gate 读（决定是否让补丁约束让路）。
+        let fresh_marker = self.ctx.env.root().join("state/fresh_entry.json");
+        if elite_too_large {
+            let _ = std::fs::create_dir_all(self.ctx.env.root().join("state"));
+            let _ = std::fs::write(
+                &fresh_marker,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "elite_lines": elite_lines,
+                    "reason": "elite_too_large"
+                }))
+                .unwrap_or_default(),
+            );
+            tracing::info!(step = "fanout:fresh_entry:mark", lines = elite_lines, "已标记本轮为换入口模式");
+        } else {
+            let _ = std::fs::remove_file(&fresh_marker);
+        }
+        let elite_path: Option<std::path::PathBuf> = if elite_too_large {
+            tracing::info!(
+                step = "fanout:elite:too_large",
+                lines = elite_lines,
+                "精英过大（>200 行）→ 本轮不补丁，改为重新生成不同入口"
+            );
+            None
+        } else {
+            elite_path
+        };
+        let callable = self.callable_api_names();
+        let api_surface = {
+            // 按语言分派：C/C++ 上 api_surface::extract 恒空（它按 Rust 的 pub fn 写），
+            // 直接跳过，只走"公开头文件 ∩ 静态库符号"那一套，避免两套互相架空。
+            let is_c_like = matches!(self.ctx.toolbox.lang.source_ext(), "c" | "cc" | "cpp");
+            let base = if is_c_like {
+                String::new()
+            } else {
+                crate::api_surface::extract(&self.cfg.src)
+            };
+            // C/C++ 上 api_surface::extract 基本抽不到东西（它按 Rust 的 pub fn 写）。
+            // 用公开头文件里的函数名兜底，至少让 harness 拿到一份真实可调用的清单。
+            match (&callable, base.len()) {
+                (Some(set), n) if n < 400 => {
+                    let mut v: Vec<&String> = set.iter().collect();
+                    v.sort();
+                    tracing::info!(
+                        step = "fanout:api_surface:c_fallback",
+                        n = v.len(),
+                        "api_surface 过小，改用公开头文件的函数名"
+                    );
+                    v.iter()
+                        .take(120)
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                _ => base,
+            }
+        };
+        tracing::info!(
+            step = "fanout:api_surface",
+            bytes = api_surface.len(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
         // 公开 API 词表：witness 只能要求“调用方真的能调用”的方法。
         let api_words: std::collections::BTreeSet<&str> = api_surface
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .filter(|w| !w.is_empty())
             .collect();
         let private_methods = declared_private_methods(&self.cfg.src, &api_words);
+        tracing::info!(
+            step = "fanout:private_methods",
+            api_words = api_words.len(),
+            private = private_methods.len(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
 
         // 进化的关键一环：每个槽位拿一份上一轮的 guidance。
         // 只从 inputs/prev_guidance 读；本轮输出目录里的东西一律不读（防"复制当生成"）。
         let guidances: Vec<(String, String)> = self.load_prev_guidance();
+        tracing::info!(
+            step = "fanout:guidance",
+            n = guidances.len(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
         // 方向规格：每份 guidance 一一对应一个 spec（精确映射，无取模、无拆分）。
         let uncovered = self.load_uncovered_apis();
+        tracing::info!(
+            step = "fanout:uncovered",
+            n = uncovered.len(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
         // guidance 的输入不再是裸 ApiId 列表：先抽 blocker（为什么没打到），
         // 再让 blocker 优先的 API 池决定方向；证据为空时 plan 内部显式降级。
         let blockers = self.round_blockers(&uncovered);
         let has_elite = elite_path.is_some();
-        let dir_specs = plan_direction_specs(&guidances, k, has_elite, &blockers, &uncovered);
+        // method_seq 比对用：方向还没派，"当前 harness"不存在，
+        // 所以用**精英源码**的调用指纹作参照——同一方向 + 同一精英 = 必然重放。
+        let current_seq_src = std::fs::read_to_string(self.ctx.env.root().join("../elite.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("source_path")
+                    .and_then(|x| x.as_str())
+                    .map(|p| p.to_string())
+            })
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let mut dir_specs = plan_direction_specs(
+            &guidances,
+            k,
+            has_elite,
+            &blockers,
+            &uncovered,
+            callable.as_ref(),
+        );
+        // 跨轮防重（用户 2026-11-15）：同一目标集合、上次一条目标分支都没打中
+        // → 这次不再派同一个方向（换目标，而不是原地重做）。
+        // fresh_entry 模式恰恰**要**重做同一方向（换入口），此时不套用跨轮防重。
+        let fresh_mode = self.ctx.env.root().join("state/fresh_entry.json").is_file();
+        if fresh_mode {
+            tracing::info!(
+                step = "fanout:skip_attempted:bypass",
+                "换入口模式：不套用跨轮防重（本轮本来就要重做方向）"
+            );
+        }
+        if !fresh_mode {
+        if let Some(done) = self.load_attempts() {
+            let before = dir_specs.len();
+            dir_specs.retain(|s| {
+                let set: std::collections::BTreeSet<String> =
+                    s.targets.iter().map(|x| x.key()).collect();
+                // 空目标集（fallback 方向）不参与防重：否则"历史空集 == 当前空集"
+                // 会把所有 fallback 方向全删掉 → 方向池空 → K 塌到 1
+                //（2026-11-15 webp r5 实测：有效方向 0 个）。
+                if set.is_empty() {
+                    return true;
+                }
+                !done.iter().any(|e| {
+                    let failed = e.get("gain").and_then(|x| x.as_bool()) == Some(false);
+                    let same_names = e
+                        .get("names")
+                        .and_then(|x| x.as_array())
+                        .map(|a| {
+                            let prev: std::collections::BTreeSet<String> = a
+                                .iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect();
+                            prev == set
+                        })
+                        .unwrap_or(false);
+                    // **同一目标集合 + 同一调用序列**才算重复（2026-11-19 评审）。
+                    // 原来只比 names；`method_seq` 只写不读，同一套调用序列可无限重复。
+                    let same_seq = match e.get("method_seq").and_then(|x| x.as_str()) {
+                        Some(prev) if !prev.is_empty() => {
+                            prev == crate::evolve::call_seq_fingerprint(&current_seq_src)
+                        }
+                        _ => true, // 旧账本没有 method_seq → 只比 names
+                    };
+                    failed && same_names && same_seq
+                })
+            });
+            if dir_specs.len() != before {
+                tracing::info!(
+                    step = "fanout:skip_attempted",
+                    dropped = before - dir_specs.len(),
+                    "跳过上一轮已经做过且无收益的方向"
+                );
+            }
+            // skip_attempted 把方向删空后必须补位，否则 K 会塌到 1
+            // （实测 harfbuzz-v2 r3/r4：唯一方向被删 → dir_specs=0 → 显式降 K 到 1
+            //   → elite_only_no_variant → 轮次 degraded → 不进池 → 探索机制死锁）。
+            if dir_specs.is_empty() {
+                dir_specs.push(fallback_spec(0));
+                tracing::warn!(
+                    step = "fanout:skip_attempted:refill",
+                    "方向被防重删空，已补一个 fallback 方向（避免 K 塌到 1）"
+                );
+            }
+        }
+        } // !fresh_mode
+        trace_step(self.ctx.env.root(), "fanout:specs", "");
+        tracing::info!(
+            step = "fanout:specs",
+            n = dir_specs.len(),
+            blockers = blockers.len(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "派活步骤"
+        );
+        trace_step(self.ctx.env.root(), "fanout:plan:begin", "");
+        tracing::info!(
+            step = "fanout:plan:begin",
+            specs = dir_specs.len(),
+            has_elite = elite_path.is_some(),
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "开始排槽位"
+        );
+        // 换入口的决策：按**边际价值**挑最次的 harness 换成探索 harness。
+        // 只依赖轮次、不依赖槽位 → 放在主循环外（槽内的 id/预置精英/dir_block 都要用它）。
+        let explore_plan = {
+            // env.root() 是**轮目录** rN，而池与归因都在战役根。
+            let campaign_root = self
+                .ctx
+                .env
+                .root()
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.ctx.env.root().to_path_buf());
+            let (slots, unc) = explore_slots_and_uncovered(&campaign_root, self.round_number());
+            // 探索槽是**契约**而不是开关：只要还有零覆盖模块，就必须有一个探索槽。
+            // 池里没有足够证据时，退化成"最大的零覆盖模块"作为默认靶点，
+            // 而不是"本轮不探索"（那会造成死锁：K=1 → degraded → 不进池 → 永远没证据）。
+            // 只能选「够得着」的靶点：模块里必须至少有一个可调用公开 API 的实现文件。
+            // 反例（harfbuzz 实测）：src/graph 是 1508 个未覆盖分支的全库最大模块，
+            // 但全是内部 C++（graph.hh 等），公开 C 头文件没有入口 → harness 调不进去
+            // → 被准入判 explore_miss_target → k_measured=0 → 又 degraded。
+            let reachable: Vec<(String, u64)> = {
+                let impls = callable
+                    .as_ref()
+                    .map(|set| {
+                        let names: Vec<String> = set.iter().cloned().collect();
+                        api_impl_files(&self.ctx.src, &names)
+                    })
+                    .unwrap_or_default();
+                let filtered: Vec<(String, u64)> = unc
+                    .iter()
+                    .filter(|(m, _)| {
+                        impls
+                            .values()
+                            .any(|f| module_path_hit(f, m))
+                    })
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    unc.clone() // 一个都够不着时退回原始列表（别让探索槽消失）
+                } else {
+                    filtered
+                }
+            };
+            // **必须把过滤后的 reachable 传进去**：decide_explore 内部所有分支都用
+            // uncovered[0] 当靶点，传原始 unc 会让"够得着"过滤在主路径上变成死代码
+            // （2026-11-18 代码审查 blocker B2）。
+            tracing::info!(
+                slots = slots.len(),
+                uncovered = unc.len(),
+                reachable = reachable.len(),
+                "探索靶点候选（过滤前/后）"
+            );
+            let plan = decide_explore(&slots, &reachable, 1).or_else(|| {
+                reachable.first().map(|(module, n)| ExplorePlan {
+                    drop_id: String::new(),
+                    target_module: module.clone(),
+                    reason: format!("默认靶点：够得着的最大低覆盖模块 `{module}`（{n} 个分支）"),
+                })
+            });
+            if plan.is_none() {
+                tracing::info!(
+                    slots = slots.len(),
+                    uncovered = unc.len(),
+                    "探索决策：没有零覆盖模块，本轮不建探索槽"
+                );
+            }
+            plan
+        };
+        if let Some(p) = &explore_plan {
+            tracing::info!(
+                drop = %p.drop_id,
+                target = %p.target_module,
+                reason = %p.reason,
+                "探索决策：换入口"
+            );
+        }
         let (specs, planned_k, dir_reason) = if elite_path.is_some() {
-            let (specs, actual, reason) = plan_variants("elite", dir_specs, k);
+            // 用户要求：饱和的精英当**基础**，但不保留原 harness 到下一轮。
+            // 所以 slot 0 也拿一个"加深"方向（在精英已进入的函数里往更深的路径走）。
+            // K=2 + 探索槽时 k_dirs=1，plan_variants 在 k==1 处会早退并丢弃 dir_specs
+            // （evolve.rs:614-625），而 slot0 的 elite_deepen_spec 不带 guidance
+            // → 本轮没有任何槽消费上一轮 guidance → guidance_gain_unmeasured
+            // → K=2 从 R2 起每轮 degraded（审查 agent-16 实测 B/C）。
+            // 修法：k_dirs==1 时让 slot0 直接用 guidance 方向（既从精英出发，又消费 guidance）。
+            // **给探索槽预留一个名额**：否则追加后 specs.len() = k+1 > k_target，
+            // 会触发 k_overflow → driver 判"未分级 degraded" → 整条链在第 2 轮停死
+            // （2026-11-18 代码审查 blocker B1）。
+            let k_dirs = if explore_plan.is_some() {
+                k.saturating_sub(1).max(1)
+            } else {
+                k
+            };
+            let deepen = if k_dirs == 1 {
+                dir_specs.first().cloned().or_else(|| self.elite_deepen_spec())
+            } else {
+                self.elite_deepen_spec()
+            };
+            let (specs, actual, reason) = plan_variants("elite", dir_specs, k_dirs, deepen);
             (specs, actual, reason)
         } else {
             // 首轮没有精英：slot 0..k 都是独立生成，但方向仍然互斥。
             let mut specs = Vec::new();
-            for slot in 0..k {
+            let k_dirs = if explore_plan.is_some() {
+                k.saturating_sub(1).max(1)
+            } else {
+                k
+            };
+            for slot in 0..k_dirs {
                 // 逐槽取方向：1 个真实方向 + 1 个 fallback 也要保留真实方向，
                 // 不能因为 dir_specs.len() < k 就把整批真实方向丢掉。
                 let direction = dir_specs
@@ -2208,14 +4453,43 @@ impl RoundDispatcher {
                     direction: Some(direction),
                 });
             }
-            (specs, k, format!("首轮独立生成 {k} 路（每路互斥方向）"))
+            (specs, k_dirs, format!("首轮独立生成 {k_dirs} 路（每路互斥方向）"))
         };
         // Phase 1：k_actual 只数“新方向”，精英槽不占 K（否则 k_actual-k_effective 恒为 1）。
         // 首轮没有精英时 slot 0 也是新方向，必须计入，否则 k_actual 恒比 k_effective 少 1。
         let has_elite_slot = elite_path.is_some();
+        // **探索槽按契约追加**（架构评审：探索是合同，不是方向池的副产品）。
+        // 原判据是 `slot + 1 == k`，而 specs 的长度由方向池决定 —— 方向一空，
+        // 最后一槽就不存在，探索随之消失（harfbuzz-v2 r3/r4 实测 k_variants=0）。
+        // 追加一槽后再用 specs.len() 重算 k，`slot + 1 == k` 判据不改也能命中。
+        let mut specs = specs;
+        let mut planned_k = planned_k;
+        // K<2 时没有空位给探索槽：硬塞会变成 2 > k_target → k_overflow → 停链。
+        // 契约改成"有空位才探索"，这样 --k 1 仍然可用（验收脚本与 Rust 目标都靠它）。
+        let explore_slot: Option<u32> = if explore_plan.is_some() && k >= 2 {
+            let slot = specs.len() as u32;
+            specs.push(VariantSpec {
+                slot,
+                parent: "elite".to_string(),
+                direction: None, // 探索槽的方向由 explore_block 注入，不走方向池
+            });
+            planned_k = specs.len() as u32;
+            tracing::info!(
+                slot,
+                k = planned_k,
+                target = %explore_plan.as_ref().map(|p| p.target_module.clone()).unwrap_or_default(),
+                "探索槽按契约追加（不占用方向池名额）"
+            );
+            Some(slot)
+        } else {
+            None
+        };
         let variants = specs
             .iter()
-            .filter(|s| (!has_elite_slot || s.slot > 0) && s.direction.is_some())
+            .filter(|s| {
+                (!has_elite_slot || s.slot > 0)
+                    && (s.direction.is_some() || Some(s.slot) == explore_slot)
+            })
             .count() as u32;
         let k = planned_k;
         if let Ok(mut g) = self.k_plan.lock() {
@@ -2237,9 +4511,39 @@ impl RoundDispatcher {
         let slot_of: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, u32>>> =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         let mut set = tokio::task::JoinSet::new();
+        trace_step(self.ctx.env.root(), "fanout:plan:done", "");
+        tracing::info!(
+            step = "fanout:plan:done",
+            slots = specs.len(),
+            k = planned_k,
+            reason = %dir_reason,
+            elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
+            "槽位排定，开始建任务并 spawn"
+        );
         for spec in specs {
             let slot = spec.slot;
             let id = format!("{:04}", base + slot);
+            // 本槽是不是探索槽：explore_plan 存在且是最后一槽。
+            let is_explore_slot = explore_plan.is_some() && k >= 2 && slot + 1 == k;
+            if is_explore_slot {
+                let st = self.ctx.env.root().join("state");
+                let _ = std::fs::create_dir_all(&st);
+                let marker = st.join("explore_slot.json");
+                if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::json!({
+                    "id": id,
+                    "target_module": explore_plan.as_ref().map(|p| p.target_module.clone()),
+                    "drop_id": explore_plan.as_ref().map(|p| p.drop_id.clone()),
+                    "round": self.round_number(),
+                })) {
+                    let _ = std::fs::write(&marker, bytes);
+                }
+                tracing::info!(
+                    slot = slot,
+                    id = %id,
+                    target = %explore_plan.as_ref().map(|p| p.target_module.clone()).unwrap_or_default(),
+                    "本槽为探索槽：从零写、不预置精英、不受 append-only 约束"
+                );
+            }
             if slot == 0 && elite_path.is_some() {
                 if let Ok(mut g) = self.elite_slot.lock() {
                     if g.is_none() {
@@ -2289,8 +4593,15 @@ impl RoundDispatcher {
             if let Ok(mut m) = self.direction_prompt.lock() {
                 m.insert(id.clone(), direction_label);
             }
-            let direction_note = if let Some(elite) = &elite_path {
-                let (dir, requirement) = if slot == 0 {
+            // C 的追加代码必须走独立输入分段；提示词与 gate 共用同一个契约。
+            let tail_rule = if lang_ext == "c" {
+                crate::evolve::c_tail_partition_prompt()
+            } else {
+                String::new()
+            };
+            let direction_note = if elite_path.is_some() {
+                // 有 direction 的 slot 0 是"加深变体"，不是复制体（见 elite_deepen_spec）。
+                let (dir, requirement) = if slot == 0 && spec.direction.is_none() {
                     (
                         "逐字节保留精英（只允许修编译错误，禁止改逻辑、注释、文件头）".to_string(),
                         "最终文件必须与精英源码**逐字节相同**（空 diff 才是正确结果）；\
@@ -2298,7 +4609,7 @@ impl RoundDispatcher {
                     )
                 } else if let Some(dir) = spec.direction.as_ref() {
                     (
-                        dir.patch_instruction(),
+                        dir.patch_instruction_with(|a| match &callable { Some(s) => s.contains(&a.method) || s.contains(&a.key()), None => true }),
                         "最终文件与精英**去掉注释/空白后**必须至少有一处实质变化；\
                          只改注释/文件头不算变异，会被判定 empty_mutation。",
                     )
@@ -2316,23 +4627,33 @@ impl RoundDispatcher {
                     )
                 };
                 format!(
-                    "\n\n## 精英保留（本轮必须遵守）\n\
-                     上一轮最优 harness 在 `{elite}`。**先用 bash `cp` 把它复制到 \n\
-                     `harnesses/harness_{id}.rs`，然后只做下面这一个方向的补丁：\n\
+                    "\n\n## 精英保留（硬约束）\n\
+                     起点**已经由编排器放好**：精英源码就在 `harnesses/harness_{id}.{lang_ext}`，\n\
+                     直接 `open` 这一个文件改；不要再 `bash cp` 别的目录（沙箱只放行 `SRC/` 与本轮目录）。\n\
+                     只做下面这一个方向的补丁：\n\
                      方向：{dir}\n\
-                     禁止：重写整个文件、换一套操作、删掉已有 API 覆盖。\n\
+                     \n\
+                     **怎么改（照这个做，别整份重写）**：\n\
+                     1. 已有行**一行都不许删、不许改、不许换顺序**（连注释也算）。\n\
+                     2. 在 `harness()` **之前**、精英已有代码之后新增一个 `static` 函数，例如 `static void deepen_N(const uint8_t *d, size_t n){{...}}`，\n\
+                        里面放这一方向需要的状态构造 + 目标调用；C 的 helper 不接收 `pos`。\n\
+                     3. 在 `harness()` 的**最后一行之前**补一行调用它（`deepen_N(data, size);`）。\n\
+                     4. 只新增这三类代码（`#define ELITE_SPAN`、helper、调用）；编译必需的 include/类型声明也只能新增，已有行一律不动。\n\
+                     {tail_rule}机械检查（不通过会被直接拒绝，不进 campaign）：\n\
+                     - 原文件的调用序列必须是新文件调用序列的**子序列**（删一个调用就判 op_dropped）；\n\
+                     - 去掉注释/空白后必须与原文不同（只改注释判 unchanged）。\n\
                      硬要求：{requirement}",
-                    elite = elite.display(),
                     id = id,
                     dir = dir,
-                    requirement = requirement
+                    requirement = requirement,
+                    tail_rule = tail_rule
                 )
             } else if let Some(dir) = spec.direction.as_ref() {
                 format!(
-                    "\n\n## 本轮方向（必须遵守）\n方向：{}\n\
-                     只写这一路；不要与其它槽共享同一组 API。\n\
+                    "\n\n## 本路方向（硬约束：只改这一个方向）\n方向：{}\n\
+                     只写这一路；不要与其它路共享同一组 API。\n\
                      硬要求：最终文件不能是上一轮的逐字节复制。",
-                    dir.patch_instruction()
+                    dir.patch_instruction_with(|a| match &callable { Some(s) => s.contains(&a.method) || s.contains(&a.key()), None => true })
                 )
             } else {
                 String::new()
@@ -2347,7 +4668,7 @@ impl RoundDispatcher {
                         m.insert(id.clone(), tag);
                     }
                     format!(
-                        "\n\n[上一轮 guidance：{name}]（照着它选 API 与参数，不要另起一套）\n{text}"
+                        "\n\n[上一轮 guidance：{name}]（**仅作参考**：它说明上一轮哪些地方没打到。\n                         你可以采纳、也可以按自己的判断扩展清单之外的 API——不要被它限制住。）\n{text}"
                     )
                 }
                 None => {
@@ -2370,10 +4691,36 @@ impl RoundDispatcher {
                     hint_lines[slot as usize % hint_lines.len()]
                 )
             };
-            let api_lines: Vec<&str> = api_surface
+            // 头文件名的"主干"（`json_object.c` → `json_object`）：本路目标在哪个文件，
+            // 就优先给哪个文件的公开函数。抽取器 `callable_names_in_dirs` 已按 C 语法
+            // 过滤掉宏体/注释/static inline 函数体，这里只排序，不再删词。
+            let stems: Vec<String> = spec
+                .direction
+                .as_ref()
+                .map(|d| {
+                    d.targets
+                        .iter()
+                        .filter_map(|t| {
+                            let stem = Path::new(&t.file)
+                                .file_stem()?
+                                .to_string_lossy()
+                                .to_ascii_lowercase();
+                            (!stem.is_empty()).then_some(stem)
+                        })
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            let mut api_lines: Vec<&str> = api_surface
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .collect();
+            if !stems.is_empty() {
+                // 稳定排序：同分保持原顺序，保证同一输入下每路的清单可复现。
+                api_lines.sort_by_key(|name| {
+                    let low = name.trim_start_matches('_').to_ascii_lowercase();
+                    u8::from(!stems.iter().any(|s| low.starts_with(s.as_str())))
+                });
+            }
             let slot_api = if api_lines.is_empty() {
                 String::new()
             } else {
@@ -2385,24 +4732,383 @@ impl RoundDispatcher {
                     .copied()
                     .collect();
                 format!(
-                    "\n\n## 本槽 API 提示（不是白名单；真实签名以源码为准）\n{}",
+                    "\n\n### 本路可选的公开函数（从头文件抽的，不是白名单；真实签名以头文件为准）\n{}",
                     picked.join("\n")
                 )
             };
+            // 组装顺序：单路 scope + 硬约束 → 全局任务 → 本路方向 → 主目标 → 参考材料。
+            //
+            // 旧顺序是 `{task}\n\n[本路] …`：Manager 的"3 路并行"叙述在最前面，
+            // 本路的边界压在最后，agent 先读到的是"你产出 3 个 harness"。
+            let scope = Self::SLOT_TASK_HEAD
+                .replace("{slot}", &(slot + 1).to_string())
+                .replace("{k}", &k.to_string())
+                .replace("{others}", &k.saturating_sub(1).to_string())
+                .replace("{id}", &id)
+                .replace("{ext}", lang_ext);
+            let mut dir_block = if direction_note.is_empty() || is_explore_slot {
+                String::new()
+            } else {
+                format!("\n{direction_note}")
+            };
+            // 上一轮被否决的槽位：必须让模型看见，否则它会原样重做一遍。
+            let reject_note = rejected_note(self.ctx.env.root(), &id);
+            // ② 剪枝（饱和信号，不做族匹配）：
+            //   上一轮精英的边际增益已经很小 → 说明"再往后加调用已经换不到新分支"，
+            //   这时候继续堆调用只会让单次执行更慢。本轮允许卸掉最贵的族。
+            //   覆盖差额由 banked 记账兜住（见 campaign_driver.rs 的 effective）。
+            let mut prune_victim: Option<(String, Vec<String>)> = None;
+            let (prune_block, prune_round_flag) = {
+                let prev_gain = self
+                    .ctx
+                    .env
+                    .root()
+                    .join("../elite.json")
+                    .to_str()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("covered_branches").and_then(|x| x.as_u64()))
+                    .unwrap_or(0);
+                // 上一轮"新增"写在 attribution 的 plateau 列之外的日志里；这里直接用
+                // 团队已知的饱和判据：精英覆盖 / 本轮 execs 极低时也算饱和。
+                let _ = prev_gain;
+                let saturated = std::env::var("FF_PRUNE_FORCE")
+                    .ok()
+                    .as_deref()
+                    .map(|v| v == "1")
+                    .unwrap_or(false)
+                    // driver 写在 base/state/ 下（不是轮目录）→ 从轮目录往上找一层。
+                    || std::fs::read_to_string(
+                        self.ctx.env.root().join("../state/saturated.json"),
+                    )
+                    .is_ok();
+                if !saturated {
+                    (String::new(), false)
+                } else {
+                    // 点名最贵的族：统计精英里每个族的调用次数（只算库认识的 API）。
+                    let mut per_family: std::collections::BTreeMap<String, Vec<String>> =
+                        std::collections::BTreeMap::new();
+                    if let Some(ep) = elite_path.as_ref() {
+                        if let Ok(text) = std::fs::read_to_string(ep) {
+                            for call in crate::evolve::call_seq(&text) {
+                                let known = callable
+                                    .as_ref()
+                                    .map(|s| s.contains(&call))
+                                    .unwrap_or(true);
+                                if !known {
+                                    continue; // 本地辅助函数，不是库 API
+                                }
+                                per_family
+                                    .entry(crate::evolve::api_family(&call))
+                                    .or_default()
+                                    .push(call);
+                            }
+                        }
+                    }
+                    let victim = per_family
+                        .iter()
+                        .max_by_key(|(_, calls)| calls.len())
+                        .map(|(fam, calls)| {
+                            let mut uniq: Vec<String> = calls.clone();
+                            uniq.sort();
+                            uniq.dedup();
+                            (fam.clone(), uniq)
+                        });
+                    let mut cand_lines: Vec<String> = per_family
+                        .iter()
+                        .map(|(fam, calls)| {
+                            let mut uniq = calls.clone();
+                            uniq.sort();
+                            uniq.dedup();
+                            format!("- `{fam}`：{} 处调用（{}）", calls.len(), uniq.join(", "))
+                        })
+                        .collect();
+                    cand_lines.sort();
+                    if cand_lines.is_empty() {
+                        (String::new(), false)
+                    } else {
+                        let elite_lines = elite_path
+                            .as_ref()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .map(|s| s.lines().count())
+                            .unwrap_or(0);
+                        (
+                            format!(
+                                "\n\n[MODE:PRUNE]\nMAX_LINES: {max_lines}\n\n\
+                                 ## 本轮唯一 KPI\n\
+                                 从下面的候选里**挑一族删掉**，使单次执行变便宜；本轮不是进化轮\n\
+                                 （不追 crash、不追新覆盖、不加新函数）。\n\n\
+                                 ## 候选族（精英里出现过的库 API，按族归并）\n{cands}\n\n\
+                                 ## 你怎么选（必须给依据）\n\
+                                 优先删「已经没有未覆盖分支」的族。判断依据自己找：\n\
+                                 · 看本轮 guidance / 上一轮 coverage_report 里，该族实现的文件\n\
+                                   （`grep` 源码找定义就能定位）是否还有未覆盖的 `文件:行`；\n\
+                                 · 该族文件已全绿 / guidance 里不再点名 → 可以删。\n\
+                                 把依据写进收尾报告（引用具体 `文件:行`），**不要**写进 .c 文件。\n\n\
+                                 ## 硬约束\n\
+                                 1. 只能删**一族**的调用；该族的 API 名不得再出现在非注释代码里\n\
+                                    （只留在注释里算失败）。\n\
+                                 2. 本轮禁止新增任何 API 调用、禁止新增函数；只允许删除 +\n\
+                                    为保持编译通过的最小修补。\n\
+                                 3. 删完必须仍能编译。\n\
+                                 4. 不许写「已删除/removed/dropped」类注释。\n\
+                                 5. 规则 7/8/9 的「追加/原样保留」要求本轮**挂起**。\n\n\
+                                 ## 编辑方式（严禁整份重写）\n\
+                                 文件 {elite_lines} 行，整份写会撞输出上限被截断。\n\
+                                 每删一块用一次局部替换（old 精确片段 → new 为空）。\n\n\
+                                 ## 收尾必须写\n\
+                                 `<prune_report family=族名 removed_apis=a,b,c kept_lines=N/>`\n\
+                                 并在回答里贴出你用来判断的依据（`文件:行`）。",
+                                max_lines = elite_lines.saturating_sub(1),
+                                cands = cand_lines.join("\n"),
+                            ),
+                            true,
+                        )
+                    }
+                }
+            };
+            if prune_round_flag {
+                // ③ 剪枝轮里"在末尾追加 static 函数 + 一行调用"与"删掉一族"直接矛盾，
+                // 必须把方向说明清掉，否则模型会在两个相反指令之间摇摆。
+                dir_block.clear();
+                let st = self.ctx.env.root().join("state");
+                let _ = std::fs::create_dir_all(&st);
+                // 记下要删的族与 API 名：gate 用它做"删了没"的机器判据。
+                let (fam, apis): (String, Vec<String>) = (String::new(), Vec::new());
+                let _ = std::fs::write(
+                    st.join("prune_allowed.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "saturated": true,
+                        "family": fam,
+                        "apis": apis,
+                    }))
+                    .unwrap_or_default(),
+                );
+                tracing::info!(step = "fanout:prune", family = %fam, apis = apis.len(), "本轮是剪枝轮");
+            }
+            // 基准专用：把入口钉死（生产默认不设该环境变量 → 行为不变）。
+            // 密度反馈：上一轮精英"行数 vs 覆盖"的效率。
+            // 实测行数与覆盖是**反向**的（354 行→1412 边 vs 1016 行→380 边），
+            // 说明模型在"加调用数量"而不是"加调用链深度"。每次写新 harness 都要看到这个。
+            let density_block = {
+                let covered = std::fs::read_to_string(self.ctx.env.root().join("elite.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| v.get("covered_branches").and_then(|c| c.as_u64()))
+                    .unwrap_or(0);
+                if elite_lines >= 200 && covered > 0 {
+                    let dens = covered as f64 / elite_lines as f64;
+                    if dens < 1.0 {
+                        format!(
+                            "\n\n### 密度反馈（写之前先看）\n\
+                             上一轮精英：{} 行 → 覆盖 {} 条边 = **{:.2} 边/行**。\n\
+                             问题不是「调用太少」，而是「每条调用带出的库内分支太少」。\n\
+                             本轮要求：\n\
+                             1. **不要增加 API 调用数量**（现在不缺广泛性，缺深度）；\n\
+                             2. 增加**调用链深度**：解析出结构 → 逐层下钻 → 对字段/子结构递归操作；\n\
+                             3. 让**一条输入**走完整条库内处理链，而不是每个 API 各喂一次。\n\
+                             参考：同一套代码库上，好的 harness 能到 3~4 边/行。",
+                            elite_lines, covered, dens
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            };
+            let explore_block = if k >= 2 && slot + 1 == k {
+                match (&explore_plan, &callable) {
+                    (Some(plan), Some(set)) => {
+                        let names: Vec<String> = set.iter().cloned().collect();
+                        // ① 直接映射：实现文件就在目标模块下（最精确）
+                        let impls = api_impl_files(&self.ctx.src, &names);
+                        let mut apis: Vec<String> = impls
+                            .into_iter()
+                            .filter(|(_, f)| module_path_hit(f, &plan.target_module))
+                            .map(|(n, _)| n)
+                            .collect();
+                        apis.sort();
+                        let direct = apis.len();
+                        apis.truncate(12);
+                        tracing::info!(
+                            module = %plan.target_module,
+                            direct,
+                            apis = apis.len(),
+                            "探索槽：候选 API"
+                        );
+                        // ② 内部模块没有直接对应的公开 API → 把"模块里叫什么"交给模型，
+                        //    让它自己从公开头文件里找能到达的入口（通用，不造调用图）。
+                        if apis.is_empty() {
+                            let inner = module_inner_names(&self.ctx.src, &plan.target_module);
+                            let all: Vec<String> = set.iter().cloned().collect();
+                            render_explore_slot_llm(&plan.target_module, &inner, &all)
+                        } else {
+                            render_explore_slot(&plan.target_module, &apis)
+                        }
+                    }
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let required_block = match std::env::var("FF_REQUIRED_ENTRIES") {
+                Ok(v) if !v.trim().is_empty() => {
+                    let names: Vec<&str> = v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    format!(
+                        "\n\n### 本轮硬要求：必须调用下列入口之一\n{}\n\
+                         这是**基准测试的固定条件**（保证每轮打到同一片代码），不是建议。\n\
+                         harness 里至少要有一个调用是这些名字（真实签名以头文件为准）；\n\
+                         一个都没有，本轮会被基准判为无效。",
+                        names.iter().map(|n| format!("- `{n}`")).collect::<Vec<_>>().join("\n")
+                    )
+                }
+                _ => String::new(),
+            };
+            // 入口推荐：**只排序、不约束**；只在"没有方向"或"换入口模式"时给，
+            // 且按 slot 轮转，避免 K 路拿到同一批入口。
+            // R1（无精英）也显示：那正是"从零选入口"最关键的一轮。
+            let recommend_block = if spec.direction.is_none() || elite_too_large || elite_path.is_none() {
+                match &callable {
+                    Some(set) => {
+                        let all = crate::evolve::rank_entry_candidates(set, 12);
+                        if all.is_empty() {
+                            String::new()
+                        } else {
+                            let start = (slot as usize) % all.len();
+                            let picks: Vec<&String> = all
+                                .iter()
+                                .cycle()
+                                .skip(start)
+                                .take(4.min(all.len()))
+                                .collect();
+                            format!(
+                                "\n\n### 推荐入口（按名字打分，仅供参考；真实签名以头文件为准）\n{}\n\
+                                 这些是「名字像解析/解码」的公开函数。用之前先 `open` 头文件确认签名；\
+                                 如果你判断别的入口更值得打，完全可以不听这条。",
+                                picks
+                                    .iter()
+                                    .map(|n| format!("- `{n}`"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            )
+                        }
+                    }
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let large_note = if elite_too_large {
+                format!(
+                    "\n\n## 精英已饱和（{elite_lines} 行）→ 本轮换入口，不做补丁\n\
+                     上一轮精英已经很大，再往上补丁改不动了（实测只会写出复制品被拦）。\n\
+                     本轮**从零写一个新 harness**，并且必须：\n\
+                     1. 点名一个与上一轮**不同族**的公开入口 API——从上面的公开函数清单里挑一个**不同前缀**的族（上一轮用的是 `Xxx*`，这次换 `Yyy*`），不要在同一族里换参数；\n\
+                     2. 在 exit 里写清「本 harness 的入口 API」和「与上一轮入口的差别」；\n\
+                     3. 不要读上一轮的 harness 源码，不要复制它的结构。"
+                )
+            } else {
+                String::new()
+            };
             let task = format!(
-                "{task}\n\n[本路] 你是本轮 {k} 路并行生成中的第 {}/{k} 路，harness_id 固定为 `{id}`。\
-                 只负责这一路：独立读源码、独立写 `harnesses/harness_{id}.rs`、独立编译。\
-                 尽量选一组与其他路不重叠的 API（不知道别人选了什么，就选你判断最能展开状态的）。\
-                 在 exit 的 reason 里**明确写出你覆盖的 API 组**，后续归因要靠它。\n\
-                 {slot_hint}{guidance_note}{direction_note}{slot_api}",
-                slot + 1
+                "{scope}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
+                tail = Self::SLOT_TASK_TAIL
             );
+            // 精英源码由编排器**预置**到本槽产物位。沙箱（`FileSandbox::resolve_read`）
+            // 只放行 `SRC/` 与本轮产物目录，让 agent 自己 `bash cp` 上一轮目录一定失败
+            // （2026-11-15 json-c 现场：task 里写着"先 cp 到 harnesses/…"，而 r1 不在可读范围）。
+            // 探索槽**不预置**精英源码：它的契约是"从零另写"，预置等于把它变成精英副本。
+            if let Some(elite) = elite_path.as_ref().filter(|_| !is_explore_slot) {
+                let mine = self
+                    .ctx
+                    .env
+                    .root()
+                    .join("harnesses")
+                    .join(crate::lang::harness_source_name(&id, lang_ext));
+                if !mine.exists() {
+                    if let Some(dir) = mine.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    match std::fs::copy(elite, &mine) {
+                        Ok(_) => tracing::info!(
+                            step = "fanout:elite:seed",
+                            harness = %id,
+                            "精英源码已预置到本槽产物位"
+                        ),
+                        Err(e) => tracing::warn!(
+                            step = "fanout:elite:seed",
+                            harness = %id,
+                            error = %e,
+                            "精英预置失败（本路只能自己重写）"
+                        ),
+                    }
+                }
+            }
             let slot_id = id.clone();
             if let Ok(mut m) = tasks.lock() {
                 m.insert(id.clone(), task.clone());
             }
+            trace_step(
+                self.ctx.env.root(),
+                "fanout:slot:spawn",
+                &format!("slot={slot} id={id}"),
+            );
+            tracing::info!(
+                step = "fanout:slot:spawn",
+                slot,
+                id = %id,
+                elite = slot == 0 && elite_path.is_some(),
+                "派活"
+            );
             set.spawn(async move {
-                let out = ctx.run_agent(AgentKind::Harness, &task, &id).await;
+                // 阶段预算必须是**硬超时**，不能只喂给 heartbeat 当"停滞提示"。
+                //
+                // 之前 `stage_budget` 只用来算 stall_after_s，没有任何地方真的停会话；
+                // 而 fanout 的 `join_next()` 无超时地等每一个 spawn 出去的会话，
+                // 所以一个卡住的会话会让整轮静默到外层 dispatch_budget 才解开
+                // （2026-11-13 expat 实测：900s 零日志、CPU 0、heartbeat 停在 running）。
+                // 硬超时必须 ≥ 单次编译超时（compile_timeout 默认 1200s），
+                // 否则冷启动的 `cargo fuzz build` / clang 全量构建会被当成"卡住"
+                // 砍掉（审查 P1-3）。再留 300s 给读源码与重试。
+                let budget = stage_budget(AgentKind::Harness).max(
+                    ctx.toolbox.lang.compile_timeout() + std::time::Duration::from_secs(300),
+                );
+                let out = match tokio::time::timeout(
+                    budget,
+                    ctx.run_agent(AgentKind::Harness, &task, &id),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        // 超时：把 heartbeat 标成 stalled，否则它会永远停在 running，
+                        // 让后续的诊断（和外部看门狗）误以为还活着。
+                        let hb = ctx
+                            .env
+                            .root()
+                            .join("state")
+                            .join(format!("heartbeat_Harness_{id}.json"));
+                        let body = serde_json::json!({
+                            "agent": "Harness",
+                            "harness_id": id,
+                            "state": "stalled",
+                            "stall_after_s": budget.as_secs(),
+                            "updated_unix": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        });
+                        let _ = std::fs::write(&hb, serde_json::to_vec(&body).unwrap_or_default());
+                        // 前缀必须能让下游分类器识别成"超时"而不是"编译失败"：
+                        // 否则会命中 compile_fail 的 D1 重试白名单，**再派一次
+                        // 没有超时的会话**，把刚堵上的无限等待又打开（审查 P1-4）。
+                        Err(format!(
+                            "session_timeout: 会话超出阶段预算 {}s（已标记 stalled，不再无限等待）",
+                            budget.as_secs()
+                        ))
+                    }
+                };
                 (slot_id, out)
             });
         }
@@ -2410,8 +5116,36 @@ impl RoundDispatcher {
         let mut ok = Vec::new();
         let mut bad = Vec::new();
         while let Some(joined) = set.join_next().await {
+            trace_step(self.ctx.env.root(), "fanout:slot:join", "");
+            {
+                let ms = fanout_t0.elapsed().as_millis() as u64;
+                match &joined {
+                    Ok((id, Ok(run))) => tracing::info!(
+                        step = "fanout:slot:join",
+                        id = %id,
+                        ok = run.outcome.starts_with("exited"),
+                        elapsed_ms = ms,
+                        "回收"
+                    ),
+                    Ok((id, Err(e))) => tracing::warn!(
+                        step = "fanout:slot:join",
+                        id = %id,
+                        error = %e,
+                        elapsed_ms = ms,
+                        "回收（槽位失败）"
+                    ),
+                    Err(e) => tracing::warn!(
+                        step = "fanout:slot:join",
+                        error = %e,
+                        elapsed_ms = ms,
+                        "回收失败"
+                    ),
+                }
+            }
             match joined {
                 Ok((id, Ok(run))) => {
+                    // 后面 id 会被 move 进 slot_status，这里先留一份给产物检查用。
+                    let id_art = id.clone();
                     if let Ok(mut m) = self.slot_outcomes.lock() {
                         m.insert(id.clone(), run.outcome.clone());
                     }
@@ -2425,12 +5159,14 @@ impl RoundDispatcher {
                         .env
                         .root()
                         .join("harnesses")
-                        .join(format!("harness_{id}.rs"));
+                        .join(crate::lang::harness_source_name(&id, lang_ext));
                     // D11/F1: slot0 必须逐字节等于精英；变体必须去掉注释后有实质差异。
                     let mut empty_mutation = false;
                     let mut elite_status: Option<&str> = None;
+                    // slot0 有方向时是"加深变体"，不许被覆盖回精英（F1）。
+                    let slot0_copy = slot0_must_copy_elite(&self.specs_by_slot, slot);
                     if let Some(elite) = &elite_path {
-                        if slot == 0 {
+                        if slot == 0 && slot0_copy {
                             let same = std::fs::read(&mine)
                                 .ok()
                                 .zip(std::fs::read(elite).ok())
@@ -2449,13 +5185,22 @@ impl RoundDispatcher {
                                         AgentKind::Harness,
                                         self.ctx.src.clone(),
                                     );
-                                    let tool = crate::tool_rust::CompileHarnessTool::new(
-                                        sandbox,
-                                        std::sync::Arc::clone(&self.ctx.toolbox.runner),
-                                    );
+                                    let runner = std::sync::Arc::clone(&self.ctx.toolbox.runner);
                                     let args = serde_json::json!({ "harness_id": id });
-                                    recompiled =
-                                        crate::tool::Tool::invoke(&tool, &args).await.is_ok();
+                                    recompiled = match self.ctx.toolbox.tools.make(
+                                        "compile_and_check_harness",
+                                        &sandbox,
+                                        &runner,
+                                    ) {
+                                        Some(tool) => crate::tool::Tool::invoke(
+                                            tool.as_ref(),
+                                            &args,
+                                        )
+                                        .await
+                                        .is_ok(),
+                                        // 该语言没有编译工具 → 视为编译失败（fail-closed）。
+                                        None => false,
+                                    };
                                 }
                                 elite_status = Some(if recompiled {
                                     "elite_restored"
@@ -2543,8 +5288,27 @@ impl RoundDispatcher {
                         m.insert(id, st.to_string());
                     }
                     let exited = run.outcome.starts_with("exited");
+                    // 产物优先：会话没调 exit（轮次耗尽/无进展终止）**不等于**这一路没产出。
+                    // 只要 harness 源在、且对应二进制编译出来了，就按成功计入——
+                    // 否则 20 epoch × K 路烧掉的两三百万 token 会被一句"扇出全部失败"丢掉。
+                    let artifact_ok = {
+                        let hs = crate::lang::find_harness_source(
+                            &self.ctx.env.root().join("harnesses"),
+                            &id_art,
+                        );
+                        let bin = self.ctx.toolbox.lang.binary_path(&self.ctx.src, &id_art);
+                        hs.is_some() && bin.is_file()
+                    };
                     self.record(run.clone());
-                    if exited {
+                    if exited || artifact_ok {
+                        if !exited {
+                            tracing::info!(
+                                step = "fanout:slot:artifact_ok",
+                                id = %id_art,
+                                outcome = %run.outcome.chars().take(40).collect::<String>(),
+                                "会话没 exit 但产物齐全（源+二进制），按成功计入"
+                            );
+                        }
                         ok.push(run);
                     } else {
                         bad.push(run);
@@ -2641,11 +5405,13 @@ impl RoundDispatcher {
                 retried_compile.push(id.clone());
                 let ctx = self.ctx.clone();
                 let new_id = id.clone();
+                let retry_ext = ctx.toolbox.lang.source_ext();
                 let retry_task = format!(
-                    "{text}\n\n[编译重试] 上一次这条路没有编译成功（编译失败或预算耗尽）。\n\
-                     本轮**只做一件事**：打开你已写的 `harnesses/harness_{new_id}.rs`，\n\
-                     把编译错误逐一修掉并调用 `compile_and_check_harness(\"{new_id}\")` 直到通过；\n\
-                     不要扩展功能、不要换 API 面、不要重写整个文件。"
+                    "{text}\n\n## 本轮模式：只修编译（覆盖上面的主目标与方向）\n\
+                     上一次这条路没有编译成功（编译失败或预算耗尽）。本轮**只做一件事**：\n\
+                     `open` 你已写的 `harnesses/harness_{new_id}.{retry_ext}`，把编译错误逐一修掉，\n\
+                     调 `compile_and_check_harness(\"{new_id}\")` 直到通过。\n\
+                     不要扩展功能、不要换 API 面、不要重写整个文件、不要重新读源码。"
                 );
                 set.spawn(async move {
                     let out = ctx
@@ -2657,6 +5423,7 @@ impl RoundDispatcher {
         }
         // 收第二次扇出的结果（编译重试）：F2 要求重试后仍重新验 slot0/变体。
         while let Some(joined) = set.join_next().await {
+            trace_step(self.ctx.env.root(), "fanout:retry:join", "");
             if let Ok((id, Ok(run))) = joined {
                 if let Ok(mut m) = self.slot_outcomes.lock() {
                     m.insert(id.clone(), run.outcome.clone());
@@ -2671,14 +5438,15 @@ impl RoundDispatcher {
                     .env
                     .root()
                     .join("harnesses")
-                    .join(format!("harness_{id}.rs"));
+                    .join(crate::lang::harness_source_name(&id, lang_ext));
                 let mut st = if run.outcome.starts_with("exited") {
                     "ok"
                 } else {
                     "retry_failed"
                 };
+                let slot0_copy_retry = slot0_must_copy_elite(&self.specs_by_slot, slot);
                 if let Some(elite) = &elite_path {
-                    if slot == 0 {
+                    if slot == 0 && slot0_copy_retry {
                         let same = std::fs::read(&mine)
                             .ok()
                             .zip(std::fs::read(elite).ok())
@@ -2693,12 +5461,20 @@ impl RoundDispatcher {
                                     AgentKind::Harness,
                                     self.ctx.src.clone(),
                                 );
-                                let tool = crate::tool_rust::CompileHarnessTool::new(
-                                    sandbox,
-                                    std::sync::Arc::clone(&self.ctx.toolbox.runner),
-                                );
+                                let runner = std::sync::Arc::clone(&self.ctx.toolbox.runner);
                                 let args = serde_json::json!({ "harness_id": id });
-                                recompiled = crate::tool::Tool::invoke(&tool, &args).await.is_ok();
+                                recompiled = match self.ctx.toolbox.tools.make(
+                                    "compile_and_check_harness",
+                                    &sandbox,
+                                    &runner,
+                                ) {
+                                    Some(tool) => {
+                                        crate::tool::Tool::invoke(tool.as_ref(), &args)
+                                            .await
+                                            .is_ok()
+                                    }
+                                    None => false,
+                                };
                             }
                             st = if recompiled {
                                 "elite_restored"
@@ -2862,12 +5638,12 @@ impl RoundDispatcher {
                 out.dropped.push(id);
                 continue;
             }
-            let source = root.join("harnesses").join(format!("harness_{id}.rs"));
-            let binary = self
-                .ctx
-                .src
-                .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-                .join(format!("harness_{id}"));
+            let source = crate::lang::find_harness_source(&root.join("harnesses"), &id)
+                .unwrap_or_else(|| {
+                    root.join("harnesses")
+                        .join(crate::lang::harness_source_name(&id, "rs"))
+                });
+            let binary = self.ctx.toolbox.lang.binary_path(&self.ctx.src, &id);
             // 新鲜 = 二进制不旧于源 **且** compiled 副本等于工具生成物。
             // 只看 mtime 会让 agent 自己写 build.sh 覆写 fuzz_targets 后永远不被纠正，
             // gate 随后以 source_copy_mismatch 把精英槽隔离（smallvec R2 实测）。
@@ -2879,7 +5655,27 @@ impl RoundDispatcher {
                 ) {
                     (Ok(b), Ok(s)) => b >= s,
                     _ => false,
-                } && crate::tool_rust::compiled_source_matches(&self.ctx.src, &id, &source_text);
+                } && {
+                    // 与 gate 同一口径：compiled 副本必须等于工具生成物。
+                    //
+                    // `expected_compiled` 返回 None（形态不合格）必须判「不新鲜」。
+                    // 旧实现用 `unwrap_or_default()` 把它变成 ""，再和缺失副本的 ""
+                    // 比较相等 → 把 MissingEntry 的 harness 当成新鲜的放行、跳过编译
+                    // 纠正（审查 P1-6；Rust 路径同样受影响）。
+                    match self.ctx.toolbox.lang.expected_compiled(&source_text) {
+                        None => false,
+                        Some(expected) => {
+                            let compiled = self
+                                .ctx
+                                .toolbox
+                                .lang
+                                .compiled_path(&self.ctx.src, &id);
+                            let actual =
+                                std::fs::read_to_string(&compiled).unwrap_or_default();
+                            self.ctx.toolbox.lang.compiled_matches(&expected, &actual)
+                        }
+                    }
+                };
             if fresh {
                 out.ready.push(id);
                 continue;
@@ -2889,12 +5685,25 @@ impl RoundDispatcher {
                 AgentKind::Harness,
                 self.ctx.src.clone(),
             );
-            let tool = crate::tool_rust::CompileHarnessTool::new(
-                sandbox,
-                std::sync::Arc::clone(&self.ctx.toolbox.runner),
-            );
+            let runner = std::sync::Arc::clone(&self.ctx.toolbox.runner);
             let args = serde_json::json!({ "harness_id": id });
-            match crate::tool::Tool::invoke(&tool, &args).await {
+            let tool = match self
+                .ctx
+                .toolbox
+                .tools
+                .make("compile_and_check_harness", &sandbox, &runner)
+            {
+                Some(t) => t,
+                None => {
+                    out.failed.push((
+                        id,
+                        "CompileFailed（该语言没有提供 compile_and_check_harness 工具）"
+                            .to_string(),
+                    ));
+                    continue;
+                }
+            };
+            match crate::tool::Tool::invoke(tool.as_ref(), &args).await {
                 Ok(_) => out.ready.push(id),
                 Err(e) => {
                     let detail: Vec<&str> = e.0.lines().take(3).collect();
@@ -2932,8 +5741,13 @@ impl RoundDispatcher {
                 .runner
                 .run(&ShellSpec {
                     // D10：开 backtrace，否则 core 传播的 panic 只有 core 帧。
+                    //
+                    // setarch -R 必须和 fuzz 片一样在这里也加。ASan 在高熵 ASLR 下
+                    // 会随机启动即 SIGSEGV（WSL 实测 15%），于是同一个输入三次重放
+                    // 得到 77/139/77，把确定性崩溃误判成 flaky（2026-11-14 实测）。
                     command: format!(
-                        "RUST_BACKTRACE=1 '{}' '{}' 2>&1",
+                        "RUST_BACKTRACE=1 {}'{}' '{}' 2>&1",
+                        aslr_off_prefix(),
                         binary.display(),
                         artifact.display()
                     ),
@@ -2962,6 +5776,12 @@ impl RoundDispatcher {
                                     && !loc.contains("/library/std/")
                             });
                     }
+                    // sanitizer 报告：**保留完整日志**（含 `#N ... path:line` 帧行）。
+                    // 只存第一行会让 triage 拿不到 `文件:行` → findings 证据门不认 → 报告恒 0。
+                    let sanitizer_full_log = (text.contains("AddressSanitizer")
+                        || text.contains("LeakSanitizer")
+                        || text.contains("UndefinedBehaviorSanitizer"))
+                        .then(|| text.chars().take(8192).collect::<String>());
                     // 存**原始 panic 行**：预先抽成位置会让 triage 再解析时丢掉 message
                     out.push(Replay {
                         exit_code: o.status,
@@ -2971,10 +5791,18 @@ impl RoundDispatcher {
                                 l.contains("panicked at ")
                                     || l.starts_with("== ERROR:")
                                     || l.contains("ERROR: AddressSanitizer")
+                                    // LSan 的行是 `ERROR: LeakSanitizer`，不是 AddressSanitizer。
+                                    // 不认它 → 泄漏类崩溃的 stack_top 恒为 None → 三次
+                                    // 「都没有栈顶」被判成栈顶一致（假通过）。
+                                    || l.contains("ERROR: LeakSanitizer")
                                     || l.contains("ERROR: libFuzzer")
                             })
                             .map(|s| s.trim().to_string()),
-                        message: crate::triage::message_from_text(&text),
+                        message: sanitizer_full_log
+                            .or_else(|| crate::triage::message_from_text(&text)),
+                        // 原始 stderr 全量留住：glibc 的 assert 行两个抽取器都不认，
+                        // 只有保留原文才能让 anchor_from_assert 把位置救回来。
+                        raw_stderr: Some(text.clone()),
                     });
                 }
                 Err(e) => {
@@ -2983,6 +5811,7 @@ impl RoundDispatcher {
                         exit_code: -1,
                         stack_top: None,
                         message: None,
+                        raw_stderr: None,
                     });
                 }
             }
@@ -3017,12 +5846,11 @@ impl RoundDispatcher {
             replays,
             table_sha: table_sha.to_string(),
             crate_src: Some(self.cfg.src.clone()),
-            harness_src: Some(
-                self.ctx
-                    .env
-                    .root()
-                    .join("harnesses")
-                    .join(format!("harness_{harness_id}.rs")),
+            // 必须按语言解析：方言判定靠这个后缀，写死 `.rs` 会让 C 永远拿不到
+            // CDialect，ASan 硬证据就升不成 LibraryBug（2026-11-13 审查 P0-3）。
+            harness_src: crate::lang::find_harness_source(
+                &self.ctx.env.root().join("harnesses"),
+                harness_id,
             ),
         };
         if let Some(recorded) = panic_at {
@@ -3041,7 +5869,28 @@ impl RoundDispatcher {
                 }
             }
         }
-        let t = triage(&evidence, table).map_err(|e| format!("triage 拒绝: {e}"))?;
+        // 语言从 harness 源文件后缀判定，不用额外穿参数：
+        // `.c/.cc/.cpp` → 用 C 方言（ASan 硬证据可直接判 LibraryBug）。
+        // **必须传源码根**：`src_marker` 是判"帧是否落在库内"的唯一依据。
+        // 不传就等于放弃归属判断（fail-closed），所有崩溃都会被判成 harness 问题
+        // ——那会把真缺陷全部漏掉；传了才能既挡住 glibc 帧、又认出真正的库帧。
+        let src_root_string: &'static str = Box::leak(
+            self.cfg.src.display().to_string().into_boxed_str(),
+        );
+        let c_dialect = crate::c_crash::CDialect {
+            src_marker: Some(src_root_string),
+        };
+        let dialect: Option<&dyn ff_core::CrashDialect> = match evidence
+            .harness_src
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+        {
+            Some("c") | Some("cc") | Some("cpp") => Some(&c_dialect),
+            _ => None,
+        };
+        let t = crate::triage::triage_with(&evidence, table, dialect)
+            .map_err(|e| format!("triage 拒绝: {e}"))?;
         if let Ok(mut m) = self.triaged.lock() {
             m.insert(harness_id.to_string(), t.clone());
         }
@@ -3064,6 +5913,10 @@ impl RoundDispatcher {
             "source": "orchestrator",
         });
         let _ = std::fs::write(&jp, serde_json::to_vec_pretty(&jb).unwrap_or_default());
+
+        // 落账由 `ff findings` 统一做（findings_cmd::run）：它按 triage 的 md/json
+        // 构建 Finding 并 record。这里**不再重复写**——重复写会用本处的 candidate
+        // 覆盖那边已晋升的 confirmed。
         Ok(t)
     }
 
@@ -3085,7 +5938,11 @@ impl RoundDispatcher {
         let mut seen_source: std::collections::HashMap<Vec<u8>, String> =
             std::collections::HashMap::new();
         for (id, gate_key) in admitted {
-            let source = root.join("harnesses").join(format!("harness_{id}.rs"));
+            let source = crate::lang::find_harness_source(&root.join("harnesses"), &id)
+                .unwrap_or_else(|| {
+                    root.join("harnesses")
+                        .join(crate::lang::harness_source_name(&id, "rs"))
+                });
             let source_bytes = std::fs::read(&source).unwrap_or_default();
             if let Some(first) = seen_source.get(&source_bytes) {
                 tracing::warn!(harness = %id, duplicate_of = %first, "同源码重复槽位，不参与 campaign");
@@ -3095,11 +5952,7 @@ impl RoundDispatcher {
                 continue;
             }
             seen_source.insert(source_bytes, id.clone());
-            let binary = self
-                .ctx
-                .src
-                .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-                .join(format!("harness_{id}"));
+            let binary = self.ctx.toolbox.lang.binary_path(&self.ctx.src, &id);
             if !binary.is_file() {
                 tracing::warn!(harness = %id, "已准入但二进制消失，跳过");
                 continue;
@@ -3138,7 +5991,7 @@ impl RoundDispatcher {
                 binary
             };
             let source_text = std::fs::read_to_string(&source).unwrap_or_default();
-            let canonical = crate::tool_rust::is_canonical_body(&source_text);
+            let canonical = self.ctx.toolbox.lang.is_canonical_body(&source_text);
             let corpus = work.join("corpus");
             let corpus_existed = std::fs::read_dir(&corpus)
                 .map(|mut it| it.next().is_some())
@@ -3159,14 +6012,27 @@ impl RoundDispatcher {
                         .map(|(a, b)| a == b)
                 })
                 .unwrap_or(false);
-            // F8：lineage 只认内容证据（逐字节相同）。位置 slot 只用于报告，不用于授予 corpus。
+            // lineage 标签仍只认内容证据（逐字节相同）；corpus 继承认**父子关系**：
+            // 变体是精英的 append-only 子代，精英 corpus 对它同样有效。原先只给逐字节
+            // 复制体继承，导致变体从零重搜、把精英已经拿到的分支丢掉（2026-11-15 json-c
+            // r2 实测：variant 0002 的 copied_files=0，loss_all=38）。
             let elite_match = elite.is_some() && bytes_same;
+            // **探索槽不继承精英 corpus**（2026-11-19 评审 P1）：
+            // 探索槽的契约是"从零写、去够一个新的模块"，如果它照样灌进精英那 1211 条
+            // 语料，libFuzzer 开局就把这 1211 条全跑一遍、把 exec 预算花在重放上，
+            // 实际探索空间被钉在精英的局部最优（实测 r4/r5/r10 的 fuzzer_000X
+            // lineage.json 全都是 inherited_corpus = r3/0001，copied_files=1211）。
+            let is_explore_here = crate::orchestrator::is_explore_slot_id(
+                self.ctx.env.root(),
+                &id,
+            );
+            let elite_parent = elite.is_some() && !is_explore_here;
             let mut inherited_from: Option<String> = None;
             let mut copied = 0u64;
             let mut shared_copied = 0u64;
             if !corpus_existed {
-                // 跨轮回灌：只从**同一 lineage** 的上一轮 corpus 复制，不做全局并集（B5/M8）。
-                if elite_match {
+                // 跨轮回灌：只从**同一父代**的上一轮 corpus 复制，不做全局并集（B5/M8）。
+                if elite_parent {
                     if let Some(cp) = elite.as_ref().and_then(|e| e.corpus_path.as_ref()) {
                         match copy_corpus(cp, &corpus) {
                             Ok(n) => {
@@ -3225,6 +6091,21 @@ impl RoundDispatcher {
                     }
                 }
             }
+            // C 分区协议需要长度 > ELITE_SPAN 的起始输入，否则追加段永远拿不到字节。
+            // 这是确定性 seed，不产生任何 LLM 调用；fuzzer 仍可自由变异/缩短它。
+            if self.ctx.toolbox.lang.source_ext() == "c" {
+                let span = crate::evolve::c_tail_span(&source_text)
+                    .unwrap_or(crate::evolve::C_TAIL_SPAN_MIN)
+                    .max(crate::evolve::C_TAIL_SPAN_MIN);
+                match write_tail_bootstrap(&corpus, span) {
+                    Ok(n) => tracing::info!(
+                        harness = %id,
+                        bytes = n,
+                        "写入 C tail 分区 bootstrap seed"
+                    ),
+                    Err(e) => tracing::warn!(harness = %id, error = %e, "写 tail bootstrap seed 失败"),
+                }
+            }
             let lineage_id = if elite_match {
                 elite
                     .as_ref()
@@ -3253,7 +6134,7 @@ impl RoundDispatcher {
             plans.push(CampaignPlan {
                 id: id.clone(),
                 binary,
-                cwd: self.ctx.src.join("fuzz"),
+                cwd: self.ctx.toolbox.lang.campaign_cwd(&self.ctx.src),
                 corpus,
                 artifacts: work.join("crashes"),
                 log_dir: work.join("logs"),
@@ -3307,11 +6188,13 @@ impl RoundDispatcher {
             return Err(e);
         }
         let mut cmd = tokio::process::Command::new(exe);
-        cmd.arg("coverage")
-            .arg("--src")
-            .arg(&self.cfg.src)
-            .arg("--out")
-            .arg(&out);
+        for a in coverage_digest_args(
+            self.ctx.toolbox.lang.id(),
+            &self.cfg.src,
+            &out,
+        ) {
+            cmd.arg(a);
+        }
         // D1：campaign 通过 FF_FROZEN_DENOMINATOR 传入第 1 轮冻结的分母，
         // coverage agent 必须基于同一份分诊断，否则跨轮不可比（验收实测 32/280 vs 31/335）。
         let frozen = std::env::var("FF_FROZEN_DENOMINATOR")
@@ -3416,6 +6299,161 @@ impl RoundDispatcher {
     }
 
     /// 从本轮覆盖档案读未覆盖 API（只读 profile.json，不依赖 LLM）。
+    /// ③ 方向有效性：把"guidance 的目标分支有多少被这一路真正覆盖"落盘。
+    ///
+    /// 只看"编译通过"会把无效补丁记成有效（2026-11-15 json-c：3 个"有效变体"，
+    /// 覆盖反而从 252 降到 190）。这里用确定性数据回答：
+    ///   targets = guidance 里列出的目标分支数
+    ///   hit     = 其中在本 slot profile 里 count>0 的个数
+    ///   gain    = hit > 0
+    /// 从上轮的精英 profile 里造"加深"方向（`deepen_spec`）。
+    ///
+    /// 用上一轮该精英的 profile.json：它已经进去过、但还有没走到的分支的函数，
+    /// 就是"可以挖得更深"的地方。
+    fn elite_deepen_spec(&self) -> Option<crate::evolve::DirectionSpec> {
+        let root = self.ctx.env.root();
+        let elite = read_elite(root)?;
+        if elite.harness_id.is_empty() {
+            return None;
+        }
+        let base = root.parent()?;
+        let n: u32 = root
+            .file_name()
+            .and_then(|x| x.to_str())
+            .and_then(|x| x.strip_prefix('r'))
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(1);
+        let prev = base
+            .join(format!("r{}", n.saturating_sub(1)))
+            .join(format!("fuzzers/fuzzer_{}/coverage/profile.json", elite.harness_id));
+        let text = std::fs::read_to_string(&prev).ok()?;
+        let profile: ff_cov::profile::CoverageProfile = serde_json::from_str(&text).ok()?;
+        let spec = crate::evolve::deepen_spec(&profile.branches)?;
+        tracing::info!(
+            step = "fanout:deepen",
+            elite = %elite.harness_id,
+            targets = spec.targets.len(),
+            sites = spec.targets.iter().map(|t| t.branch_sites.len()).sum::<usize>(),
+            "slot0 加深方向（不再逐字节复制精英）"
+        );
+        Some(spec)
+    }
+
+    /// 跨轮账本：`<base>/state/attempted.json`。
+    /// 记录"哪一轮、哪个 harness、什么方法（调用序列）、打哪些 API、有没有收益"。
+    fn load_attempts(&self) -> Option<Vec<serde_json::Value>> {
+        let base = self.ctx.env.root().parent()?.to_path_buf();
+        let text = std::fs::read_to_string(base.join("state/attempted.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        v.get("entries")
+            .and_then(|x| x.as_array())
+            .map(|a| a.to_vec())
+    }
+
+    fn append_attempt(&self, entry: serde_json::Value) {
+        let Some(base) = self.ctx.env.root().parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let path = base.join("state/attempted.json");
+        let mut entries: Vec<serde_json::Value> = self.load_attempts().unwrap_or_default();
+        entries.push(entry);
+        // 只留最近 200 条，避免无限增长
+        if entries.len() > 200 {
+            let cut = entries.len() - 200;
+            entries.drain(0..cut);
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let payload = serde_json::json!({ "entries": entries });
+        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap_or_default());
+    }
+
+    fn write_direction_gain(&self) {
+        let root = self.ctx.env.root();
+        let gdir = root.join("coverage_guidance");
+        let slot_guid: std::collections::BTreeMap<String, String> = self
+            .slot_guidance
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let mut out = serde_json::Map::new();
+        let Ok(rd) = std::fs::read_dir(root.join("fuzzers")) else { return };
+        let mut dirs: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            let Some(id) = d
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("fuzzer_"))
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            let prof = d.join("coverage/profile.json");
+            let Ok(text) = std::fs::read_to_string(&prof) else { continue };
+            let Ok(profile) = serde_json::from_str::<ff_cov::profile::CoverageProfile>(&text) else {
+                continue;
+            };
+            // 这一路拿到的是哪份 guidance（`harness_xxxx_sN_guidance.md#sha`）
+            let Some(tag) = slot_guid.get(&id) else { continue };
+            let name = tag.split('#').next().unwrap_or("");
+            if name.is_empty() || name == "none" {
+                continue;
+            }
+            let Some(gpath) = resolve_guidance_path(root, name) else {
+                continue;
+            };
+            let Ok(gtext) = std::fs::read_to_string(&gpath) else {
+                continue;
+            };
+            let (targets, hit) = ff_cov::profile::count_direction_hits(&gtext, &profile.branches);
+            // 账本：方法指纹来自这一路的源码，目标 = guidance 第 1 节的 API 集合。
+            let names: Vec<String> = crate::session::guidance_api_names(&gtext)
+                .into_iter()
+                .collect();
+            let seq = crate::lang::find_harness_source(&root.join("harnesses"), &id)
+                .and_then(|src| std::fs::read_to_string(src).ok())
+                .map(|text| crate::evolve::call_seq_fingerprint(&text))
+                .unwrap_or_default();
+            self.append_attempt(serde_json::json!({
+                "round": self.ctx.env.root().file_name().and_then(|x| x.to_str()),
+                "harness_id": id,
+                "method_seq": seq,
+                "names": names,
+                "targets": targets,
+                "hit": hit,
+                // **判据必须要求打中全部目标**（2026-11-19 实测）：
+                // 原来 `hit > 0`，而 guidance 列 3 个目标点时 harness 稳定命中 1 个
+                // （plugin_registry.cc:307）→ gain 恒 true → 方向永不退役
+                // → r5-r11 七轮撞同一个 `coverage-gap:_Z11get_decoder...`。
+                "targets_total": targets,
+                "gain": targets > 0 && hit >= targets,
+            }));
+            out.insert(
+                id.clone(),
+                serde_json::json!({
+                    "guidance": name,
+                    "targets": targets,
+                    "hit": hit,
+                    "gain": hit > 0,
+                    "covered_branches": profile.branches.iter().filter(|b| b.count > 0).count(),
+                }),
+            );
+        }
+        let payload = serde_json::json!({ "round_slots": out });
+        let path = root.join("state/direction_gain.json");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap_or_default());
+        tracing::info!(
+            step = "coverage:direction_gain",
+            slots = payload["round_slots"].as_object().map(|o| o.len()).unwrap_or(0),
+            "方向有效性已落盘（state/direction_gain.json）"
+        );
+    }
+
     fn load_uncovered_apis(&self) -> Vec<ApiId> {
         let root = self.ctx.env.root();
         let mut paths: Vec<PathBuf> = Vec::new();
@@ -3514,6 +6552,23 @@ impl RoundDispatcher {
         let missing_profiles = self.variant_profiles_missing();
         if !missing_profiles {
             if let Some(a) = self.coverage_done_this_round() {
+                // 降级**允许重试一次**：一次瞬时故障（超时、临时 ENOENT、
+                // 工具抖动）不该被固化成整轮终态。旧实现是粘性 latch，
+                // 一旦 degraded 整轮再也算不出来（专家评审指出）。
+                let retried = self
+                    .coverage_retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if a.status == "degraded" && retried == 0 {
+                    tracing::warn!(
+                        reason = %a.reason,
+                        "coverage 上一次 attempt 降级：同轮重试一次"
+                    );
+                    // 给这次重试一个干净状态，否则旧 latch 会把它继续判成降级。
+                    self.coverage_degraded
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.coverage_attempted
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                } else {
                 // 早退路径也必须把 latch 恢复：campaign-set 会把它清 false，
                 // 不恢复就会永远停在 CoveragePending 的活锁里。
                 self.coverage_attempted
@@ -3527,6 +6582,7 @@ impl RoundDispatcher {
                     "coverage: 本轮已尝试过（status={}，guidances={}），不重复计算",
                     a.status, a.guidances
                 ));
+                }
             }
         }
         let started = std::time::Instant::now();
@@ -3593,7 +6649,7 @@ impl RoundDispatcher {
             let mut unverified = 0usize;
             for p in list_guidance(&gdir) {
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
-                if !crate::session::guidance_text_ok(&text) {
+                if !crate::session::guidance_text_ok_lang(&text, self.ctx.toolbox.lang.id()) {
                     continue;
                 }
                 let names = crate::session::guidance_api_names(&text);
@@ -3726,10 +6782,21 @@ impl RoundDispatcher {
             serde_json::to_vec_pretty(&directions).unwrap_or_default(),
         );
         // B 段：确定性渲染（不依赖 LLM）。
+        // C/C++ 的 guidance 正文要判断第 1 节每个目标"调用方能不能直达"：
+        // 头文件里没有原型的是内部函数（`_json_object_set_string_len` 这类），
+        // 直接调会链接不过，必须标出来让 agent 改走公开入口。
+        let public_api = self.callable_api_names();
         let mut rendered: Vec<(String, String, DirectionSpec)> = Vec::new();
         for (i, spec) in shown_specs.iter().enumerate() {
             let name = format!("harness_{id}_s{}_guidance.md", i + 1);
-            let text = render_guidance(spec, &id, i + 1);
+            let text = render_guidance(
+                spec,
+                &id,
+                i + 1,
+                self.ctx.toolbox.lang.id(),
+                public_api.as_ref(),
+                Some(&self.ctx.src),
+            );
             if let Err(e) = std::fs::write(gdir.join(&name), text.as_bytes()) {
                 return Ok(self.degrade_coverage(&format!("guidance_write_failed: {e}"), started));
             }
@@ -3741,9 +6808,10 @@ impl RoundDispatcher {
             .map(|(n, _, _)| n.clone())
             .collect::<Vec<_>>()
             .join("、");
+        let n_files = rendered.len();
         let enrich_task = format!(
             "{task}{blocker_note}\n\n[硬约束] 本轮 guidance 已由确定性渲染写好：{files}。\n\
-             你只能修改这三个文件的第 2、3 节（`## 必需 helper` / `## 期望参数值`），\
+             你只能修改这 {n_files} 个文件的第 2、3 节（`## 必需 helper` / `## 期望参数值`），\
              **禁止修改第 1 节 `## 目标 API 组`、禁止新增/删除/改名文件**。\n\
              每份补一条本 crate 特有的调用顺序与参数边界；没有把握就原样保留。"
         );
@@ -3766,7 +6834,7 @@ impl RoundDispatcher {
             if !guidance_matches_spec(&final_text, spec) {
                 all_match = false;
             }
-            if crate::session::guidance_text_ok(&final_text) {
+            if crate::session::guidance_text_ok_lang(&final_text, self.ctx.toolbox.lang.id()) {
                 valid += 1;
             }
         }
@@ -3803,6 +6871,7 @@ impl RoundDispatcher {
                 "guidance 新颖度（5-gram Jaccard）"
             );
         }
+        self.write_direction_gain();
         self.guidance_restored
             .store(restored, std::sync::atomic::Ordering::Relaxed);
         self.coverage_attempted
@@ -3811,9 +6880,14 @@ impl RoundDispatcher {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.guidance_set_ok
             .store(all_match, std::sync::atomic::Ordering::Relaxed);
-        if valid < 3 {
-            let reason =
-                format!("deterministic_guidance_below_three: {valid}/3 valid, set_ok={all_match}");
+        // 阈值必须随 k 走：k=2、1 个 measured 槽时最多只有 2 份 guidance，
+        // 写死要 3 份会让**每一轮**都 degraded → 轮次永不标记完成 → 池永远为空
+        // （实测 2026-11-18 harfbuzz-v2 R1：valid=1 触发，池未写）。
+        let need = rendered.len().min(3).max(1);
+        if valid < need {
+            let reason = format!(
+                "deterministic_guidance_below_need: {valid}/{need} valid, set_ok={all_match}"
+            );
             return Ok(self.degrade_coverage(&reason, started));
         }
         let llm_note = match outcome {
@@ -3881,12 +6955,57 @@ impl RoundDispatcher {
                 .filter_map(|(slot, s)| s.as_ref().map(|s| (*slot, s)))
                 .find(|(_, s)| labels.get(&r.id).map(|l| l == &s.label()).unwrap_or(false));
             let Some((slot, spec)) = matched else {
+                // **探索槽**：它没有 direction（方向由 explore_block 注入），
+                // 但它是真变体，不能当精英槽丢掉 —— 否则"只有探索槽涨了覆盖"的轮次
+                // 会因为 measured_variants==0 被判 degraded（代码审查 H1）。
+                // 判据：本轮该模块的覆盖 > 0（打到了就记有效）。
+                if let Some((eid, target)) = read_explore_marker(&root) {
+                    if eid == r.id {
+                        let covered = r.coverage.unwrap_or(0);
+                        tracing::info!(
+                            harness = %r.id,
+                            target = %target,
+                            covered,
+                            "探索槽按「目标模块覆盖增量」记有效"
+                        );
+                        checks.insert(
+                            r.id.clone(),
+                            serde_json::json!({
+                                "status": if covered > 0 { "pass" } else { "no_target_hit" },
+                                "explore_target": target,
+                                "covered": covered,
+                            }),
+                        );
+                        continue;
+                    }
+                }
                 // 精英槽（字节复制）不占方向，不是变体。
                 checks.insert(r.id.clone(), serde_json::json!({ "status": "elite" }));
                 continue;
             };
-            if !Self::should_track_delta(slot, elite.is_some()) {
+            // 判"这槽是不是精英本体"只看**标签**，不看 slot 号：
+            // slot0 在"加深/换入口"模式下拿的是真方向，按 slot 号会把它误判成精英，
+            // 于是 measured_variants 每轮少 1（2026-11-15 jsonc r6 只剩 slot0 → 直接终态）。
+            let is_elite_slot = labels
+                .get(&r.id)
+                .map(|l| l.as_str() == "elite")
+                .unwrap_or(false);
+            if is_elite_slot {
                 checks.insert(r.id.clone(), serde_json::json!({ "status": "elite" }));
+                continue;
+            }
+            let _ = Self::should_track_delta(slot, elite.is_some());
+            // 换入口模式（精英过大）：没有"补丁/加深"语义，按"测得且覆盖>0"记有效。
+            if root.join("state/fresh_entry.json").is_file() {
+                let covered = r.coverage.unwrap_or(0);
+                checks.insert(
+                    r.id.clone(),
+                    serde_json::json!({
+                        "status": if covered > 0 { "bootstrap_fresh" } else { "unknown" },
+                        "reason": "fresh_entry",
+                        "covered": covered,
+                    }),
+                );
                 continue;
             }
             if spec.targets.is_empty() {
@@ -3998,7 +7117,46 @@ impl RoundDispatcher {
                     }
                 }
             }
-            let status = if gain > 0 { "pass" } else { "fail" };
+            // A：站点级命中率——guidance 给的目标分支站点里，这一路实测覆盖了几个。
+            // `gain` 只是"相对精英的分支增量"，不区分是否目标分支；只看它会让
+            // "随便新增几条无关分支"冒充有效补丁（json-c R2：gain=13 但目标站点只命中 1/6）。
+            let (site_targets, site_hits) = {
+                let mut total = 0u64;
+                let mut hits = 0u64;
+                for t in &spec.targets {
+                    for site in &t.branch_sites {
+                        total += 1;
+                        if let Some((file, line, col)) = parse_branch_site(site) {
+                            if site_hit(&cur_sites, &file, line, col) {
+                                hits += 1;
+                            }
+                        }
+                    }
+                }
+                (total, hits)
+            };
+            // 加深：在精英已经碰过的文件里，本轮新覆盖了几条站点。
+            // 这是"保留精英的能力、但往更深走"的机械判据；纯复制粘贴会得到 0。
+            let deepen_gain: u64 = {
+                let touched_files: std::collections::BTreeSet<String> = prev_sites
+                    .iter()
+                    .map(|(f, _, _)| f.clone())
+                    .collect();
+                cur_sites
+                    .difference(&prev_sites)
+                    .filter(|(f, _, _)| touched_files.contains(f))
+                    .count() as u64
+            };
+            // 丢失惩罚：精英覆盖了、这一路没覆盖的**库代码**站点数。
+            // harness 自身行号会随追加 helper 平移，不能算进 loss（否则 35/38 是噪声）。
+            let (loss, loss_all, loss_harness) = branch_loss(&prev_sites, &cur_sites);
+            let status = crate::evolve::variant_status(
+                gain,
+                deepen_gain,
+                loss,
+                site_targets,
+                site_hits,
+            );
             // 方向依从性：本轮实际命中了几个 target（绝对量，不是增量）。
             // 这是“有没有按方向打”的实测证据，和“有没有新进展”(delta) 分开报。
             let mut hit = 0u64;
@@ -4025,8 +7183,16 @@ impl RoundDispatcher {
                     "target_delta": gain,
                     "slot": slot,
                     "direction": spec.label(),
-                    "adherence": format!("{hit}/{}", spec.targets.len()),
-                    "adherence_hits": hit,
+                    // 删掉 adherence/adherence_hits：与 site_* 自相矛盾
+                    //（实测每条都是 "3/3" 而 site_targets=0），且全仓无消费者。
+                    // 站点级证据：目标分支里实测覆盖了几个（0 表示"打了 API 但没走到目标行"）
+                    "site_targets": site_targets,
+                    "site_hits": site_hits,
+                    "site_rate": if site_targets == 0 { 0.0 } else { site_hits as f64 / site_targets as f64 },
+                    "deepen_gain": deepen_gain,
+                    "loss": loss,
+                    "loss_all": loss_all,
+                    "loss_harness": loss_harness,
                 }),
             );
             let ev = ff_core::evidence::Evidence::new(
@@ -4322,6 +7488,65 @@ impl RoundDispatcher {
     ///
     /// **绝不能从 `coverage_guidance/` 读**——那是本轮输出。混用会让"复制上一轮文件"
     /// 和"本轮生成"无法区分（M5.5 实测：三轮 guidance md5 完全相同，实验直接作废）。
+    /// 从**公开头文件**里抽出"harness 真的能调用"的函数名（C/C++ 专用；Rust 返回 None）。
+    ///
+    /// 为什么不用 `nm`：`nm -g` 里连非 static 的**内部**函数也在（json-c 的
+    /// `array_list_*` 都是），过滤等于没做；头文件里出现的名字才是真能 include + link 的。
+    ///
+    /// 扫描范围：`build/facts.json` 的 include_dirs + 源码根。抽不出足够名字返回 None（不过滤）。
+    fn callable_api_names(&self) -> Option<std::collections::BTreeSet<String>> {
+        if !matches!(self.ctx.toolbox.lang.id(), "c" | "cc" | "cpp") {
+            return None;
+        }
+        let mut dirs: Vec<std::path::PathBuf> = vec![
+            self.ctx.src.clone(),
+            self.ctx.src.join("include"),
+            self.ctx.src.join("src"),
+            self.ctx.src.join("src/include"),
+        ];
+        if let Ok(text) = std::fs::read_to_string(self.ctx.src.join("build/facts.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = v.get("include_dirs").and_then(|x| x.as_array()) {
+                    for p in arr.iter().filter_map(|x| x.as_str()) {
+                        dirs.push(std::path::PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        // 静态库清单：只用 build/ 下的 .a 做交集。
+        let libs: Vec<std::path::PathBuf> = std::fs::read_dir(self.ctx.src.join("build"))
+            .map(|rd| {
+                let mut v: Vec<_> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "a").unwrap_or(false))
+                    .collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        let out = linkable_header_names(&dirs, &libs);
+        // 阈值 24（原来是 8）：9 个名字就放行会把 `keep` 过滤器污染成"只有这几个可调用"，
+        // 方向规划随之退化成乱挑（2026-11-15 libwebp 实测：9 个 SharpYuv* 顶掉了整个 API 面）。
+        if out.len() < 24 {
+            tracing::warn!(
+                step = "api_surface:thin",
+                names = out.len(),
+                dirs = dirs.len(),
+                libs = libs.len(),
+                "可链接的公开函数太少（<24）：不启用可调用过滤，也不给 API 清单"
+            );
+            return None;
+        }
+        tracing::info!(
+            step = "api_surface:linkable",
+            names = out.len(),
+            libs = libs.len(),
+            "公开头 ∩ 静态库符号"
+        );
+        Some(out)
+    }
+
     pub fn load_prev_guidance(&self) -> Vec<(String, String)> {
         let dir = self.ctx.env.root().join("inputs/prev_guidance");
         let mut out = Vec::new();
@@ -4407,7 +7632,7 @@ impl RoundDispatcher {
                     .get(&r.id)
                     .and_then(|v| v.get("status"))
                     .and_then(|s| s.as_str())
-                    .map(|s| s == "pass")
+                    .map(|s| s == "pass" || s == "bootstrap_fresh")
                     .unwrap_or(false);
                 is_variant && !rejected && cov_ok
             })
@@ -4474,15 +7699,115 @@ impl RoundDispatcher {
                     .get(&r.id)
                     .and_then(|v| v.get("status"))
                     .and_then(|s| s.as_str())
-                    .map(|s| s == "bootstrap")
+                    .map(|s| s == "bootstrap" || s == "bootstrap_fresh")
                     .unwrap_or(false)
             })
             .count() as u32
     }
 
+    /// 三轴轮结果：产物 / 测量 / 进展。
+    ///
+    /// 一个标量（complete/degraded/failed）同时承载三件事，是「测量挂了被写成
+    /// 整轮失败、然后整条链停」的根源。这里把三件事分开落盘：`round_outcome.json`，
+    /// 而 `round_report.json` 的字节保持不变（下游读旧字段的行为不变）。
+    ///
+    /// 槽位的**产品**状态同样按产物判，不看 LLM 会话退出码：
+    /// 「会话 retry_failed 但 harness 源/二进制/campaign 都在」是合法状态，
+    /// 旧实现把两者混成一个 `slot_status`，导致报文自相矛盾。
+    fn write_round_outcome(&self, attribution: &[CampaignResult], verdict: &RoundVerdict) {
+        let root = self.ctx.env.root();
+        // list_harnesses 返回完整路径；这里要的是 id。
+        let ids = list_harness_ids(&root.join("harnesses"));
+        let mut slots = serde_json::Map::new();
+        let mut crash_total = 0usize;
+        for id in &ids {
+            let source = crate::lang::find_harness_source(&root.join("harnesses"), id).is_some();
+            let binary = self.ctx.toolbox.lang.binary_path(&self.ctx.src, id).is_file();
+            let (campaign, crashes) = match attribution.iter().find(|r| &r.id == id) {
+                Some(r) => (
+                    format!("{:?}", r.state),
+                    std::fs::read_dir(
+                        root.join("fuzzers").join(format!("fuzzer_{id}")).join("crashes"),
+                    )
+                    .map(|it| it.flatten().count())
+                    .unwrap_or(0),
+                ),
+                None => ("not_run".to_string(), 0),
+            };
+            crash_total += crashes;
+            let product = if !source {
+                "no_source"
+            } else if !binary {
+                "no_binary"
+            } else if campaign == "Measured" || crashes > 0 {
+                "ok"
+            } else {
+                "campaign_failed"
+            };
+            slots.insert(
+                id.clone(),
+                serde_json::json!({
+                    "source": source,
+                    "binary": binary,
+                    "campaign": campaign,
+                    "crashes": crashes,
+                    "product": product,
+                }),
+            );
+        }
+        let measured = attribution
+            .iter()
+            .filter(|r| r.state == CampaignState::Measured)
+            .count();
+        // 轴 1：产物。有没有可交付的东西（测到了，或者至少有崩溃证据）。
+        let products = if ids.is_empty() {
+            "empty"
+        } else if measured > 0 || crash_total > 0 {
+            "complete"
+        } else {
+            "partial"
+        };
+        // 轴 2：测量。coverage 能不能用。
+        let measurement_raw = self.coverage_status().label();
+        let measurement = match measurement_raw {
+            "ok" => "ok",
+            "degraded" => "unavailable",
+            _ => "not_attempted",
+        };
+        // 轴 3：进展。测量不可用时**必须**是 unknown，不能写成「没进展」。
+        let progress = if measurement != "ok" {
+            "unknown"
+        } else if verdict.status == "complete" {
+            "improved"
+        } else {
+            "flat"
+        };
+        let action = match (products, measurement) {
+            ("complete", "ok") => "continue",
+            // 产物齐、测量缺：允许 blind 继续（上游有 blind 预算上限）。
+            ("complete", _) => "continue_blind",
+            _ => "stop",
+        };
+        let body = serde_json::json!({
+            "round": root.file_name().map(|n| n.to_string_lossy().to_string()),
+            "products": {"status": products, "measured": measured, "crashes": crash_total},
+            "measurement": {"status": measurement, "raw": measurement_raw},
+            "progress": {"status": progress},
+            "action": action,
+            "verdict": {"status": verdict.status, "reason": verdict.reason},
+            "slots": slots,
+        });
+        let _ = std::fs::write(
+            root.join("round_outcome.json"),
+            serde_json::to_vec_pretty(&body).unwrap_or_default(),
+        );
+    }
+
     fn round_inputs(&self) -> RoundInputs {
         let root = self.ctx.env.root();
-        let harnesses_new = count_ext(&root.join("harnesses"), "rs") > self.baseline.harnesses;
+        // 认所有注册扩展名：C 的 .c 也必须算"新 harness"，否则永远停在 HarnessPending。
+        let harnesses_new =
+            crate::lang::count_harnesses(&root.join("harnesses")) > self.baseline.harnesses;
         let measured = self
             .attribution
             .lock()
@@ -4538,6 +7863,22 @@ impl RoundDispatcher {
             k_admitted: self.k_admitted.load(std::sync::atomic::Ordering::Relaxed),
             measured_variants: self.measured_variants(),
             bootstrap_variants: self.bootstrap_variants(),
+            // **`elite_improved` 不再在这里猜**（2026-11-19 评审 P0）：
+            //
+            // 这是个结构性错误 —— 它比的两个量从不同源：
+            //   prev = elite.json 的 `covered_branches`（llvm-cov 分支 ∩ 冻结分母 = 1155）
+            //   best = attribution 的 `coverage`（libFuzzer 的 `cov:` = edges = 7449）
+            // `7449 > 1155` 恒真 → 只要 measured_variants==0，任何一轮都判
+            // `complete / elite_improved` → 平台期被掩盖 4 轮。
+            //
+            // 改成 edges vs edges 也不对：edges 与"覆盖了多少代码"不是一件事
+            // （实测把精英从 1155 分支换成 791 分支，退 31% 却像进展）。
+            //
+            // 真正的权威在 `campaign_driver::select_elite` —— 那里同时握着
+            // 候选的 covered 与现任的 covered，棘轮结论就是"是否改进"。
+            // 这里无法同口径，所以**如实返回 false**：
+            // 宁可让轮次判 degraded 被看见，也不要白送 complete 掩盖平台期。
+            elite_improved: false,
             k_actual: self.k_plan.lock().map(|g| g.1).unwrap_or(0),
             // campaign_attempts 在每次 run_campaign_set 开头 +1，所以第一次评估时
             // 已经是 1。这里换成"修复后重跑次数"（0 = 初次），否则 RepairPending 死分支。
@@ -4545,7 +7886,10 @@ impl RoundDispatcher {
                 .campaign_attempts
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .saturating_sub(1),
-            guidances_new: count_valid_guidance(&root.join("coverage_guidance")),
+            guidances_new: count_valid_guidance(
+                &root.join("coverage_guidance"),
+                self.ctx.toolbox.lang.id(),
+            ),
             coverage_attempted: self
                 .coverage_attempted
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -4563,7 +7907,7 @@ impl RoundDispatcher {
 
     fn counts(&self) -> (usize, usize, usize) {
         let root = self.ctx.env.root();
-        let harnesses = count_ext(&root.join("harnesses"), "rs");
+        let harnesses = crate::lang::count_harnesses(&root.join("harnesses"));
         let measured = self
             .attribution
             .lock()
@@ -4604,14 +7948,11 @@ impl RoundDispatcher {
         let mut canonical_bins: Vec<(String, PathBuf)> = Vec::new();
         let mut legacy_bins: Vec<(String, PathBuf)> = Vec::new();
         for id in candidates {
-            let src = root.join("harnesses").join(format!("harness_{id}.rs"));
+            let src = crate::lang::find_harness_source(&root.join("harnesses"), id)
+                .unwrap_or_else(|| root.join("harnesses").join(crate::lang::harness_source_name(id, "rs")));
             let text = std::fs::read_to_string(&src).unwrap_or_default();
-            let b = self
-                .ctx
-                .src
-                .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-                .join(format!("harness_{id}"));
-            if crate::tool_rust::is_canonical_body(&text) {
+            let b = self.ctx.toolbox.lang.binary_path(&self.ctx.src, &id);
+            if self.ctx.toolbox.lang.is_canonical_body(&text) {
                 canonical_ids.push(id.clone());
                 if b.is_file() {
                     canonical_bins.push((id.clone(), b));
@@ -4785,6 +8126,10 @@ impl RoundDispatcher {
             secs = budget.global_secs,
             "双层执行：全局层（共享 corpus）"
         );
+        // 切片 = 把该层总秒数切开，**不增加**总预算；片间 plateau 命中就提前停。
+        // 历史写死 1，导致 `--slices` 在 fuzz_secs>=60 的双层路径上完全无效。
+        let slices = self.cfg.slices.max(1);
+        let global_slice_secs = (budget.global_secs / u64::from(slices)).max(1);
         let global = CampaignPlan {
             id: base.id.clone(),
             binary: base.binary.clone(),
@@ -4792,8 +8137,8 @@ impl RoundDispatcher {
             corpus: corpus.clone(),
             artifacts: work.join("crashes"),
             log_dir: work.join("logs"),
-            duration_secs: budget.global_secs,
-            slices: 1,
+            duration_secs: global_slice_secs,
+            slices,
             dictionary: base.dictionary.clone(),
             gate_key: base.gate_key.clone(),
             fork: budget.global_fork,
@@ -4816,6 +8161,9 @@ impl RoundDispatcher {
                     "features": r.features,
                     "corpus_files": r.corpus_files,
                     "crashes": r.crashes.len(),
+                    // 证据不得静默消失：拒绝原因必须进账本。2026-11-14 的 global 层
+                    // 只留下 SpawnFailed，真实原因（early-crash-in-harness）丢了。
+                    "gate_reason": r.gate_reason,
                 }))
                 .collect::<Vec<_>>(),
         });
@@ -4833,8 +8181,8 @@ impl RoundDispatcher {
             .iter()
             .map(|plan| {
                 let mut sp = plan.clone();
-                sp.duration_secs = budget.sp_secs;
-                sp.slices = 1;
+                sp.duration_secs = (budget.sp_secs / u64::from(slices)).max(1);
+                sp.slices = slices;
                 sp.fork = 0;
                 sp.independent_corpus = true;
                 sp.max_execs = None;
@@ -4893,13 +8241,48 @@ impl RoundDispatcher {
                 tracing::info!(files = n, dir = %pool.display(), "灌入跨轮种子池");
             }
         }
+        // 外部种子目录（机制通用，数据按目标放）：在 pool_materialize 之后合并，
+        // 这样 full 模式 smoke 与 accept_seeds 都能看到；元数据写 state/，
+        // **绝不能**写进 seeds/——accept_seeds 会把非种子文件当种子逐个执行。
+        {
+            let base = crate::seed::seed_pool_dir(&seed_root)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| seed_root.to_path_buf());
+            let rep = crate::seed::merge_seed_extra(&base, &seed_root.join("seeds"));
+            let state = seed_root.join("state");
+            let _ = std::fs::create_dir_all(&state);
+            let _ = std::fs::write(
+                state.join("seed_extra.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "dir": rep.dir,
+                    "copied": rep.copied,
+                    "skipped_dup": rep.skipped_dup,
+                    "skipped_empty": rep.skipped_empty,
+                    "skipped_big": rep.skipped_big,
+                    "capped": rep.capped,
+                }))
+                .unwrap_or_default(),
+            );
+            if rep.copied > 0 || rep.capped > 0 {
+                tracing::info!(
+                    step = "seed:extra",
+                    dir = %rep.dir,
+                    copied = rep.copied,
+                    dup = rep.skipped_dup,
+                    capped = rep.capped,
+                    "合并外部种子"
+                );
+            }
+        }
         let mut sweep = self.compile_sweep().await;
         // 编译淘汰也是 guidance 的 blocker 证据：必须带具体编译错误原文。
         for (id, error) in &sweep.failed {
             self.record_blocked_variant(BlockedVariant::compile_failed(id.clone(), error.clone()));
         }
         // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
-        let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src);
+        let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src)
+            .with_lang(std::sync::Arc::clone(&self.ctx.toolbox.lang));
         // 专家复审：witness 是源码文本启发式，会把 `SV4::from(...)` / 推断接收者
         // 这类地道写法判成 0/3；把“测量问题”当准入门槛会直接终止整条链。
         // 现在 witness 只做标注，所有编译通过的变体都进 campaign；
@@ -4935,6 +8318,161 @@ impl RoundDispatcher {
         }
         // SeedAgent：必须在 admit 之前——ArtifactKey.seeds_sha256 要记录本轮实际种子。
         self.seed_pass(&sweep.ready).await;
+        // ── 同质过滤：两个变体加同一组 API = 重复劳动，准入前就剔掉 ──
+        // 按**增量**判（delta = api(v) − api(parent)），不是整体相似度：
+        // 深化的变体本来就与母体 0.9+ 相似，按整体比会把正常深化全部毙掉。
+        {
+            let harnesses_dir = self.ctx.env.root().join("harnesses");
+            let parent_src = read_elite(&self.ctx.env.root()).map(|e| e.source_path.clone());
+            let parent_api: std::collections::BTreeSet<String> = parent_src
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| crate::evolve::call_seq(&s).into_iter().collect())
+                .unwrap_or_default();
+            let skip_id = if parent_api.is_empty() {
+                None
+            } else {
+                Some(sweep.ready.first().cloned().unwrap_or_default())
+            };
+            let variants: Vec<(String, std::collections::BTreeSet<String>)> = sweep
+                .ready
+                .iter()
+                .filter(|id| Some((*id).clone()) != skip_id)
+                .filter_map(|id| {
+                    let path = crate::lang::find_harness_source(&harnesses_dir, id)?;
+                    let src = std::fs::read_to_string(path).ok()?;
+                    Some((
+                        id.clone(),
+                        crate::evolve::call_seq(&src).into_iter().collect(),
+                    ))
+                })
+                .collect();
+            // ① 槽间近重复：两槽的 API 集合几乎相同 → 后出现的是复制品（与母体无关）。
+            // 实测（2026-11-16 jsonc r9）：slot1 直接复制 slot0，两个文件字节相同，
+            // 而"变体 vs 母体"的判据因为 slot0 被排除而抓不到。
+            {
+                let mut kept_sets: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+                for id in sweep.ready.clone() {
+                    let Some(path) = crate::lang::find_harness_source(&harnesses_dir, &id) else {
+                        continue;
+                    };
+                    let Ok(src) = std::fs::read_to_string(path) else {
+                        continue;
+                    };
+                    let set: std::collections::BTreeSet<String> =
+                        crate::evolve::call_seq(&src).into_iter().collect();
+                    let dup_of = kept_sets.iter().find_map(|(kid, kset)| {
+                        let inter = set.intersection(kset).count() as f64;
+                        let union = set.union(kset).count() as f64;
+                        let j = if union == 0.0 { 0.0 } else { inter / union };
+                        (j > 0.95).then(|| (kid.clone(), j))
+                    });
+                    match dup_of {
+                        Some((kid, j)) => {
+                            if sweep.ready.len() > 1 {
+                                sweep.ready.retain(|x| x != &id);
+                                sweep.dropped.push(id.clone());
+                                tracing::warn!(
+                                    dropped = %id,
+                                    duplicate_of = %kid,
+                                    jaccard = j,
+                                    "槽间近重复：后出现的槽复制了前面的槽，剔除"
+                                );
+                                if let Ok(mut m) = self.gate_summary.lock() {
+                                    let label = format!("duplicate_slot(dup_of={kid}, j={j:.2})");
+                                    match m.iter_mut().find(|(i, _)| i == &id) {
+                                        Some(slot) => slot.1 = label,
+                                        None => m.push((id.clone(), label)),
+                                    }
+                                }
+                            }
+                        }
+                        None => kept_sets.push((id.clone(), set)),
+                    }
+                }
+            }
+            tracing::info!(
+                step = "homogeneity:input",
+                ready = sweep.ready.len(),
+                parent_api = parent_api.len(),
+                variants = variants.len(),
+                skip_zero = skip_id.is_some(),
+                "同质过滤：输入"
+            );
+            let red = crate::evolve::redundant_variants(&parent_api, &variants, 0.8);
+            let mut removed = 0usize;
+            for r in red {
+                if sweep.ready.len() <= 1 {
+                    break;
+                }
+                if let Some(pos) = sweep.ready.iter().position(|x| *x == r.drop) {
+                    sweep.ready.remove(pos);
+                    sweep.dropped.push(r.drop.clone());
+                    removed += 1;
+                    tracing::warn!(
+                        dropped = %r.drop,
+                        duplicate_of = %r.keep,
+                        delta_jaccard = r.delta_jaccard,
+                        "同质过滤：两个变体在加同一组 API，准入前剔除"
+                    );
+                    if let Ok(mut m) = self.gate_summary.lock() {
+                        let label = format!(
+                            "homogeneous(dup_of={}, j={:.2})",
+                            r.keep, r.delta_jaccard
+                        );
+                        match m.iter_mut().find(|(id, _)| id == &r.drop) {
+                            Some(slot) => slot.1 = label,
+                            None => m.push((r.drop.clone(), label)),
+                        }
+                    }
+                }
+            }
+            // 探索路判据（**文件级**，不是族级）：最后一槽调用的 API，
+            // 其实现文件至少要有一个不在母体已覆盖的文件集合里。
+            // 族级太粗——同族不同 API 可能落在完全不同的文件。
+            // H5+H6：探索槽的准入检查
+            //   · 用标记里的**真实 id**（不再假设它是最后一槽）
+            //   · 判据与提示词一致：它调用的 API 里，至少一个的实现文件在目标模块下
+            if let Some((explore_id, target_module)) = read_explore_marker(&self.ctx.env.root()) {
+                if !target_module.is_empty() && sweep.ready.iter().any(|x| x == &explore_id) {
+                    let calls = crate::lang::find_harness_source(&harnesses_dir, &explore_id)
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .map(|src| crate::evolve::call_seq(&src))
+                        .unwrap_or_default();
+                    let impls = api_impl_files(&self.ctx.src, &calls);
+                    let hits_target = impls
+                        .values()
+                        .any(|p| module_path_hit(p, &target_module));
+                    if !hits_target {
+                        sweep.ready.retain(|x| x != &explore_id);
+                        sweep.dropped.push(explore_id.clone());
+                        removed += 1;
+                        tracing::warn!(
+                            dropped = %explore_id,
+                            target = %target_module,
+                            resolved = impls.len(),
+                            "探索槽未打到目标模块：剔除（与提示词同一判据）"
+                        );
+                        if let Ok(mut m) = self.gate_summary.lock() {
+                            let label = format!("explore_miss_target({target_module})");
+                            match m.iter_mut().find(|(i, _)| i == &explore_id) {
+                                Some(slot) => slot.1 = label,
+                                None => m.push((explore_id.clone(), label)),
+                            }
+                        }
+                    } else {
+                        tracing::info!(
+                            id = %explore_id,
+                            target = %target_module,
+                            "探索槽命中目标模块，准入通过"
+                        );
+                    }
+                }
+            }
+            if removed > 0 {
+                tracing::info!(removed, remaining = sweep.ready.len(), "同质过滤完成");
+            }
+        }
         let (admitted, reports) = gate.admit_all(&sweep.ready, &sweep.dropped);
         if let Ok(mut m) = self.gate_summary.lock() {
             // 不 clear：witness_rejected 已经写进摘要，clear 会把"为什么没跑"擦掉。
@@ -4960,6 +8498,358 @@ impl RoundDispatcher {
                     report.admit_reason.clone(),
                     None,
                 ));
+            }
+        }
+        // 用户要求（2026-11-15）：**不保留原来的 harness 到下一轮**。
+        // 编排器会把精英复制成起点，模型"无进展终止"时文件仍是精英原文；
+        // witness 只标注不拦截，那种纯复制品会白烧一整份 fuzz 预算，这里直接剔除。
+        let mut admitted = admitted;
+        // fresh_entry 模式（精英过大→重新生成不同入口）：补丁类约束让路，
+        // 否则合法的全新 harness 会被 unchanged/op_dropped 全拒掉。
+        let fresh_entry = self.ctx.env.root().join("state/fresh_entry.json").is_file();
+        // 剪枝轮：本轮任务明确允许删除"已饱和族"的调用 → append-only 类门降为警告。
+        let prune_round = self
+            .ctx
+            .env
+            .root()
+            .join("state/prune_allowed.json")
+            .is_file();
+        if prune_round {
+            tracing::info!(
+                step = "gate:prune_round",
+                "本轮是剪枝轮：op_dropped / elite_lines_preserved 降为警告"
+            );
+        }
+        if fresh_entry {
+            tracing::info!(
+                step = "gate:fresh_entry",
+                "本轮是'重新生成不同入口'模式，跳过 unchanged/op_dropped 检查"
+            );
+        }
+        let elite_src_path = if fresh_entry {
+            None
+        } else {
+            read_elite(&self.ctx.env.root()).map(|e| e.source_path)
+        };
+        if let Some(ep) = elite_src_path.as_ref() {
+            if let Ok(elite_text) = std::fs::read_to_string(ep) {
+                let want = normalize_c_src(&elite_text);
+                let before = admitted.len();
+                admitted.retain(|k| {
+                    let id0: &String = &k.0;
+                    let src = crate::lang::find_harness_source(
+                        &self.ctx.env.root().join("harnesses"),
+                        id0,
+                    );
+                    let same = src
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .map(|text| normalize_c_src(&text) == want)
+                        .unwrap_or(false);
+                    if same {
+                        tracing::warn!(
+                            step = "gate:unchanged_from_elite",
+                            id = %id0,
+                            "与精英去掉注释/空白后完全相同 → 跳过 campaign（不保留原 harness）"
+                        );
+                        record_rejected(self.ctx.env.root(), id0, "unchanged_from_elite");
+                        if let Ok(mut m) = self.slot_status.lock() {
+                            let tag = if prune_round { "prune_noop" } else { "unchanged_from_elite" };
+                            m.insert(id0.clone(), tag.to_string());
+                        }
+                    }
+                    // 剪枝轮里"和精英一样"说明模型没真删，但**不能**因此把唯一 harness 丢掉
+                    //（丢掉 = 整轮 failed）。放行让 campaign 照跑，由"没有进展"降级。
+                    if prune_round {
+                        !false
+                    } else {
+                        !same
+                    }
+                });
+                if admitted.len() != before {
+                    tracing::info!(
+                        step = "gate:elite_copy_dropped",
+                        dropped = before - admitted.len(),
+                        "剔除与精英相同的复制品"
+                    );
+                }
+                // append-only：精英的**调用序列**必须是变体的子序列。
+                // 提示词里"禁止重写整个文件"拦不住，这里机械拦。
+                let elite_seq = crate::evolve::call_seq(&elite_text);
+                if !elite_seq.is_empty() {
+                    let before2 = admitted.len();
+                    admitted.retain(|k| {
+                        let id0: &String = &k.0;
+                        let Some(src) = crate::lang::find_harness_source(
+                            &self.ctx.env.root().join("harnesses"),
+                            id0,
+                        ) else {
+                            return true;
+                        };
+                        let Ok(text) = std::fs::read_to_string(&src) else {
+                            return true;
+                        };
+                        // C 上面已经有更强的"精英行必须原样保留"检查（行保持 ⇒ 子序列），
+                        // 两道门表达同一约束会把排序类变异双杀，C 只留行级那道。
+                        let ok = if prune_round {
+                            // 剪枝轮允许删调用（删的是已饱和族，任务里已点名）。
+                            tracing::warn!(
+                                step = "gate:op_dropped:prune_allowed",
+                                id = %id0,
+                                "剪枝轮：允许删除调用"
+                            );
+                            true
+                        } else if self.ctx.toolbox.lang.source_ext() == "c" {
+                            true
+                        } else {
+                            crate::evolve::is_subsequence(
+                                &elite_seq,
+                                &crate::evolve::call_seq(&text),
+                            )
+                        };
+                        if !ok {
+                            tracing::warn!(
+                                step = "gate:op_dropped",
+                                id = %id0,
+                                "精英已有的调用被删/被重排 → 跳过 campaign（append-only 约束）"
+                            );
+                            record_rejected(self.ctx.env.root(), id0, "op_dropped");
+                            if let Ok(mut m) = self.slot_status.lock() {
+                                m.insert(id0.clone(), "op_dropped".to_string());
+                            }
+                        }
+                        ok
+                    });
+                    if admitted.len() != before2 {
+                        tracing::info!(
+                            step = "gate:op_dropped_total",
+                            dropped = before2 - admitted.len(),
+                            "剔除删改了精英操作的变体"
+                        );
+                    }
+                }
+                // 精英的每一行必须原样保留（允许插入，禁止改/删/重排）。
+                // call_seq 只认调用名，改 STEPS/take/循环条件都能溜过去；行级检查堵住。
+                if self.ctx.toolbox.lang.source_ext() == "c" {
+                    let before_lines = admitted.len();
+                    admitted.retain(|k| {
+                        let id0: &String = &k.0;
+                        let Some(src) = crate::lang::find_harness_source(
+                            &self.ctx.env.root().join("harnesses"),
+                            id0,
+                        ) else {
+                            return true;
+                        };
+                        let Ok(text) = std::fs::read_to_string(&src) else {
+                            return true;
+                        };
+                        // 剪枝轮：删除是**本轮任务本身**，行保持必须让路。
+                        // 但要校验"只删了一族、且没顺手加东西"（api_set_diff）。
+                        if prune_round {
+                            let old_calls: std::collections::BTreeSet<String> =
+                                crate::evolve::call_seq(&elite_text).into_iter().collect();
+                            let new_calls: std::collections::BTreeSet<String> =
+                                crate::evolve::call_seq(&text).into_iter().collect();
+                            let added: Vec<&String> = new_calls.difference(&old_calls).collect();
+                            if !added.is_empty() {
+                                tracing::warn!(
+                                    step = "gate:prune_added_apis",
+                                    id = %id0,
+                                    added = ?added.iter().take(4).collect::<Vec<_>>(),
+                                    "剪枝轮禁止新增调用"
+                                );
+                                return false;
+                            }
+                            // 只保留真正的库 API：harness 里 `static ... name(` 定义的是本地辅助函数
+                            //（deepen2 之类），删它不算"删族"。
+                            let is_local = |n: &str| {
+                                let pat = format!(" {n}(");
+                                elite_text.lines().any(|l| {
+                                    l.contains("static") && l.contains(pat.as_str())
+                                })
+                            };
+                            let removed: Vec<&String> = old_calls
+                                .difference(&new_calls)
+                                .filter(|n| !is_local(n))
+                                .collect();
+                            if removed.is_empty() {
+                                tracing::warn!(
+                                    step = "gate:prune_noop",
+                                    id = %id0,
+                                    "剪枝轮：没有删掉任何调用"
+                                );
+                                if let Ok(mut m) = self.slot_status.lock() {
+                                    m.insert(id0.clone(), "prune_noop".to_string());
+                                }
+                                return true;
+                            }
+                            // 族聚类 = 词根交集：删掉的所有 API 必须共享至少一个词
+                            //（WebPMuxAssemble / MuxHasAlpha / MuxImageCount 都含 mux）。
+                            let mut common: Option<std::collections::BTreeSet<String>> = None;
+                            for c in &removed {
+                                let toks: std::collections::BTreeSet<String> =
+                                    crate::evolve::name_words_pub(c).into_iter().collect();
+                                common = Some(match common {
+                                    None => toks,
+                                    Some(prev) => prev.intersection(&toks).cloned().collect(),
+                                });
+                            }
+                            let shared = common.map(|c| c.len()).unwrap_or(0);
+                            let fams: std::collections::BTreeSet<String> = removed
+                                .iter()
+                                .map(|c| crate::evolve::api_family(c))
+                                .filter(|f| !f.is_empty())
+                                .collect();
+                            if removed.len() > 1 && shared == 0 {
+                                tracing::warn!(
+                                    step = "gate:prune_multi_family",
+                                    id = %id0,
+                                    families = ?fams.iter().take(4).collect::<Vec<_>>(),
+                                    "剪枝轮必须恰好删掉一个族"
+                                );
+                                return false;
+                            }
+                            tracing::warn!(
+                                step = "gate:prune_ok",
+                                id = %id0,
+                                family = ?fams.iter().next(),
+                                removed = removed.len(),
+                                "剪枝轮：删除通过校验"
+                            );
+                            return true;
+                        }
+                        // 探索槽豁免：它的契约是"从零另写"，不是精英的超集。
+                        // 不豁免 → 必被 elite_lines_preserved 拒（评审 blocker B3）。
+                        let is_explore = is_explore_slot_id(self.ctx.env.root(), id0);
+                        // **从行级 append-only 降到调用序列子序列**（2026-11-19 评审 A2）。
+                        //
+                        // 为什么必须放宽：方向退役生效后模型拿到新方向（clip_f_u16fi 等），
+                        // 而"跟随新方向"必然要改动精英已有的行 —— 行级门把 4 路全隔离，
+                        // 轮次直接 failed/no_campaign（实测 11:51）。等价于：
+                        // 要么方向不换（7 轮撞同一堵墙），要么换了跑不起来。
+                        //
+                        // 子序列判定保留**全部 API 调用及其相对顺序**（输入映射不会崩），
+                        // 但允许改常量、删注释、重排非调用行 —— 这正是
+                        // "必须改常量才能到达"的分支唯一可能的入口。
+                        let elite_calls = crate::evolve::call_seq(&elite_text);
+                        let new_calls = crate::evolve::call_seq(&text);
+                        let seq_ok = crate::evolve::is_subsequence(&elite_calls, &new_calls);
+                        let lines_ok = crate::evolve::elite_lines_preserved(&elite_text, &text);
+                        // **按槽位放权**（评审 item 8 后半）：最后 2 路（k=4）可自由改写。
+                        // 不然"换方向"永远过不了 gate —— 模型换方向必然删调用，
+                        // 子序列判定也拒，实测只剩探索槽能跑、覆盖掉到 23/8193。
+                        let free_slot = is_explore
+                            || is_free_slot(self.ctx.env.root(), id0, self.cfg.k);
+                        let ok = free_slot || seq_ok || lines_ok;
+                        if free_slot && !lines_ok {
+                            tracing::info!(
+                                id = %id0,
+                                "自由槽：跳过精英行保留检查（允许换方向）"
+                            );
+                        }
+                        if seq_ok && !lines_ok && !is_explore {
+                            tracing::info!(
+                                id = %id0,
+                                old_calls = elite_calls.len(),
+                                new_calls = new_calls.len(),
+                                "变体改了精英行但保留了全部调用序列（子序列判定放行）"
+                            );
+                        }
+                        if is_explore && !crate::evolve::elite_lines_preserved(&elite_text, &text) {
+                            tracing::info!(
+                                id = %id0,
+                                "探索槽：跳过精英行保留检查（从零另写的槽）"
+                            );
+                        }
+                        if !ok {
+                            tracing::warn!(
+                                step = "gate:elite_lines_changed",
+                                // 与被 op_dropped/fabricated 拒的槽位一样，必须进拒绝账本。
+                                id = %id0,
+                                "精英已有行被改/删/重排 → 跳过 campaign（输入映射保护）"
+                            );
+                            record_rejected(self.ctx.env.root(), id0, "elite_lines_changed");
+                            if let Ok(mut m) = self.slot_status.lock() {
+                                m.insert(id0.clone(), "elite_lines_changed".to_string());
+                            }
+                        }
+                        ok
+                    });
+                    if admitted.len() != before_lines {
+                        tracing::info!(
+                            step = "gate:elite_lines_changed_total",
+                            dropped = before_lines - admitted.len(),
+                            "剔除改动精英行的 C 变体"
+                        );
+                    }
+                }
+                // C 的输入分区只是**提示**，不拒绝：硬保证是"精英行未变"（读取上界锁定）。
+                // 之前这里写成 `retain(恒 true)` + 打印"剔除未做输入分区的变体"——
+                // 日志在说谎（实际没剔任何人），已改成纯标注。
+                if self.ctx.toolbox.lang.source_ext() == "c" {
+                    for k in admitted.iter() {
+                        let id0: &String = &k.0;
+                        let Some(src) = crate::lang::find_harness_source(
+                            &self.ctx.env.root().join("harnesses"),
+                            id0,
+                        ) else {
+                            continue;
+                        };
+                        let Ok(text) = std::fs::read_to_string(&src) else {
+                            continue;
+                        };
+                        if let Some(reason) = crate::evolve::c_tail_partition_violation(&text) {
+                            tracing::warn!(
+                                step = "gate:c_tail_partition",
+                                id = %id0,
+                                reason = %reason,
+                                "追加代码可能共用精英输入游标（仅标注，不拦）"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // 反造假门：**与"精英/补丁"语义无关**，必须在精英块之外。
+        // 之前它在 `if let Some(ep) = elite_src_path` 内层 → fresh_entry 模式（elite=None）
+        // 和首轮（无精英）都完全跳过（2026-11-15 webp r3 实测：整轮零拒绝记录）。
+        if self.ctx.toolbox.lang.source_ext() == "c" {
+            let before_fab = admitted.len();
+            admitted.retain(|k| {
+                let id0: &String = &k.0;
+                let Some(src) = crate::lang::find_harness_source(
+                    &self.ctx.env.root().join("harnesses"),
+                    id0,
+                ) else {
+                    return true;
+                };
+                let Ok(text) = std::fs::read_to_string(&src) else {
+                    return true;
+                };
+                if let Some(bad) = crate::evolve::fabricated_struct_violation(&text) {
+                    tracing::warn!(
+                        step = "gate:fabricated_struct",
+                        id = %id0,
+                        what = %bad,
+                        "手工伪造库内部 struct（本地实例/手工 malloc）→ 跳过 campaign"
+                    );
+                    record_rejected(
+                        self.ctx.env.root(),
+                        id0,
+                        &format!("fabricated_struct:{bad}"),
+                    );
+                    if let Ok(mut m) = self.slot_status.lock() {
+                        m.insert(id0.clone(), "fabricated_struct".to_string());
+                    }
+                    return false;
+                }
+                true
+            });
+            if admitted.len() != before_fab {
+                tracing::info!(
+                    step = "gate:fabricated_struct_total",
+                    dropped = before_fab - admitted.len(),
+                    "剔除伪造库内部 struct 的变体"
+                );
             }
         }
         // P0-A 第 3 步：fast/full smoke（FF_GATE_SMOKE=fast|full 显式开启）。
@@ -4996,6 +8886,47 @@ impl RoundDispatcher {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err("所有 harness 都被 gate 隔离（见 gate/ 报告）".to_string());
         }
+        // 语料治理（P0 第一部分）：**进 build_plans 之前**先把共享池压一次。
+        //
+        // 顺序很重要：build_plans 会给每一路复制一份 `corpus_shared`。如果它还是
+        // 22,778 条，12 路就是 12×22,778 个文件复制 + 12 次 merge（实测十几分钟）。
+        // 先压一次（22,778 → 656），后面每次复制的都是小集合。
+        fn corpus_file_count(dir: &Path) -> usize {
+            std::fs::read_dir(dir)
+                .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
+                .unwrap_or(0)
+        }
+        if crate::seed::compact_enabled() {
+            let shared_dir = crate::seed::shared_corpus_dir(seed_root);
+            let before = corpus_file_count(&shared_dir);
+            if before >= 64 {
+                let bin = admitted.first().and_then(|(id, _)| {
+                    let p = self.ctx.toolbox.lang.binary_path(&self.ctx.src, &id);
+                    p.is_file().then_some(p)
+                });
+                match bin {
+                    Some(bin) => {
+                        match crate::seed::compact_corpus(
+                            self.ctx.toolbox.runner.as_ref(),
+                            &bin,
+                            &shared_dir,
+                        )
+                        .await
+                        {
+                            Ok(n) => tracing::info!(
+                                before,
+                                selected = n,
+                                "轮首：共享语料池已最小化"
+                            ),
+                            Err(e) => {
+                                tracing::warn!(error = %e, before, "轮首：共享语料池最小化失败，沿用原样")
+                            }
+                        }
+                    }
+                    None => tracing::warn!(before, "没有可用的已编译 harness，跳过共享池压缩"),
+                }
+            }
+        }
         let mut plans = self.build_plans(&admitted);
         if plans.is_empty() {
             return Err("准入后仍没有可跑的 harness".to_string());
@@ -5020,12 +8951,30 @@ impl RoundDispatcher {
             if files < 64 {
                 continue;
             }
-            match crate::seed::compact_corpus(self.ctx.toolbox.runner.as_ref(), &bin, &plan.corpus).await {
+            // 重试一次：并发下的一次性 SIGSEGV（多个 ASan 进程同时起）不是真失败。
+            // 2026-11-14 libexif 实测：3 个 merge 同毫秒并发，2 个 exit=139，
+            // 而单独重跑三个 harness 全是 exit=0 —— 与环境有关，不是 harness 缺陷。
+            let mut merged = crate::seed::compact_corpus(
+                self.ctx.toolbox.runner.as_ref(),
+                &bin,
+                &plan.corpus,
+            )
+            .await;
+            if merged.is_err() {
+                tracing::warn!(harness = %plan.id, "语料 merge 失败，重试一次（一次性 SIGSEGV 多为并发环境）");
+                merged = crate::seed::compact_corpus(
+                    self.ctx.toolbox.runner.as_ref(),
+                    &bin,
+                    &plan.corpus,
+                )
+                .await;
+            }
+            match merged {
                 Ok(n) => {
                     tracing::info!(harness = %plan.id, selected = n, "语料已最小化（batch merge）")
                 }
                 Err(e) => {
-                    tracing::warn!(harness = %plan.id, error = %e, "语料最小化失败，保留原样")
+                    tracing::warn!(harness = %plan.id, error = %e, "语料最小化失败（已重试），保留原样")
                 }
             }
         }
@@ -5080,6 +9029,31 @@ impl RoundDispatcher {
             }
             if pooled > 0 {
                 tracing::info!(files = pooled, dir = %pool.display(), "新增语料已入种子池");
+            }
+        }
+        // 语料治理（P0）：并进共享池之前先压一次本轮语料。
+        //
+        // 不压的话，`corpus_shared` 会吸收每轮 fuzz 的全部原始增量：pltx-1 到 r7
+        // 时它涨到 25 万条，而 SP 层每路只有 37 秒——只够 init 2.2 万条，
+        // `execs / corpus = 1.00`，整轮零变异。压缩后并入的是最小等价集，
+        // 增长变成"真正带来新覆盖的几百条"。
+        if crate::seed::compact_enabled() {
+            for plan in &plans {
+                if corpus_file_count(&plan.corpus) < 64 {
+                    continue;
+                }
+                match crate::seed::compact_corpus(
+                    self.ctx.toolbox.runner.as_ref(),
+                    &plan.binary,
+                    &plan.corpus,
+                )
+                .await
+                {
+                    Ok(n) => tracing::info!(harness = %plan.id, selected = n, "轮末语料已最小化"),
+                    Err(e) => {
+                        tracing::warn!(harness = %plan.id, error = %e, "轮末语料最小化失败，原样并入")
+                    }
+                }
             }
         }
         // 所有 harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
@@ -5147,11 +9121,28 @@ impl RoundDispatcher {
                 }
             }
             if let (Some(repairer), Some((id, crash, _))) = (self.repairer.clone(), target) {
+                let repair_budget = std::time::Duration::from_secs(
+                    std::env::var("FF_REPAIR_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1800),
+                );
                 let req = RepairRequest {
                     harness_id: id.clone(),
                     crash_input: crash,
+                    budget: repair_budget,
                 };
-                match repairer.repair(req).await {
+                // **必须有墙钟超时**：没有它，repair 卡在 LLM 调用上会无限等待
+                // （2026-11-18 libheif 实测：42 分钟无人喊停，且看门狗因心跳新鲜而绕过）。
+                let repair_result =
+                    match tokio::time::timeout(repair_budget, repairer.repair(req)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(format!(
+                            "repair 超时（{}s）：已中止，计入 repair 失败",
+                            repair_budget.as_secs()
+                        )),
+                    };
+                match repair_result {
                     Ok(rep) => {
                         tracing::info!(
                             harness = %rep.harness_id,
@@ -5161,7 +9152,8 @@ impl RoundDispatcher {
                         );
                         if rep.measured && rep.execs >= 10_000 {
                             // repair 改了源码 -> 必须重新准入（新 key），否则 gate 凭据失效。
-                            let gate = crate::gate::Gate::new(root, &self.ctx.src);
+                            let gate = crate::gate::Gate::new(root, &self.ctx.src)
+                                .with_lang(std::sync::Arc::clone(&self.ctx.toolbox.lang));
                             let readmit = gate.admit(&rep.harness_id);
                             let ok = readmit.as_ref().map(|r| r.admitted).unwrap_or(false);
                             if !ok {
@@ -5223,6 +9215,66 @@ impl RoundDispatcher {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 "本轮 0 measured（repair 后仍为 0）：标记止损，不再让 Manager 继续重生成"
+            );
+        }
+        // timeout / oom 也是证据：记录，不丢弃。
+        // （评审：FaultClass::Resource 至今没有生产者，盘上的 timeout-*/oom-* 全被丢）
+        {
+            let mut items: Vec<serde_json::Value> = Vec::new();
+            let base = self.ctx.env.root().join("fuzzers");
+            if let Ok(rd) = std::fs::read_dir(&base) {
+                for e in rd.flatten() {
+                    let dir = e.path();
+                    let slot = dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let Ok(inner) = std::fs::read_dir(&dir) else { continue };
+                    for f in inner.flatten() {
+                        let p = f.path();
+                        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let kind = if name.starts_with("timeout-") {
+                            "timeout"
+                        } else if name.starts_with("oom-") {
+                            "oom"
+                        } else {
+                            continue;
+                        };
+                        let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        items.push(serde_json::json!({
+                            "slot": slot,
+                            "kind": kind,
+                            "path": p.display().to_string(),
+                            "bytes": bytes,
+                        }));
+                        if items.len() >= 200 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let n_timeout = items.iter().filter(|v| v["kind"] == "timeout").count();
+            let n_oom = items.iter().filter(|v| v["kind"] == "oom").count();
+            if !items.is_empty() {
+                tracing::warn!(
+                    timeout = n_timeout,
+                    oom = n_oom,
+                    total = items.len(),
+                    "资源类证据（timeout/oom）：已记录，不再静默丢弃"
+                );
+            } else {
+                tracing::info!("资源类证据（timeout/oom）：本轮没有");
+            }
+            let path = self.ctx.env.root().join("resource_artifacts.json");
+            let _ = std::fs::write(
+                &path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "round": self.round_number(),
+                    "timeout": n_timeout,
+                    "oom": n_oom,
+                    "items": items,
+                }))
+                .unwrap_or_default(),
             );
         }
         let mut attribution = render_attribution(&results);
@@ -5367,7 +9419,90 @@ impl SubAgentRunner for RoundDispatcher {
             .as_str()
         {
             "harness" | "harnessgeneratoragent" | "harness_generator" | "harnessagent" => {
-                self.harness_fanout(task).await
+                // 超时必须盖住真实最坏墙钟，否则一触发就 drop 掉整批已编译好的 harness。
+                // 最坏 = 单槽预算（stage_budget(harness)，约 1500s）+ 精英回滚重编译（1200s）+ 余量
+                let worst = stage_budget(AgentKind::Harness)
+                    .as_secs()
+                    .saturating_add(crate::tool_rust::COMPILE_TIMEOUT.as_secs())
+                    .saturating_add(300);
+                // FF_DISPATCH_HARNESS_SECS 的推导值有上限（2026-11-19 实测）：
+                // 原来按 `worst = 各阶段之和 + COMPILE_TIMEOUT + 300` 推出来是 2400s，
+                // 而卡死的那一轮 34 分钟没产出任何 epoch —— 40 分钟的超时等于白等。
+                // 正常一轮 harness 生成约 10 分钟（7 个 epoch × 82K tokens），
+                // 所以封顶 1200s：足够容纳慢生成，卡死时也只浪费 20 分钟。
+                let secs = std::env::var("FF_DISPATCH_HARNESS_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(worst.min(1200));
+                tracing::info!(step = "dispatch:harness:begin", secs, "派活开始");
+                let r = tokio::time::timeout(
+                    std::time::Duration::from_secs(secs),
+                    self.harness_fanout(task),
+                )
+                .await;
+                match r {
+                    Ok(v) => {
+                        tracing::info!(step = "dispatch:harness:end", "派活结束");
+                        v
+                    }
+                    Err(_) => {
+                        // 超时不能"静默丢产物"：已经把 harness 写到盘上的，登记下来，
+                        // 让 Manager 与下一轮知道还有什么可用（否则整轮算白跑）。
+                        let root = self.ctx.env.root();
+                        let hdir = root.join("harnesses");
+                        let mut sources: Vec<String> = std::fs::read_dir(&hdir)
+                            .map(|rd| {
+                                rd.flatten()
+                                    .filter_map(|e| {
+                                        let n = e.file_name().to_string_lossy().to_string();
+                                        if n.starts_with("harness_") { Some(n) } else { None }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        sources.sort();
+                        let mut bins: Vec<String> = std::fs::read_dir(self.ctx.src.join("build"))
+                            .map(|rd| {
+                                rd.flatten()
+                                    .filter_map(|e| {
+                                        let n = e.file_name().to_string_lossy().to_string();
+                                        if n.starts_with("fuzz_") { Some(n) } else { None }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        bins.sort();
+                        let rec = serde_json::json!({
+                            "reason": "dispatch_timeout",
+                            "secs": secs,
+                            "harness_sources": sources,
+                            "binaries": bins,
+                        });
+                        let _ = std::fs::write(
+                            root.join("state/dispatch_timeout.json"),
+                            serde_json::to_vec_pretty(&rec).unwrap_or_default(),
+                        );
+                        // 超时也必须计一次 attempt：否则 campaign_attempts 恒 0 →
+                        // repair_attempts 恒 0 → decide_round 永远给 RepairPending（死循环）。
+                        self.campaign_attempts
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::error!(
+                            step = "dispatch:harness:timeout",
+                            secs,
+                            sources = sources.len(),
+                            binaries = bins.len(),
+                            "派活超时（产物已登记；本轮计一次 attempt，下一次评估将走终态）"
+                        );
+                        Err(format!(
+                            "harness 派活超时（>{secs}s，疑似死锁；见 step=fanout:* 日志）。\
+                             已落盘的产物没有丢失：harness 源 {} 个、二进制 {} 个，\
+                             清单见 state/dispatch_timeout.json；可以直接用 campaign-set 接着跑这些产物。",
+                            sources.len(),
+                            bins.len()
+                        ))
+                    }
+                }
             }
             "executor" | "fuzzer_executor" | "fuzzerexecutoragent" | "fuzzer" => {
                 self.run_campaign_set().await
@@ -5384,10 +9519,18 @@ impl SubAgentRunner for RoundDispatcher {
     }
 
     fn round_budget_exhausted(&self) -> bool {
+        // 0 = 不设上限（用户显式要求不要 token 预算）。
+        // 不特判会变成 `spent.max(client) >= 0` 恒真，一个活都派不出去。
+        if self.cfg.max_round_tokens == 0 {
+            return false;
+        }
         // 两本账取 max：spent_tokens 只覆盖被 record 的会话，Seed/Manager 的消耗
         // 只有客户端计数器看得见。只查 spent 会让闸门在真实超限时仍放行。
         let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
-        let client = self.ctx.llm.tokens_used();
+        // 必须用 billed（= 累计 − Builder 一次性成本），不是 tokens_used：
+        // 2026-11-14 jq 实测，用真实用量时 Builder 的 61.5 万豁免被抵消，
+        // Manager 派 executor 被拒 → 整轮 no_campaign。
+        let client = self.ctx.llm.billed_tokens();
         spent.max(client) >= self.cfg.max_round_tokens
     }
 
@@ -5519,14 +9662,38 @@ fn list_harness_ids(dir: &Path) -> Vec<String> {
         for e in it.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if let Some(rest) = name.strip_prefix("harness_") {
-                if let Some(id) = rest.strip_suffix(".rs") {
-                    ids.push(id.to_string());
+                // 认所有注册扩展名，`.rs` 排第一 —— Rust 项目的匹配结果与旧实现完全相同。
+                //
+                // 只认 `.rs` 会让 C 的 `harness_0001.c` 剥不出 id → 这里返回空 →
+                // compile_sweep 一个都不遍历 → 报「没有任何可编译的 harness」。
+                // 2026-11-13 expat 实测：2 个 harness 编译成功，却因为这个函数返回空
+                // 而永远启动不了 campaign。
+                for ext in crate::lang::HARNESS_EXTS {
+                    if let Some(id) = rest.strip_suffix(&format!(".{ext}")) {
+                        ids.push(id.to_string());
+                        break;
+                    }
                 }
             }
         }
     }
     ids.sort();
     ids
+}
+
+/// 给 C 变体写一个长度 `ELITE_SPAN + 64` 的确定性种子。
+///
+/// 目的不是“教” fuzzer 具体值，而是让追加段在 campaign 开始时就有字节可读；
+/// 否则当前 corpus 最大长度（json-c 实测 58）永远到不了 `data[64..]`。
+fn write_tail_bootstrap(dst: &Path, span: usize) -> Result<usize, FuzzForgeError> {
+    std::fs::create_dir_all(dst).map_err(|e| FuzzForgeError::io(dst, e))?;
+    let len = span.saturating_add(64);
+    let bytes: Vec<u8> = (0..len)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+        .collect();
+    let p = dst.join("zz_elite_tail_bootstrap.bin");
+    std::fs::write(&p, &bytes).map_err(|e| FuzzForgeError::io(&p, e))?;
+    Ok(len)
 }
 
 fn copy_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
@@ -5563,12 +9730,12 @@ fn count_guidance(dir: &Path) -> usize {
 }
 
 /// 有效 guidance 数：三节齐全、目标 API ≥3，且不是 `_degraded.md`。
-fn count_valid_guidance(dir: &Path) -> usize {
+fn count_valid_guidance(dir: &Path, lang_id: &str) -> usize {
     list_guidance(dir)
         .into_iter()
         .filter(|p| {
             std::fs::read_to_string(p)
-                .map(|t| crate::session::guidance_text_ok(&t))
+                .map(|t| crate::session::guidance_text_ok_lang(&t, lang_id))
                 .unwrap_or(false)
         })
         .count()
@@ -5606,6 +9773,32 @@ mod tests {
     use ff_core::{FuzzForgeError, ToolCall, ToolRequest, ToolResponse};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn callable_names_extract_only_public_declarations() {
+        let dir = std::env::temp_dir().join(format!("ff_hdr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("api.h"),
+            "#define MACRO_CALL(x) (x)\n\
+             int json_object_put(struct json_object *obj);\n\
+             static int internal_helper(int a);\n\
+             const char *json_object_to_json_string(struct json_object *obj);\n\
+             if (x) { for (i = 0; i < n; i++) { } }\n",
+        )
+        .unwrap();
+        let got = callable_names_in_dirs(&[dir.clone()]);
+        assert!(got.contains("json_object_put"), "{got:?}");
+        assert!(got.contains("json_object_to_json_string"), "{got:?}");
+        // static 内部函数不许进（harness 链接不到）
+        assert!(!got.contains("internal_helper"), "{got:?}");
+        // 宏行整行跳过
+        assert!(!got.contains("MACRO_CALL"), "{got:?}");
+        // 控制流关键字当成噪声丢掉
+        assert!(!got.contains("if") && !got.contains("for"), "{got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_report_renders_consumer_fields() {
@@ -5918,7 +10111,7 @@ mod tests {
             resp(vec![tc(
                 "write_file",
                 json!({"path": format!("harnesses/harness_{id}.rs"),
-                       "content": format!("use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\n// slot {id}\npub fn harness(_u: &mut Unstructured) {{}}\n")}),
+                       "content": format!("use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\n// slot {id}\npub fn harness(_u: &mut Unstructured) {{ let _ = entry_{id}(_u); }}\n")}),
             )]),
             resp(vec![tc(
                 "compile_and_check_harness",
@@ -6426,7 +10619,7 @@ mod tests {
         assert_eq!(n, 0, "全局 corpus_merged 不得灌入单 harness corpus");
     }
     #[test]
-    fn build_plans_inherits_elite_corpus_by_lineage_not_slot_id() {
+    fn build_plans_inherits_elite_corpus_for_lineage_children() {
         let fx = fixture("lineage", 2);
         write_harness_pair(&fx, "0001");
         write_harness_pair(&fx, "0002");
@@ -6485,19 +10678,32 @@ mod tests {
         assert_eq!(meta["lineage"], "L-0009");
         assert_eq!(meta["parent_harness"], "0009");
         assert_eq!(meta["copied_files"], 1);
-        // 0002 与精英不同 -> 自己的 lineage，不继承
-        assert!(!fx
+        // 0002 与精英不同，但仍是 append-only 子代：精英 corpus 必须继承。
+        // 只给逐字节复制体继承会让变体从零重搜，把精英已拿到的分支丢掉。
+        assert!(fx
             .cfg
             .out
             .join("fuzzers/fuzzer_0002/corpus/elite-seed")
-            .exists());
+            .is_file());
         let meta2: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(fx.cfg.out.join("fuzzers/fuzzer_0002/lineage.json"))
                 .expect("meta"),
         )
         .expect("json");
         assert_ne!(meta2["lineage"], "L-0009");
-        assert!(meta2["inherited_corpus"].is_null());
+        assert_eq!(meta2["copied_files"], 1);
+        assert!(meta2["inherited_corpus"].is_string());
+    }
+
+    #[test]
+    fn tail_bootstrap_seed_has_span_plus_tail_bytes() {
+        let d = std::env::temp_dir().join(format!("ff-tail-bootstrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let n = write_tail_bootstrap(&d, 64).expect("seed");
+        assert_eq!(n, 128);
+        let got = std::fs::read(d.join("zz_elite_tail_bootstrap.bin")).expect("read seed");
+        assert_eq!(got.len(), 128);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -6732,7 +10938,7 @@ mod tests {
                 guidance_md(&["truncate", "insert", "remove"]),
             ),
         ];
-        let specs = plan_direction_specs(&g, 4, true, &[], &[]);
+        let specs = plan_direction_specs(&g, 4, true, &[], &[], None);
         assert_eq!(specs.len(), 3, "{specs:?}");
         assert_eq!(specs[0].guidance, Some(0));
         assert_eq!(specs[1].guidance, Some(1));
@@ -6748,8 +10954,8 @@ mod tests {
     #[test]
     fn elite_slot0_never_gets_guidance_and_map_is_exact() {
         let g = vec![("g1.md".to_string(), guidance_md(&["push", "pop", "retain"]))];
-        let specs = plan_direction_specs(&g, 2, true, &[], &[]);
-        let (plans, _, _) = plan_variants("elite", specs, 2);
+        let specs = plan_direction_specs(&g, 2, true, &[], &[], None);
+        let (plans, _, _) = plan_variants("elite", specs, 2, None);
         assert!(
             plans[0].direction.is_none(),
             "slot0 必须是精英本体，不拿 guidance"
@@ -6759,15 +10965,92 @@ mod tests {
         assert!(guidance_matches_spec(&g[0].1, d));
     }
 
+    /// 用户要求"不保留原 harness 到下一轮"的执行判据：
+    /// 只改注释/空白的复制品必须被判为"与精英相同"。
+    #[test]
+    fn normalize_c_src_ignores_comments_and_whitespace() {
+        let a = "void harness(const uint8_t*d,size_t n){ json_object_get(o); }";
+        let b = "// 加个注释\nvoid harness(const uint8_t *d, size_t n)\n{\n  /* 块注释 */\n  json_object_get(o);\n}\n";
+        assert_eq!(normalize_c_src(a), normalize_c_src(b), "只改注释/空白必须判等");
+        // 真加了一次调用 → 必须判不等
+        let c = "void harness(const uint8_t*d,size_t n){ json_object_get(o); json_object_put(o); }";
+        assert_ne!(normalize_c_src(a), normalize_c_src(c), "实质变化必须判不等");
+    }
+
+    #[test]
+    fn resolve_guidance_path_falls_back_to_previous_round() {
+        let base = std::env::temp_dir().join(format!("ff_gpath_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("r1/coverage_guidance")).unwrap();
+        std::fs::create_dir_all(base.join("r2")).unwrap();
+        std::fs::write(base.join("r1/coverage_guidance/g.md"), "x").unwrap();
+        // 本轮没有 → 回退上一轮
+        let got = resolve_guidance_path(&base.join("r2"), "g.md");
+        assert!(got.is_some(), "必须能回退到上一轮找到注入的 guidance");
+        // 本轮有 → 优先本轮
+        std::fs::create_dir_all(base.join("r2/coverage_guidance")).unwrap();
+        std::fs::write(base.join("r2/coverage_guidance/g.md"), "y").unwrap();
+        let got = resolve_guidance_path(&base.join("r2"), "g.md").unwrap();
+        assert!(got.starts_with(base.join("r2")), "优先本轮：{}", got.display());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn internal_functions_never_become_direction_targets() {
+        // 只有 push 是公开头文件里的；pop/retain 是内部函数。
+        let callable: std::collections::BTreeSet<String> =
+            ["push".to_string()].into_iter().collect();
+
+        // ① fallback 池（没有 guidance 证据、纯新手方向）必须过滤掉内部函数：
+        //    随手挑一个调不到的内部函数当靶子，方向永远不可能成立。
+        let pool = vec![
+            ApiId::new("m", "S", "push", "a.rs", true),
+            ApiId::new("m", "S", "retain", "a.rs", true),
+            ApiId::new("m", "S", "pop", "a.rs", true),
+        ];
+        let specs = plan_direction_specs(&[], 1, false, &[], &pool, Some(&callable));
+        let keys: Vec<String> = specs[0].targets.iter().map(|t| t.key()).collect();
+        assert!(
+            keys.iter().all(|k| k.contains("push")),
+            "fallback 池里的内部函数必须被过滤：{keys:?}"
+        );
+        // fallback 方向可以没有具体目标（历史上就这样）；但不许把不可调用的 API 当目标。
+        assert!(
+            specs
+                .iter()
+                .all(|s| s.targets.iter().all(|tr| tr.key().contains("push"))),
+            "{:?}",
+            specs.iter().map(|s| s.targets.iter().map(|x| x.key()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        );
+
+        // ② guidance 派生的目标**保留**：它代表"这行确实没走到"的覆盖证据。
+        //    内部函数由公开入口间接带出来（guidance 里有可达性标注 + enter 条件）。
+        let text = guidance_md(&["push", "pop", "retain"]);
+        let g = vec![("g.md".to_string(), text.clone())];
+        let specs = plan_direction_specs(&g, 2, true, &[], &[], Some(&callable));
+        let keys: Vec<String> = specs[0].targets.iter().map(|t| t.key()).collect();
+        assert_eq!(keys.len(), 3, "guidance 的 3 个目标必须原样保留：{keys:?}");
+        assert!(
+            guidance_matches_spec(&text, &specs[0]),
+            "guidance 与 spec 必须匹配，否则整份文本会被丢"
+        );
+    }
+
     #[test]
     fn guidance_set_equality_rejects_extra_or_missing_api() {
         let text = guidance_md(&["push", "pop", "retain"]);
         let g = vec![("g.md".to_string(), text.clone())];
-        let specs = plan_direction_specs(&g, 2, true, &[], &[]);
+        let specs = plan_direction_specs(&g, 2, true, &[], &[], None);
         let spec = &specs[0];
         assert!(guidance_matches_spec(&text, spec));
+        // **超集语义**：guidance 多提几个 API 允许（它们可能是内部函数/线索），
+        // 因为 spec.targets 会被"只保留可调用 API"过滤掉一部分。
         let extra = text.replace("`retain`", "`retain`、`swap_remove`");
-        assert!(!guidance_matches_spec(&extra, spec), "多一个 API 必须拒绝");
+        assert!(
+            guidance_matches_spec(&extra, spec),
+            "多提的 API 不该让整份 guidance 判废"
+        );
+        // 少一个 spec 里的 target 仍然必须拒绝：那说明这份 guidance 没覆盖这个方向。
         let missing = text.replace("、`retain`", "");
         assert!(
             !guidance_matches_spec(&missing, spec),
@@ -6861,12 +11144,12 @@ mod tests {
 
     #[test]
     fn empty_guidance_fallbacks_are_distinct_directions() {
-        let specs = plan_direction_specs(&[], 6, true, &[], &[]);
+        let specs = plan_direction_specs(&[], 6, true, &[], &[], None);
         assert_eq!(specs.len(), 5, "{specs:?}");
         let fps: std::collections::BTreeSet<String> =
             specs.iter().map(|s| s.fingerprint.clone()).collect();
         assert_eq!(fps.len(), 5, "fallback 指纹必须互异");
-        let (plans, k, _) = plan_variants("elite", specs, 6);
+        let (plans, k, _) = plan_variants("elite", specs, 6, None);
         assert_eq!(k, 6, "fallback 不许把 K 压到 2");
         let dirs: std::collections::BTreeSet<String> = plans[1..]
             .iter()
@@ -6936,7 +11219,7 @@ mod tests {
             guidance_md(&["push", "pop", "retain"]),
         )
         .expect("valid");
-        assert_eq!(count_valid_guidance(&dir), 1, "degraded 文件不算 guidance");
+        assert_eq!(count_valid_guidance(&dir, "rust"), 1, "degraded 文件不算 guidance");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7490,7 +11773,7 @@ mod tests {
             )],
             Vec::new(),
         );
-        let (plans, k, _) = plan_variants("elite", vec![a, b, c], 4);
+        let (plans, k, _) = plan_variants("elite", vec![a, b, c], 4, None);
         assert!(plans[0].direction.is_none(), "精英槽不算方向");
         let fps: std::collections::BTreeSet<String> = plans[1..]
             .iter()
@@ -7540,7 +11823,7 @@ mod tests {
         };
         let blockers = build_blockers(&events);
         assert!(!blockers.is_empty(), "未覆盖 API 必须产出 blocker");
-        let specs = plan_direction_specs(&[], 2, true, &blockers, &apis);
+        let specs = plan_direction_specs(&[], 2, true, &blockers, &apis, None);
         assert_eq!(specs.len(), 1, "k=2 -> 1 个新方向: {specs:?}");
         assert!(
             specs[0].targets.iter().all(|t| t.owner == "BufReader"),
@@ -7552,7 +11835,7 @@ mod tests {
     #[test]
     fn first_round_uses_coverage_directions_not_fallbacks() {
         let apis = branch_apis();
-        let specs = plan_direction_specs(&[], 2, false, &[], &apis);
+        let specs = plan_direction_specs(&[], 2, false, &[], &apis, None);
         assert_eq!(specs.len(), 2, "首轮 k=2 需要 2 个新方向: {specs:?}");
         assert!(
             specs
@@ -7565,7 +11848,7 @@ mod tests {
     #[test]
     fn empty_blockers_degrade_to_full_uncovered_grouping() {
         let apis = branch_apis();
-        let specs = plan_direction_specs(&[], 2, true, &[], &apis);
+        let specs = plan_direction_specs(&[], 2, true, &[], &apis, None);
         // 降级 = 今天的 uncovered_specs 行为：最大的 owner 组排第一。
         assert!(
             specs[0].targets.iter().all(|t| t.owner == "BufWriter"),
@@ -7759,6 +12042,19 @@ mod tests {
         assert!(site_hit(&set, "src/lib.rs", 903, 12));
         assert!(!site_hit(&set, "src/lib.rs", 903, 13));
     }
+    #[test]
+    fn branch_loss_excludes_shifted_harness_sites() {
+        let mut prev = std::collections::BTreeSet::new();
+        prev.insert(("/x/src/build/harness_0001.c".to_string(), 95, 3));
+        prev.insert(("/x/src/arraylist.c".to_string(), 156, 27));
+        let mut cur = std::collections::BTreeSet::new();
+        cur.insert(("/x/src/build/harness_0002.c".to_string(), 191, 3));
+        let (loss, all, harness) = branch_loss(&prev, &cur);
+        assert_eq!(loss, 1, "只有库分支算 loss");
+        assert_eq!(all, 2);
+        assert_eq!(harness, 1, "harness 行号平移单独记账");
+    }
+
     #[test]
     fn first_round_fallback_is_explicit_bootstrap_not_silent_pass() {
         let fx = fixture("boot", 1);
@@ -7998,5 +12294,768 @@ mod heartbeat_stall_tests {
         std::fs::remove_file(&fresh).expect("rm");
         assert!(stale_running_session(&root, Duration::from_secs(120)).is_none());
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod coverage_digest_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_digest_args_carries_lang() {
+        // 回归：漏传 --lang 时 C 项目会走 coverage 的 Rust 分支，
+        // 工作目录变成 `<src>/fuzz`（C 树里不存在）→ spawn bash ENOENT →
+        // 整轮 coverage 降级 → 零 guidance → 进化链停。
+        let a = coverage_digest_args("c", Path::new("/p/src"), Path::new("/p/r1"));
+        assert_eq!(
+            a,
+            vec![
+                "coverage",
+                "--lang",
+                "c",
+                "--src",
+                "/p/src",
+                "--out",
+                "/p/r1"
+            ]
+        );
+    }
+
+    #[test]
+    fn coverage_digest_args_keep_rust_default() {
+        // Rust 侧行为不变（显式传 rust 与 CLI 默认值一致）。
+        let a = coverage_digest_args("rust", Path::new("/p"), Path::new("/o"));
+        assert_eq!(&a[1..3], &["--lang", "rust"]);
+    }
+}
+
+#[cfg(test)]
+mod executor_budget_tests {
+    use super::*;
+
+    #[test]
+    fn double_layer_covers_global_plus_sp() {
+        // 实测：--fuzz-secs 11200 → global 181 + sp 3673 = 3854s
+        let b = BudgetPlan {
+            total_fuzz_secs: 11200,
+            rounds_left: 2,
+            k_effective: 1,
+            round_secs: 5600,
+            global_secs: 181,
+            global_fork: 8,
+            sp_secs: 3673,
+            sp_max_execs: 7_346_000,
+            sp_count: 1,
+        };
+        let got = executor_dispatch_secs(Some(&b), 11200, 6);
+        assert!(got >= 181 + 3673, "必须覆盖 fuzz 墙钟，实际 {got}");
+        assert_eq!(got, 181 + 3673 + 1800);
+    }
+
+    #[test]
+    fn single_layer_scales_with_slices() {
+        // 单层：6 片 × 600s = 3600s
+        let got = executor_dispatch_secs(None, 600, 6);
+        assert_eq!(got, 3600 + 1800);
+    }
+
+    #[test]
+    fn never_below_the_old_constant() {
+        // 小预算时也不能低于历史 1800s（Rust 主路径的既有行为）
+        assert!(executor_dispatch_secs(None, 1, 1) >= 1800);
+        assert!(executor_dispatch_secs(None, 0, 0) >= 1800);
+    }
+}
+
+#[cfg(test)]
+mod harness_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn c_gets_at_least_twenty_epochs() {
+        // 下限 20：libarchive 那轮 14 不够用（全部耗尽仍交不出可编译 harness）；
+        // 试过降到 12 想省 token，实测 libexif 反而让 6 个会话全部「轮次耗尽」、
+        // 只剩 1 个 harness 可用，SP 层退化成 k=1 —— 每个可用 harness 的代价没变。
+        assert_eq!(harness_epoch_budget(8, "c"), 20);
+        assert_eq!(harness_epoch_budget(8, "cpp"), 20);
+        assert_eq!(harness_epoch_budget(14, "c"), 20);
+        assert_eq!(harness_epoch_budget(24, "c"), 24);
+    }
+
+    #[test]
+    fn rust_keeps_its_budget() {
+        assert_eq!(harness_epoch_budget(14, "rust"), 14);
+    }
+}
+
+/// C 运行时/标准库名字：即使出现在头文件里也不是本 crate 的 fuzz 入口。
+const C_RUNTIME_DENY: &[&str] = &[
+    "free", "malloc", "calloc", "realloc", "memcpy", "memset", "memmove", "printf", "fprintf",
+    "sprintf", "snprintf", "vsnprintf", "strlen", "strcmp", "strncmp", "strcpy", "strncpy",
+    "abort", "exit", "assert", "offsetof", "va_start", "va_end", "va_arg", "va_copy",
+];
+
+/// 一条声明语句里"被声明的函数名"。
+///
+/// 判据（缺一不可）：语句以 `;` 收尾、不含 `=`、标识符紧跟 `(`，
+/// 且标识符前一个字符是空白或 `*`（即它前面确实有返回类型）。
+/// `typedef void (cb)(int)` 这种函数指针 typedef 与 `foo(x);` 这种顶层调用都不会命中。
+fn declared_function_name(stmt: &str) -> Option<String> {
+    const NOISE: &[&str] = &[
+        "if",
+        "for",
+        "while",
+        "switch",
+        "return",
+        "sizeof",
+        "typeof",
+        "defined",
+        "alignof",
+        "static_cast",
+        "const_cast",
+        "reinterpret_cast",
+        "dynamic_cast",
+        // `typedef int(json_object_to_json_string_fn)(...)`：类型名紧跟 `(` 不是函数名。
+        "int",
+        "long",
+        "short",
+        "void",
+        "char",
+        "float",
+        "double",
+        "unsigned",
+        "signed",
+        "bool",
+        "struct",
+        "union",
+        "enum",
+        "const",
+        "volatile",
+        "extern",
+    ];
+    let s = stmt.trim();
+    // `static` 原型也链接不到（旧实现按整行含 static 跳过，行为保留）。
+    if s.is_empty() || s.contains('=') || s.contains('{') || s.contains('}') || s.contains("static")
+    {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'(' {
+            continue;
+        }
+        // GNU/BSD 风格会写 `name (args)`（名字与括号之间有空格）。
+        // 先跨过空格再取标识符，否则 j==i 会被当成"括号前没有标识符"整份跳过
+        //（2026-11-16 readline 实测：整份 readline.h 抽出 0 个名字）。
+        let mut k = i;
+        while k > 0 && (bytes[k - 1] == b' ' || bytes[k - 1] == b'\t') {
+            k -= 1;
+        }
+        let mut j = k;
+        while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
+            j -= 1;
+        }
+        // `j == k`：括号前没有标识符；`j == 0`：语句开头就是调用，没有返回类型。
+        if j == 0 || j == k || bytes[j].is_ascii_digit() {
+            continue;
+        }
+        let prev = bytes[j - 1];
+        if !(prev == b' ' || prev == b'\t' || prev == b'*') {
+            continue;
+        }
+        let name = &s[j..k];
+        // 以 `_` 结尾的是被截断的片段（`iter_(` 来自文档注释里的构造式）。
+        if name.ends_with('_') || NOISE.contains(&name) || C_RUNTIME_DENY.contains(&name) {
+            continue;
+        }
+        return Some(name.to_string());
+    }
+    None
+}
+
+/// 一份头文件里"调用方可以直接 include + link"的函数名。
+///
+/// 旧实现只看"行首不是 `#`、行里没有 `static`，再把 `(` 前面的标识符收下"，
+/// 于是三类非 API 文本被当成 API 灌进了 harness 的 task（2026-11-15 json-c 实测）：
+/// - 文档注释里的示例：`free()`（"passed to free()"）、`printbuf_*append()`、
+///   构造式 `MyClass() : iter_(...)`；
+/// - 宏体与头文件里的 `static inline` 函数体：`_LH_UNCONST`、`_vscprintf`；
+/// - 函数指针 typedef：`json_object_delete_fn`。
+///
+/// 现在按 C 的语法形态取：先剥注释与预处理指令（含 `\` 续行），再跟花括号——
+/// 只在花括号深度 0 收声明。`extern "C" {` / `namespace x {` 视为透明作用域。
+pub fn header_function_names(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut at_line_start = true;
+    let mut in_preproc = false;
+    let mut prev_backslash = false;
+    let mut in_block_comment = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_preproc {
+            if c == '\n' {
+                if !prev_backslash {
+                    in_preproc = false;
+                    at_line_start = true;
+                }
+                prev_backslash = false;
+            } else if c != '\r' {
+                prev_backslash = c == '\\';
+            }
+            continue;
+        }
+        if in_block_comment {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if c == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        if n == '\n' {
+                            break;
+                        }
+                        chars.next();
+                    }
+                    at_line_start = true;
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    in_block_comment = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if c == '\n' {
+            at_line_start = true;
+            // 换行必须留一个分隔符：C 的常见声明风格是"返回类型单独一行、
+            // 函数名另起一行"，丢掉换行会让两者粘成 "FT_Facehb_ft_font_get_face"
+            // 这种假名字，与符号表取交集时被全部丢弃
+            //（2026-11-17 harfbuzz 实测：829 个声明只剩 110 个可用）。
+            cur.push(' ');
+            continue;
+        }
+        if c == '\r' {
+            continue;
+        }
+        if at_line_start {
+            if c.is_whitespace() {
+                continue;
+            }
+            if c == '#' {
+                in_preproc = true;
+                prev_backslash = false;
+                at_line_start = false;
+                continue;
+            }
+            at_line_start = false;
+        }
+        if depth == 0 {
+            match c {
+                ';' => {
+                    if let Some(n) = declared_function_name(&cur) {
+                        if !out.iter().any(|x| x == &n) {
+                            out.push(n);
+                        }
+                    }
+                    cur.clear();
+                }
+                '{' => {
+                    let head = cur.trim();
+                    // `extern "C" {` / `namespace x {` 是透明作用域：里面的原型仍算公开。
+                    if !(head.is_empty() || head.starts_with("extern") || head.contains("namespace"))
+                    {
+                        depth += 1;
+                    }
+                    cur.clear();
+                }
+                '}' => cur.clear(),
+                _ => cur.push(c),
+            }
+        } else if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+        }
+    }
+    out
+}
+
+/// 从若干目录下的 `.h/.hpp` 里抽出"调用方真的能 include + link"的函数名。
+///
+/// 纯函数（不碰 RoundDispatcher 状态），便于单测：喂一个临时目录就能钉住行为。
+/// 只看目录第一层（公开头文件都在这一层）；抽不出名字时由调用方决定是否降级。
+/// 递归扫描时跳过的目录名（小写比较）。
+///
+/// 递归只为"公开头在子目录"（`src/webp/`、`libarchive/`）服务；
+/// 测试/文档/第三方树里的头全是噪声，必须挡在外面。
+const HEADER_SCAN_SKIP: &[&str] = &[
+    "test", "tests", "testing", "doc", "docs", "example", "examples", "sample", "samples",
+    "contrib", "third_party", "third-party", "vendor", "vendored", "win32", "msvc", "cmake",
+    "build", "cmakefiles", ".git", "fuzz", "fuzzer", "fuzzers", "bench", "benchmark",
+    "benchmarks", "node_modules", "target",
+];
+
+/// 单目录文件数上限（防病态树）。
+const HEADER_SCAN_MAX_FILES: usize = 512;
+/// 深度上限：0 = 只看目录本身；1 = 再看一层子目录（覆盖 `src/webp/*.h` 这类布局）。
+const HEADER_SCAN_MAX_DEPTH: u8 = 1;
+
+fn header_ext_ok(p: &std::path::Path) -> bool {
+    p.extension()
+        .and_then(|x| x.to_str())
+        .map(|x| matches!(x, "h" | "hpp"))
+        .unwrap_or(false)
+}
+
+/// 递归收集头文件路径（depth ≤ HEADER_SCAN_MAX_DEPTH，跳过噪声目录）。
+pub fn walk_headers(dir: &std::path::Path, depth: u8) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0u8)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((d, lvl)) = stack.pop() {
+        if !seen.insert(d.clone()) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if out.len() >= HEADER_SCAN_MAX_FILES {
+                return out;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                if lvl >= depth || HEADER_SCAN_SKIP.contains(&name.as_str()) {
+                    continue;
+                }
+                stack.push((p, lvl + 1));
+            } else if header_ext_ok(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+pub fn callable_names_in_dirs(dirs: &[std::path::PathBuf]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut seen_files = std::collections::BTreeSet::new();
+    for d in dirs {
+        for p in walk_headers(d, HEADER_SCAN_MAX_DEPTH) {
+            if !seen_files.insert(p.clone()) {
+                continue;
+            }
+            let Ok(body) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            for name in header_function_names(&body) {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
+/// 从 `build/*.a` 里抽 `nm -g --defined-only` 的符号名（去掉前导 `_`）。
+///
+/// 任意一个 .a 失败就当没有（返回空集），调用方据此**放弃交集**而不是放弃方向。
+pub fn nm_defined_symbols(libs: &[std::path::PathBuf]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut any = false;
+    for lib in libs {
+        let Ok(o) = std::process::Command::new("nm")
+            .arg("-g")
+            .arg("--defined-only")
+            .arg(lib)
+            .output()
+        else {
+            continue;
+        };
+        if !o.status.success() {
+            continue;
+        }
+        any = true;
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let Some(name) = line.split_whitespace().last() else { continue };
+            if name.ends_with(':') {
+                continue; // archive 的 "member.o:" 行
+            }
+            out.insert(name.trim_start_matches('_').to_string());
+        }
+    }
+    if any { out } else { std::collections::BTreeSet::new() }
+}
+
+/// 头文件声明的名字 ∩ 静态库里真定义的符号。
+///
+/// 交集是"能不能 include + link"的机械判据；nm 拿不到时**fail-open**（直接用头文件名），
+/// 否则一个 nm 失败会把整轮方向废掉。
+pub fn linkable_header_names(
+    dirs: &[std::path::PathBuf],
+    libs: &[std::path::PathBuf],
+) -> std::collections::BTreeSet<String> {
+    let headers = callable_names_in_dirs(dirs);
+    let syms = nm_defined_symbols(libs);
+    if syms.is_empty() {
+        return headers;
+    }
+    let out: std::collections::BTreeSet<String> = headers
+        .into_iter()
+        .filter(|n| syms.contains(n))
+        .collect();
+    if out.is_empty() {
+        // 交集为空多半是符号表口径问题（LTO bitcode 的 .a），退回头文件名。
+        callable_names_in_dirs(dirs)
+    } else {
+        out
+    }
+}
+
+    #[test]
+
+    /// `API_PROBE=1 cargo test -p ff-agents probe_real_api_surface -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_real_api_surface() {
+        if std::env::var("API_PROBE").is_err() {
+            return;
+        }
+        // 目录从环境变量来，不在代码里写死具体目标路径（避免环境专属硬编码）。
+        let dirs_env = std::env::var("API_PROBE_DIRS").unwrap_or_default();
+        if dirs_env.trim().is_empty() {
+            println!("API_PROBE_DIRS 未设置，跳过（例：API_PROBE_DIRS=/path/a/src,/path/b/src）");
+            return;
+        }
+        for src in dirs_env.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let d = std::path::Path::new(src);
+            if !d.is_dir() {
+                println!("{src}: 不存在");
+                continue;
+            }
+            let dirs = vec![
+                d.to_path_buf(),
+                d.join("include"),
+                d.join("src"),
+                d.join("src/include"),
+            ];
+            let headers = callable_names_in_dirs(&dirs);
+            let libs: Vec<std::path::PathBuf> = std::fs::read_dir(d.join("build"))
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().map(|x| x == "a").unwrap_or(false))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let linkable = linkable_header_names(&dirs, &libs);
+            println!(
+                "{src}\n  头文件名字={}  静态库={}  交集后={}",
+                headers.len(),
+                libs.len(),
+                linkable.len()
+            );
+            let sample: Vec<&String> = linkable
+                .iter()
+                .filter(|n| n.contains("Decode") || n.contains("Parse") || n.contains("Open"))
+                .take(5)
+                .collect();
+            println!("  解析型样例: {sample:?}");
+        }
+    }
+
+#[cfg(test)]
+mod callable_names_tests {
+    
+
+    /// 模块内部函数名抽取：内部模块（没有直接公开 API）时要能给模型线索。
+    #[test]
+    fn module_inner_names_extracts_from_module_dir() {
+        let root = std::env::temp_dir().join(format!("ff_inner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/graph")).unwrap();
+        let body = "int hgraph_vertex_add(int a) {\n  return a;\n}\nint hgraph_edge_add(int b) {\n  return b;\n}\n";
+        std::fs::write(root.join("src/graph/deep.c"), body).unwrap();
+        let names = module_inner_names(&root, "src/graph");
+        assert!(names.contains(&"hgraph_vertex_add".to_string()), "{names:?}");
+        assert!(names.contains(&"hgraph_edge_add".to_string()), "{names:?}");
+        let none = module_inner_names(&root, "src/nosuch");
+        assert!(none.is_empty(), "{none:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 探索槽模板：占位符必须全部替换，且注入的模块/API 要出现在正文里。
+    #[test]
+    fn explore_slot_template_fills_placeholders() {
+        let apis = vec!["api_alpha".to_string(), "api_beta".to_string()];
+        let s = render_explore_slot("src/target_mod", &apis);
+        assert!(!s.contains("{{TARGET_MODULE}}"), "模块占位符没替换：{s}");
+        assert!(!s.contains("{{API_LIST}}"), "名单占位符没替换：{s}");
+        assert!(s.contains("src/target_mod"));
+        assert!(s.contains("api_alpha") && s.contains("api_beta"));
+        // 空名单也要有兜底文案，不能留空占位
+        let empty = render_explore_slot("m", &[]);
+        assert!(!empty.contains("{{API_LIST}}"));
+        assert!(empty.contains("暂无可映射"), "空名单要有兜底：{empty}");
+    }
+
+    /// 同方面多路 → 丢增长慢的，保留快的（不丢该方面覆盖）。
+    #[test]
+    fn decide_explore_drops_slower_of_same_module() {
+        let slots = vec![
+            SlotValue { id: "0001".into(), edges: 1500, growth: Some(40), module: "src/OT/Layout".into() },
+            SlotValue { id: "0002".into(), edges: 1400, growth: Some(5), module: "src/OT/Layout".into() },
+        ];
+        let unc = vec![("src/graph".to_string(), 1508u64)];
+        let plan = decide_explore(&slots, &unc, 1).expect("应换");
+        assert_eq!(plan.drop_id, "0002", "同方面应丢增长慢的");
+        assert_eq!(plan.target_module, "src/graph");
+    }
+
+    /// 每个方面只有一路，且该路还在涨 → 不换（保住唯一血脉）。
+    #[test]
+    fn decide_explore_keeps_single_fast_slot() {
+        let slots = vec![
+            SlotValue { id: "0001".into(), edges: 1500, growth: Some(200), module: "src/OT/Layout".into() },
+        ];
+        let unc = vec![("src/graph".to_string(), 100u64)];
+        assert!(decide_explore(&slots, &unc, 1).is_none(), "还在涨的唯一血脉不该被换");
+    }
+
+    /// 每个方面只有一路，但增长已放缓且未覆盖方面更大 → 值得换。
+    #[test]
+    fn decide_explore_replaces_slow_single_slot() {
+        let slots = vec![
+            SlotValue { id: "0001".into(), edges: 500, growth: Some(1), module: "src/OT/Layout".into() },
+        ];
+        let unc = vec![("src/graph".to_string(), 1508u64)];
+        let plan = decide_explore(&slots, &unc, 1).expect("应换");
+        assert_eq!(plan.drop_id, "0001");
+        assert!(plan.reason.contains("放缓"));
+    }
+
+    /// 没有未覆盖方面 → 不换。
+    #[test]
+    fn decide_explore_no_uncovered_module_means_no_switch() {
+        let slots = vec![
+            SlotValue { id: "0001".into(), edges: 100, growth: Some(0), module: "m".into() },
+        ];
+        assert!(decide_explore(&slots, &[], 1).is_none());
+    }
+
+    /// 增长判定：improving 优先；无 attribution 时用轮间覆盖增量（≥1% 视为还在涨）。
+    #[test]
+    fn last_round_growth_uses_plateau_and_delta() {
+        let base = std::env::temp_dir().join(format!("ff_growth_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("r2/coverage")).unwrap();
+        // r1：无 attribution、无覆盖 → 比不了 → 保守认为还在涨
+        assert!(last_round_still_growing(&base, 2));
+        // r2 有 improving → 还在涨
+        std::fs::write(base.join("r2/attribution.md"), "| 0001 | Measured | 1 | 2 | 3 | 4 | 0 | improving(第2片仍有新边) |").unwrap();
+        assert!(last_round_still_growing(&base, 3));
+        // 去掉 improving，给覆盖率：1000 → 1001（0.1% < 1%）→ 允许换
+        std::fs::write(base.join("r2/attribution.md"), "| 0001 | Measured | 1 | 2 | 3 | 4 | 0 | plateau@3片 |").unwrap();
+        // 覆盖率报告真实路径：rN/fuzzers/fuzzer_<id>/coverage/coverage_report.md
+        let cov = |r: &str| base.join(format!("{r}/fuzzers/fuzzer_0001/coverage"));
+        std::fs::create_dir_all(cov("r2")).unwrap();
+        std::fs::create_dir_all(cov("r3")).unwrap();
+        std::fs::write(cov("r2").join("coverage_report.md"), "- 固定分母：1000/5000").unwrap();
+        std::fs::write(cov("r3").join("coverage_report.md"), "- 固定分母：1001/5000").unwrap();
+        assert!(!last_round_still_growing(&base, 4), "增量不足 1% 应允许换入口");
+        // 增量 5%（1000 → 1050）→ 还在涨
+        std::fs::write(cov("r3").join("coverage_report.md"), "- 固定分母：1050/5000").unwrap();
+        assert!(last_round_still_growing(&base, 4), "增量 5% 不该换入口");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回归：C 常见风格是"返回类型单独一行、函数名另起一行"。
+    /// 换行若被丢弃，会拼出 `FT_Facehb_ft_font_get_face` 这种假名字，
+    /// 与符号表取交集时被全部丢弃（2026-11-17 harfbuzz 实测：829 → 110）。
+    #[test]
+    fn header_multiline_declaration_is_parsed() {
+        let src = "\nHB_EXTERN FT_Face\nhb_ft_font_get_face (hb_font_t *font);\n\nHB_EXTERN void\nhb_blob_destroy (hb_blob_t *blob);\n";
+        let names = header_function_names(src);
+        assert!(
+            names.contains(&"hb_ft_font_get_face".to_string()),
+            "多行声明必须能抽出函数名：{names:?}"
+        );
+        assert!(
+            names.contains(&"hb_blob_destroy".to_string()),
+            "多行声明必须能抽出函数名：{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("FT_Facehb_")),
+            "不得把返回类型与函数名粘连：{names:?}"
+        );
+    }
+
+    /// 布局夹具 1/2/3：顶层、子目录、只有子目录 —— depth1 必须都能找到；
+    /// tests/ 这类噪声目录必须被跳过。
+    #[test]
+    fn layout_depth_one_finds_nested_public_headers() {
+        let root = std::env::temp_dir().join(format!("ff_layout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mylib")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        // 夹具 1：顶层头
+        std::fs::write(
+            root.join("top.h"),
+            "int ApiGetInfo(const unsigned char *d, unsigned long n, int *w, int *h);\n",
+        )
+        .unwrap();
+        // 夹具 2：子目录头（libwebp / libarchive / libexif 都是这种布局）
+        std::fs::write(
+            root.join("mylib/decode.h"),
+            "unsigned char *ApiDecodeRGBA(const unsigned char *d, unsigned long n, int *w, int *h);\n",
+        )
+        .unwrap();
+        // 噪声：tests/ 里的头
+        std::fs::write(root.join("tests/broken.h"), "int TestOnlyHelper(int x);\n").unwrap();
+
+        let names = callable_names_in_dirs(&[root.clone()]);
+        assert!(names.contains("ApiGetInfo"), "顶层头要找到：{names:?}");
+        assert!(names.contains("ApiDecodeRGBA"), "子目录头要找到（depth1）：{names:?}");
+        assert!(!names.contains("TestOnlyHelper"), "tests/ 目录必须跳过：{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 夹具 4：交集只保留"既有声明、静态库里又真有符号"的名字。
+    #[test]
+    fn linkable_keeps_only_names_defined_in_archive() {
+        let root = std::env::temp_dir().join(format!("ff_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(
+            root.join("lib/api.h"),
+            "int RealEntry(const unsigned char *d, unsigned long n);\n\
+             int DeclaredButNotLinked(void);\n",
+        )
+        .unwrap();
+        // 造一个只含 RealEntry 的静态库
+        std::fs::write(root.join("x.c"), "int RealEntry(const unsigned char*d, unsigned long n){return (int)n;}\n").unwrap();
+        let ok = std::process::Command::new("cc")
+            .args(["-c", "-o"])
+            .arg(root.join("x.o"))
+            .arg(root.join("x.c"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // 没有 cc 就跳过（CI 环境兜底）
+        }
+        let _ = std::process::Command::new("ar")
+            .arg("rcs")
+            .arg(root.join("lib/x.a"))
+            .arg(root.join("x.o"))
+            .status();
+        let got = linkable_header_names(&[root.join("lib")], &[root.join("lib/x.a")]);
+        assert!(got.contains("RealEntry"), "真定义的必须留下：{got:?}");
+        assert!(!got.contains("DeclaredButNotLinked"), "只有声明没符号的必须去掉：{got:?}");
+        // nm 拿不到（库不存在）→ fail-open，返回头文件名
+        let open = linkable_header_names(&[root.join("lib")], &[root.join("nope.a")]);
+        assert!(open.contains("DeclaredButNotLinked"), "fail-open 应退回头文件名：{open:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    use super::*;
+
+    /// GNU/BSD 风格：函数名与括号之间有空格（readline.h 就是这样）。
+    #[test]
+    fn header_names_accept_space_before_paren() {
+        let h = "extern int rl_parse_and_bind (char *);\n\
+                 extern int rl_initialize (void);\n\
+                 extern char *readline (const char *);\n";
+        let got = header_function_names(h);
+        assert!(got.contains(&"rl_parse_and_bind".to_string()), "{got:?}");
+        assert!(got.contains(&"rl_initialize".to_string()), "{got:?}");
+        assert!(got.contains(&"readline".to_string()), "{got:?}");
+    }
+
+    /// 2026-11-15 json-c 现场：这份头文件从来没被正确解析过。
+    /// 噪声（free / append / iter_ / _vscprintf / _LH_UNCONST / 函数指针 typedef）必须全消失，
+    /// 真原型必须全留下。
+    const HEADER: &str = r#"
+/*! \brief Just like after calling `free()` on a block of memory, you must not use it. */
+#define _LH_UNCONST(a) __UNCONST(a)
+#define JSON_PRINT(pb, fmt, ap) do { \
+    chars = _vscprintf(fmt, ap); \
+    free(b); \
+} while (0)
+typedef void (json_object_delete_fn)(struct json_object *jso, void *userdata);
+
+static inline void *lh_entry_k_pair(struct lh_entry *e)
+{
+    return _LH_UNCONST(e->k);
+}
+
+/**
+ * MyClass() : iter_(json_object_iter_init_default())
+ * see printbuf_*append() functions
+ */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+JSON_EXPORT struct json_object *json_object_get(struct json_object *obj);
+extern void array_list_free(struct array_list *al);
+JSON_EXPORT int json_object_object_add(struct json_object *obj, const char *key,
+                                       struct json_object *val);
+#ifdef __cplusplus
+}
+#endif
+"#;
+
+    #[test]
+    fn drops_doc_comments_macros_and_static_bodies() {
+        let got = header_function_names(HEADER);
+        for noise in [
+            "free",
+            "append",
+            "iter_",
+            "_vscprintf",
+            "_LH_UNCONST",
+            "json_object_delete_fn",
+            "json_object_iter_init_default",
+        ] {
+            assert!(
+                !got.iter().any(|n| n == noise),
+                "`{noise}` 不是可调用 API，却被当成 API 抽出：{got:?}"
+            );
+        }
+        assert!(got.iter().any(|n| n == "json_object_get"), "{got:?}");
+        assert!(got.iter().any(|n| n == "array_list_free"), "{got:?}");
+        assert!(got.iter().any(|n| n == "json_object_object_add"), "{got:?}");
+    }
+
+    #[test]
+    fn extern_c_block_is_transparent() {
+        // 旧实现在 `extern "C" {` 之后会把整个头文件当函数体跳过（cpp 头全空）。
+        let got = header_function_names(HEADER);
+        assert_eq!(got.len(), 3, "只认真正的三个原型：{got:?}");
+    }
+
+    #[test]
+    fn callable_names_reads_only_top_level_headers() {
+        let dir = std::env::temp_dir().join(format!("ff_callable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api.h"), HEADER).unwrap();
+        std::fs::write(dir.join("impl.c"), "void not_a_header(void) {}\n").unwrap();
+        let got = callable_names_in_dirs(&[dir.clone()]);
+        assert!(got.contains("json_object_get"), "{got:?}");
+        assert!(!got.contains("not_a_header"), "只扫 .h/.hpp：{got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

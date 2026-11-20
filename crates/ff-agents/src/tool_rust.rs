@@ -162,15 +162,10 @@ pub fn ensure_arbitrary_dep(manifest: &str) -> String {
 }
 
 /// 源码形态（第 2 步 wrapper 协议的单一判据）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceShape {
-    /// 只写了 `pub fn harness(&mut Unstructured)`：由工具生成 `fuzz_target!` 入口。
-    Body,
-    /// 旧写法：自己写 `fuzz_target!`。兼容，但 `evidence_eligible=false`。
-    LegacyFuzzTarget,
-    /// 既没有 `fn harness` 也没有 `fuzz_target!`：无法建立输入协议。
-    MissingEntry,
-}
+///
+/// 定义在 `ff_core::traits`——`gate` 与 `orchestrator` 要按它分流，换语言时
+/// 不应该改这两个模块。这里是 re-export，保持既有调用方（`crate::tool_rust::SourceShape`）可用。
+pub use ff_core::SourceShape;
 
 /// 判断 harness 源码属于哪种形态（去注释/字符串后判定，防注释绕过）。
 pub fn detect_shape(source: &str) -> SourceShape {
@@ -707,7 +702,13 @@ impl ObserveStatesTool {
         let build_dir = root.join("build");
         let build_files = count_files(&build_dir);
         let build_script = build_dir.join("build.sh").is_file();
-        let harnesses: Vec<String> = list_names(&root.join("harnesses"), "rs", "harness_");
+        // 只认 .rs 会让 C/C++ 项目里 Manager 永远看到 harnesses: []，从而反复重派 harness。
+        // lang::list_harnesses 同时认 .rs/.c/.cc/.cpp。
+        let mut harnesses: Vec<String> = crate::lang::list_harnesses(&root.join("harnesses"))
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .collect();
+        harnesses.sort();
         let guidances: Vec<String> = list_names(&root.join("coverage_guidance"), "md", "");
         let repairs: Vec<String> = list_names(&root.join("crash_reports"), "md", "repair_");
 

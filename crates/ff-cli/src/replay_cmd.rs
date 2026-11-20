@@ -983,6 +983,7 @@ async fn emit_triage_artifacts(
             exit_code: replay_exit_code(outcome.kind),
             stack_top: crate::triage_cmd::extract_stack_top(&text),
             message: ff_agents::triage::message_from_text(&text),
+            raw_stderr: Some(text.clone()),
         });
     }
     let harness_id = harness_id_from_target(target);
@@ -1114,7 +1115,11 @@ fn find_harnesses(base: &Path, src: &Path) -> Vec<PathBuf> {
             .filter(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("harness_") && name.ends_with(".rs"))
+                    .is_some_and(|name| {
+                        // 按语言的扩展名认：C/C++ 项目的 harness 是 .c/.cc/.cpp。
+                        name.starts_with("harness_")
+                            && [".rs", ".c", ".cc", ".cpp"].iter().any(|e| name.ends_with(e))
+                    })
             })
             .collect();
         if !files.is_empty() {
@@ -1476,6 +1481,33 @@ fn tail(text: &str, max_chars: usize) -> String {
     text.chars().skip(count - max_chars).collect()
 }
 
+
+    /// 钉住 C 路径：`ff replay` 必须能列出 `.c/.cc/.cpp` 的 harness。
+    ///
+    /// 2026-11-14 之前这里只认 `.rs`，C 项目上 `find_harnesses` 恒为空，
+    /// `ff replay` 直接报"没有可重放的 harness"——C 的修复验证链路整条缺失。
+    #[test]
+    fn find_harnesses_lists_c_sources() {
+        let base = std::env::temp_dir().join(format!("ff_replay_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("harnesses")).unwrap();
+        std::fs::write(base.join("harnesses/harness_0001.c"), "void harness(void){}\n").unwrap();
+        std::fs::write(base.join("harnesses/harness_0002.cpp"), "int x;\n").unwrap();
+        std::fs::write(base.join("harnesses/harness_0003.rs"), "fn f(){}\n").unwrap();
+        std::fs::write(base.join("harnesses/notes.txt"), "x\n").unwrap();
+
+        let got = find_harnesses(&base, &base.join("src"));
+        let names: Vec<String> = got
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["harness_0001.c", "harness_0002.cpp", "harness_0003.rs"],
+            "三种扩展名都要认，notes.txt 不许混进来"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 #[cfg(test)]
 mod tests {
     use super::*;

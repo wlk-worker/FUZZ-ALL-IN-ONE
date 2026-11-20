@@ -342,6 +342,45 @@ impl LanguageAdapter for RustAdapter {
             .join(ctx.target.as_str())
             .join("cov.json")
     }
+
+}
+
+/// `ff campaign` 路径需要的部分：一行一个委托给 `tool_rust`，行为不变。
+///
+/// 和 `LanguageAdapter` 分开是因为后者不是 dyn-safe（见 `ff_core::HarnessShape`
+/// 的文档）。同一个 Rust 语言适配器实现两个 trait，不是两套实现。
+impl ff_core::HarnessShape for RustAdapter {
+    fn id(&self) -> &'static str {
+        "rust"
+    }
+
+    fn detect_shape(&self, source: &str) -> ff_core::SourceShape {
+        ff_agents::tool_rust::detect_shape(source)
+    }
+
+    fn wrap_body(&self, body: &str) -> String {
+        ff_agents::tool_rust::wrap_body(body)
+    }
+
+    fn is_canonical_body(&self, source: &str) -> bool {
+        ff_agents::tool_rust::is_canonical_body(source)
+    }
+
+    fn expected_compiled(&self, source: &str) -> Option<String> {
+        ff_agents::tool_rust::expected_compiled(source)
+    }
+
+    fn compiled_matches(&self, expected: &str, actual: &str) -> bool {
+        expected == actual
+    }
+
+    fn compile_timeout(&self) -> Duration {
+        ff_agents::tool_rust::COMPILE_TIMEOUT
+    }
+
+    fn fuzz_timeout(&self) -> Duration {
+        ff_agents::tool_rust::FUZZ_TIMEOUT
+    }
 }
 
 #[cfg(test)]

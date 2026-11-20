@@ -9,7 +9,7 @@
 
 use ff_agents::panic_table::PanicTable;
 use ff_agents::tool::{CommandRunner, ShellSpec};
-use ff_agents::triage::{render_repair, triage, CrashEvidence, Replay};
+use ff_agents::triage::{render_repair, triage, triage_with, CrashEvidence, Replay};
 use ff_core::FuzzForgeError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,6 +69,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
             exit_code: out.status,
             stack_top: extract_stack_top(&text),
             message: ff_agents::triage::message_from_text(&text),
+            raw_stderr: Some(text.clone()),
         });
     }
 
@@ -86,7 +87,16 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
                 .join(format!("harness_{}.rs", args.harness)),
         ),
     };
-    let verdict = triage(&evidence, &table)
+    // **必须走 triage_with 并传方言**：`triage()` 不传 dialect，
+    // C 的全部方言逻辑（LibraryBug 升级、anchor_from_assert、crate_frame）
+    // 在 CLI 路径上完全不生效 —— 运维看到的报告不是管线据以决策的那份
+    // （2026-11-19 评审：两套判定）。
+    let c_dialect = ff_agents::c_crash::CDialect {
+        src_marker: Some(Box::leak(
+            args.src.display().to_string().into_boxed_str(),
+        )),
+    };
+    let verdict = triage_with(&evidence, &table, Some(&c_dialect))
         .map_err(|e| FuzzForgeError::State(format!("triage 拒绝：{e}")))?;
 
     let dir = args.out.join("crash_reports");

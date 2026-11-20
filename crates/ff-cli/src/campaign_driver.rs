@@ -21,10 +21,15 @@ use std::time::SystemTime;
 
 pub struct CampaignArgs {
     pub crate_name: String,
+    /// 目标语言（`rust` / `c`）。
+    pub lang: String,
     pub src: PathBuf,
     pub base: PathBuf,
     pub k: u32,
     pub fuzz_secs: u64,
+    /// 每层切成几片。>1 时片间判 plateau（连续两片无新语料就提前停），
+    /// 这是"按是否还能深挖收口"的唯一入口；默认 1 保持历史行为。
+    pub slices: u32,
     pub agent_epochs: u32,
     pub manager_epochs: u32,
     pub max_round_tokens: u64,
@@ -40,11 +45,19 @@ pub struct CampaignArgs {
 impl CampaignArgs {
     /// 有 total_secs：按“每轮 fuzz + 固定开销”估算轮数；没有则不设上限（无限进化）。
     fn planned_rounds(&self) -> Option<u32> {
-        self.total_secs.map(|total| {
-            let per = self.fuzz_secs.saturating_add(240).max(60);
-            ((total / per).max(1)).min(1000) as u32
-        })
+        planned_rounds_from(self.total_secs, self.fuzz_secs)
     }
+}
+
+/// 轮数 = `total_secs / (fuzz_secs + 每轮固定开销 240s)`。
+///
+/// **这是唯一的轮数口径**：显示、报告、循环守卫都用它。历史 bug 是循环守卫
+/// 另外按墙钟判，导致 `--total-secs 11200 --fuzz-secs 11200` 计划 1 轮却跑了 2 轮。
+fn planned_rounds_from(total_secs: Option<u64>, fuzz_secs: u64) -> Option<u32> {
+    total_secs.map(|total| {
+        let per = fuzz_secs.saturating_add(240).max(60);
+        ((total / per).max(1)).min(1000) as u32
+    })
 }
 
 /// 把 `r{n-1}/coverage_guidance` 前递到 `rN/inputs/prev_guidance`。
@@ -129,9 +142,46 @@ fn verify_forwarded_guidance(prev: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 自调用用的**稳定副本**路径。
+static STABLE_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 取用于派生子命令的可执行文件。
+///
+/// **不能直接用 `current_exe()`**：运行中重建 `target/release/ff-cli` 会把该路径
+/// 换成新 inode，旧进程的 `current_exe()` 仍指向已被删除的旧 inode（Linux 上
+/// 显示 "(deleted)"），随后每一次自调用 spawn 都会 ENOENT。
+///
+/// 2026-11-14 libexif 实测：R2 的 coverage 与 R3 的启动都因此挂掉，白丢一轮。
+///
+/// 做法：第一次调用时把自身复制到 `<base>/.run/ff-cli`，之后一律用副本。
+/// 这也保证了同一次 campaign 的每一轮跑的是**同一个二进制快照**。
 fn exe() -> Result<PathBuf, FuzzForgeError> {
-    std::env::current_exe()
-        .map_err(|e| FuzzForgeError::config(format!("取当前可执行文件失败: {e}")))
+    if let Some(p) = STABLE_EXE.get() {
+        return Ok(p.clone());
+    }
+    let src = std::env::current_exe()
+        .map_err(|e| FuzzForgeError::config(format!("取当前可执行文件失败: {e}")))?;
+    // 没有设置 base（老调用路径 / 单测）时退回原行为。
+    let Some(base) = std::env::var_os("FF_RUN_BASE").map(PathBuf::from) else {
+        return Ok(src);
+    };
+    let dir = base.join(".run");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| FuzzForgeError::io(&dir, e))?;
+    let dst = dir.join("ff-cli");
+    std::fs::copy(&src, &dst).map_err(|e| FuzzForgeError::io(&dst, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&dst) {
+            let mut perm = meta.permissions();
+            perm.set_mode(0o755);
+            let _ = std::fs::set_permissions(&dst, perm);
+        }
+    }
+    tracing::info!(src = %src.display(), dst = %dst.display(), "自调用改用稳定副本（防止运行中重建导致 ENOENT）");
+    let _ = STABLE_EXE.set(dst.clone());
+    Ok(dst)
 }
 
 /// 跑一条子命令并把输出接出去；返回是否成功。
@@ -604,6 +654,8 @@ fn completed_rounds(base: &Path) -> u32 {
 }
 
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
+    // 自调用必须用稳定快照，见 exe() 的注释。
+    std::env::set_var("FF_RUN_BASE", &args.base);
     std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
     let already = completed_rounds(&args.base);
     write_manifest(&args, already);
@@ -623,14 +675,25 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         println!("[campaign] 工作副本与 --src 不一致，重建");
         let _ = std::fs::remove_dir_all(&work_src);
     }
-    if !work_src.join("Cargo.toml").is_file() {
+    // 语言探测：没有 Cargo.toml 但有 .c/.h 源文件 → 按 C 处理。
+    // Rust 项目一定先命中 Cargo.toml，所以下面的分支对它恒为假。
+    let c_project = !args.src.join("Cargo.toml").is_file() && has_c_sources(&args.src);
+
+    if !work_src.join("Cargo.toml").is_file() && !stamp.is_file() {
         copy_tree(&args.src, &work_src)?;
         println!("[campaign] 工作副本：{}（源树只读）", work_src.display());
         let _ = std::fs::write(&stamp, format!("{src_sha}\n"));
     }
     // G4：干净 crate 没有 fuzz bundle——自动 bootstrap（此前要人手工 cargo fuzz init，
     // 且报错文案指向永远不会被派出的 BuilderAgent）。
-    if !work_src.join("fuzz/Cargo.toml").is_file() {
+    if c_project {
+        // C 项目：不跑 cargo fuzz init，只要建好 agent 能写的两个目录。
+        for d in ["harnesses", "build"] {
+            std::fs::create_dir_all(work_src.join(d))
+                .map_err(|e| FuzzForgeError::State(format!("建 {d}/ 失败: {e}")))?;
+        }
+        println!("[campaign] C 项目：已准备 harnesses/ 与 build/");
+    } else if !work_src.join("fuzz/Cargo.toml").is_file() {
         let out = tokio::process::Command::new("cargo")
             .arg("+nightly")
             .arg("fuzz")
@@ -654,7 +717,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     }
     // D1：尽力生成 rustdoc JSON（真实签名），失败不影响主流程（回退行扫描）。
     let rustdoc_json = work_src.join("target/doc.json");
-    if !rustdoc_json.is_file() {
+    if !c_project && !rustdoc_json.is_file() {
         let out = tokio::process::Command::new("cargo")
             .arg("+nightly")
             .arg("rustdoc")
@@ -686,10 +749,24 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
 
     let started = std::time::Instant::now();
     // 断点续跑时 streak 必须从已完成轮次恢复，否则重启即清零（实测 4 连 degraded 才停）。
-    let (mut degraded_streak, mut unmeasured_streak) = initial_streaks(&args.base);
+    // infra 单独一条 streak：`zero_measured`/`no_campaign` 这类"没跑成"
+    // 不能算进"没进展"（2026-11-19 评审 P1-9）
+    let mut infra_streak: u32 = 0;
+    let (mut degraded_streak, mut unmeasured_streak, mut blind_streak) =
+        initial_streaks(&args.base);
+    // 轮数上限：必须和 `planned_rounds()` 同源。
+    //
+    // 历史 bug：这里按**墙钟**判（`elapsed >= total_secs`），而显示与报告用的是
+    // `total / (fuzz_secs + 240)`。两者不一致 → 日志里出现 "R2/1 start"
+    // （第 2 轮 / 共 1 轮），而且真的继续烧钱（2026-11-14 实测多跑一轮 43 万 token）。
+    let planned = args.planned_rounds();
+    if let Some(p) = planned {
+        println!("[campaign] 计划 {p} 轮（--total-secs / --fuzz-secs）");
+    }
     for n in 1..=u32::MAX {
-        if let Some(total) = args.total_secs {
-            if n > 1 && started.elapsed().as_secs() >= total {
+        if let Some(p) = planned {
+            if n > p {
+                println!("[campaign] 已达计划轮数 {p}，停止");
                 break;
             }
         }
@@ -775,10 +852,15 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let mut elite_env: Vec<(&str, String)> = Vec::new();
         if let Ok(text) = std::fs::read_to_string(&elite_file) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(p) = v.get("source_path").and_then(|x| x.as_str()) {
-                    if std::path::Path::new(p).is_file() {
+                match v.get("source_path").and_then(|x| x.as_str()) {
+                    Some(p) if std::path::Path::new(p).is_file() => {
+                        println!("[campaign] 本轮加载精英：{p}");
                         elite_env.push(("FF_ELITE_HARNESS", p.to_string()));
                     }
+                    Some(p) => println!(
+                        "[campaign] WARN 精英丢失：elite.json 指向的文件不存在 → {p}（本轮退化为独立生成）"
+                    ),
+                    None => println!("[campaign] WARN 精英丢失：elite.json 没有 source_path"),
                 }
             }
         }
@@ -801,10 +883,12 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 work_src.display().to_string(),
                 "--out".to_string(),
                 out.display().to_string(),
+                "--lang".to_string(),
+                args.lang.clone(),
                 "--k".to_string(),
                 args.k.to_string(),
                 "--slices".to_string(),
-                "1".to_string(),
+                args.slices.max(1).to_string(),
                 "--fuzz-secs".to_string(),
                 args.fuzz_secs.to_string(),
                 "--agent-epochs".to_string(),
@@ -857,6 +941,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             work_src.display().to_string(),
             "--out".to_string(),
             out.display().to_string(),
+            "--lang".to_string(),
+            args.lang.clone(),
         ];
         if let Some(den) = &frozen_denominator {
             cov.push("--denominator".to_string());
@@ -948,6 +1034,22 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("reason").and_then(|x| x.as_str()).map(|s| s.to_string()))
             .unwrap_or_default();
+        // 收敛判据 v2 的执行点（默认关；`FF_REQUIRE_PLATEAU=1` 才生效）。
+        // 关着时行为与历史逐字节一致；打开后「还有 measured 槽没收敛」→ 本轮 degraded。
+        let (marker_status, verdict_reason) =
+            if plateau_required(&args.lang) && marker_status == "complete" {
+                match unplateaued_slots(&out) {
+                    Some(bad) => {
+                        println!(
+                            "[campaign] R{n} 覆盖未收敛（{bad}）：按 degraded 收尾（FF_REQUIRE_PLATEAU=1）"
+                        );
+                        ("degraded".to_string(), "plateau_unreached".to_string())
+                    }
+                    None => (marker_status, verdict_reason),
+                }
+            } else {
+                (marker_status, verdict_reason)
+            };
         let kind = classify_degraded(&verdict_reason);
         // 未判定（guidance 不可测）不是“没进展”，不计入停链 streak。
         let unmeasured_next = if marker_status == "degraded" && kind == DegradedKind::Unmeasured {
@@ -955,10 +1057,30 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         } else {
             unmeasured_streak
         };
+        // 传感器故障单独一条 streak：**不能**算进「没进展」，否则一次 coverage
+        // 抖动会同时消耗掉两次进化机会。默认给 2 轮 blind（产物还在，只是没引导）。
+        let blind_next = if marker_status == "degraded" && kind == DegradedKind::CapabilityOutage {
+            blind_streak + 1
+        } else {
+            blind_streak
+        };
+        // 基础设施 streak：`zero_measured`/`no_campaign` 这类"没跑成"单独计数，
+        // 不能算进"没进展"（否则一次基础设施抖动会消耗两次进化机会）。
+        let infra_next = if marker_status == "degraded" && kind == DegradedKind::Infra {
+            infra_streak + 1
+        } else {
+            infra_streak
+        };
         let can_continue = marker_status == "degraded"
             && match kind {
+                DegradedKind::Progressing => true,
                 DegradedKind::NoProgress => degraded_streak < 2,
                 DegradedKind::Unmeasured => unmeasured_next < 3,
+                DegradedKind::CapabilityOutage => blind_next <= 2,
+                // 基础设施没跑成：给 2 次机会（重试时应当带扰动，而不是原样重做）
+                DegradedKind::Infra => infra_next < 3,
+                // 契约没满足：不消耗任何 streak，允许继续
+                DegradedKind::Contract => true,
                 DegradedKind::Other => false,
             };
         let marker_body = serde_json::json!({
@@ -968,6 +1090,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "reason": verdict_reason,
             "degraded_streak": degraded_streak,
             "unmeasured_streak": unmeasured_next,
+            "blind_streak": blind_next,
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
             "completed_at": chrono_now(),
@@ -981,15 +1104,28 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         if marker_status != "complete" {
             if can_continue {
                 match kind {
+                    // 还在长：不计入任何 streak（否则"连着涨"会被当成"连着没进展"）。
+                    DegradedKind::Progressing => {
+                        unmeasured_streak = 0;
+                    }
                     DegradedKind::NoProgress => {
                         degraded_streak += 1;
                         unmeasured_streak = 0;
                     }
                     DegradedKind::Unmeasured => unmeasured_streak = unmeasured_next,
+                    DegradedKind::CapabilityOutage => blind_streak = blind_next,
+                    DegradedKind::Infra => infra_streak = infra_next,
+                    // 契约没满足不算"没进展"：不动任何 streak
+                    DegradedKind::Contract => {}
                     DegradedKind::Other => {}
                 }
+                let tag = if kind == DegradedKind::Progressing {
+                    "覆盖仍在增长，不计入失败"
+                } else {
+                    "按方向池继续下一轮"
+                };
                 println!(
-                    "[campaign] R{n} degraded（{verdict_reason}）：按方向池继续下一轮（连续 degraded={degraded_streak}/2，unmeasured={unmeasured_streak}/3）"
+                    "[campaign] R{n} degraded（{verdict_reason}）：{tag}（连续 degraded={degraded_streak}/2，unmeasured={unmeasured_streak}/3）"
                 );
                 continue;
             }
@@ -999,12 +1135,21 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     "R{n} 连续 {unmeasured_next} 轮 guidance 增量不可测：判定为度量管线故障（不是没有进展）；检查各轮 inputs/prev_guidance 与 harness_*_guidance.md 的 branches=+N 回填，修好后再续跑"
                 )));
             }
+            if kind == DegradedKind::Other {
+                // fail-closed，但**不许静默**：未知原因必须被显式登记，
+                // 否则下一个新 reason 又会以「默认致命」的方式吃掉一整轮。
+                return Err(FuzzForgeError::State(format!(
+                    "R{n} 的 degraded 原因 `{verdict_reason}` 未分级：按 fail-closed 停止进化链，                     但这不代表「没有进展」。请把它显式加进 classify_degraded                     （NoProgress / Unmeasured / CapabilityOutage 三选一）后再续跑"
+                )));
+            }
             return Err(FuzzForgeError::State(format!(
                 "R{n} 状态为 {marker_status}（{verdict_reason}），停止进化链；重跑本命令会归档并重做该轮"
             )));
         }
         degraded_streak = 0;
         unmeasured_streak = 0;
+        blind_streak = 0;
+        infra_streak = 0;
 
         println!(
             "[campaign] ==== R{n}/{} end ====",
@@ -1272,6 +1417,376 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
 
 /// 选择本轮最优个体：覆盖分支数优先，其次 execs；崩溃/未测的不能当选。
 /// 写 elite.json（下一轮作为 slot 0 输入）与 lineage.jsonl（可归因）。
+/// 精英候选的排序键：覆盖 → 新颖性 → 执行数（同轮同预算 = 速度）→ 行数越短越好。
+///
+/// 后两项是为了防止「覆盖没涨、harness 越来越臃肿」：
+/// 2026-11-16 实测 webp 精英 435 行只有 187 exec/s，而 354 行版本 26 exec/s——
+/// 速度必须进评价函数，否则剪枝与防膨胀都没有依据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rank {
+    effective: u64,
+    novelty: u64,
+    execs: u64,
+    lines: u64,
+}
+
+impl Rank {
+    fn better_than(&self, other: &Rank) -> bool {
+        (self.effective, self.novelty, self.execs, u64::MAX - self.lines)
+            > (
+                other.effective,
+                other.novelty,
+                other.execs,
+                u64::MAX - other.lines,
+            )
+    }
+}
+
+/// 池里的一个个体：一份 harness + 它的覆盖证据。
+///
+/// `hit_set` 里含 harness 自身的分支（`harness_0001.c:109:7`）——算独特贡献时
+/// 必须滤掉，否则每个 harness 都"天然独特"。见 `crate_hits`。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PoolEntry {
+    pub harness_id: String,
+    /// 历史轮次的 harness 源文件（绝对路径）。可以指向 r3/harnesses/h0001.c。
+    pub source_path: String,
+    pub corpus_path: String,
+    pub round: u32,
+    pub covered: u64,
+    pub banked: u64,
+    pub effective: u64,
+    pub execs: u64,
+    /// libFuzzer 的 `cov:`（= edges）。
+    ///
+    /// **与 `covered` 是不同单位**：`covered` 是 llvm-cov 分支 ∩ 冻结分母，
+    /// `edges` 是 libFuzzer 自己数的边。`elite_improved` 必须同口径比较，
+    /// 所以两边都要留（2026-11-19 评审 P0：7449 edges > 1155 branches 恒真）。
+    #[serde(default)]
+    pub edges: u64,
+    pub hit_set: std::collections::BTreeSet<String>,
+    /// 上次当母体的轮次；-1 表示从未。用于轮换。
+    #[serde(default = "minus_one")]
+    pub last_parent_round: i64,
+}
+
+fn minus_one() -> i64 {
+    -1
+}
+
+impl PoolEntry {
+    /// 只保留**库侧**分支：滤掉 harness 自己的行。
+    pub fn crate_hits(&self) -> std::collections::BTreeSet<String> {
+        self.hit_set
+            .iter()
+            .filter(|e| !e.contains("harness_") && !e.contains("/harnesses/"))
+            .cloned()
+            .collect()
+    }
+}
+
+pub fn pool_path(base: &Path) -> std::path::PathBuf {
+    base.join("state/pool.json")
+}
+
+/// 读池；不存在时从 `elite.json` 迁移出**只有一个成员**的池（向后兼容）。
+pub fn read_pool(base: &Path) -> Vec<PoolEntry> {
+    if let Ok(text) = std::fs::read_to_string(pool_path(base)) {
+        if let Ok(v) = serde_json::from_str::<Vec<PoolEntry>>(&text) {
+            return v;
+        }
+    }
+    // 迁移：老状态只有单精英
+    let Some(old) = read_elite_json(base) else {
+        return Vec::new();
+    };
+    let hit_set: std::collections::BTreeSet<String> = old
+        .get("hit_set")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if hit_set.is_empty() {
+        return Vec::new();
+    }
+    vec![PoolEntry {
+        // 旧 elite.json 没有 edges（本字段当天才加）→ 用 covered 兜底，
+        // 让 elite_improved 至少不会因为缺字段就恒判「未改进」。
+        edges: old.get("edges").and_then(|v| v.as_u64()).unwrap_or(0),
+        harness_id: old
+            .get("harness_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string(),
+        source_path: old
+            .get("source_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        corpus_path: old
+            .get("corpus_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        round: old.get("round").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        covered: old
+            .get("covered_branches")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        banked: old.get("banked_branches").and_then(|v| v.as_u64()).unwrap_or(0),
+        effective: old
+            .get("covered_branches")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            + old.get("banked_branches").and_then(|v| v.as_u64()).unwrap_or(0),
+        execs: old.get("execs").and_then(|v| v.as_u64()).unwrap_or(0),
+        hit_set,
+        last_parent_round: old.get("round").and_then(|v| v.as_u64()).unwrap_or(0) as i64,
+    }]
+}
+
+/// 合并：候选 ∪ 旧池 → 保留 m 个，并选出本轮母体。
+///
+/// 淘汰顺序：**独特贡献低**的先走（同分再比有效覆盖）。
+/// 这保证"总数低但覆盖了别人没有的区域"的个体不会被总数大的重复个体挤掉。
+pub fn merge_pool(
+    pool: Vec<PoolEntry>,
+    cands: Vec<PoolEntry>,
+    m: usize,
+    round: u32,
+) -> (Vec<PoolEntry>, Option<PoolEntry>) {
+    // 同 id 的候选替换池内旧记录（同一个 harness 被重新测量过，以新的为准）
+    let mut all: Vec<PoolEntry> = Vec::new();
+    for c in cands {
+        all.push(c);
+    }
+    // 身份是 (round, harness_id)，不是 harness_id：
+    // id 每轮从 0001 重来，只按 id 去重会把历史血脉整条顶掉（评审 H4）。
+    // 只有"同一轮的同一个 id"（重跑场景）才需要被候选替换。
+    for old in pool {
+        if !all
+            .iter()
+            .any(|c| c.harness_id == old.harness_id && c.round == old.round)
+        {
+            all.push(old);
+        }
+    }
+    if all.is_empty() {
+        return (Vec::new(), None);
+    }
+    // 独特贡献相对**整个种群**算
+    let hits: Vec<std::collections::BTreeSet<String>> =
+        all.iter().map(|e| e.crate_hits()).collect();
+    let uniques = unique_contributions(&hits);
+    let mut rows: Vec<(usize, u64)> = uniques
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (i, *u))
+        .collect();
+    // 排序：独特贡献降序 → 有效覆盖降序 → 轮次降序（新的优先）
+    rows.sort_by(|a, b| {
+        uniques[b.0]
+            .cmp(&uniques[a.0])
+            .then(all[b.0].effective.cmp(&all[a.0].effective))
+            .then(all[b.0].round.cmp(&all[a.0].round))
+    });
+    // 保留规则：unique>0 优先占位；unique==0 最多留 1 个（代表共享覆盖）。
+    // 不填满也没关系——两个零贡献成员彼此冗余，占槽位是浪费。
+    let min_pct = pool_min_unique_pct();
+    let mut keep: Vec<usize> = Vec::new();
+    let mut kept_negligible = false;
+    for (i, u) in rows.iter() {
+        let covered = all[*i].covered;
+        // 副本判据：独享 0 条，或独享占自身覆盖不足 min_pct%
+        let negligible = *u == 0 || (covered > 0 && *u * 100 < covered * min_pct);
+        if negligible {
+            if kept_negligible {
+                continue;
+            }
+            kept_negligible = true;
+        }
+        keep.push(*i);
+        if keep.len() >= m.max(1) {
+            break;
+        }
+    }
+    // 收紧：只要存在"非副本"成员，副本一个都不留（池允许不满）。
+    let is_real = |i: usize| {
+        let u = uniques[i];
+        let c = all[i].covered;
+        u > 0 && (c == 0 || u * 100 >= c * min_pct)
+    };
+    if keep.iter().any(|i| is_real(*i)) {
+        keep.retain(|i| is_real(*i));
+    }
+    if keep.is_empty() {
+        if let Some((i, _)) = rows.first() {
+            keep.push(*i);
+        }
+    }
+
+    // 母体：保持池内顺序（已按独特贡献排好），在 top-2 里挑最久没当过母体的
+    let kept: Vec<PoolEntry> = keep.iter().map(|i| all[*i].clone()).collect();
+    let top = kept.len().min(2);
+    // 平手时取**靠前**的那个（kept 已按独特贡献降序，靠前 = 更独特）。
+    // 反例（2026-11-16 lcms R7）：两个都从未当过母体时会平手，
+    // 旧写法 Reverse(i) 取了排后面的（独享 16%），放着独享 40% 的不用。
+    let parent_idx = (0..top)
+        .min_by_key(|i| (kept[*i].last_parent_round, *i))
+        .unwrap_or(0);
+    let mut parent = kept[parent_idx].clone();
+    parent.last_parent_round = round as i64;
+    let mut out = kept;
+    if let Some(slot) = out.iter_mut().find(|e| e.harness_id == parent.harness_id) {
+        slot.last_parent_round = round as i64;
+    }
+    (out, Some(parent))
+}
+
+/// 入池的最低独享比例（百分比）。默认 2%：
+/// 独享边少于自身覆盖 2% 的个体视为"副本"，不占池容量。
+///
+/// 实测依据（2026-11-16 lcms-pool）：3 个成员里 2 个只独享 1%（2-3 条边），
+/// 合计贡献 5 条新边却占了池的 2/3 容量。
+pub fn pool_min_unique_pct() -> u64 {
+    std::env::var("FF_POOL_MIN_UNIQUE_PCT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2)
+}
+
+/// 池容量：m。默认 3（平衡"多条血脉"与"每条都能轮到"）。
+pub fn pool_size() -> usize {
+    std::env::var("FF_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+}
+
+/// 把池里的历史成员直接写成 `elite.json`（有意切换血脉时用）。
+/// 推进"饱和"计数（连续几轮边际增益很小）。
+///
+/// **必须与"是否换精英"解耦**：原来它只在写新精英时更新，
+/// 于是棘轮冻住精英 → 计数永不涨 → 剪枝永不触发 → banked 恒 0
+/// → effective 恒低于现任 → 精英永不换。剪枝是唯一能合法换掉精英的通道。
+fn update_saturation(base: &std::path::Path, novelty: u64) {
+    let st = base.join("state");
+    let _ = std::fs::create_dir_all(&st);
+    let gain: u64 = std::env::var("FF_PRUNE_GAIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let streak_path = st.join("saturation.json");
+    let mut streak: u32 = std::fs::read_to_string(&streak_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("streak").and_then(|x| x.as_u64()))
+        .unwrap_or(0) as u32;
+    if novelty <= gain {
+        streak += 1;
+    } else {
+        streak = 0;
+    }
+    let body = serde_json::json!({
+        "streak": streak,
+        "last_novelty": novelty,
+        "gain_threshold": gain,
+    });
+    let _ = std::fs::write(
+        &streak_path,
+        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+    );
+    if streak >= 2 {
+        let _ = std::fs::write(st.join("saturated.json"), b"{}");
+    }
+}
+
+pub fn write_elite_from_pool(
+    base: &Path,
+    round: u32,
+    e: &PoolEntry,
+) -> Result<(), FuzzForgeError> {
+    let hits: Vec<&String> = e.hit_set.iter().collect();
+    let elite = serde_json::json!({
+        "round": round,
+        "harness_id": e.harness_id,
+        "source_path": e.source_path,
+        "corpus_path": e.corpus_path,
+        "lineage": format!("r{}#{}", e.round, e.harness_id),
+        "covered_branches": e.covered,
+        // **edges 必须一起写**：`elite_improved` 拿 libFuzzer 的 `cov:`（edges）
+        // 跟 covered_branches（分支）比是量纲错误，恒为真（评审 P0）。
+        // 两边都用 edges 才能判"本轮是否真的比精英强"。
+        "edges": e.edges,
+        "banked_branches": e.banked,
+        "novelty": 0,
+        "novelty_kind": "lineage_switch",
+        "execs": e.execs,
+        "hit_set": hits,
+        "switched_from_pool": true,
+    });
+    let path = base.join("elite.json");
+    ff_store::atomic::atomic_write(
+        &path,
+        serde_json::to_vec_pretty(&elite).unwrap_or_default().as_slice(),
+    )
+    .map_err(|err| FuzzForgeError::state(format!("写 elite.json 失败: {err}")))?;
+    println!(
+        "[campaign] R{round} 切换血脉：母体 = harness_{}（来自 r{}，覆盖 {}）",
+        e.harness_id, e.round, e.covered
+    );
+    Ok(())
+}
+
+/// 每个候选的**独特贡献**：只被它覆盖、其它候选都没覆盖的边数。
+///
+/// 用途：轮末入池/淘汰按这个排，而不是按总覆盖排。
+/// 按总覆盖淘汰会把"总数低但覆盖了别人没有的区域"的血脉杀掉，
+/// 池子退化成单精英（实测 webp r6/r7 的 Jaccard 0.90/0.91 就是这么来的）。
+pub fn unique_contributions(hits: &[std::collections::BTreeSet<String>]) -> Vec<u64> {
+    use std::collections::BTreeMap;
+    // 每条边被几个候选覆盖
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for h in hits {
+        for e in h {
+            *count.entry(e.as_str()).or_insert(0) += 1;
+        }
+    }
+    hits.iter()
+        .map(|h| {
+            h.iter()
+                .filter(|e| count.get(e.as_str()).copied().unwrap_or(0) == 1)
+                .count() as u64
+        })
+        .collect()
+}
+
+/// 同上，但把"池内已有成员"也算进对照面：
+/// 独特贡献应当相对**整个种群**（候选 ∪ 池），不只是本轮候选。
+pub fn unique_against(
+    hits: &[std::collections::BTreeSet<String>],
+    pool: &[std::collections::BTreeSet<String>],
+) -> Vec<u64> {
+    use std::collections::BTreeMap;
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for h in pool.iter().chain(hits.iter()) {
+        for e in h {
+            *count.entry(e.as_str()).or_insert(0) += 1;
+        }
+    }
+    hits.iter()
+        .map(|h| {
+            h.iter()
+                .filter(|e| count.get(e.as_str()).copied().unwrap_or(0) == 1)
+                .count() as u64
+        })
+        .collect()
+}
+
 fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     let out = args.base.join(format!("r{round}"));
     let attr = std::fs::read_to_string(out.join("attribution.md")).unwrap_or_default();
@@ -1287,8 +1802,70 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                 .collect()
         })
         .unwrap_or_default();
-    let old_covered = if !old_hits.is_empty() {
-        // Phase 1：ratchet 与 selection 用同一口径——denominator 的 branch-site 集合大小。
+    // **棘轮口径**（2026-11-19 对照实验结论）：
+    //
+    // 原来的 `hit_set ∩ 冻结分母` 有两个硬缺陷：
+    //   ① 分母 8193 里约 510 条在当前构建里**根本不存在**（实测当前构建只有 7683 条分支）
+    //   ② `src/` 是共享工作树、每轮重编，r3 的 1155 已无法复现（同一 harness+corpus
+    //      今天重算是 725，不是 1155）—— 跨轮 covered 比较在数学上不成立
+    //
+    // 改用 libFuzzer 的 `cov:`（edges）：同构建内可比，且实测对预算不敏感
+    // （120s/857K execs → 7280；300s/2.41M execs → 7398，3 倍预算只差 1.6%）。
+    //
+    // `FF_RATCHET_METRIC=covered` 可切回旧口径做 A/B。
+    // **已回退为 covered**（2026-11-19 复盘）：改 edges 是错的 ——
+    // 它把精英从 r3 的 1155 分支换成 r11 的 791 分支（覆盖退 31%），
+    // 而"终于换人了"看起来像进展。edges 饱和稳定只说明它**对预算不敏感**，
+    // 不说明它代表"覆盖了更多代码"。保留开关供实验，默认 covered。
+    let ratchet_metric = std::env::var("FF_RATCHET_METRIC")
+        .unwrap_or_else(|_| "covered".to_string());
+    let use_edges = ratchet_metric == "edges";
+    let elite_edges = old
+        .as_ref()
+        .and_then(|v| v.get("edges"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| {
+            // 迁移：旧 elite.json 没有 edges 字段（本字段 2026-11-19 才加）。
+            // 从它自己那一轮的 attribution.md 里把 edges 找回来，否则 edges 口径
+            // 会因为基线缺失而退回旧的 covered 口径（等于没改）。
+            let (er, eh) = old
+                .as_ref()
+                .and_then(|v| {
+                    Some((
+                        v.get("round").and_then(|x| x.as_u64())? as u32,
+                        v.get("harness_id").and_then(|x| x.as_str())?.to_string(),
+                    ))
+                })
+                .unwrap_or((0, String::new()));
+            if er == 0 || eh.is_empty() {
+                return 0;
+            }
+            let att = args.base.join(format!("r{er}")).join("attribution.md");
+            let Ok(text) = std::fs::read_to_string(&att) else {
+                return 0;
+            };
+            for line in text.lines() {
+                // | 0001 | Measured | 611908 | 7238 | 20785 | ...
+                if !line.starts_with(&format!("| {eh} ")) {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+                if let Some(v) = cols.get(4).and_then(|s| s.parse::<u64>().ok()) {
+                    tracing::info!(
+                        round = er,
+                        harness = %eh,
+                        edges = v,
+                        "从 attribution.md 迁移 elite 的 edges 基线"
+                    );
+                    return v;
+                }
+            }
+            0
+        });
+    let old_covered = if use_edges && elite_edges > 0 {
+        elite_edges
+    } else if !old_hits.is_empty() {
+        // 旧口径：denominator 的 branch-site 集合大小
         old_hits.len() as u64
     } else {
         old.as_ref()
@@ -1296,15 +1873,59 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
     };
+    // 候选的对应值：edges 口径下用 cand.edges，否则用 effective（covered+banked）
+    let cand_metric = move |c: &Cand| -> u64 {
+        if use_edges {
+            c.edges
+        } else {
+            c.effective
+        }
+    };
+
+    #[derive(Clone)]
+
 
     struct Cand {
         id: String,
         covered: u64,
+        /// 剪枝轮里主动卸掉、但历史上覆盖过的分支数（不参与 fuzz，只参与记账）。
+        banked: u64,
+        /// 有效覆盖 = covered + banked（棘轮与排序都用它）。
+        effective: u64,
         novelty: u64,
         execs: u64,
+        /// libFuzzer 的 `cov:`（edges）——与 `covered` 不同单位，供 elite_improved 同口径比较。
+        edges: u64,
+        /// harness 源码行数（同覆盖下越短越好，防膨胀）。
+        lines: u64,
         hits: std::collections::BTreeSet<String>,
     }
+
+    /// 从该槽的 attribution 行里取 libFuzzer `cov:`（edges）。
+    ///
+    /// 为什么不复用 `covered`：`covered` 是 llvm-cov 分支 ∩ 冻结分母，
+    /// `edges` 是 libFuzzer 自己的边计数——不同量纲，混比会让
+    /// `elite_improved` 恒真（7449 > 1155）。
+    fn edges_of(id: &str, out: &std::path::Path) -> u64 {
+        let p = out.join("attribution.md");
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            return 0;
+        };
+        for line in text.lines() {
+            // | 0001 | Measured | 655215 | 7449 | 22882 | ...
+            if !line.starts_with(&format!("| {id} ")) {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+            if let Some(v) = cols.get(4).and_then(|s| s.parse::<u64>().ok()) {
+                return v;
+            }
+        }
+        0
+    }
     let mut best: Option<Cand> = None;
+    // 池化需要**全部**候选（不只是最好的那个）才能算独特贡献。
+    let mut all_cands: Vec<Cand> = Vec::new();
     let mut empty_slots: Vec<String> = Vec::new();
     for line in attr.lines() {
         let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
@@ -1319,11 +1940,41 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         let cov_dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
         let hits =
             hit_set_from_structured(&denom_path, &cov_dir.join("profile.json")).unwrap_or_default();
-        let covered = if hits.is_empty() {
-            covered_from_text(&cov_dir.join("coverage_report.md")).unwrap_or(0)
-        } else {
+        // **三级回退：profile → 报告 → edges**（2026-11-20 评审 P2）：
+        // 覆盖率是**观测**环节，它失败不代表这个 harness 没跑出东西。
+        // 原来 covered 只认前两级，覆盖率一挂就是 covered==0 → empty_slot
+        // → 整轮 `no_measured_candidate` → 棘轮断链。
+        // 实测 v5 R1：3 路 campaign 明明跑成功（edges 7793/8069/7076、
+        // execs 754K/824K/341K），却因为覆盖率失败被全部判空。
+        // edges 是 libFuzzer 自报的真实信号，足以承担"排序权重"这个角色。
+        let covered_report = covered_from_text(&cov_dir.join("coverage_report.md")).unwrap_or(0);
+        let covered = if !hits.is_empty() {
             hits.len() as u64
+        } else if covered_report > 0 {
+            covered_report
+        } else {
+            // edges 兜底：注意量纲与分支数不同，所以只在**前两级都失败**时用，
+            // 且打 WARN 让口径可见（不能悄悄混用）。
+            let e = edges_of(&id, &out);
+            if e > 0 {
+                tracing::warn!(
+                    harness = %id,
+                    edges = e,
+                    "覆盖率不可用：用 attribution 的 edges 兜底（量纲与分支数不同，仅供排序）"
+                );
+            }
+            e
         };
+        // ③ 银行：剪枝轮里主动卸掉的族，其历史覆盖记在 banked 里，不算退化。
+        // ① prune_allowed.json 写在**本轮目录** rN/state/ 下；
+        // 之前误读 base/state/ → banked 永远算不出来 → 剪枝后被判退化、精英不换。
+        let prune_round = out.join("state/prune_allowed.json").is_file();
+        let banked = if prune_round && covered < old_covered {
+            old_covered - covered
+        } else {
+            0
+        };
+        let effective = covered + banked;
         let novelty_absolute = old_hits.is_empty();
         let novelty = if novelty_absolute {
             covered
@@ -1336,17 +1987,54 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             empty_slots.push(id.clone());
             continue;
         }
+        // harness 行数：同覆盖下更短的优先（防精英膨胀）。
+        let cand_lines = ff_agents::lang::find_harness_source(&out.join("harnesses"), &id)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.lines().count() as u64)
+            .unwrap_or(0);
         let replace = match &best {
             None => true,
             // F3：先比新命中（novelty），再比总命中（covered）；execs 不再参与排序。
-            Some(b) => (novelty, covered) > (b.novelty, b.covered),
+            // **covered 优先**，novelty 只做平手裁决。
+            // 反例（2026-11-15 libwebp r3）：0001 覆盖 1469、novelty 低；0002 覆盖 788、novelty 高。
+            // novelty 优先会选 0002，再被棘轮（788 < 现任 1397）拒掉，
+            // 于是明明有 1469 的 harness，精英永远停在 1397。
+            Some(b) => {
+                let mine = Rank { effective, novelty, execs, lines: cand_lines };
+                let theirs = Rank { effective: b.effective, novelty: b.novelty, execs: b.execs, lines: b.lines };
+                mine.better_than(&theirs)
+            }
         };
+        all_cands.push(Cand {
+            id: id.clone(),
+            covered,
+            banked,
+            effective,
+            novelty,
+            execs,
+            edges: edges_of(&id, &out),
+            lines: cand_lines,
+            hits: hits.clone(),
+        });
         if replace {
+            if banked > 0 {
+                tracing::info!(
+                    harness = %id,
+                    covered,
+                    banked,
+                    effective,
+                    "剪枝轮：卸掉的族记入 banked，不算退化"
+                );
+            }
             best = Some(Cand {
-                id,
+                id: id.clone(),
                 covered,
+                banked,
+                effective,
                 novelty,
                 execs,
+                edges: edges_of(&id, &out),
+                lines: cand_lines,
                 hits,
             });
         }
@@ -1359,6 +2047,252 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         }))
         .unwrap_or_default(),
     );
+    // ── 池化：候选 ∪ 旧池 → 保留 m → 由池选母体 ──
+    // 淘汰与选择都按**独特贡献**（相对整个种群），不是总覆盖。
+    let mut lineage_switch = false;
+    {
+        let pool_old = read_pool(&args.base);
+        let cands_pool: Vec<PoolEntry> = all_cands
+            .iter()
+            .map(|c| {
+                let src = ff_agents::lang::find_harness_source(&out.join("harnesses"), &c.id)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let corpus = out
+                    .join(format!("fuzzers/fuzzer_{}", c.id))
+                    .join("corpus");
+                PoolEntry {
+                    harness_id: c.id.clone(),
+                    source_path: src,
+                    corpus_path: corpus.display().to_string(),
+                    round,
+                    covered: c.covered,
+                    banked: c.banked,
+                    effective: c.effective,
+                    execs: c.execs,
+                    edges: c.edges,
+                    hit_set: c.hits.clone(),
+                    last_parent_round: -1,
+                }
+            })
+            .collect();
+        // B4：执行探索决策里的"丢掉最次的 harness"。
+    // orchestrator 在 fanout 时把决定写进 <轮目录>/state/explore_slot.json；
+    // 这里把它从池里剔除，否则日志会声称"丢 X"而 X 仍在池里。
+    let explore_drop: Option<String> = std::fs::read_to_string(
+        out.join("state/explore_slot.json"),
+    )
+    .ok()
+    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    .and_then(|v| v.get("drop_id").and_then(|x| x.as_str()).map(|s| s.to_string()));
+    let mut pool_old = pool_old;
+    if let Some(drop_id) = &explore_drop {
+        // **drop_id 是本轮 id，删除必须带上 round**（2026-11-19 评审 D5）：
+        // 原来跨全轮按裸 harness_id 删，而每轮 id 从 0001 重置 ——
+        // r7 的 drop_id="0001" 把 r3#0001（现任精英，1155）从池里删掉了。
+        // 后果：精英不在池里 → 100 覆盖的僵尸个体被反复选成母体。
+        let elite_id_now = std::fs::read_to_string(args.base.join("elite.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                let r = v.get("round").and_then(|x| x.as_u64())?;
+                let h = v.get("harness_id").and_then(|x| x.as_str())?.to_string();
+                Some((r as u32, h))
+            });
+        let before = pool_old.len();
+        pool_old.retain(|e| {
+            // 只删**本轮**的那个 id，且绝不删现任精英
+            let is_this_round = e.round == round && &e.harness_id == drop_id;
+            let is_incumbent = elite_id_now
+                .as_ref()
+                .map(|(r, h)| e.round == *r && &e.harness_id == h)
+                .unwrap_or(false);
+            !(is_this_round && !is_incumbent)
+        });
+        if pool_old.len() < before {
+            tracing::info!(
+                drop_id = %drop_id,
+                before,
+                after = pool_old.len(),
+                "探索决策：已把最次的 harness 移出池"
+            );
+        }
+    }
+    let (mut kept, parent) = merge_pool(pool_old.clone(), cands_pool, pool_size(), round);
+    // **精英强制回注池**（2026-11-19 评审 D5）：
+    // 池里没有现任精英时，merge_pool 的"独特贡献"排名失去最强对照面，
+    // 实测会反复把 100 覆盖的僵尸个体选成母体（4 次被棘轮拦）。
+    {
+        let incumbent = std::fs::read_to_string(args.base.join("elite.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                Some((
+                    v.get("round").and_then(|x| x.as_u64())? as u32,
+                    v.get("harness_id").and_then(|x| x.as_str())?.to_string(),
+                ))
+            });
+        if let Some((er, eh)) = incumbent {
+            let present = kept.iter().any(|e| e.round == er && e.harness_id == eh);
+            if !present {
+                // 从旧池里找得到就搬回来（保留原始 hit_set/covered）
+                let from_old = pool_old
+                    .iter()
+                    .find(|e| e.round == er && e.harness_id == eh)
+                    .cloned();
+                if let Some(mut e) = from_old {
+                    e.last_parent_round = -1;
+                    tracing::warn!(
+                        round = er,
+                        harness = %eh,
+                        covered = e.covered,
+                        "精英回注池（原本不在池里，会导致母体选择退化）"
+                    );
+                    kept.push(e);
+                }
+            }
+        }
+    }
+        let _ = std::fs::create_dir_all(args.base.join("state"));
+        if let Ok(bytes) = serde_json::to_vec_pretty(&kept) {
+            if let Err(e) = std::fs::write(pool_path(&args.base), bytes) {
+                tracing::warn!(error = %e, "写 pool.json 失败（不影响本轮结论）");
+            }
+        }
+        if let Some(p) = &parent {
+            let old_id = old
+                .as_ref()
+                .and_then(|v| v.get("harness_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !old_id.is_empty() && old_id != p.harness_id {
+                lineage_switch = true;
+                tracing::info!(
+                    harness = %p.harness_id,
+                    previous = %old_id,
+                    covered = p.covered,
+                    "池：切换血脉（棘轮按血脉各自计算）"
+                );
+            }
+            // **必须带 round**：harness_id 每轮从 0001 重置（next_harness_id 只看本轮目录），
+            // 只比裸 id 会让"历史母体 r3#0002"永远匹配到"本轮 0002"（另一个 harness）
+            // → 历史母体分支（含棘轮）永远不可达，"换血脉"这个池的核心功能等于不存在。
+            // merge_pool 的身份定义本来就是 (round, harness_id)（见其注释）。
+            // 只有当池选出的母体**属于本轮**时，才在本轮候选里找它；
+            // 历史轮次的母体一律走 None 分支（`all_cands` 里全是本轮的 Cand，没有 round 字段）。
+            // 不加这个判断，历史母体 r3#0002 会匹配到本轮 0002（另一个 harness），
+            // 历史母体分支（含棘轮）永远不可达。
+            match if p.round == round {
+                all_cands.iter().find(|c| c.id == p.harness_id)
+            } else {
+                None
+            } {
+                Some(c) => {
+                    // 与历史母体路径同口径（D）：母体不比本轮 best 强时才顶替它。
+                    // 否则会出现"候选 42 被母体 30 顶掉，且 42 因独特贡献为 0 被踢出池"
+                    // —— 本轮最高的那条同时失去精英位和池位（审查 agent-16 E）。
+                    let best_stronger = best
+                        .as_ref()
+                        .map(|b| b.effective > c.effective)
+                        .unwrap_or(false);
+                    if best_stronger {
+                        tracing::info!(
+                            parent = %c.id,
+                            parent_cov = c.effective,
+                            best = %best.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
+                            best_cov = best.as_ref().map(|b| b.effective).unwrap_or(0),
+                            "本轮 best 强于同轮母体：保留 best，不换轮换目标"
+                        );
+                    } else {
+                        best = Some(c.clone());
+                    }
+                }
+                None => {
+                    let mut blocked_switch = false;
+                    // 历史成员当母体：**也要过棘轮**。
+                    // 原来这里直接 write_elite_from_pool 然后 return，棘轮一行都没跑，
+                    // 于是"池里的旧个体覆盖更低"也能顶掉现任 —— harfbuzz-v2 r4→r5
+                    // 就是被换回 453 那条，r5 覆盖掉到 512（代码审查 H3）。
+                    if old.is_some() {
+                        // 用**作用域里的 old_covered**，不要从 elite.json 猜字段名：
+                        // elite.json 写的是 covered_branches / banked_branches，
+                        // 原来读 "effective"/"covered" 两个都是 None → old_eff=0
+                        // → `p_eff < 0` 永不成立 → 这段是死代码（审查 agent-16 实测）。
+                        let old_eff = old_covered;
+                        let p_eff = p.effective;
+                        if p_eff < old_eff {
+                            tracing::warn!(
+                                old = old_eff,
+                                cand = p_eff,
+                                harness = %p.harness_id,
+                                "换血脉被拦（历史母体覆盖更低）：只入池，不换精英"
+                            );
+                            append_lineage(
+                                &args.base,
+                                serde_json::json!({
+                                    "round": round,
+                                    "selected_harness": old
+                        .as_ref()
+                        .and_then(|o| o.get("harness_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("?"),
+                                    "lineage_switch": false,
+                                    "blocked_by": "ratchet_on_historical_parent",
+                                    "cand_covered": p_eff,
+                                    "old_covered": old_eff,
+                                    "kept_incumbent": true,
+                                    "pool_size": kept.len(),
+                                }),
+                            )?;
+                            // **不要 return**：只放弃"换血脉"，本轮 best 还要走主棘轮。
+                            // 原来 return 会把本轮实测最好的候选一起丢掉（审查 agent-16 B-2）。
+                            blocked_switch = true;
+                            // 被拦 = 实际没有换血脉，必须复位：否则主棘轮的
+                            // `(!lineage_switch || lineage_regressed)` 恒假，
+                            // novelty==0 的等覆盖候选会被放行（审查 agent-16 #2）。
+                            lineage_switch = false;
+                        }
+                    }
+                    // 历史成员当母体：它的源码/语料都在历史目录里，直接用。
+                    // D：换血脉只要求"≥ 现任"，但如果本轮有更强的 best，
+                    // 直接换过去会把棘轮基线从 best 降到 parent（实测 20 顶掉 42），
+                    // 下一轮的 deepen 目标与准入阈值都跟着变弱（审查 agent-16 D）。
+                    let best_stronger = best
+                        .as_ref()
+                        .map(|b| b.effective > p.effective)
+                        .unwrap_or(false);
+                    if best_stronger {
+                        // 与 blocked_switch 分支同口径：没换血脉就必须复位，
+                        // 否则主棘轮的 flat（novelty==0）保护被关掉。
+                        // 实际只在剪枝轮（banked>0）可达，但逻辑要一致。
+                        lineage_switch = false;
+                        tracing::info!(
+                            best = %best.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
+                            best_cov = best.as_ref().map(|b| b.effective).unwrap_or(0),
+                            parent_cov = p.effective,
+                            "本轮 best 强于池母体：放弃换血脉，走主棘轮用 best"
+                        );
+                    }
+                    if !blocked_switch && !best_stronger {
+                        write_elite_from_pool(&args.base, round, p)?;
+                    append_lineage(
+                        &args.base,
+                        serde_json::json!({
+                            "round": round,
+                            "selected_harness": p.harness_id,
+                            "lineage_switch": true,
+                            "from_round": p.round,
+                            "covered_branches": p.covered,
+                                "pool_size": kept.len(),
+                            }),
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let Some(cand) = best else {
         let _ = std::fs::write(
             out.join("elite_skipped.json"),
@@ -1379,9 +2313,38 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     // 只要候选的总命中低于现任，就不许换人——哪怕它对现任有 novelty
     // （实测：30 命中 novelty=10 顶掉了 42 命中的现任，冻结站点丢了 12 个）。
     if let Some(old) = &old {
-        let regressed = cand.covered < old_covered;
+        // 棘轮比的是**有效覆盖**：剪枝轮卸掉的族已经在 banked 里补回来了。
+        let regressed = cand_metric(&cand) < old_covered;
+        // 换血脉也要过棘轮 —— **只允许换到更好的**。
+        //
+        // 原逻辑在 lineage_switch 时整条跳过棘轮，理由是"池选出的另一个个体
+        // 覆盖更低是有意的（去深化另一片区域）"。实测后果（harfbuzz-v2 r4→r5）：
+        // 精英从 2635 被换回 453 那条，r5 覆盖直接掉到 512 —— 一次错误的换血脉
+        // 把整轮成果打回 5%。
+        //
+        // 新语义：换血脉只允许"不更差"的方向，即 parent 的有效覆盖 ≥ 现任。
+        // 更差的只能留在池里当候选，不能顶掉现任。
+        // 换血脉时，候选的有效覆盖仍必须 ≥ 现任。`cand` 就是池选出的那个个体
+        // （parent 只是它的来源标记），所以直接比 cand.effective。
+        let lineage_regressed = lineage_switch && cand_metric(&cand) < old_covered;
+        if lineage_regressed {
+            tracing::warn!(
+                old = old_covered,
+                "换血脉被拦：池选出的个体覆盖低于现任，只入池不换精英"
+            );
+        }
+        if cand.banked > 0 {
+            tracing::info!(
+                harness = %cand.id,
+                covered = cand.covered,
+                banked = cand.banked,
+                effective = cand.effective,
+                old = old_covered,
+                "剪枝轮记账：banked 已计入有效覆盖"
+            );
+        }
         let flat = cand.novelty == 0 && cand.covered <= old_covered;
-        if regressed || flat {
+        if (regressed || flat) && (!lineage_switch || lineage_regressed) {
             let old_id = old
                 .get("harness_id")
                 .and_then(|x| x.as_str())
@@ -1411,11 +2374,21 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                     "best_covered": cand.covered,
                 }),
             )?;
+            // 即便没换人也要推进饱和计数，否则剪枝通道永远打不开（死锁 1）
+            update_saturation(&args.base, cand.novelty);
             return Ok(());
         }
     }
     let id = &cand.id;
-    let src = out.join("harnesses").join(format!("harness_{id}.rs"));
+    // 扩展名按语言认：C/C++ 是 .c/.cc/.cpp。硬编码 .rs 会让 elite.json 指向不存在的文件，
+    // 下一轮 is_file() 过滤后静默退化成"首轮独立生成"，报告里与真正的第 1 轮无法区分。
+    let harness_dir = out.join("harnesses");
+    let Some(src) = ff_agents::lang::find_harness_source(&harness_dir, id) else {
+        return Err(FuzzForgeError::state(format!(
+            "精英 harness_{id} 在 {} 下找不到（.rs/.c/.cc/.cpp 都试过），拒绝写 elite.json",
+            harness_dir.display()
+        )));
+    };
     let corpus = out.join(format!("fuzzers/fuzzer_{id}")).join("corpus");
     let lineage = std::fs::read_to_string(
         out.join(format!("fuzzers/fuzzer_{id}"))
@@ -1430,6 +2403,21 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     })
     .unwrap_or_else(|| format!("r{round}#{id}"));
     let hit_vec: Vec<&String> = cand.hits.iter().collect();
+    // 密度 = 边/行。实测（2026-11-16）行数与覆盖反向相关：
+    // webp 354 行→1412 边(3.99)，json-c 1016 行→380 边(0.37)。
+    // 记下来供下一轮 harness 任务做"密度反馈"。
+    let density = if cand.lines > 0 {
+        (cand.covered as f64) / (cand.lines as f64)
+    } else {
+        0.0
+    };
+    tracing::info!(
+        harness = %id,
+        lines = cand.lines,
+        covered = cand.covered,
+        density,
+        "精英密度（边/行）"
+    );
     let elite = serde_json::json!({
         "round": round,
         "harness_id": id,
@@ -1437,6 +2425,14 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         "corpus_path": corpus.display().to_string(),
         "lineage": lineage,
         "covered_branches": cand.covered,
+        // **主写入路径也必须写 edges**（2026-11-19 评审）：
+        // 只给 write_elite_from_pool 加是不够的 —— 现任精英走的是这条路径，
+        // 缺了 edges 就会让 `elite_improved` 的 `prev_edges > 0` 恒假、
+        // 判据永久为 false（r11 因此被判 degraded，其实不是真没改进）。
+        "edges": cand.edges,
+        "banked_branches": cand.banked,
+        "lines": cand.lines,
+        "density": density,
         "novelty": cand.novelty,
         "novelty_kind": if old_hits.is_empty() { "absolute" } else { "delta" },
         "execs": cand.execs,
@@ -1458,10 +2454,21 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
             "covered_old": old_covered,
             "covered_new": cand.covered,
             "covered_branches": cand.covered,
+            "banked_branches": cand.banked,
             "novelty": cand.novelty,
             "execs": cand.execs,
         }),
     )?;
+    // ④ 饱和自动触发：连续两轮边际增益都很小 → 下轮进入剪枝模式。
+    //   **必须每轮都更新**（2026-11-19 评审 D5 死锁 1）：
+    //   原来这段只在"写出新精英"的路径上跑，而精英被棘轮冻住时根本走不到这里
+    //   → saturation 永不更新 → prune 永不触发 → banked 恒 0
+    //   → effective 恒 < old → 精英永不换。一个闭合环。
+    update_saturation(&args.base, cand.novelty);
+
+    // ⑦ 轮末清理剪枝标记：否则这一轮失败重跑时会一直处于剪枝模式。
+    let _ = std::fs::remove_file(out.join("state/prune_allowed.json"));
+
     println!(
         "[campaign] R{round} 精英：harness_{id}（覆盖 {}，新增 {}，execs {}）",
         cand.covered, cand.novelty, cand.execs
@@ -1470,7 +2477,95 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
 }
 
 /// 源码树 `Cargo.toml` 的 package.version（缺省时不再把 confirmed 卡在 unknown）。
+/// 从 C/C++ 的构建系统里取版本号。
+///
+/// 为什么需要：`confirmed` finding 的规则要求写出**影响版本**
+///（`findings.rs` 明确拒绝 `"unknown"`），而 C 目标没有 Cargo.toml，
+/// 取不到版本会让所有确认的漏洞被降级成 near_miss——等于白抓。
+fn c_build_system_version(src: &Path) -> Option<String> {
+    // ① autotools: AC_INIT([libwebp], [1.3.1], ...)
+    if let Ok(text) = std::fs::read_to_string(src.join("configure.ac")) {
+        if let Some(i) = text.find("AC_INIT") {
+            let rest = &text[i..];
+            let nums: Vec<String> = rest
+                .split(|c: char| c == '[' || c == ']' || c == ',' || c == ')' || c == '(')
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                        && s.chars().any(|c| c == '.')
+                })
+                .collect();
+            if let Some(v) = nums.first() {
+                return Some(v.clone());
+            }
+        }
+        // 老写法：AM_INIT_AUTOMAKE([name], [1.2.3])
+        if let Ok(text) = std::fs::read_to_string(src.join("configure.in")) {
+            let _ = text;
+        }
+    }
+    // ② cmake: project(name VERSION 1.3.1) 或 set(PROJECT_VERSION "1.3.1")
+    if let Ok(text) = std::fs::read_to_string(src.join("CMakeLists.txt")) {
+        for line in text.lines() {
+            let t = line.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("version") {
+                for tok in t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
+                    if tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                        && tok.chars().any(|c| c == '.')
+                        && tok.len() >= 3
+                    {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    // ③ meson: project('name', 'c', version: '1.3.1')
+    if let Ok(text) = std::fs::read_to_string(src.join("meson.build")) {
+        for line in text.lines() {
+            if line.contains("project(") {
+                if let Some(i) = line.find("version:") {
+                    let rest = &line[i + 8..];
+                    for tok in rest.split(|c: char| {
+                        !(c.is_ascii_alphanumeric() || c == '.')
+                    }) {
+                        if tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                            && tok.contains('.')
+                        {
+                            return Some(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // ④ git describe --tags（只读，不写）
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(src)
+        .args(["describe", "--tags", "--always"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // 只认像版本号的（含数字），且去掉前导 v 与 -N-gSHA 后缀
+    if v.is_empty() || !v.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let v = v.trim_start_matches('v');
+    let v = v.split("-g").next().unwrap_or(v).to_string();
+    Some(v)
+}
+
 fn crate_version_of(src: &Path) -> String {
+    // ② C/C++ 先试：configure.ac / CMakeLists / meson（Cargo.toml 不存在时的主流来源）。
+    if let Some(v) = c_build_system_version(src) {
+        return v;
+    }
     let Ok(text) = std::fs::read_to_string(src.join("Cargo.toml")) else {
         return "unknown".to_string();
     };
@@ -1793,9 +2888,58 @@ pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
 /// 连续 3 次说明 guidance 回填坏了，应报管线故障而不是“进化链停”。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DegradedKind {
+    /// 基础设施没跑成（0 测量 / 没 campaign）→ 可重试，带扰动
+    Infra,
+    /// 契约没满足（K 溢出 / guidance 数量不够）→ 只记录，不消耗 streak
+    Contract,
+
+    /// 覆盖**还没收敛**（plateau_unreached）= 还在长。
+    ///
+    /// 这不是失败：2026-11-15 libwebp 实测 r1 139 → r2 1397 → r3 1750，
+    /// 三轮全被判 NoProgress，第 3 轮就把链停了。语义完全反了。
+    Progressing,
     NoProgress,
     Unmeasured,
+    /// 测量能力整体不可用（coverage 自调用失败 / 超时 / 缺工具）。
+    ///
+    /// 它既不是「测到了但没进展」，也不是「不知道有没有进展」——产物可能
+    /// 完好无损（measured、crash artifact 都在），坏的只是**传感器**。
+    /// 归到 `Other` 会直接判死整条链：2026-11-14 libarchive r1 实测，
+    /// coverage 自调用漏传 --lang 导致失败，2 路 measured + 1 个 crash artifact
+    /// 全部被丢掉，第 2 轮根本没跑起来。
+    CapabilityOutage,
     Other,
+}
+
+/// 本轮是否要求「所有 measured 槽都收敛」才算完成。
+///
+/// 默认：C/C++ 开、Rust 关。理由：Rust 侧现有行为不许变（历史轮次的可比性），
+/// 而 C 侧是新增能力，直接按正确口径来。`FF_REQUIRE_PLATEAU=0/1` 可强制覆盖。
+fn plateau_required(lang: &str) -> bool {
+    match std::env::var("FF_REQUIRE_PLATEAU").as_deref() {
+        Ok("1") | Ok("true") | Ok("on") => true,
+        Ok("0") | Ok("false") | Ok("off") => false,
+        _ => matches!(lang, "c" | "cc" | "cpp"),
+    }
+}
+
+/// 读 `state/plateau.json`，返回**未收敛**槽位的摘要（文件不存在或全收敛则 `None`）。
+fn unplateaued_slots(out: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(out.join("state/plateau.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let map = v.as_object()?;
+    let mut bad: Vec<String> = Vec::new();
+    for (id, verdict) in map {
+        let s = verdict.as_str().unwrap_or("unmeasured");
+        if !s.starts_with("saturated") {
+            bad.push(format!("{id}={s}"));
+        }
+    }
+    if bad.is_empty() {
+        None
+    } else {
+        Some(bad.join(", "))
+    }
 }
 
 fn classify_degraded(reason: &str) -> DegradedKind {
@@ -1804,14 +2948,31 @@ fn classify_degraded(reason: &str) -> DegradedKind {
             DegradedKind::NoProgress
         }
         "guidance_gain_unmeasured" => DegradedKind::Unmeasured,
+        // 覆盖没收敛 = **还在长**，是进展，不是停摆（2026-11-15 修正）。
+        "plateau_unreached" => DegradedKind::Progressing,
+        // 传感器故障按前缀识别：reason 会带上游附的细节（`coverage_digest_failed: …`）。
+        r if r.starts_with("coverage_degraded") || r.starts_with("coverage_digest_failed") => {
+            DegradedKind::CapabilityOutage
+        }
+        // **基础设施没跑成 ≠ 没有进展**（2026-11-19 评审 P1-9）。
+        // 原来这 5 个 reason 全落进 `Other` → 命中 `DegradedKind::Other` 分支
+        // → 直接 `return Err` 硬停，措辞还是"未分级"。
+        // 它们是"这一轮没跑起来"，该走重试（带扰动），不是判死刑。
+        "zero_measured" | "no_campaign" | "candidate_crash_without_measured" => {
+            DegradedKind::Infra
+        }
+        // 契约没满足（K 算法/guidance 数量）—— 只记录，不消耗 streak
+        "k_overflow" | "no_measured_variant" | "coverage_attempted_zero_guidance"
+        | "coverage_guidance_below_three" => DegradedKind::Contract,
         _ => DegradedKind::Other,
     }
 }
 
 /// 从已完成轮次的 marker 恢复连续 streak（断点续跑不能清零）。
-fn initial_streaks(base: &Path) -> (u32, u32) {
+fn initial_streaks(base: &Path) -> (u32, u32, u32) {
     let mut degraded = 0u32;
     let mut unmeasured = 0u32;
+    let mut blind = 0u32;
     for n in round_dirs(base) {
         let marker = base
             .join(format!("r{n}"))
@@ -1826,22 +2987,29 @@ fn initial_streaks(base: &Path) -> (u32, u32) {
             "complete" => {
                 degraded = 0;
                 unmeasured = 0;
+                blind = 0;
             }
             "degraded" => {
                 let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
                 match classify_degraded(reason) {
+                    // 还在长：既不计失败，也不清空计数（保持其余 streak 原样）。
+                    DegradedKind::Progressing => {}
                     DegradedKind::NoProgress => {
                         degraded += 1;
                         unmeasured = 0;
                     }
                     DegradedKind::Unmeasured => unmeasured += 1,
+                    DegradedKind::CapabilityOutage => blind += 1,
+                    // 基础设施/契约都不算"没进展"，历史恢复时不动 degraded 计数
+                    DegradedKind::Infra => {}
+                    DegradedKind::Contract => {}
                     DegradedKind::Other => {}
                 }
             }
             _ => {}
         }
     }
-    (degraded, unmeasured)
+    (degraded, unmeasured, blind)
 }
 
 #[cfg(test)]
@@ -1877,8 +3045,315 @@ mod watchdog_tests {
     }
 }
 
+
+    /// 端到端钉住 P0-1：C 项目的精英 source_path 必须是 `.c` 且真实存在。
+    ///
+    /// 2026-11-14 之前这里硬编码 `harness_{id}.rs`，写进 elite.json 后下一轮
+    /// `is_file()` 过滤掉 → 精英链路在 C 上**静默**退化成"首轮独立生成"，
+    /// 而轮报告与真正的第 1 轮无法区分。这条测试如果在，当天就红了。
+    #[test]
+    fn rank_prefers_coverage_then_speed_then_brevity() {
+        let base = Rank { effective: 100, novelty: 5, execs: 1000, lines: 400 };
+        // 覆盖高者胜
+        let more = Rank { effective: 120, novelty: 0, execs: 1, lines: 9999 };
+        assert!(more.better_than(&base));
+        // 覆盖相同 → 新颖性高者胜
+        let novel = Rank { effective: 100, novelty: 9, execs: 1, lines: 9999 };
+        assert!(novel.better_than(&base));
+        // 覆盖、新颖性都相同 → 执行数（速度）高者胜
+        let faster = Rank { effective: 100, novelty: 5, execs: 5000, lines: 9999 };
+        assert!(faster.better_than(&base));
+        // 前三项都相同 → 行数更短者胜（防膨胀）
+        let shorter = Rank { effective: 100, novelty: 5, execs: 1000, lines: 120 };
+        assert!(shorter.better_than(&base));
+        assert!(!base.better_than(&shorter));
+    }
+
+    #[test]
+    fn select_elite_records_c_source_path() {
+        let base = std::env::temp_dir().join(format!("ff_elite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let r1 = base.join("r1");
+        std::fs::create_dir_all(r1.join("harnesses")).unwrap();
+        std::fs::create_dir_all(r1.join("fuzzers/fuzzer_0001/coverage")).unwrap();
+        std::fs::create_dir_all(r1.join("coverage")).unwrap();
+        std::fs::write(r1.join("harnesses/harness_0001.c"), "void harness(void){}\n").unwrap();
+        // attribution 行格式：| id | 状态 | execs | ... |（至少 6 个 cells）
+        std::fs::write(
+            r1.join("attribution.md"),
+            "| harness | 状态 | execs | edges | ft | corpus |\n|---|---|---|---|---|---|\n| 0001 | Measured | 1000 | 42 | 7 | 3 |\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r1.join("fuzzers/fuzzer_0001/coverage/coverage_report.md"),
+            "固定分母 42/912\n",
+        )
+        .unwrap();
+        std::fs::write(r1.join("coverage/denominator.json"), "{\"branches\":[]}").unwrap();
+
+        let args = CampaignArgs {
+            crate_name: "demo".into(),
+            lang: "c".into(),
+            src: base.join("src"),
+            base: base.clone(),
+            k: 1,
+            fuzz_secs: 60,
+            slices: 1,
+            agent_epochs: 1,
+            manager_epochs: 1,
+            max_round_tokens: 0,
+            crate_version: None,
+            commit: None,
+            total_budget: None,
+            total_secs: None,
+        };
+        select_elite(&args, 1).expect("select_elite 应成功");
+
+        let elite = std::fs::read_to_string(base.join("elite.json")).expect("elite.json 应存在");
+        let v: serde_json::Value = serde_json::from_str(&elite).unwrap();
+        let p = v
+            .get("source_path")
+            .and_then(|x| x.as_str())
+            .expect("必须有 source_path");
+        assert!(p.ends_with(".c"), "C 项目的 source_path 必须是 .c：{p}");
+        assert!(
+            std::path::Path::new(p).is_file(),
+            "source_path 必须真实存在（否则下一轮静默退化）：{p}"
+        );
+        assert_eq!(v.get("harness_id").and_then(|x| x.as_str()), Some("0001"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn e(id: &str, round: u32, covered: u64, hits: &[&str]) -> PoolEntry {
+        let hit_set: BTreeSet<String> = hits.iter().map(|s| s.to_string()).collect();
+        PoolEntry {
+            harness_id: id.to_string(),
+            source_path: format!("/x/r{round}/harnesses/harness_{id}.c"),
+            corpus_path: format!("/x/r{round}/fuzzers/fuzzer_{id}/corpus"),
+            round,
+            covered,
+            banked: 0,
+            effective: covered,
+            execs: 1000,
+            edges: covered,
+            hit_set,
+            last_parent_round: -1,
+        }
+    }
+
+    /// 核心规则：重复个体（独特贡献 0）必须先被淘汰，
+    /// 哪怕它的总覆盖比"小众但独特"的个体更高。
+    #[test]
+    fn pool_evicts_duplicate_before_unique() {
+        // 池里已有 {a,b,c,d}；候选 X 与它完全重复（总数高：加了 covered），
+        // 候选 Y 只有 {z} 一条独特边
+        let pool = vec![e("old", 1, 100, &["a", "b", "c", "d"])];
+        let cands = vec![
+            e("dup", 2, 400, &["a", "b", "c", "d"]), // 总数最高，但独特=0
+            e("small", 2, 1, &["z"]),                // 总数最低，但独特=1
+        ];
+        let (kept, _) = merge_pool(pool, cands, 2, 2);
+        let ids: Vec<&str> = kept.iter().map(|x| x.harness_id.as_str()).collect();
+        assert!(ids.contains(&"small"), "独特个体必须留下：{ids:?}");
+        // 零贡献成员最多留 1 个，且留覆盖更高的那个（dup 400 > old 100）
+        let zeros: Vec<&PoolEntry> = kept
+            .iter()
+            .filter(|x| x.harness_id == "dup" || x.harness_id == "old")
+            .collect();
+        // 已有独特成员时，副本一个都不留
+        assert_eq!(zeros.len(), 0, "有真血脉时副本不该占容量：{ids:?}");
+    }
+
+    /// 实测形状（lcms-pool）：3 个成员里 2 个只独享 1%，不该占池容量。
+    #[test]
+    fn pool_drops_members_below_unique_threshold() {
+        // 0003 独享 44 条；0002/0001 只独享 1-2 条（< 2%）
+        let mut big: Vec<String> = (0..284).map(|i| format!("e{i}")).collect();
+        let mut mid: Vec<String> = (0..262).map(|i| format!("e{i}")).collect();
+        let mut small: Vec<String> = (0..240).map(|i| format!("e{i}")).collect();
+        // 各自有一条"独享"的边
+        big.push("only_big_1".into());
+        big.push("only_big_2".into());
+        mid.push("only_mid".into());
+        small.push("only_small".into());
+        let pool = vec![
+            e("big", 1, 286, &big.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            e("mid", 1, 263, &mid.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            e("small", 1, 241, &small.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+        ];
+        let (kept, _) = merge_pool(pool, vec![], 3, 2);
+        let ids: Vec<&str> = kept.iter().map(|x| x.harness_id.as_str()).collect();
+        assert!(ids.contains(&"big"), "独享充足的血脉必须保留：{ids:?}");
+        assert_eq!(
+            kept.len(),
+            1,
+            "只该留下 big（mid/small 独享 1 条 = 0.4% < 2%）：{ids:?}"
+        );
+    }
+
+    /// 池可以不满：两个零贡献成员不会一起占槽。
+    #[test]
+    fn pool_never_keeps_two_redundant_members() {
+        let pool = vec![e("a", 1, 100, &["1", "2"])];
+        let cands = vec![
+            e("b", 2, 99, &["1", "2"]),
+            e("c", 2, 98, &["1", "2"]),
+            e("d", 2, 1, &["9"]),
+        ];
+        let (kept, _) = merge_pool(pool, cands, 3, 2);
+        let zeros = kept
+            .iter()
+            .filter(|x| x.harness_id != "d")
+            .count();
+        assert_eq!(zeros, 0, "冗余成员一个都不留：{:?}", kept.iter().map(|x| &x.harness_id).collect::<Vec<_>>());
+        assert!(kept.iter().any(|x| x.harness_id == "d"), "独特个体在内");
+    }
+
+    #[test]
+    fn pool_respects_capacity() {
+        let pool = vec![e("p1", 1, 10, &["a"]), e("p2", 1, 10, &["b"])];
+        let cands = vec![e("c1", 2, 10, &["c"]), e("c2", 2, 10, &["d"])];
+        let (kept, _) = merge_pool(pool, cands, 2, 2);
+        assert_eq!(kept.len(), 2, "不得超过 m");
+    }
+
+    #[test]
+    fn parent_rotates_between_top_two() {
+        // 两个独特个体，pool_size=2；第一次选后，第二次应当轮到另一个
+        let pool = vec![e("a", 1, 100, &["1", "2"]), e("b", 1, 50, &["9"])];
+        let (_kept, p1) = merge_pool(pool.clone(), vec![], 2, 2);
+        let p1 = p1.expect("应选出母体");
+        let (kept2, p2) = merge_pool(_kept, vec![], 2, 3);
+        let p2 = p2.expect("应选出母体");
+        assert_ne!(
+            p1.harness_id, p2.harness_id,
+            "母体应在 top-2 之间轮换（a={} b={}，kept={:?}）",
+            p1.harness_id, p2.harness_id,
+            kept2.iter().map(|x| &x.harness_id).collect::<Vec<_>>()
+        );
+    }
+
+    /// 身份是 (round, harness_id)：同一轮同 id 才替换（重跑场景）。
+    #[test]
+    fn candidate_replaces_same_round_same_id() {
+        let pool = vec![e("h1", 1, 10, &["a"])];
+        let cands = vec![e("h1", 1, 20, &["a", "b"])];
+        let (kept, _) = merge_pool(pool, cands, 3, 2);
+        assert_eq!(kept.len(), 1, "同一轮同 id 应被替换：{kept:?}");
+        assert_eq!(kept[0].covered, 20, "应以新测量为准");
+    }
+
+    /// 跨轮同号是**两个不同个体**（id 每轮从 0001 重来），不能互相顶替。
+    #[test]
+    fn cross_round_same_id_are_distinct() {
+        let pool = vec![e("h1", 1, 10, &["a", "b", "c"])];
+        let cands = vec![e("h1", 5, 20, &["d", "e", "f"])];
+        let (kept, _) = merge_pool(pool, cands, 3, 5);
+        assert_eq!(kept.len(), 2, "跨轮同号应共存：{kept:?}");
+        let rounds: Vec<u32> = kept.iter().map(|x| x.round).collect();
+        assert!(rounds.contains(&1) && rounds.contains(&5), "{rounds:?}");
+    }
+
+    /// `hit_set` 里混着 harness 自身分支；算独特贡献时必须滤掉，
+    /// 否则每个 harness 都"天然独特"（各自身文件不同）。
+    #[test]
+    fn crate_hits_ignores_harness_lines() {
+        let x = e("h1", 1, 2, &["/x/src/dec/webp_dec.c:322:13", "/x/src/build/harness_0001.c:59:7"]);
+        let got = x.crate_hits();
+        assert_eq!(got.len(), 1, "harness 自身行不算库覆盖：{got:?}");
+        assert!(got.iter().next().unwrap().contains("webp_dec.c"));
+    }
+}
+
+#[cfg(test)]
+mod unique_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn s(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn unique_counts_only_exclusive_edges() {
+        let a = s(&["1", "2", "3"]);
+        let b = s(&["1", "2"]);
+        let c = s(&["4"]);
+        // a 独占 3；b 没有独占（1/2 都被 a 有）；c 独占 4
+        assert_eq!(unique_contributions(&[a, b, c]), vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn identical_sets_have_zero_unique() {
+        let a = s(&["1", "2"]);
+        let b = s(&["1", "2"]);
+        assert_eq!(unique_contributions(&[a, b]), vec![0, 0]);
+    }
+
+    #[test]
+    fn disjoint_sets_each_fully_unique() {
+        let a = s(&["1", "2"]);
+        let b = s(&["3"]);
+        assert_eq!(unique_contributions(&[a, b]), vec![2, 1]);
+    }
+
+    #[test]
+    fn against_pool_discounts_edges_pool_already_has() {
+        // 池里已有 {1,2}；候选 A={1,2,3} 只独享 3；候选 B={7} 独享 7
+        let pool = vec![s(&["1", "2"])];
+        let cands = vec![s(&["1", "2", "3"]), s(&["7"])];
+        assert_eq!(unique_against(&cands, &pool), vec![1, 1]);
+    }
+
+    #[test]
+    fn pool_can_reduce_unique_to_zero() {
+        // 池里已有 {1,2,3}，候选 {1,2,3} 完全重复 → 独特贡献 0（该被淘汰/拒收）
+        let pool = vec![s(&["1", "2", "3"])];
+        let cands = vec![s(&["1", "2", "3"])];
+        assert_eq!(unique_against(&cands, &pool), vec![0]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// 回归：所有已知 degraded reason 都必须被显式归类。
+    ///
+    /// 为什么必须表驱动：原来 5 个 reason（zero_measured / no_campaign /
+    /// k_overflow 等）全落进 `Other` → 命中硬停分支 → 基础设施抖动被当成
+    /// "没有进展"判死刑（2026-11-19 评审 P1-9）。
+    #[test]
+    fn classify_degraded_covers_all_known_reasons() {
+        // 基础设施没跑成 → 可重试
+        for r in ["zero_measured", "no_campaign", "candidate_crash_without_measured"] {
+            assert_eq!(classify_degraded(r), DegradedKind::Infra, "{r}");
+        }
+        // 契约没满足 → 只记录
+        for r in [
+            "k_overflow",
+            "no_measured_variant",
+            "coverage_attempted_zero_guidance",
+            "coverage_guidance_below_three",
+        ] {
+            assert_eq!(classify_degraded(r), DegradedKind::Contract, "{r}");
+        }
+        // 真的没进展
+        for r in ["zero_guidance_gain", "no_measured_variant_after_repair"] {
+            assert_eq!(classify_degraded(r), DegradedKind::NoProgress, "{r}");
+        }
+        // 传感器故障
+        assert_eq!(
+            classify_degraded("coverage_digest_failed: x"),
+            DegradedKind::CapabilityOutage
+        );
+        // 未知 reason 仍然 fail-closed
+        assert_eq!(classify_degraded("some_new_reason"), DegradedKind::Other);
+    }
+
     use super::*;
 
     #[test]
@@ -2120,11 +3595,14 @@ mod streak_tests {
         write(1, "complete", "bootstrap_round");
         write(2, "degraded", "guidance_gain_unmeasured");
         write(3, "degraded", "guidance_gain_unmeasured");
-        assert_eq!(initial_streaks(&dir), (0, 2));
+        assert_eq!(initial_streaks(&dir), (0, 2, 0));
         write(4, "degraded", "zero_guidance_gain");
-        assert_eq!(initial_streaks(&dir), (1, 0));
-        write(5, "complete", "three_valid_guidances");
-        assert_eq!(initial_streaks(&dir), (0, 0));
+        assert_eq!(initial_streaks(&dir), (1, 0, 0));
+        // coverage 传感器故障单独计数，不能混进「没进展」
+        write(5, "degraded", "coverage_degraded_zero_guidance");
+        assert_eq!(initial_streaks(&dir), (1, 0, 1));
+        write(6, "complete", "three_valid_guidances");
+        assert_eq!(initial_streaks(&dir), (0, 0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2206,5 +3684,82 @@ mod streak_tests {
         std::fs::create_dir_all(&out).expect("out");
         assert!(forward_guidance(&base, 3, &out).is_err(), "缺上一轮目录必须报错");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+
+/// 源码树里有没有 C/C++ 源文件（`.c` / `.h` / `.cc` / `.cpp`）。
+///
+/// 只看前两层目录：真实的 C 库入口都在 `include/`、`src/` 或根目录，
+/// 深递归会在带 vendored 依赖的项目上白扫几万个文件。
+fn has_c_sources(src: &std::path::Path) -> bool {
+    fn scan(dir: &std::path::Path, depth: u8) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0
+                    && !matches!(
+                        p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                        "target" | ".git" | "node_modules"
+                    )
+                    && scan(&p, depth - 1)
+                {
+                    return true;
+                }
+            } else if matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("c") | Some("h") | Some("cc") | Some("cpp") | Some("hpp")
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+    scan(src, 2)
+}
+
+#[cfg(test)]
+mod degraded_class_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_outage_is_its_own_class() {
+        // 2026-11-14 libarchive r1：这个 reason 落进 Other → 直接停链，
+        // 2 路 measured + 1 个 crash artifact 全被丢掉。
+        assert_eq!(
+            classify_degraded("coverage_degraded_zero_guidance"),
+            DegradedKind::CapabilityOutage
+        );
+        assert_eq!(
+            classify_degraded("coverage_digest_failed: coverage 失败（exit status: 1）"),
+            DegradedKind::CapabilityOutage
+        );
+        // 原有三分支行为不变
+        assert_eq!(classify_degraded("zero_guidance_gain"), DegradedKind::NoProgress);
+        assert_eq!(
+            classify_degraded("guidance_gain_unmeasured"),
+            DegradedKind::Unmeasured
+        );
+        assert_eq!(classify_degraded("something_new"), DegradedKind::Other);
+    }
+}
+
+#[cfg(test)]
+mod round_limit_tests {
+    use super::*;
+
+    #[test]
+    fn planned_rounds_matches_the_loop_guard() {
+        // 显示、报告、循环守卫同源：1 轮预算就只能跑 1 轮
+        assert_eq!(planned_rounds_from(Some(11200), 11200), Some(1));
+        // 2 轮要给足每轮 240s 开销
+        assert_eq!(planned_rounds_from(Some(22880), 11200), Some(2));
+        // 不设 total 就不限轮
+        assert_eq!(planned_rounds_from(None, 11200), None);
+        // 极小预算也至少 1 轮
+        assert_eq!(planned_rounds_from(Some(1), 11200), Some(1));
     }
 }

@@ -33,6 +33,44 @@ pub const BUDGET_PLAN_VERSION: u32 = 1;
 /// 全局层的 libFuzzer worker 数：32 核机器上 1 个 harness × 8 worker。
 pub const GLOBAL_FORK: u32 = 8;
 
+/// 全局层 fork 数（可配）。内存重的目标（ASan 下单次执行数百 MB）应调小，
+/// 否则 8 个并发子进程会互相抢内存、并刷出大量"启动即崩"的假 artifact。
+pub fn global_fork() -> u32 {
+    std::env::var("FF_GLOBAL_FORK")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(adaptive_fork)
+}
+
+/// 按机器实际能力推导 fork 数（2026-11-20 评审 P0-4）。
+///
+/// 为什么需要：固定值两头都会错 ——
+///   - 固定 2：32 核上只跑 2 个 worker，实测 duty cycle 只有 21-48%；
+///   - 固定 8：15GB 内存下 ASan 子进程单吃 500-900MB，8×0.9=7.2GB 已经贴近上限。
+///
+/// 通用做法：取 `min(核数/2, 可用内存GB/0.9, 8)`，再夹到 [1, 8]。
+/// 这是任何目标都成立的资源约束，不含任何库名。
+fn adaptive_fork() -> u32 {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4);
+    // 可用内存（MB）：读 /proc/meminfo 的 MemAvailable（Linux/WSL）
+    let mem_mb: u64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .map(|kb| kb / 1024)
+        .unwrap_or(2048);
+    // 单个 ASan worker 的保守估计：900MB
+    let by_mem = (mem_mb / 900).max(1) as u32;
+    let by_core = (cores / 2).max(1);
+    by_core.min(by_mem).min(GLOBAL_FORK).max(1)
+}
+
 /// SP 层占本轮预算的比例：2/5 = 40%。
 pub const SP_SHARE_NUM: u64 = 2;
 /// 见 [`SP_SHARE_NUM`]。
@@ -43,6 +81,11 @@ pub const SP_EXECS_PER_SEC: u64 = 2_000;
 
 /// 单个 SP 的 execs 上限硬顶：短预算再长也不该把 SP 跑成第二个全局层。
 pub const SP_MAX_EXECS_CAP: u64 = 20_000_000;
+
+/// 单个 SP 切片的**最短**秒数。低于它的分配没有意义：libFuzzer 初始化阶段
+/// 要把该路 corpus 逐条跑一遍，zune-jpeg 实测 8.3k 条语料就要 594s。
+/// 分不到这个数就减少 SP 路数，而不是把每路压成"摸一下就超时"。
+pub const SP_MIN_SECS: u64 = 60;
 
 /// 一轮里的一层。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +230,20 @@ impl BudgetPlan {
     }
 }
 
+/// 在给定轮预算下，最多能开几路 SP（保证每路至少 [`SP_MIN_SECS`]）。
+///
+/// 这是"预算感知"的唯一入口：k_effective 是**想要**几路，返回的是**负担得起**几路。
+/// 调用方要把差额显式记录进轮报告，不许静默降 K。
+pub fn affordable_sp_count(round_secs: u64, k_effective: u32) -> u32 {
+    if k_effective == 0 {
+        return 0;
+    }
+    let global_target = (round_secs / 4).min(180).max(1);
+    let sp_total = round_secs.saturating_sub(global_target);
+    let by_time = sp_total / SP_MIN_SECS;
+    u32::try_from(by_time).unwrap_or(u32::MAX).min(k_effective)
+}
+
 /// 把剩余总预算拆成"本轮一层全局 + k 个 SP"的确定性计划。
 ///
 /// 纯函数：同一组输入永远得到同一份计划。调用方负责把 `k_effective` 算对
@@ -214,13 +271,17 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
     // 一轮 11 分钟里 fuzz 只占 6%。余数仍归全局层（见下方 global_secs 计算）。
     let global_target = (round_secs / 4).min(180).max(1);
     let sp_total = round_secs.saturating_sub(global_target);
-    let per_sp = if k_effective == 0 {
+    // 先按"每路至少 SP_MIN_SECS"压分支数：zune-jpeg 在 600s/12 路下每路只有
+    // 37s，而它的 init 要 594s——结果 11/11 槽 zero-mutation。宁可少开几路，
+    // 也不要让每一路都变成"跑不完初始化"的空转。
+    let sp_count = affordable_sp_count(round_secs, k_effective);
+    let per_sp = if sp_count == 0 {
         0
     } else {
-        sp_total / u64::from(k_effective)
+        sp_total / u64::from(sp_count)
     };
 
-    // k 太大，分不出每个 SP 至少 1 秒：显式关掉 SP 层，把预算还给全局层。
+    // 连一路都负担不起：显式关掉 SP 层，把预算还给全局层。
     if per_sp == 0 {
         return BudgetPlan {
             total_fuzz_secs,
@@ -228,14 +289,13 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
             k_effective,
             round_secs,
             global_secs: round_secs,
-            global_fork: GLOBAL_FORK,
+            global_fork: global_fork(),
             sp_secs: 0,
             sp_max_execs: 0,
             sp_count: 0,
         };
     }
 
-    let sp_count = k_effective;
     let sp_used = per_sp.saturating_mul(u64::from(sp_count));
     // 余数全部归全局层：两层之和恰好等于本轮预算（不会超，也不浪费）。
     let global_secs = round_secs.saturating_sub(sp_used);
@@ -245,7 +305,7 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
         k_effective,
         round_secs,
         global_secs,
-        global_fork: if global_secs > 0 { GLOBAL_FORK } else { 0 },
+        global_fork: if global_secs > 0 { global_fork() } else { 0 },
         sp_secs: per_sp,
         sp_max_execs: per_sp
             .saturating_mul(SP_EXECS_PER_SEC)

@@ -21,9 +21,11 @@ pub struct ReportArgs {
     pub base: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Bucket {
     Confirmed,
+    /// 发布版可达的确定性 panic（DoS）：机械上成立，但暴露面与查重待人工。
+    Dos,
     Suspected,
 }
 
@@ -50,15 +52,19 @@ struct Group {
     hits: Vec<Hit>,
 }
 
-fn group_key(h: &Hit) -> (bool, bool, String) {
-    let confirmed = matches!(h.triage.as_str(), "confirmed" | "confirmed-injected");
+fn group_key(h: &Hit) -> (Bucket, bool, String) {
+    let bucket = match h.triage.as_str() {
+        "confirmed" | "confirmed-injected" => Bucket::Confirmed,
+        "confirmed-dos" => Bucket::Dos,
+        _ => Bucket::Suspected,
+    };
     let injected = h.triage == "confirmed-injected";
     let anchor = if h.anchor.is_empty() {
         format!("api:{}", h.api)
     } else {
         h.anchor.clone()
     };
-    (confirmed, injected, anchor)
+    (bucket, injected, anchor)
 }
 
 /// 从重放栈顶取 `path:line` 锚点。
@@ -113,11 +119,35 @@ fn load(base: &Path) -> Result<Vec<(u32, Value)>, FuzzForgeError> {
         rounds.push((n, p));
     }
     rounds.sort_by_key(|(n, _)| *n);
+    // 归档的 attempt 也要读：修好一个问题后重跑，`rN` 会被移到 `attempts/rN-<ts>/`，
+    // 而 `findings-report` 只扫 `rN/findings` 的话，那一轮已经确认的漏洞会**从最终
+    // 报告里消失**（专家评审指出：这是「降级把真漏洞挡在报告之外」的具体路径）。
+    let mut archived: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(it) = std::fs::read_dir(base.join("attempts")) {
+        for e in it.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let Some(rest) = name.strip_prefix('r') else {
+                continue;
+            };
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                archived.push((n, p));
+            }
+        }
+    }
+    archived.sort_by(|a, b| a.1.cmp(&b.1));
 
-    let mut out = Vec::new();
-    for (n, dir) in rounds {
+    let read_dir = |dir: &Path| -> Vec<(u32, Value)> {
+        let mut got = Vec::new();
         let Ok(it) = std::fs::read_dir(dir.join("findings")) else {
-            continue;
+            return got;
         };
         let mut files: Vec<PathBuf> = it
             .flatten()
@@ -137,9 +167,30 @@ fn load(base: &Path) -> Result<Vec<(u32, Value)>, FuzzForgeError> {
             let Ok(v) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
-            out.push((n, v));
+            got.push((0u32, v));
+        }
+        got
+    };
+
+    let mut out: Vec<(u32, Value)> = Vec::new();
+    for (n, dir) in rounds.iter() {
+        for (_, v) in read_dir(dir) {
+            out.push((*n, v));
         }
     }
+    // 归档只补**当前目录里没有**的内容：同一个洞在不同轮都复现是合法的，
+    // 不能按内容把不同轮的记录合并掉（那会让「复现次数」失真）。
+    let live: std::collections::BTreeSet<String> =
+        out.iter().map(|(_, v)| v.to_string()).collect();
+    for (n, dir) in archived.iter() {
+        for (_, v) in read_dir(dir) {
+            if live.contains(&v.to_string()) {
+                continue;
+            }
+            out.push((*n, v));
+        }
+    }
+    out.sort_by_key(|(n, _)| *n);
     Ok(out)
 }
 
@@ -208,19 +259,15 @@ fn hit_of(round: u32, f: &Value) -> Hit {
 }
 
 fn group(hits: Vec<Hit>) -> Vec<Group> {
-    let mut map: BTreeMap<(bool, bool, String), Group> = BTreeMap::new();
+    let mut map: BTreeMap<(Bucket, bool, String), Group> = BTreeMap::new();
     for h in hits {
         let key = group_key(&h);
-        let confirmed = key.0;
+        let bucket = key.0;
         let injected = key.1;
         let anchor = h.anchor.clone();
         map.entry(key)
             .or_insert_with(|| Group {
-                bucket: if confirmed {
-                    Bucket::Confirmed
-                } else {
-                    Bucket::Suspected
-                },
+                bucket,
                 injected,
                 anchor,
                 api: h.api.clone(),
@@ -245,6 +292,7 @@ fn group(hits: Vec<Hit>) -> Vec<Group> {
 /// 渲染报告文本。
 pub fn render(base: &Path, groups: &[Group]) -> String {
     let confirmed: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Confirmed).collect();
+    let dos: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Dos).collect();
     let suspected: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Suspected).collect();
     let crate_name = groups
         .iter()
@@ -269,7 +317,9 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     ));
     out.push_str(&format!("- 来源：`{}`\n", base.display()));
     out.push_str(&format!(
-        "- 确定：**{}** 条（{} 次命中{}）；疑似：**{}** 条（{} 次命中，按源码位置合并）\n",
+        "- 已确认的内存安全缺陷（E0/E1：可复现 + sanitizer 硬证据；**可达性与影响未证**）：**{}** 条（{} 次命中{}）\n\
+         - DoS（发布版可达的确定性崩溃，需人工核对责任归属）：**{}** 条（{} 次命中）\n\
+         - 疑似（证据不足或非确定性，需人工判断）：**{}** 条（{} 次命中，按源码位置合并）\n",
         confirmed.len(),
         hits_of(&confirmed),
         if injected_n > 0 {
@@ -277,11 +327,15 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
         } else {
             String::new()
         },
+        dos.len(),
+        hits_of(&dos),
         suspected.len(),
         hits_of(&suspected)
     ));
     out.push_str(
-        "\n> 确定 = 账本里有硬证据（sanitizer / oracle）；疑似 = 可复现但证据不够硬，需人工判断。\n",
+        "\n> 确定 = 账本里有硬证据（sanitizer / oracle / UB 检查报告）；\n\
+         > DoS = 发布版可达的确定性 panic，**但「是库违约还是调用方违约」仍需人工核对**；\n\
+         > 疑似 = 可复现但证据不够硬，需人工判断。\n",
     );
     out.push_str("\n> 疑似条目多半是 panic 类。判断危害时，先按发布版语义重放（关掉\n> overflow-checks / debug-assertions）：只在调试断言下成立的应排除。\n");
 
@@ -335,7 +389,8 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
         }
     };
     section("一、确定的漏洞", &confirmed, "（无）");
-    section("二、疑似漏洞（需人工判断）", &suspected, "（无）");
+    section("二、可复现的 DoS（暴露面与查重待人工）", &dos, "（无）");
+    section("三、疑似漏洞（需人工判断）", &suspected, "（无）");
     out
 }
 
@@ -347,8 +402,9 @@ pub fn run(args: ReportArgs) -> Result<(), FuzzForgeError> {
     let path = args.base.join("findings-report.md");
     ff_store::atomic::atomic_write(&path, md.as_bytes())?;
     println!(
-        "report: 确定 {} / 疑似 {} → {}",
+        "report: 确定 {} / DoS {} / 疑似 {} → {}",
         groups.iter().filter(|g| g.bucket == Bucket::Confirmed).count(),
+        groups.iter().filter(|g| g.bucket == Bucket::Dos).count(),
         groups.iter().filter(|g| g.bucket == Bucket::Suspected).count(),
         path.display()
     );
@@ -401,6 +457,37 @@ mod tests {
     }
 
     #[test]
+    fn archived_attempts_are_still_reported() {
+        // 修好一个问题后重跑，旧轮会被移到 attempts/rN-<ts>/。报告必须还能读到它，
+        // 否则那一轮已经确认的漏洞会从最终报告里消失（专家评审指出的具体路径）。
+        let b = base("archived");
+        let top = "panicked at /x/src/decoder/image.rs:373:20";
+        let f = finding(&b, "confirmed-dos", top);
+
+        let ad = b.join("attempts/r1-999/findings");
+        std::fs::create_dir_all(&ad).expect("attempts");
+        std::fs::write(ad.join("r1-0001.json"), serde_json::to_vec(&f).expect("json"))
+            .expect("write");
+
+        // 当前轮也有同一条 → 归档那份不许重复计入。
+        write(&b, "r2", "r2-0001.json", &f);
+        assert_eq!(load(&b).expect("load").len(), 1, "同内容不许重复计入");
+
+        // 只存在于归档里的独立 finding 必须保留。
+        let other = finding(&b, "confirmed-dos", "panicked at /x/src/decoder/other.rs:9:1");
+        std::fs::write(ad.join("r1-0002.json"), serde_json::to_vec(&other).expect("json"))
+            .expect("write");
+        let raw = load(&b).expect("load");
+        assert_eq!(raw.len(), 2, "归档里的独立 finding 必须保留");
+        assert!(
+            raw.iter().any(|(n, _)| *n == 1),
+            "归档要归到它原本的轮号上: {:?}",
+            raw.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
     fn injected_is_tagged_and_counted_separately() {
         let b = base("injected");
         let top = "panicked at /x/src/decoder/image.rs:373:20";
@@ -443,7 +530,7 @@ mod tests {
         assert_eq!(groups.len(), 2, "确定/疑似各一组，不跨桶合并");
         let md = render(&b, &groups);
         assert!(md.contains("## 一、确定的漏洞"));
-        assert!(md.contains("## 二、疑似漏洞"));
+        assert!(md.contains("## 三、疑似漏洞"));
         assert!(md.contains("Image::from_reader"));
         assert!(md.contains("/x/src/decoder/image.rs:373"));
     }
@@ -480,6 +567,6 @@ mod tests {
         run(ReportArgs { base: b.clone() }).expect("run");
         assert!(b.join("findings-report.md").is_file());
         let md = std::fs::read_to_string(b.join("findings-report.md")).expect("md");
-        assert!(md.contains("疑似：**1** 条"), "{md}");
+        assert!(md.contains("疑似（证据不足或非确定性，需人工判断）：**1** 条"), "{md}");
     }
 }

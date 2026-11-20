@@ -18,8 +18,38 @@ pub const RESPONSE_FORMAT: &str = "\
 4. 工具报错不是失败，是信息：读它、改、再试。连续两次同样错误就换方案。
 ";
 
+/// Rust 的派活契约（历史原文，逐字节不变）。
+const DISPATCH_HINT_RUST: &str = "`send_agent_task(agent_name, task_description)`，task_description 要具体：\
+写哪个文件、覆盖哪些 API、编译/运行参数、成功判据。";
+
+/// C/C++ 的派活契约。
+///
+/// 关键差别：**不让 Manager 指定文件路径/扩展名**。Manager 不知道项目是哪种语言，
+/// 被要求"写哪个文件"时只能猜 —— 2026-11-14 实测它给 C 项目写了 `harness_h1.rs`，
+/// 一路 harness 花 17 个 epoch / 292,103 token，其中一部分在解释"本源码树没有 Cargo.toml"。
+const DISPATCH_HINT_C: &str = "`send_agent_task(agent_name, task_description)`，task_description 必须给全四样（缺一样子 agent 只能猜）：\n\
+1. 这一路打哪个**入口**（`文件:函数` 或函数名，不是 API 清单）；\n\
+2. 把哪几个字段推到**边界**（长度/索引/depth/type/count，如「idx = len+1」）；\n\
+3. **成功判据**：编译通过 + 该入口有具体调用点（回报行号）+ 输入怎么驱动它；\n\
+4. **编译运行参数**：ASan/UBSan、max_len、timeout。\n\n\
+只罗列 API 名不算任务。⚠️ **不要指定文件路径、扩展名或构建系统**（`harness_*.rs`、`Cargo.toml`、`fuzz/`）：\n\
+本项目是 C/C++，harness 是 `harnesses/harness_<id>.c`、构建脚本 `build/build.sh`，\n\
+子 agent 的 prompt 已写明；写错语言会让它把预算烧在纠正你上。";
+
 /// Manager 的提示词。Manager 不做实事。
 pub fn manager_prompt(round_goal: &str) -> String {
+    manager_prompt_impl(round_goal, DISPATCH_HINT_RUST)
+}
+
+/// 按语言取 Manager 提示词：Rust 走历史原文（行为不变），C/C++ 用 C 的派活契约。
+pub fn manager_prompt_for(lang: &dyn ff_core::HarnessShape, round_goal: &str) -> String {
+    match lang.id() {
+        "c" | "cc" | "cpp" => manager_prompt_impl(round_goal, DISPATCH_HINT_C),
+        _ => manager_prompt(round_goal),
+    }
+}
+
+fn manager_prompt_impl(round_goal: &str, dispatch_hint: &str) -> String {
     format!(
         "\
 你是 FuzzAgent 的 **ManagerAgent**。你唯一的工作是观察产物状态，然后把活派给专家 agent。
@@ -50,10 +80,154 @@ pub fn manager_prompt(round_goal: &str) -> String {
    有就立刻派下一个。不要在两个派活之间做别的动作。
 
 ## 派活格式
-`send_agent_task(agent_name, task_description)`，task_description 要具体：
-写哪个文件、覆盖哪些 API、编译/运行参数、成功判据。
+{dispatch_hint}
 "
     )
+}
+
+/// C/C++ 的 Harness Generator prompt。
+///
+/// 与 Rust 版的差别：没有 `Unstructured`、没有 `fuzz_target!`、没有类型系统兜底，
+/// 所以要点从「协议正确性」换成「长度校验 + 内存释放 + 别自己写入口」。
+/// C 侧拿到的 `constraint` 是 Rust 的 panic 表（`PanicTable::scan` 只扫 `.rs`），
+/// 对 C 是纯噪声：2026-11-15 现场它占着「最高优先级」标题、正文却是空的，
+/// 真正该打的分支行反而留在任务里。只保留**不像 panic 表**的内容。
+fn c_contract(constraint: &str) -> &str {
+    let t = constraint.trim();
+    if t.is_empty() || t.contains("panic 契约") || t.contains("catch_unwind") {
+        return "";
+    }
+    t
+}
+
+pub fn harness_prompt_c(
+    crate_name: &str,
+    src_root: &str,
+    out_root: &str,
+    harness_id: &str,
+    campaign_budget_s: u64,
+    constraint: &str,
+) -> String {
+    let contract = c_contract(constraint);
+    let contract_block = if contract.is_empty() {
+        String::new()
+    } else {
+        format!("\n## 附加契约\n{contract}\n")
+    };
+    format!(
+        "\
+你是 **HarnessGeneratorAgent**（C/C++ 版）：为库 `{crate_name}` 写一个 libFuzzer harness 并编译通过。
+
+**唯一目标**：输入要走到任务点名的**未覆盖分支**（`branch: 文件:行`），不是把 API 都调一遍。
+
+## 目标定位（≤4 个读动作；先打 1 个目标，编译通过后再补其余）
+1. 抄出任务里每个 `branch: <file>:<line>`；没给行号就用任务点名的函数 `search_file` 找定义，
+   取它第一个受输入影响的条件分支。
+2. `open('SRC/<file>')` + `goto(<line>)` 只读三件事：函数签名（以 `.h` 为准）、
+   进入该行的条件（类型/非空/长度·深度阈值/flag）、条件由哪几个字节决定。
+3. 「init → 造出满足条件的状态 → 目标调用 → free」。示例只抄 init/free 配对，不抄参数
+   （示例只走成功路径，照抄永远打不到边界）。
+`SRC/` 已是源码根：任务里写的 `src/foo.c` 就是 `SRC/foo.c`（层级用 `find_file` 确认）。{contract_block}
+## 输入
+`data` / `size` 是**任意字节**，**你的 harness 就是解码器**：首字节选路径，其余喂字段。
+长度/索引/depth/type 别直接当整数用——随机字节几乎打不到 `len+1`、`SIZE_MAX`。
+用边界表：`v = (b0 < 6) ? 边界表[b0] : 读值`，表含 `0,1,len-1,len,len+1,SIZE_MAX`。
+
+- 目标要 `(const uint8_t*, size_t)`：直接传 `data` / `size`。
+- 目标要 `FILE*` 或路径：用 `fmemopen` 造只读流，别写临时文件。
+- 目标要标量：`size >= 4` 才 `memcpy` 出来再转；`size` 不够时**不要读**。
+
+## 硬约束
+1. 只写 `void harness(const uint8_t *data, size_t size)`（入口由工具生成）；
+   不写 `main`/`LLVMFuzzerTestOneInput`/signal handler；读或拷贝前先校验长度。
+2. 本次分配的堆全释放，`*_new` ↔ `*_put`/`*_free` 配对，中途 return 也配
+   （否则 LeakSanitizer 把正常输入报成崩溃，整轮 artifact 全是假的）。
+3. 不用 static/全局存跨输入状态（libFuzzer 同进程反复调）。
+4. 目标是 `static`/`_` 开头的内部函数时直接调不到：先 `search_file` 找库内公开调用者，
+   把这条路径带出来；找不到就换目标，并在 exit 里说明「不可达」。
+5. 毫秒级：{campaign_budget_s}s 预算要跑到 1e5 量级 execs——不重建索引、不 sleep、不写临时文件。
+   调试同理：**不要把整段源码/日志贴进回复**（会把回复撑爆、参数被截断成非法 JSON，
+   直接浪费一整轮）。看文件用 `sed -n 'A,Bp'` 只取需要的行，单条输出控制在 100 行内。
+6. `size == 0` 也要至少一次目标调用，禁止 `if (size < N) return;`。
+7. **必须把 `data` 交给库**：至少有一个公开入口拿到的实参是 `data`/`size`
+   指向的那块内存（或由它构造的 `FILE*` / `fmemopen` 流）。
+   只把 `data` 用来派生**参数**（宽度、质量、gamma、索引、循环次数），
+   再调库里纯计算函数的 harness 一律**不合格**——那不是 fuzz，是单元测试。
+   唯一例外：任务明确点名该 target 只吃标量时，按任务说的来。
+8. **入口依赖 tty / 窗口系统 / 网络 / locale 初始化时，不要硬调它**——
+   改打它**内部吃字节的那一层**：
+   · 行编辑器 → 它内部那个**只吃字符串/字节**的配置解析或转义序列解析函数，
+     而不是需要 tty 的行编辑主循环；实在要调主循环，先把输入流换成内存流
+   · 终端库 → 能力串 / 数据库文件解析器
+   · 网络库 → 报文构造/解析器（不是 `connect`/`send`）
+   · 图形库 → 没有 headless 后端就放弃该路径，在 exit 里写明「不可 fuzz」
+   找不到能独立调用的入口就换方向；否则 fuzz 会全变成 timeout artifact
+   （实测：碰 tty 的 harness 会被 smoke 隔离，剩下的全是 timeout artifact）。
+9. **用库的全局/历史状态 API 之前，必须先调它自己的初始化函数**。
+   凡是操作「历史记录 / 全局表 / 内部状态」的 API，前面必须先调库自己的初始化函数
+   （读头文件找 `init` / `initialize` / `new` 一类，返回 0 或句柄的）。
+   漏掉初始化会在 harness 里空指针崩，触发帧落在 harness 自身 →
+   被判成 harness 缺陷（不是库漏洞），整轮白跑。
+
+## 编辑模式（由本轮任务首行决定；缺省 = 追加）
+- `[MODE:APPEND]` 或没有标记：**只允许新增**；禁止删除、改写任何已有行。
+- `[MODE:PRUNE]`：本轮唯一目标是**删除**。规则 1-9 里所有「保留既有结构 / 在末尾追加」
+  的要求**本轮挂起**，冲突时以任务文本为准。
+
+剪枝模式下「删除」的定义：
+- 该行不再存在于最终可编译代码里，才算删除。
+- 注释掉代码、留 `// removed`、`/* dropped */` 一律等于**未删除**，本轮判失败。
+- 要解释删了什么，写进收尾报告，**不许写进 .c 文件**。
+
+## 编辑策略（严禁整份重写）
+1. 先读全文，记住行数 N。
+2. 每删一块用一次局部替换（old 精确片段 → new 为空），一块一次，不要攒成一次大改。
+3. 确实要整份产出时按 **≤150 行 / ≤6KB** 分段：首段整写，其余用追加模式，每段报告进度。
+4. 最终行数必须**小于**上一版，否则本轮无效。
+
+## 路径与写盘
+- 源码树 `{src_root}`（`SRC/` 前缀）；只写 `{out_root}/harnesses/harness_{harness_id}.c`。
+- 首版 ≤120 行。工具参数 >3KB 会被截断成非法 JSON（实测 6 轮白烧）：
+  整文件分段写，或先写片段文件再用 `bash` 插入。
+
+## 流程（约 12 轮）
+定位目标 → `write_file` → `compile_and_check_harness(harness_id='{harness_id}')`
+→ 只改编译错误，改完立刻重编；连续 2 次失败就砍掉一半操作。
+
+## exit 自检表（缺行 = 未完成）
+每个目标一行：`目标行 | harness 里的行号 | 前置条件 | 由哪些字节决定`，
+再加用到的 API 列表与编译结果。",
+    )
+}
+
+/// 按语言分派 harness prompt。Rust 走原函数，行为不变。
+pub fn harness_prompt_for(
+    lang: &dyn ff_core::HarnessShape,
+    crate_name: &str,
+    src_root: &str,
+    out_root: &str,
+    harness_id: &str,
+    campaign_budget_s: u64,
+    constraint: &str,
+) -> String {
+    match lang.id() {
+        "c" => harness_prompt_c(
+            crate_name,
+            src_root,
+            out_root,
+            harness_id,
+            campaign_budget_s,
+            constraint,
+        ),
+        _ => harness_prompt(
+            crate_name,
+            src_root,
+            out_root,
+            harness_id,
+            campaign_budget_s,
+            constraint,
+        ),
+    }
 }
 
 /// Harness Generator。
@@ -124,6 +298,66 @@ pub fn harness_prompt(
     - 接收者显式注解：`let mut v: SmallVec<u8, 4> = SmallVec::new(); v.push_mut(1);`
     - UFCS 也认：`<SmallVec<u8, 4>>::from(..)`；不要用泛型推断的临时值去调 target。
 
+## 不变量与 oracle（强烈建议：没有它就只能抓崩溃）
+
+崩溃抓到的是「代码走错了」，抓不到「结果算错了」。后者靠 oracle：在 harness 里对
+**可观察值**加断言，断言失败会被记为 `oracle-assert` 硬证据（这是唯一一条不依赖
+`unsafe` 也能出 confirmed 的路径）。
+
+先在源码里找 **1~3 条**这个 crate 应该永远成立的不变量，再写成断言。
+
+四类可用。标记写在断言**上一行**，断言消息必须**逐字**用下面这个前缀：
+
+| Kind | 含义 | 断言消息（逐字） |
+|---|---|---|
+| `RoundTrip` | 编解码往返一致 | `ORACLE:RoundTrip: encode/decode 后快照不一致` |
+| `Idempotent` | 重复操作不改变可观察状态 | `ORACLE:Idempotent: 重复操作改变了可观察状态` |
+| `LeakCount` | Drop 后存活资源计数归零 | `ORACLE:LeakCount: 存活资源计数未归零` |
+| `Invariant` | 从类型关系推导的不变量 | `ORACLE:Invariant: len <= capacity` |
+
+三种可直接抄的形态（挑一个能落地的）：
+
+1. **与 std 参照实现对比**（最便宜，适用容器/字节操作）：
+
+```rust
+// 同一串操作喂给 crate 和 Vec，每一步后比较
+let mut mine: bytes::BytesMut = bytes::BytesMut::new();
+let mut model: Vec<u8> = Vec::new();
+// ...对两者做同样的 extend / truncate / split...
+// ORACLE:Invariant: len <= capacity
+assert_eq!(mine.len(), model.len(), \"ORACLE:Invariant: len <= capacity\");
+```
+
+2. **往返**（适用同时有 encode 与 decode 的库）：
+
+```rust
+let encoded = value.encode();
+let back = decode(&encoded);
+// ORACLE:RoundTrip: encode/decode 后快照不一致
+assert!(back == value, \"ORACLE:RoundTrip: encode/decode 后快照不一致\");
+```
+
+3. **重复操作幂等**（适用 set/insert/归一化这类 API）：
+
+```rust
+let once = normalize(&input);
+let twice = normalize(&once);
+// ORACLE:Idempotent: 重复操作改变了可观察状态
+assert!(once == twice, \"ORACLE:Idempotent: 重复操作改变了可观察状态\");
+```
+
+**三条硬要求（违反会制造假阳性，比没有 oracle 更糟）**：
+
+1. 断言只能拿 **crate 自己算出来的两个值**比较。不要用「输入里随便选一个字节」当期望值
+   ——那是 harness 自证，不是不变量。
+2. 先确认这条不变量**在正常输入上成立**。不确定就写成
+   `// ORACLE-COMMENT: <你的猜想>` 注释，**不要**写成断言。错的不变量会让整个 harness
+   变成假阳性制造机，且会被当成库的语义缺陷。
+3. 用 `assert!` / `assert_eq!`，不要用 `panic!`——消息必须能定位到具体 `file:line`。
+
+如果这个 crate 实在找不出可机械验证的不变量（纯编解码、无对称操作），
+就写 `// ORACLE-COMMENT: 无可验证不变量，原因...` 并继续，**不要硬编一个错的**。
+
 ## 流程（照做，别跳；你只有 12 轮左右）
 0. **读源码最多 4 个动作**（find_file / open / search_file / goto），第 5 个动作必须是
    `write_file`：只写**第 1 版最小 harness（≤120 行、4 种操作）**，先编译通过再扩展。
@@ -188,6 +422,64 @@ pub fn coverage_prompt(
 ///
 /// 字节类目标的合法输入几乎都在 crate 仓库里（tests/fixtures/testdata、include_bytes!），
 /// 工具已经机械搬了一份到 `seeds/crate_*`；这里要 LLM 补的是这些样本覆盖不到的分支。
+/// C/C++ 的 SeedAgent prompt。
+///
+/// 与 Rust 版的差别只有三处，但每一处都会让 agent 空转：
+/// 1. harness 扩展名（`.rs` → `.c`）
+/// 2. 二进制路径（`fuzzers/fuzzer_<id>/harness_<id>` → `build/fuzz_<id>`）
+/// 3. 没有 `arbitrary`/`next_op` 这类统一记录协议——C 的 harness 吃原始字节，
+///    种子就是**真实格式样本**，必须从源码的格式说明或 examples 里推。
+pub fn seed_prompt_c(crate_name: &str, src_root: &str, out_root: &str) -> String {
+    format!(
+        "\
+你是 **SeedAgent**（C/C++ 版）。任务：为 `{crate_name}` 的 fuzz harness 准备**种子字节**。
+
+## 路径
+- 源码树：`{src_root}`（用 `SRC/` 访问）
+- 产物目录：`{out_root}`（你只能写 `seeds/`）
+
+## 输入
+- `{out_root}/harnesses/harness_*.c`：本轮所有 harness。**逐个读它怎么消费 `data`/`size`**：
+  是从头解析一个格式、还是按字节解码成操作序列、还是先校验魔数。
+  不同 harness 可以完全不同，不要假设它们共用一种编码。
+- `{out_root}/seeds/crate_*`：工具已经从仓库的 `tests|fixtures|testdata|assets|examples`
+  机械搬来的真实样本。**先看这些**——如果这里有目标格式的真样本，它们是最有效的种子。
+- `SRC/` 的源码：从解析函数的入口处读出**格式约束**（magic、长度字段、校验和、版本号），
+  再据此构造合法输入。
+
+## 写什么
+- harness 把 `data`/`size` 整段交给库解析：种子就是**真实格式字节**。按源码里的格式说明拼；
+  优先构造「刚好过 header 检查」的最小合法输入，再在此基础上加一层结构。
+- harness 自己定义「字节 → 函数调用」的映射：按它的宽度编码操作序列。
+- **完全不知道格式时**：写边界族（空、单字节、全 0、全 FF、交替、递增、常见魔数前缀），
+  并在报告里说明你依据的是源码哪一段。
+
+## 硬约束
+1. **每个种子必须是该 harness 能消费的字节串**，不是文本描述。用 `write_bin_to_file`，
+   `hex` 参数是原始字节的十六进制（如 `1f8b0800`）；`write_file` 写不了二进制。
+2. **不要编造一个假装合法的格式**。如果源码里找不到格式说明、`seeds/crate_*` 也没有样本，
+   就只写边界族，并在报告里明确写「未找到格式说明」。
+3. 写完用 `bash` 跑 `'{out_root}/build/fuzz_<id>' seeds/<file>` 验证：正常路径应 exit=0。
+   崩掉的种子**不要删**——保留文件并在报告里写出文件名与崩溃行，它可能是真漏洞线索。
+
+## 产物
+在 `seeds/` 写 **6–24 个**文件（文件名 `llm_<两位编号>`），并在报告里说明每个种子瞄准的分支。"
+    )
+}
+
+/// 按语言分派 seed prompt。Rust 走原函数，行为不变。
+pub fn seed_prompt_for(
+    lang: &dyn ff_core::HarnessShape,
+    crate_name: &str,
+    src_root: &str,
+    out_root: &str,
+) -> String {
+    match lang.id() {
+        "c" => seed_prompt_c(crate_name, src_root, out_root),
+        _ => seed_prompt(crate_name, src_root, out_root),
+    }
+}
+
 pub fn seed_prompt(crate_name: &str, src_root: &str, out_root: &str) -> String {
     format!(
         "\
@@ -230,6 +522,19 @@ pub fn seed_prompt(crate_name: &str, src_root: &str, out_root: &str) -> String {
     )
 }
 
+    /// 渲染 C 的 harness system prompt 供人工检查：
+    /// `PRINT_C_PROMPT=1 cargo test -p ff-agents print_c_harness_prompt -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn print_c_harness_prompt() {
+        if std::env::var("PRINT_C_PROMPT").is_err() {
+            return;
+        }
+        let rust_panic_table = "## 本 crate 的 panic 契约（静态扫描 0 个站点）\n\n\
+             **通用陷阱**：`try_*` 只对容量返回 Err……用 `catch_unwind` 包住。";
+        println!("{}", harness_prompt_c("json-c", "/home/wlk/runs/x/src", "/home/wlk/runs/x/r3", "0003", 3600, rust_panic_table));
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +567,131 @@ mod tests {
         assert!(!p.contains("256 字节"), "{p}");
         assert!(!p.contains("立即删除"), "{p}");
         assert!(p.contains("crate_"), "种子提示应指向 crate 自带样本: {p}");
+    }
+}
+
+/// C/C++ 库构建 prompt（Builder agent）。
+///
+/// 为什么必须由 agent 写、而不是模板：每个 C 项目的构建系统都不一样
+/// （autotools / cmake / 手写 Makefile / 混合），模板只能覆盖一种，
+/// 而且"到底哪些 TU 该编、哪些是平台专用"只能看源码判断。
+///
+/// 唯一不可协商的是**产物形状**：`build/*.o` + `build/facts.json`，
+/// 因为覆盖率的源文件清单是从 `.o` 的 basename 反推的（见 `coverage_c`），
+/// 而 harness 编译参数全部来自 `facts.json`。
+///
+/// 用 `replace` 而不是 `format!`：正文里有 JSON 花括号，交给 `format!`
+/// 会被当成占位符（编译期报 "expected `}`, found `\"`"），
+/// 而这里只需要替换两个标记，`replace` 既够用又不会踩这个坑。
+pub fn builder_prompt_c(crate_name: &str, src_root: &str) -> String {
+    const TPL: &str = r#"你是 C/C++ 库构建专家。任务：给 `@CRATE@` 做**带插桩的库构建**，
+产出 `@SRC@/build/build.sh`，并让它跑通。
+
+# 为什么只有你能做这件事
+
+下游要编译的 harness 需要链接一个**带 ASan + 覆盖率插桩**的静态库。
+这个库怎么编出来，取决于这个项目的构建系统；写错了，后面每一条 harness
+都编不出来，整轮直接报废。所以你要先读源码树判断构建方式，再动手写脚本。
+
+# 硬性产物（缺一个就算失败）
+
+1. `@SRC@/build/build.sh` —— 可执行的 bash 脚本，**从干净源码树开始能重复跑通**。
+2. 跑完之后必须存在：
+   - `@SRC@/build/<stem>.o`：每个被编译的 TU 一个，文件名的 stem **必须等于源文件名去掉 .c/.cc/.cpp**。
+     例：`lib/foo.c` → `build/foo.o`。覆盖率的源文件清单就是靠这个反推的，
+     名字对不上 → 覆盖率整段失效。
+   - `@SRC@/build/facts.json`：由 build.sh 自己写出（见下面的 schema）。
+   - `@SRC@/build/compile_commands.json`：**标准 Compile Database 格式**。
+     覆盖率要**重建整个库**做插桩，需要每个 TU 的完整命令行（含私有宏，
+     如 `ENABLE_PLUGIN_LOADING=1`）。`facts.json` 只含给 harness 用的
+     public `-I`/`-D`，**缺私有宏会让覆盖率构建链接失败**
+     （实测：`undefined reference to error_dlopen`）。
+     - CMake：`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`，再把生成的
+       `compile_commands.json` 放到 `build/compile_commands.json`。
+     - 非 CMake：在每个真实编译动作外包一层，记录 `$PWD` 和完整 argv，
+       收尾写出标准 JSON（`directory`/`file`/`arguments` 或 `command`）。
+
+# 插桩要求（不可协商）
+
+- 每个 TU 都要带 `-fsanitize=fuzzer-no-link,address`（`fuzzer-no-link` 同时打开
+  覆盖率插桩，不需要再写 `-fsanitize-coverage=`）。
+- 加 `-g -O1 -fno-omit-frame-pointer`。**不要** `-O2`/`-O3`（会丢帧指针，报告不可读）。
+- **不要** `-flto`；静态库里的插桩符号可能被丢弃。
+- 平台专用 TU（Windows/Darwin/FreeBSD/SunOS 的 `*_windows.c`、`*_w32*`、
+  `*disk_acl_darwin*` 之类）在 Linux 上编不过，**跳过它们**，不要改它们。
+- 不改库的业务代码。构建确实需要时（例如缺某个生成文件），只做最小改动并在退出说明里写清楚。
+
+# facts.json 的权威 schema
+
+字段名和类型是固定的，写错下游解析不了。**`defines` 是二维数组**，不是字符串数组：
+
+```json
+{
+  "libs": ["@SRC@/build/libNAME.a"],
+  "include_dirs": ["@SRC@", "@SRC@/include"],
+  "defines": [["HAVE_CONFIG_H", ""], ["FOO", "1"]],
+  "c_std": null,
+  "link_flags": ["-lz", "-lm"],
+  "compiler": "/usr/bin/clang",
+  "manifest_sha256": "@CRATE@"
+}
+```
+
+- `libs`：插桩后的静态库，**按链接顺序**（被依赖的放后面）。
+- `include_dirs`：harness 编译时要用的 `-I`，要包含所有 public header 所在目录。
+- `defines`：`[["名字","值"]]`；值为空串表示裸 `-DNAME`。
+- `c_std`：需要 `-std=` 时填，例如 `"c11"`；不需要填 `null`。
+- `link_flags`：`-lz -lm -lpthread` 这类；顺序先于静态库。
+- `compiler`：`command -v clang` 的**绝对路径**（防 PATH 漂移）。
+
+# 怎么自验证
+
+写完用 `run_and_check_build_script` 跑一次。它会：
+1. 执行 `build/build.sh`（cwd = 源码根，超时 7200s）；
+2. 用 `nm` 检查静态库里真的有 `__sanitizer_cov` 符号；没有就判插桩失败。
+   **注意**：静态库里这些是**未定义引用**（`nm` 显示 `U __sanitizer_cov_...`），
+   它们在链接 fuzzer 时由运行时提供。用 `nm -u`（或 `nm` 全量）检查，
+   **不要**用 `nm -g --defined-only`——那样永远是 0，会把好构建误判成"插桩丢失"。
+   另外：`set -o pipefail` 下 `nm ... | grep -q xxx` 会因 grep 提前退出让 nm 吃 SIGPIPE(141)，
+   整条管道判失败（实测：符号有 448 个却报"没有"）。用 `grep -c` 再判断数量。
+3. 读回 `build/facts.json` 并做类型校验。
+
+**必须它返回成功才能退出**。失败就按它的错误改脚本，不要绕过。
+
+# 边界
+
+- 只能写 `@SRC@/build/`。写别处会被沙箱拒绝。
+- 不要写 harness、不要改 fuzz 逻辑 —— 那是下一个 agent 的事。
+- 源码树是**工作副本**：可以读全部，可以跑 `./configure` / `cmake`，
+  但生成物尽量落到 `build/` 里。
+
+## 产物要求
+`@SRC@/build/build.sh` 与 `@SRC@/build/facts.json` 同时存在，且
+`run_and_check_build_script` 返回成功。"#;
+    TPL.replace("@CRATE@", crate_name).replace("@SRC@", src_root)
+}
+
+#[cfg(test)]
+mod manager_prompt_lang_tests {
+    use super::*;
+    use crate::c_lang::CxxLanguage;
+    use crate::lang::RustLanguage;
+
+    #[test]
+    fn manager_prompt_is_language_aware() {
+        let goal = "跑一轮";
+        let rust = manager_prompt_for(&RustLanguage, goal);
+        // Rust 保持历史原文（行为不变）
+        assert!(rust.contains("写哪个文件"), "Rust 的派活契约不应被改动");
+        assert!(!rust.contains("不要指定文件路径"));
+
+        let c = manager_prompt_for(&CxxLanguage, goal);
+        // C 不再要求"写哪个文件"，并显式禁止指定扩展名/构建系统
+        assert!(!c.contains("写哪个文件、覆盖哪些 API"));
+        assert!(c.contains("不要指定文件路径"));
+        assert!(c.contains("harnesses/harness_<id>.c"));
+        assert!(c.contains("build/build.sh"));
+        // 两种语言的公共骨架仍在
+        assert!(c.contains("ManagerAgent") && rust.contains("ManagerAgent"));
     }
 }

@@ -22,7 +22,12 @@ pub mod audit;
 pub mod environment;
 pub mod evolve;
 pub mod findings;
+pub mod focus;
 pub mod gate;
+pub mod lang;
+pub mod c_crash;
+pub mod c_lang;
+pub mod c_tool;
 pub mod campaign;
 pub mod dispatch;
 pub mod entry;
@@ -50,7 +55,7 @@ pub use oracle::{
 };
 pub use panic_table::{CrashClass, PanicKind, PanicSite, PanicTable};
 pub use triage::{
-    render_repair as render_triage_repair, triage, verify_fixed, Attribution, AttributionKind,
+    render_repair as render_triage_repair, triage, triage_with, verify_fixed, Attribution, AttributionKind,
     CrashEvidence, Replay, Triage, TriageError, Verdict,
 };
 pub use campaign::{render_attribution, render_repair, CampaignPlan, CampaignResult, CampaignRunner, CampaignState};

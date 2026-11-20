@@ -55,8 +55,11 @@ impl ShellOutput {
     pub fn render(&self) -> String {
         let mut head = if self.timed_out {
             format!("[超时] elapsed={}ms", self.elapsed_ms)
+        } else if self.status != 0 {
+            // 非零退出必须显眼：模型常把 "[exit=2]" 当成功继续往下写。
+            format!("[FAILED exit={}] elapsed={}ms", self.status, self.elapsed_ms)
         } else {
-            format!("[exit={}] elapsed={}ms", self.status, self.elapsed_ms)
+            format!("[exit=0] elapsed={}ms", self.elapsed_ms)
         };
         let out = truncate_lines(&self.stdout, CMD_OUTPUT_LINES);
         let err = truncate_lines(&self.stderr, CMD_OUTPUT_LINES);
@@ -595,7 +598,12 @@ impl Tool for WriteFileTool {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "目标路径（相对产物目录或绝对路径）" },
-                "content": { "type": "string", "description": "完整文件内容" }
+                "content": { "type": "string", "description": "完整文件内容" },
+                "mode": {
+                    "type": "string",
+                    "enum": ["overwrite", "append"],
+                    "description": "overwrite（默认）整文件写入；append 追加到文件末尾（写长文件分段时用，不要写片段文件）"
+                }
             },
             "required": ["path", "content"]
         })
@@ -608,16 +616,57 @@ impl Tool for WriteFileTool {
     async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
         let path = self.sb.resolve_write(&str_arg(args, "path")?)?;
         let content = str_arg(args, "content")?;
+        let append = args
+            .get("mode")
+            .and_then(|x| x.as_str())
+            .map(|m| m == "append")
+            .unwrap_or(false);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ToolError::new(format!("创建目录失败 `{}`: {e}", parent.display())))?;
         }
-        std::fs::write(&path, content.as_bytes())
-            .map_err(|e| ToolError::new(format!("写入失败 `{}`: {e}", path.display())))?;
+        let before = if append {
+            std::fs::read(&path).map(|b| b.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        if append {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| ToolError::new(format!("打开失败 `{}`: {e}", path.display())))?;
+            f.write_all(content.as_bytes())
+                .map_err(|e| ToolError::new(format!("追加失败 `{}`: {e}", path.display())))?;
+        } else {
+            std::fs::write(&path, content.as_bytes())
+                .map_err(|e| ToolError::new(format!("写入失败 `{}`: {e}", path.display())))?;
+        }
+        // 写后回读校验：写没写对必须当场知道，而不是等编译/覆盖才发现。
+        let got = std::fs::read(&path)
+            .map_err(|e| ToolError::new(format!("回读失败 `{}`: {e}", path.display())))?;
+        let want_len = before + content.len();
+        if got.len() != want_len {
+            return Err(ToolError::new(format!(
+                "写入校验失败 `{}`：期望 {want_len} 字节，实际 {} 字节",
+                path.display(),
+                got.len()
+            )));
+        }
+        if !append && got != content.as_bytes() {
+            return Err(ToolError::new(format!(
+                "写入校验失败 `{}`：回读内容与提交内容不一致",
+                path.display()
+            )));
+        }
+        let sha = crate::gate::sha256_hex(&got);
         Ok(format!(
-            "已写入 `{}`（{} 字节）。",
+            "{} `{}`（{} 字节，sha256={}…）。",
+            if append { "已追加" } else { "已写入" },
             path.display(),
-            content.len()
+            got.len(),
+            &sha[..8.min(sha.len())]
         ))
     }
 }
@@ -989,6 +1038,15 @@ pub struct Toolbox {
     pub out: Environment,
     pub src: PathBuf,
     pub runner: Arc<dyn CommandRunner>,
+    /// 语言适配器：`ff campaign` 路径用得上的纯逻辑（形态判定、包装、超时）。
+    ///
+    /// 和下面的 `tools` 分开是因为 crate 依赖方向：`LanguageAdapter` 在 `ff-core`
+    /// （`ff-exec` 也要用），而工具工厂要造 `Tool`，只能留在 `ff-agents`。
+    /// 两者由同一门语言的两个 impl 提供，不是两套抽象。
+    pub lang: Arc<dyn ff_core::HarnessShape>,
+
+    /// 语言专用的工具工厂。
+    pub tools: Arc<dyn crate::lang::LangToolFactory>,
 }
 
 impl Toolbox {
@@ -997,12 +1055,37 @@ impl Toolbox {
             out,
             src: src.into(),
             runner,
+            lang: crate::lang::default_language(),
+            tools: crate::lang::default_tool_factory(),
         }
+    }
+
+    /// 换语言（移植时唯一需要改的入口）。
+    pub fn with_lang(
+        mut self,
+        lang: Arc<dyn ff_core::HarnessShape>,
+        tools: Arc<dyn crate::lang::LangToolFactory>,
+    ) -> Self {
+        self.lang = lang;
+        self.tools = tools;
+        self
     }
 
     /// 专家 agent 的白名单工具集。尚未实现的工具不会出现（白名单里留着名字）。
     pub fn build(&self, kind: AgentKind) -> ToolRegistry {
-        let sb = FileSandbox::new(self.out.clone(), kind, self.src.clone());
+        let env = self.out.clone();
+        self.build_in(kind, &env)
+    }
+
+    /// 在**指定工作区**里组装工具集。
+    ///
+    /// 为什么需要：`allowed_dir()` 是相对工作区根解析的。Builder 的产物属于
+    /// **源码树**（`build/build.sh`、`build/*.o`、`build/facts.json` 要和被构建的
+    /// 源码同住），如果沿用轮的输出目录 `<out>`，脚本会写到一个没人读的地方 ——
+    /// BuildScriptTool 按 `src_root` 找脚本，coverage 按 `src_root/build/*.o`
+    /// 反推源文件，两边都会扑空。
+    pub fn build_in(&self, kind: AgentKind, env: &Environment) -> ToolRegistry {
+        let sb = FileSandbox::new(env.clone(), kind, self.src.clone());
         let nav: SharedNav = Arc::new(Mutex::new(Nav::default()));
         let mut reg = ToolRegistry::new();
         for name in whitelist(kind) {
@@ -1037,7 +1120,8 @@ impl Toolbox {
             "find_file" => Arc::new(FindFileTool::new(sb.clone())),
             "search_file" => Arc::new(SearchFileTool::new(sb.clone())),
             "bash" => Arc::new(BashTool::new(sb.clone(), Arc::clone(&self.runner))),
-            _ => return crate::tool_rust::make(name, sb, &self.runner),
+            // 语言专用的那几个（编译/跑/观察/guidance）交给工厂；默认实现是 Rust。
+            _ => return self.tools.make(name, sb, &self.runner),
         };
         Some(tool)
     }
@@ -1135,6 +1219,27 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     out.push_str(&format!("\n…（输出被截断到 {max_chars} 字符）"));
     out
 }
+
+    #[test]
+    fn failed_command_is_marked_failed() {
+        let o = ShellOutput {
+            status: 2,
+            stdout: String::new(),
+            stderr: "boom".into(),
+            timed_out: false,
+            elapsed_ms: 3,
+        };
+        let s = o.render();
+        assert!(s.starts_with("[FAILED exit=2]"), "{s}");
+        let ok = ShellOutput {
+            status: 0,
+            stdout: "hi".into(),
+            stderr: String::new(),
+            timed_out: false,
+            elapsed_ms: 1,
+        };
+        assert!(ok.render().starts_with("[exit=0]"), "{}", ok.render());
+    }
 
 #[cfg(test)]
 mod tests {

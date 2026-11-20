@@ -10,7 +10,6 @@
 
 use ff_agents::environment::{AgentKind, Environment};
 use ff_agents::tool::{CommandRunner, FileSandbox, Tool};
-use ff_agents::tool_rust::CompileHarnessTool;
 use ff_core::FuzzForgeError;
 use ff_exec::campaign_set::{
     run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus,
@@ -25,6 +24,8 @@ pub struct CampaignSetArgs {
     pub out: PathBuf,
     pub slices: u32,
     pub slice_secs: u64,
+    /// 目标语言：决定 harness 扩展名、编译工具与二进制路径。
+    pub lang: String,
     pub dictionary: Option<PathBuf>,
     pub base_corpus: Option<PathBuf>,
 }
@@ -43,11 +44,13 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     let env = Environment::new(&args.out);
     env.ensure_layout()?;
     let runner: std::sync::Arc<dyn CommandRunner> = std::sync::Arc::new(TokioRunner);
+    // 语言决定三件事：harness 扩展名、编译工具、二进制落点。
+    let (shape, factory) = crate::language::resolve(&args.lang)?;
 
     let ids = list_harness_ids(&env.root().join("harnesses"))?;
     if ids.is_empty() {
         return Err(FuzzForgeError::config(format!(
-            "{} 里没有任何 harness_*.rs，先让 Harness agent 产出",
+            "{} 里没有任何 harness_*.{{rs,c,cc,cpp}}，先让 Harness agent 产出",
             env.root().join("harnesses").display()
         )));
     }
@@ -57,7 +60,14 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     let mut compile_failed: Vec<(String, String)> = Vec::new();
     for id in &ids {
         let sandbox = FileSandbox::new(env.clone(), AgentKind::Harness, args.src.clone());
-        let tool = CompileHarnessTool::new(sandbox, std::sync::Arc::clone(&runner));
+        let tool = factory
+            .make("compile_and_check_harness", &sandbox, &std::sync::Arc::clone(&runner))
+            .ok_or_else(|| {
+                FuzzForgeError::config(format!(
+                    "语言 `{}` 没有 compile_and_check_harness 工具",
+                    args.lang
+                ))
+            })?;
         let args_json = serde_json::json!({ "harness_id": id });
         match tool.invoke(&args_json).await {
             Ok(_) => compiled.push(id.clone()),
@@ -73,10 +83,12 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     // M4：确定性 seed/dictionary 与 agent-round 走同一套。
     // canonical body 共享全部种子（跳过逐 harness 验证，这是效率来源）；
     // 旧写法仍走 seed × harness 验收矩阵。
+    // 种子只在这里准备一次：orchestrator 的 run_campaign_set 里还会再 ensure/pool_materialize，
+    // 那一步对本组件是重复劳动（每次 repair 重跑都会重扫 tests/ 与 include_bytes）。
+    // 这里保留是为了 campaign-set 独立运行时也有种子；agent-round 路径以 orchestrator 那次为准。
     let (_, auto_dict) = ff_agents::seed::ensure(&args.src, &env.root());
     let seeds_dir = env.root().join("seeds");
     {
-        // 跨轮种子池：与 agent-round 同一套语义（池子按内容寻址，拷成 pool_<sha>）。
         let pool = ff_agents::seed::seed_pool_dir(&env.root());
         let n = ff_agents::seed::pool_materialize(&pool, &seeds_dir);
         if n > 0 {
@@ -95,7 +107,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         if ff_agents::tool_rust::is_canonical_body(&text) {
             canonical_ids.push(id.clone());
         } else {
-            let b = binary_path(&args.src, id);
+            let b = shape.binary_path(&args.src, id);
             if b.is_file() {
                 legacy_bins.push((id.clone(), b));
             }
@@ -134,7 +146,10 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     );
 
     // 与 agent-round 走同一个准入实现（不给 campaign-set 留第二个咽喉）。
-    let gate = ff_agents::gate::Gate::new(&env.root(), &args.src);
+    // 语言必须注入 gate：它按 `shape.binary_path` 找二进制，
+    // 默认是 Rust 的 `fuzz/target/.../harness_<id>`；C 项目会在
+    // `<src>/build/fuzz_<id>`，不注入就全判 missing_binary（实测 2026-11-14）。
+    let gate = ff_agents::gate::Gate::new(&env.root(), &args.src).with_lang(shape.clone());
     let (admitted_pairs, gate_reports) = gate.admit_all(&compiled, &[]);
     let gate_rejected: Vec<String> = gate_reports
         .iter()
@@ -195,7 +210,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
                 .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
                 .unwrap_or(0);
             if files >= 64 {
-                let bin = binary_path(&args.src, id);
+                let bin = shape.binary_path(&args.src, id);
                 match ff_agents::seed::compact_corpus(runner.as_ref(), &bin, &corpus).await {
                     Ok(n) => {
                         tracing::info!(harness = %id, selected = n, "语料已最小化（batch merge）")
@@ -209,7 +224,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         tracing::info!(harness = %id, seeded = copied, seeds = seed_files, shared = shared_seeds, "campaign 槽位就绪");
         // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，/target 里的会被下一轮覆盖，
         // 所以 campaign 一编译完就把产物复制到 fuzzer 目录并记 sha（finding 的必需字段）。
-        let built = binary_path(&args.src, id);
+        let built = shape.binary_path(&args.src, id);
         std::fs::create_dir_all(&work).map_err(|e| FuzzForgeError::io(&work, e))?;
         let snapshot = work.join(format!("harness_{id}"));
         let binary = if std::fs::copy(&built, &snapshot).is_ok() {
@@ -228,10 +243,13 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         } else {
             built
         };
+        // cwd 必须按语言给：Rust 是 `<src>/fuzz`，C/C++ 是 `<src>` 本身。
+        // 硬编码 `fuzz` 会让 C 项目的 spawn 直接失败（cwd 不存在），
+        // 归因表里只留一个 SpawnFailed，实测 2026-11-14。
         let mut spec = CampaignSpec::new(
             id.clone(),
             binary,
-            args.src.join("fuzz"),
+            shape.campaign_cwd(&args.src),
             corpus,
             work.join("crashes"),
         )
@@ -253,11 +271,10 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     let mut rejected: Vec<(String, i32)> = Vec::new();
     for spec in specs {
         use ff_agents::tool::{CommandRunner, ShellSpec};
-        let bin = env
-            .root()
-            .join("fuzzers")
-            .join(format!("fuzzer_{}", spec.id))
-            .join(format!("harness_{}", spec.id));
+        // 二进制路径按**语言**给：Rust 在 fuzz/target/.../harness_<id>，
+        // C/C++ 在 <src>/build/fuzz_<id>。原实现硬编码 Rust 路径，C 项目
+        // 探测的是不存在的文件。
+        let bin = shape.binary_path(&args.src, &spec.id);
         let probe_spec = ShellSpec {
             command: format!("'{}' '{}' 2>&1", bin.display(), empty.display()),
             cwd: bin
@@ -266,12 +283,32 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
                 .to_path_buf(),
             timeout: std::time::Duration::from_secs(20),
         };
-        match runner.run(&probe_spec).await {
+        // 最多探测两次：并发下的一次性 SIGSEGV（**没有任何产物**）几乎都是
+        // ASan 影子内存分配失败，不是 harness 违约。2026-11-14 jq 实测：
+        // 两个 ASan 进程同时起，0002/0003 同一秒双双 exit=139，
+        // 而同一命令单独重跑 3/3 全是 exit=0。
+        let mut outcome = None;
+        for attempt in 0..2u32 {
+            let r = runner.run(&probe_spec).await;
+            let passed = matches!(&r, Ok(o) if o.status == 0);
+            if attempt == 0 && !passed {
+                if let Ok(o) = &r {
+                    tracing::warn!(
+                        harness = %spec.id,
+                        status = o.status,
+                        "准入探测非零退出，重试一次（一次性 SIGSEGV 多为环境）"
+                    );
+                }
+            }
+            outcome = Some(r);
+            if passed {
+                break;
+            }
+        }
+        match outcome.expect("至少探测一次") {
             Ok(o) if o.status == 0 => admitted.push(spec),
             Ok(o) => {
-                // D3：空输入崩不一定是 harness 的错——先看 panic 落在哪。
-                // 落在 harness/fuzz_targets 里 -> harness 违约，拒绝；
-                // 落在 crate 源码里 -> 可能是真缺陷，**放行进 campaign**并留档。
+                // D3：空输入崩不一定是 harness 的错——先看崩点落在哪。
                 let text = format!("{}{}", o.stdout, o.stderr);
                 let in_harness = text
                     .lines()
@@ -407,11 +444,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             crashes: o.crashes.clone(),
             panic_at: o.panic_at.clone(),
             class: None,
-            plateau: if o.plateau.reached {
-                Some(format!("plateau@{}片", o.plateau.slices))
-            } else {
-                None
-            },
+            plateau: Some(o.plateau_v2.clone()),
             gate_reason: None,
         })
         .collect();
@@ -463,9 +496,13 @@ fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {
         let it = std::fs::read_dir(dir).map_err(|e| FuzzForgeError::io(dir, e))?;
         for e in it.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
+            // 按语言的扩展名认：Rust 是 .rs，C/C++ 是 .c/.cc/.cpp。
             if let Some(rest) = name.strip_prefix("harness_") {
-                if let Some(id) = rest.strip_suffix(".rs") {
-                    ids.push(id.to_string());
+                for ext in [".rs", ".c", ".cc", ".cpp"] {
+                    if let Some(id) = rest.strip_suffix(ext) {
+                        ids.push(id.to_string());
+                        break;
+                    }
                 }
             }
         }
@@ -474,10 +511,6 @@ fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {
     Ok(ids)
 }
 
-fn binary_path(src: &Path, id: &str) -> PathBuf {
-    src.join("fuzz/target/x86_64-unknown-linux-gnu/release")
-        .join(format!("harness_{id}"))
-}
 
 fn n(v: Option<u64>) -> String {
     match v {

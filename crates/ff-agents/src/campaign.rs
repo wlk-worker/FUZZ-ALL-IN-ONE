@@ -90,7 +90,27 @@ impl CampaignResult {
             self.plateau.clone().unwrap_or_else(|| "未收敛".to_string())
         )
     }
+
+    /// 变异放大倍数：总 execs / 语料文件数。
+    ///
+    /// libFuzzer 初始化阶段会把每条语料跑一遍，所以这个比值 ≈ 1 意味着
+    /// 「整个 campaign 都在做初始化，一次变异都没发生」。真实跑起来的槽位
+    /// 通常在几十到几百（pltx r1 = 170，tiff r1 = 66）。
+    pub fn amplification(&self) -> f64 {
+        if self.corpus_files == 0 {
+            return 0.0;
+        }
+        self.execs as f64 / self.corpus_files as f64
+    }
+
+    /// 是否属于「零变异」槽：execs 没有显著超过语料条数。
+    pub fn is_zero_mutation(&self) -> bool {
+        self.corpus_files > 0 && self.amplification() < 2.0
+    }
 }
+
+/// 判定阈值：放大倍数低于它就算"没有真的在 fuzz"。
+pub const MIN_MUTATION_AMPLIFICATION: f64 = 2.0;
 
 /// 把各种称呼归一到三个规范名（Manager 可能写 `CoverageAnalyzerAgent`）。
 pub fn canonical_agent(raw: &str) -> Option<&'static str> {
@@ -113,6 +133,13 @@ pub fn canonical_agent(raw: &str) -> Option<&'static str> {
 pub struct RepairRequest {
     pub harness_id: String,
     pub crash_input: Option<PathBuf>,
+    /// **墙钟预算**：整个 repair（会话 + 编译 + replay + 验证 campaign）的上限。
+    ///
+    /// 为什么需要：原来这条链上**没有任何截止时间** —— `repairer.repair(req).await`
+    /// 是裸 await，`repair_cmd` 只有 max_epochs / max_tokens，而 `campaign_secs`
+    /// 约束的是"验证 campaign 跑多久 fuzz"，不是 repair 本身。
+    /// 实际后果（2026-11-18 libheif）：repair 挂死 42 分钟无人喊停，整轮卡住。
+    pub budget: std::time::Duration,
 }
 
 /// 补丁式 repair 的结果（**包含它自己的确定性验收**）。
@@ -217,6 +244,47 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
     for r in results {
         s.push_str(&r.render_row());
         s.push('\n');
+    }
+    // Z1：先把"到底有没有在 fuzz"机械地量出来。没有这一节，覆盖涨了也说不清
+    // 是搜索能力还是 harness 接线面变大。
+    let mut zero_mutation = 0usize;
+    let mut rows = String::new();
+    let mut total_execs = 0u64;
+    for r in &measured {
+        total_execs = total_execs.saturating_add(r.execs);
+        let amp = r.amplification();
+        let zero = r.is_zero_mutation();
+        if zero {
+            zero_mutation += 1;
+        }
+        rows.push_str(&format!(
+            "| {} | {} | {} | {:.2}× | {} |\n",
+            r.id,
+            r.execs,
+            r.corpus_files,
+            amp,
+            if zero { "**零变异**" } else { "有效" }
+        ));
+    }
+    s.push_str(&format!(
+        "\n## 有效变异（Z1）\n\n\
+         - 判据：放大倍数 = `execs / corpus`。libFuzzer 初始化会把每条语料跑一遍，\
+         所以 ≈1.00 意味着整个 campaign 都在初始化、一次变异都没发生。\n\
+         - 阈值：< {MIN_MUTATION_AMPLIFICATION:.1}× 记「零变异」。\n\
+         - **有效槽位 {}/{}**；成功槽位合计 execs={}\n\n\
+         | harness | execs | corpus | 放大倍数 | 判定 |\n\
+         |---|---|---|---|---|\n",
+        measured.len().saturating_sub(zero_mutation),
+        measured.len(),
+        total_execs
+    ));
+    s.push_str(&rows);
+    if zero_mutation > 0 {
+        s.push_str(&format!(
+            "\n> {} 个槽位没有真的在 fuzz。它们贡献的覆盖来自语料继承与新 harness 的\
+             接线面，不是搜索能力——这类槽位的覆盖增量不能归因给「进化」。\n",
+            zero_mutation
+        ));
     }
     if !aborted.is_empty() {
         s.push_str("\n## 失败槽位（不参与归因）\n\n");

@@ -12,6 +12,9 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub struct TokenCounter {
     used: Arc<AtomicU64>,
+    /// 已豁免的量（一次性成本，如 Builder 建库）：报告仍算进 `get()`，
+    /// 但不计入本轮预算闸。
+    exempt: Arc<AtomicU64>,
 }
 
 impl TokenCounter {
@@ -27,9 +30,24 @@ impl TokenCounter {
         previous.saturating_add(delta)
     }
 
-    /// 当前累计 token 数。
+    /// 当前累计 token 数（**真实用量**，报告用）。
     pub fn get(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// 豁免 `n` 个 token：它们仍然算"用过"，但不再计入本轮预算闸。
+    ///
+    /// 用于每目标一次性的成本（Builder 建库）：它和本轮的 harness/coverage 抢额度
+    /// 会把后者饿死（2026-11-14 jq 实测：Builder 62.8 万 / 上限 150 万 → 3 路 harness 全灭）。
+    pub fn exempt(&self, n: u64) {
+        self.exempt.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// 计入预算闸的用量 = 累计 − 豁免（下限 0）。
+    pub fn billed(&self) -> u64 {
+        self.used
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.exempt.load(Ordering::Relaxed))
     }
 }
 
@@ -53,5 +71,24 @@ mod tests {
         let counter = TokenCounter::new();
         counter.add(u64::MAX, 1);
         assert_eq!(counter.get(), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod exempt_tests {
+    use super::*;
+
+    #[test]
+    fn exempt_removes_from_budget_but_not_from_report() {
+        let c = TokenCounter::new();
+        c.add(600, 400); // used = 1000
+        assert_eq!(c.get(), 1000);
+        assert_eq!(c.billed(), 1000);
+        c.exempt(600); // 一次性成本
+        assert_eq!(c.get(), 1000, "报告仍要显示真实用量");
+        assert_eq!(c.billed(), 400, "预算闸只算剩下的");
+        // 豁免超过用量时不 panic、不为负
+        c.exempt(10_000);
+        assert_eq!(c.billed(), 0);
     }
 }

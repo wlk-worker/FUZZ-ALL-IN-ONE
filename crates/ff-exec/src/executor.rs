@@ -276,12 +276,46 @@ async fn run_instance<A: LanguageAdapter>(
     apply_instance_flags(&mut spec, &instance_ctx);
     enforce_min_timeout(&mut spec, &ctx);
 
+    // 共享内存镜像：给本实例一个槽位，崩溃前输入就落在里面。
+    // 初始化失败一律静默降级（可选机制不能把 fuzz 搞挂）。
+    let mirror_slot = crate::mirror::slot_path(&artifact_dir, &format!("{id}"));
+    let mirror_on = crate::mirror::init_slot(
+        &mirror_slot,
+        crate::mirror::DEFAULT_RING,
+        crate::mirror::DEFAULT_MAXLEN,
+    )
+    .is_ok();
+    if mirror_on {
+        spec.env.retain(|(k, _)| k != "FFZ_SLOT");
+        spec.env.push((
+            "FFZ_SLOT".to_string(),
+            mirror_slot.display().to_string(),
+        ));
+    }
+
     let outcome = match run_command(&spec, Some(&stdout_path), Some(&stderr_path)).await {
         Ok(outcome) => outcome,
         Err(error) => {
             return InstanceOutcome::infra(id, format!("执行 fuzz 实例失败: {error}"));
         }
     };
+
+    // 异常退出后读镜像：把最后几个候选输入落成 artifact（确认重放在上层做）。
+    let crashed_exit = !matches!(outcome.kind, ff_core::outcome::ProcessKind::Exited(0));
+    if mirror_on && crashed_exit {
+        let recs = crate::mirror::read_records(&mirror_slot);
+        for (n, rec) in recs.iter().take(3).enumerate() {
+            let path = artifact_dir.join(format!("mirror-{:06}-{n}", rec.seq));
+            let _ = std::fs::write(&path, &rec.bytes);
+        }
+        if !recs.is_empty() {
+            tracing::warn!(
+                instance = %id,
+                recovered = recs.len(),
+                "崩溃后从共享内存镜像恢复了候选输入"
+            );
+        }
+    }
 
     // artifact 扫描失败只降级，不让整轮失败；只保留本轮新产生的文件。
     // 扫描结果按前缀分类：只有 crash-* / leak-* 会进 crashes，
@@ -397,6 +431,48 @@ pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
     spec.args.push("-print_final_stats=1".to_string());
     // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
     spec.args.push(corpus);
+
+    // 栈上 use-after-return 默认不查（ASan 的 fake stack 开销大，但能补一个盲区）。
+    // 与已有的 ASAN_OPTIONS 合并，不覆盖适配器显式给的值。
+    let mut opt = spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "ASAN_OPTIONS")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    if !opt.contains("detect_stack_use_after_return") {
+        if !opt.is_empty() {
+            opt.push(':');
+        }
+        opt.push_str("detect_stack_use_after_return=1");
+    }
+    spec.env.retain(|(k, _)| k != "ASAN_OPTIONS");
+    spec.env.push(("ASAN_OPTIONS".to_string(), opt));
+
+    // 关掉 ASLR：栈溢出时 artifact 的落盘率从 8/10 提到 20/20。
+    // 不开的话崩溃点随栈偏移漂移，ASan 的信号帧投递不到备用栈，
+    // 进程裸死、日志 0 行、artifact 全丢（2026-11-18 harfbuzz 实测 239 次零证据）。
+    setarch_prefix(spec);
+}
+
+/// 在 program 前面套 `setarch -R`（关 ASLR）。
+///
+/// 只在 `setarch` 存在时生效；不存在就原样返回（不能因为可选机制让 fuzz 起不来）。
+pub fn setarch_prefix(spec: &mut CommandSpec) {
+    if spec.program.ends_with("setarch") {
+        return; // 幂等（program 是完整路径 /usr/bin/setarch）
+    }
+    let Some(setarch) = ["/usr/bin/setarch", "/bin/setarch"]
+        .iter()
+        .find(|p| std::path::Path::new(p).is_file())
+    else {
+        return;
+    };
+    let old_program = std::mem::take(&mut spec.program);
+    spec.program = (*setarch).to_string();
+    let mut args = vec!["-R".to_string(), old_program];
+    args.append(&mut spec.args);
+    spec.args = args;
 }
 
 /// 给 libFuzzer 命令追加 `-fork=N`。
@@ -575,6 +651,26 @@ impl Drop for TempLog {
 
 #[cfg(test)]
 mod tests {
+    /// 关 ASLR 的包装：program 前面要出现 `setarch -R <原程序>`，且幂等。
+    #[test]
+    fn setarch_prefix_wraps_program() {
+        let mut spec = CommandSpec::new("/tmp/harness_0001", "/tmp");
+        spec.args.push("-x".into());
+        setarch_prefix(&mut spec);
+        if std::path::Path::new("/usr/bin/setarch").is_file()
+            || std::path::Path::new("/bin/setarch").is_file()
+        {
+            assert!(spec.program.ends_with("setarch"), "{}", spec.program);
+            assert_eq!(spec.args[0], "-R");
+            assert_eq!(spec.args[1], "/tmp/harness_0001");
+            assert_eq!(spec.args[2], "-x");
+            // 幂等：重复调用不能再套一层
+            setarch_prefix(&mut spec);
+            assert_eq!(spec.args[0], "-R");
+            assert_eq!(spec.args[1], "/tmp/harness_0001");
+        }
+    }
+
     use super::*;
     use crate::test_support::TestDir;
     use ff_core::{

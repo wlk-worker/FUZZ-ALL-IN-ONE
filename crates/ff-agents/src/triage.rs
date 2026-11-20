@@ -28,11 +28,26 @@ pub struct Replay {
     /// `called Result::unwrap() on an Err value: CapacityError: insufficient capacity`
     /// 直接说明"容量不够"，比位置更能指导修复。
     pub message: Option<String>,
+    /// **原始 stderr**：`stack_top`/`message` 都是抽出来的两行，
+    /// glibc 的 `prog: file:line: … Assertion 'x' failed.` 两者都不匹配 →
+    /// 被整份丢掉 → assert 型崩溃拿不到位置（2026-11-19 评审 R3）。
+    pub raw_stderr: Option<String>,
 }
 
 impl Replay {
     pub fn crashed(&self) -> bool {
-        self.exit_code != 0
+        // 排除基础设施失败：`-1` spawn 失败、124 超时、126 不可执行、127 找不到、
+        // 137 被 kill。把它们算成「崩了」会伪造"3/3 确定性"（评审实测 8/30 是启动即崩）。
+        // 注意：**不是丢弃**——上层会把这种轮次判 Flaky 并记原因，仍进账本。
+        !matches!(self.exit_code, 0 | -1 | 124 | 126 | 127 | 137)
+    }
+
+    /// 有没有**真正可用**的栈顶行。`<no-stack>` 是抽取失败占位，不算。
+    pub fn has_stack_top(&self) -> bool {
+        self.stack_top
+            .as_deref()
+            .map(|s| !s.trim().is_empty() && !s.starts_with("<no-stack"))
+            .unwrap_or(false)
     }
 }
 
@@ -184,9 +199,144 @@ impl std::error::Error for TriageError {}
 ///
 /// `Verdict` 仍是纯机械判据（需要正好 3 次重放）；`Attribution` 是语义建议，
 /// 不改变 Verdict，避免把推断混进"可复现/确定性"这类硬判据。
+/// 从 glibc 的 assert 失败行取 `path:line`，且必须落在被测源码里。
+///
+/// 形如：`harness_0002: /src/libheif/pixelimage.cc:2729: void X::f(): Assertion `desc' failed.`
+fn anchor_from_assert(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if !(line.contains("Assertion") || line.contains("assert")) {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            let tok = tok.trim_end_matches(':');
+            let Some((path, line_no)) = tok.rsplit_once(':') else {
+                continue;
+            };
+            if !path.contains('/') {
+                continue;
+            }
+            if line_no.is_empty() || !line_no.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
 pub fn triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageError> {
     let mut mechanical = mechanical_triage(ev, table)?;
     mechanical.attribution = classify_attribution(ev, &mechanical);
+    Ok(mechanical)
+}
+
+/// 带崩溃方言的 triage。
+///
+/// `dialect == None` 时**完全等价于** [`triage`]（Rust 路径逐字节不变）。
+///
+/// 传了方言时（C/C++），多一条判据：**sanitizer 报的内存错误 + 崩溃帧落在被测源码里
+/// → `LibraryBug`（确定）**。理由：ASan 的 `heap-buffer-overflow` / `use-after-free`
+/// 本身就是硬证据，不需要"文档承诺 panic"那种契约表——而 C 恰好没有契约表，
+/// 不补这条判据，所有 C 崩溃都会停在 `Candidate`（疑似）。
+pub fn triage_with(
+    ev: &CrashEvidence,
+    table: &PanicTable,
+    dialect: Option<&dyn ff_core::CrashDialect>,
+) -> Result<Triage, TriageError> {
+    let mut mechanical = mechanical_triage(ev, table)?;
+    mechanical.attribution = classify_attribution(ev, &mechanical);
+
+    let Some(d) = dialect else {
+        return Ok(mechanical);
+    };
+    // 只升级"确定性崩溃但没定性"的两档：Candidate 与 Unclassified。
+    //
+    // C 没有 `panicked at`，mechanical_triage 会走到 Unclassified（"没有 panic 原文
+    // 禁止推断病因"那条分支）——如果只放行 Candidate，C 的崩溃永远升不上来。
+    // Flaky / HarnessError / 已判 LibraryBug 的一律不动。
+    if !matches!(mechanical.verdict, Verdict::Candidate | Verdict::Unclassified) {
+        return Ok(mechanical);
+    }
+    // 拼一段可供方言解析的文本：栈顶通常是 ASan 的 ERROR 行，message 是摘要。
+    let joined = {
+        let top = ev
+            .replays
+            .iter()
+            .find_map(|r| r.stack_top.clone())
+            .unwrap_or_default();
+        let msg = ev
+            .replays
+            .iter()
+            .find_map(|r| r.message.clone())
+            .unwrap_or_default();
+        let raw = ev
+            .replays
+            .iter()
+            .find_map(|r| r.raw_stderr.clone())
+            .unwrap_or_default();
+        format!("{top}\n{msg}\n{raw}")
+    };
+
+    let Some(fault) = d.fault(&joined) else {
+        return Ok(mechanical);
+    };
+    if !fault.class.is_hard_evidence() {
+        // **assert/abort 型崩溃也要能定锚**：这类走 Signal（非 hard evidence），
+        // 原来直接提前返回 → `CDialect` 算出的 anchor 被丢弃，报告写"无 panic 行"
+        // （2026-11-19 实测：libheif 的 `pixelimage.cc:2729: Assertion 'desc' failed`
+        //  位置就这么丢了；而 findings 的 confirmed 判据要求 anchor 在源码内）。
+        //
+        // glibc 的 assert 失败行本身带 `file:line`，直接从行里取，
+        // 再用 frame_is_owned 判是否落在被测源码里。
+        // **非硬证据也提取 CDialect 的 anchor**（2026-11-19 评审 L2 身份守恒）：
+        // 原来这里什么都不做就返回 → `fault.anchor`（从真实栈帧算出来的）
+        // 和 `fault.crate_frame` 全被丢弃，报告只剩"无 panic 行"。
+        // 实测后果：9 条库内 assert 的锚点落到 glibc 的
+        // `nptl/pthread_kill.c:43`，进而被 findings 判"不在 src 内"跳过。
+        if mechanical.anchor.is_empty() {
+            if let Some(a) = fault.anchor.clone() {
+                mechanical.anchor = a;
+            }
+        }
+        // （`Triage` 没有 crate_frame 字段——那是 `Fault` 的；这里只需要 anchor）
+        // assert 行优先（它带的是"断言所在行"，比 abort 链更贴近根因）
+        if let Some(anchor) = anchor_from_assert(&joined) {
+            mechanical.anchor = anchor.clone();
+            mechanical.rationale = format!(
+                "库内断言失败（assert/abort），位置 {anchor}：确定性崩溃，\
+                 由调用方违约或库内部不变量被破坏"
+            );
+        } else {
+            mechanical.rationale = format!(
+                "非内存安全硬证据的确定性崩溃（{}），位置 {}：需人工核查可达性",
+                fault.class, mechanical.anchor
+            );
+        }
+        return Ok(mechanical);
+    }
+    // 必须有落在被测源码里的帧，否则可能是 harness 自己的错。
+    let Some(crate_frame) = fault.crate_frame.as_deref() else {
+        return Ok(mechanical);
+    };
+    if d.in_harness(crate_frame) {
+        return Ok(mechanical);
+    }
+
+    mechanical.verdict = Verdict::LibraryBug;
+    mechanical.anchor = fault
+        .anchor
+        .clone()
+        .unwrap_or_else(|| crate_frame.to_string());
+    mechanical.rationale = format!(
+        "sanitizer 报的确定性内存错误（{}），帧落在被测源码 {}：硬证据，不需要文档契约",
+        fault.class, crate_frame
+    );
+    mechanical.hint = "按 ASan 报告的类型修边界检查；先用最小化输入确认能稳定复现".to_string();
+    mechanical.attribution = Attribution {
+        kind: AttributionKind::LibraryContract,
+        reason: format!("sanitizer 硬证据：{}", fault.class),
+        ..Attribution::default()
+    };
     Ok(mechanical)
 }
 
@@ -274,12 +424,29 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
     }
 
     // 1.5) ASan 硬证据：double-free / UAF / OOB 没有 `panicked at`，但同样是确定性 crate 崩溃。
-    if lower.contains("addresssanitizer") {
+    if lower.contains("addresssanitizer") || lower.contains("leaksanitizer") {
+        // 触发帧在 harness 自己身上 → harness 缺陷，不进 candidate。
+        if let Some(frame) = crash_is_harness_defect(&message) {
+            return Ok(Triage {
+                verdict: Verdict::HarnessError,
+                anchor: frame.clone(),
+                repro_command: Some(repro_command),
+                replay_summary: Some(replay_summary),
+                rationale: format!(
+                    "sanitizer 报错的触发帧落在 harness 自身（{frame}），不是库代码：判 harness 缺陷。原文：{}",
+                    truncate(&message)
+                ),
+                hint: "这是 harness 自己的边界/释放错误：修 harness，不要当成库漏洞。".to_string(),
+                attribution: Attribution::harness_violation(format!("触发帧在 harness：{frame}")),
+                doc_mismatch: false,
+            });
+        }
         // 真实 ASan 报告的锚点必须能落回 crate 源码，否则 findings 的 anchor_in_src
         // 会判 false，真 bug 永远进不了 confirmed（假阴性）。
         let anchor = ev
             .panic_at
             .clone()
+            .or_else(|| first_user_frame_location(ev))
             .or_else(|| ev.replays.iter().find_map(|r| location_from_top(r.stack_top.as_deref())))
             .unwrap_or_else(|| message.chars().take(120).collect());
         return Ok(Triage {
@@ -536,6 +703,28 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     Attribution::unknown("证据不足，无法做语义归因")
 }
 
+/// 从重放日志里取**第一个用户帧**的 `文件:行`。
+///
+/// ASan 报告的头一行是 `==PID==ERROR: AddressSanitizer: ...`，不含位置；
+/// 真正的定位在 `#N 0x... in func path:line` 的帧行里。
+fn first_user_frame_location(ev: &CrashEvidence) -> Option<String> {
+    for replay in &ev.replays {
+        for text in [replay.message.as_deref(), replay.stack_top.as_deref()] {
+            let Some(text) = text else { continue };
+            for frame in asan_user_frames(text) {
+                // 只认**库帧**：harness 源码行不是"库漏洞的位置"。
+                if is_harness_path(&frame) {
+                    continue;
+                }
+                if let Some((file, line)) = location_file_line(&frame) {
+                    return Some(format!("{file}:{line}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 从证据里找 oracle 失败：优先 canonical 日志消息，其次老 harness 的源码标记。
 fn detect_oracle_failure(ev: &CrashEvidence) -> Option<OracleFailure> {
     let mut log = String::new();
@@ -570,6 +759,293 @@ fn detect_oracle_failure(ev: &CrashEvidence) -> Option<OracleFailure> {
 }
 
 /// 收集 panic 位置（显式 panic_at + 三次重放栈顶），去重保序。
+/// 从 ASan/crash 日志里按顺序抽"用户帧"（`file:line`），跳过 sanitizer/运行时帧。
+///
+/// ASan 行格式：`    #1 0x5555 in json_object_new /path/x.c:464:30`
+/// 是不是 C 运行时/系统库的帧（不是"库自己的代码"）。
+///
+/// libc 的内联路径不带 `/lib/` 前缀（例如 `nptl/./nptl/pthread_kill.c:43`、
+/// `assert/./assert/assert.c:94`、`stdlib/./stdlib/abort.c:79`），
+/// 只挡 `/lib/` 会把 abort/assert 的 libc 帧当成库帧——锚点就会指向 libc。
+fn is_runtime_frame(loc: &str) -> bool {
+    if loc.contains("libclang_rt") || loc.contains("/lib/") || loc.contains(".so") {
+        return true;
+    }
+    const GLIBC_PREFIXES: &[&str] = &[
+        "nptl/",
+        "assert/",
+        "stdlib/",
+        "signal/",
+        "sysdeps/",
+        "stdio-common/",
+        "malloc/",
+        "csu/",
+        "string/",
+        "include/",
+        "../sysdeps/",
+        "sysdeps/",
+    ];
+    GLIBC_PREFIXES.iter().any(|p| loc.starts_with(p))
+}
+
+fn asan_user_frames(log: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in log.lines() {
+        let Some(pos) = line.find(" in ") else { continue };
+        let rest = &line[pos + 4..];
+        let mut it = rest.split_whitespace();
+        let func = it.next().unwrap_or("");
+        let Some(loc) = it.next() else { continue };
+        if func.starts_with("__asan")
+            || func.starts_with("__ubsan")
+            || func.starts_with("__interceptor")
+            || func.starts_with("__lsan")
+            || func.contains("fuzzer::")
+            || func == "main"
+            || func == "_start"
+        {
+            continue;
+        }
+        if is_runtime_frame(loc) {
+            continue;
+        }
+        // 只要 `文件:行`（去掉列）
+        let mut parts = loc.rsplitn(3, ':');
+        let (_col, line_no, file) = (parts.next(), parts.next(), parts.next());
+        let (Some(line_no), Some(file)) = (line_no, file) else { continue };
+        if !line_no.chars().all(|c| c.is_ascii_digit()) || file.is_empty() {
+            continue;
+        }
+        let norm = format!("{file}:{line_no}");
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// 崩溃是不是 **harness 自己的锅**。
+///
+/// 判据：第一个用户帧落在 harness 源里 → 是。
+/// 泄漏特例：分配栈里前几帧出现 harness（库只是分配器包装）→ 是（调用方没释放）。
+pub fn crash_is_harness_defect(log: &str) -> Option<String> {
+    let frames = asan_user_frames(log);
+    if frames.is_empty() {
+        return None;
+    }
+    if is_harness_path(&frames[0]) {
+        return Some(frames[0].clone());
+    }
+    let is_leak = log.contains("LeakSanitizer") || log.contains("leaked in");
+    if is_leak {
+        if let Some(f) = frames.iter().take(4).find(|f| is_harness_path(f)) {
+            return Some(f.clone());
+        }
+    }
+    // UAF：如果**释放点**在 harness 里，很可能是 harness 释放了库的借用指针
+    //（例：readline 的 get_history_event 在部分路径 return e->line，不是拷贝）。
+    // 使用点在库、释放点在 harness → 归属可疑，不能算库漏洞。
+    if log.contains("heap-use-after-free") {
+        if let Some(free_at) = freed_by_frame(log) {
+            if is_harness_path(&free_at) {
+                return Some(free_at);
+            }
+        }
+    }
+    None
+}
+
+/// 从 ASan 报告的 `freed by thread ... #N` 段里取第一个用户帧。
+fn freed_by_frame(log: &str) -> Option<String> {
+    let mut in_freed = false;
+    for line in log.lines() {
+        if line.contains("freed by thread") {
+            in_freed = true;
+            continue;
+        }
+        if in_freed {
+            if let Some(f) = line.split_whitespace().find(|w| w.contains(".c:") || w.contains(".cc:"))
+            {
+                return Some(f.to_string());
+            }
+            // 下一段开始就停
+            if line.contains("previously allocated by")
+                || line.contains("==ERROR")
+                || line.trim().is_empty()
+            {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+
+/// 栈耗尽崩溃的归属：是库自己无界递归，还是 harness 自己递归/大栈块。
+///
+/// 为什么需要单开一条（2026-11-18 评审）：栈溢出时进程裸死，没有 panic 文本，
+/// `crash_is_harness_defect` 是纯文本判据、永远返回 None，`stack_top` 也抽不到。
+/// 必须用**确认重放后的 backtrace** 来判，而不是看日志文本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackOwner {
+    /// 重复帧全是库符号 → 库自己递归无界（可上报的 CWE-674）。
+    Library,
+    /// 重复帧里有 harness 自己的符号 → harness 递归/大栈块，不是库的问题。
+    Harness,
+    /// 拿不到足够信息。
+    Unknown,
+}
+
+/// 从 backtrace 文本判断栈耗尽的归属。
+///
+/// `library_markers`：库的源码路径片段（如 `src/`、crate 名）。
+/// `harness_markers`：harness 的符号/路径片段（如 `LLVMFuzzerTestOneInput`、`harness_`）。
+///
+/// 判据（按专家给的顺序）：
+/// 1. 找**连续重复的帧**（同一 PC/同一函数），那是递归本体；
+/// 2. 重复帧里只要出现 harness 标记 → Harness；
+/// 3. 重复帧全是库标记 → Library；
+/// 4. 没有重复帧或标记都不匹配 → Unknown（不猜）。
+pub fn classify_stack_exhaustion(
+    backtrace: &str,
+    library_markers: &[&str],
+    harness_markers: &[&str],
+) -> StackOwner {
+    // 抽出所有帧行：形如 "#12 0x... in func file:line"
+    let frames: Vec<&str> = backtrace
+        .lines()
+        .filter(|l| l.trim_start().starts_with('#'))
+        .collect();
+    if frames.len() < 3 {
+        return StackOwner::Unknown;
+    }
+    // 找最长的"相邻重复"区段：用函数名（帧里第一个 `in` 之后到 `(` 之前）比较。
+    let name_of = |line: &str| -> String {
+        let after = line.splitn(2, " in ").nth(1).unwrap_or(line);
+        after.split(['(', ' ']).next().unwrap_or("").trim().to_string()
+    };
+    let mut best: (usize, usize) = (0, 0); // (起点, 长度)
+    let mut i = 0;
+    while i < frames.len() {
+        let mut j = i + 1;
+        while j < frames.len() && name_of(frames[j]) == name_of(frames[i]) && !name_of(frames[i]).is_empty() {
+            j += 1;
+        }
+        if j - i > best.1 {
+            best = (i, j - i);
+        }
+        i = j;
+    }
+    // 递归至少要重复几次才算
+    if best.1 < 3 {
+        return StackOwner::Unknown;
+    }
+    let region: Vec<&str> = frames[best.0..best.0 + best.1].to_vec();
+    let has_harness = region.iter().any(|l| harness_markers.iter().any(|m| l.contains(m)));
+    if has_harness {
+        return StackOwner::Harness;
+    }
+    let has_library = region.iter().any(|l| library_markers.iter().any(|m| l.contains(m)));
+    if has_library {
+        return StackOwner::Library;
+    }
+    StackOwner::Unknown
+}
+
+
+#[cfg(test)]
+mod freed_by_tests {
+    use super::*;
+
+    /// 真实样本（readline r1）：释放点在 harness_0001.c:119，使用点在 history.c:208。
+    #[test]
+    fn uaf_freed_by_harness_is_ownership_suspect() {
+        let log = "==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000010c90\n\
+                    #0 0x5555 in __interceptor_strlen\n\
+                    #1 0x5555 in history_total_bytes /x/src/history.c:208:15\n\
+                    #2 0x5555 in harness /x/build/harness_0001.c:165:4\n\
+                    freed by thread T0 here:\n\
+                    #0 0x5555 in __interceptor_free\n\
+                    #1 0x5555 in harness /x/build/harness_0001.c:119:6\n";
+        let got = crash_is_harness_defect(log);
+        assert!(got.is_some(), "释放点在 harness → 应判归属可疑：{got:?}");
+        assert!(got.unwrap().contains("harness_0001.c"));
+    }
+
+    /// 释放点也在库里 → 保持判库漏洞（返回 None）。
+    #[test]
+    fn uaf_freed_by_library_is_not_harness_defect() {
+        let log = "==ERROR: AddressSanitizer: heap-use-after-free on address 0x6020\n\
+                    #0 0x5555 in __interceptor_strlen\n\
+                    #1 0x5555 in histexpand /x/src/histexpand.c:900:1\n\
+                    freed by thread T0 here:\n\
+                    #0 0x5555 in __interceptor_free\n\
+                    #1 0x5555 in do_expand /x/src/histexpand.c:500:3\n";
+        assert!(crash_is_harness_defect(log).is_none());
+    }
+}
+
+#[cfg(test)]
+mod runtime_frame_tests {
+    use super::*;
+
+    /// 真实样本（2026-11-16 CVE 复现）：abort 路径的 libc 帧不能被当库帧。
+    #[test]
+    fn libc_frames_are_not_library_frames() {
+        assert!(is_runtime_frame("nptl/./nptl/pthread_kill.c:43"));
+        assert!(is_runtime_frame("assert/./assert/assert.c:94"));
+        assert!(is_runtime_frame("stdlib/./stdlib/abort.c:79"));
+        assert!(is_runtime_frame("/lib/x86_64-linux-gnu/libc.so.6"));
+        // 库自己的帧必须留下
+        assert!(!is_runtime_frame("src/mux/muxinternal.c:193"));
+        assert!(!is_runtime_frame("src/dec/webp_dec.c:322"));
+    }
+}
+
+#[cfg(test)]
+mod asan_anchor_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn ev_with(text: &str) -> CrashEvidence {
+        CrashEvidence {
+            harness_id: "0002".into(),
+            artifact: PathBuf::from("/x/crash-1"),
+            binary: PathBuf::from("/x/fuzz_0002"),
+            panic_at: None,
+            replays: (0..3)
+                .map(|i| Replay {
+                    exit_code: 1,
+                    stack_top: None,
+                    message: Some(format!("=={}=={}
+{text}", 2000 + i, "")),
+                    raw_stderr: None,
+                })
+                .collect(),
+            table_sha: "sha".into(),
+            crate_src: None,
+            harness_src: None,
+        }
+    }
+
+    /// 真实样本（2026-11-16 基准 D1，注入的 OOB 在 webp_dec.c:322）。
+    #[test]
+    fn asan_anchor_uses_first_user_frame() {
+        let stack = "==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110\n\
+                     #0 0x5555 in ParseHeadersInternal /x/src/dec/webp_dec.c:322:13\n\
+                     #1 0x5555 in GetFeatures /x/src/dec/webp_dec.c:757:10\n";
+        let got = first_user_frame_location(&ev_with(stack));
+        assert_eq!(got.as_deref(), Some("/x/src/dec/webp_dec.c:322"), "{got:?}");
+    }
+
+    /// 只有 harness 帧 → 不产生库锚点。
+    #[test]
+    fn asan_anchor_ignores_harness_only_frames() {
+        let stack = "#0 0x5555 in harness /x/build/harness_0002.c:33:10\n";
+        assert!(first_user_frame_location(&ev_with(stack)).is_none());
+    }
+}
+
 fn panic_locations(ev: &CrashEvidence) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |candidate: Option<String>| {
@@ -699,7 +1175,9 @@ fn format_replays(replays: &[Replay]) -> String {
                 "#{} exit={} top={}",
                 i + 1,
                 r.exit_code,
-                r.stack_top.clone().unwrap_or_else(|| "<none>".to_string())
+                // 必须归一化：否则报告里打印的是 `==16524==`、`==16533==`（pid 不同），
+                // 人读会以为"三次栈顶不同 = 不稳定"，实际判定走的是归一化后的值。
+                normalize_top(r.stack_top.as_deref())
             )
         })
         .collect::<Vec<_>>()
@@ -777,8 +1255,212 @@ pub fn verify_fixed(measured: bool, execs: u64) -> bool {
     measured && execs >= 10_000
 }
 
+    #[test]
+    fn crash_in_harness_frame_is_harness_defect_not_candidate() {
+        // 真实 libwebp 栈：触发帧是 harness 自己的 build()
+        let log = "==1==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7fff\n\
+    #0 0x55 in __asan_memcpy (/x+0x1) (BuildId: aa)\n\
+    #1 0x55 in build /runs/x/src/build/harness_0002.c:123:14\n\
+    #2 0x55 in harness /runs/x/src/build/harness_0002.c:184:5\n";
+        let f = crash_is_harness_defect(log).expect("应判 harness 缺陷");
+        assert!(f.contains("harness_0002.c"), "{f}");
+        // 库帧触发 → 不是 harness 缺陷
+        let lib = "ERROR: AddressSanitizer: heap-buffer-overflow\n\
+    #0 0x55 in __asan_memcpy (/x+0x1)\n\
+    #1 0x55 in WebPDecode /runs/x/src/dec/vp8_dec.c:900:3\n";
+        assert_eq!(crash_is_harness_defect(lib), None);
+        // 泄漏特例：分配栈里出现 harness → 调用方没释放
+        let leak = "ERROR: LeakSanitizer: detected memory leaks\n\
+    #0 0x55 in malloc (/x+0x1)\n\
+    #1 0x55 in json_object_new /runs/x/src/json_object.c:464:30\n\
+    #4 0x55 in deepen_2 /runs/x/src/build/harness_0002.c:138:44\n";
+        assert!(crash_is_harness_defect(leak).is_some(), "泄漏应判 harness");
+    }
+
 #[cfg(test)]
 mod tests {
+    /// 回归：glibc 的 assert 失败行要能把 `file:line` 救回来。
+    ///
+    /// 原来 Signal 类崩溃在 `!is_hard_evidence()` 处提前返回，
+    /// CDialect 算出的位置全被丢弃 → 报告写"无 panic 行"
+    /// （2026-11-19 实测：libheif 的 pixelimage.cc:2729 就是这么丢的）。
+    #[test]
+    fn assert_anchor_is_recovered_from_glibc_line() {
+        let text = "harness_0002: /src/libheif/pixelimage.cc:2729: void X::f(): \
+                    Assertion `desc' failed.";
+        let a = anchor_from_assert(text);
+        assert_eq!(a.as_deref(), Some("/src/libheif/pixelimage.cc:2729"));
+    }
+
+    #[test]
+    fn assert_anchor_ignores_lines_without_location() {
+        assert_eq!(anchor_from_assert("==1== ERROR: libFuzzer: deadly signal"), None);
+        assert_eq!(anchor_from_assert("no assert here"), None);
+    }
+
+    /// 归属判据：重复帧全是库符号 → 库；出现 harness 符号 → harness。
+    #[test]
+    fn stack_owner_separates_library_from_harness() {
+        let lib_bt = "\
+#0  0x1 in hb_ot_layout_apply (/src/hb-ot-layout.cc:100)
+#1  0x2 in hb_ot_layout_apply (/src/hb-ot-layout.cc:101)
+#2  0x3 in hb_ot_layout_apply (/src/hb-ot-layout.cc:102)
+#3  0x4 in hb_ot_layout_apply (/src/hb-ot-layout.cc:103)
+#4  0x5 in main (/main.c:1)
+";
+        assert_eq!(
+            classify_stack_exhaustion(lib_bt, &["/src/"], &["LLVMFuzzerTestOneInput"]),
+            StackOwner::Library
+        );
+
+        let h_bt = "\
+#0  0x1 in recurse (/harnesses/harness_0001.c:9)
+#1  0x2 in recurse (/harnesses/harness_0001.c:9)
+#2  0x3 in recurse (/harnesses/harness_0001.c:9)
+#3  0x4 in recurse (/harnesses/harness_0001.c:9)
+";
+        assert_eq!(
+            classify_stack_exhaustion(h_bt, &["/src/"], &["harness_"]),
+            StackOwner::Harness
+        );
+
+        // 帧太少 / 没有重复 → 不猜
+        assert_eq!(
+            classify_stack_exhaustion("#0 0x1 in a (a.c:1)\n", &["/src/"], &["harness_"]),
+            StackOwner::Unknown
+        );
+    }
+
+    fn c_evidence_with_asan() -> CrashEvidence {
+        let top = "==1234==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000d0";
+        CrashEvidence {
+            harness_id: "0001".to_string(),
+            artifact: PathBuf::from("/out/crash-1"),
+            binary: PathBuf::from("/src/build/fuzz_0001"),
+            panic_at: None,
+            replays: (0..3)
+                .map(|_| Replay {
+                    exit_code: 1,
+                    stack_top: Some(top.to_string()),
+                    message: Some(
+                        "    #0 0x1 in parse /src/src/parse.c:77:11".to_string(),
+                    ),
+                    raw_stderr: None,
+                })
+                .collect(),
+            table_sha: "x".to_string(),
+            crate_src: Some(PathBuf::from("/src")),
+            harness_src: Some(PathBuf::from("/src/build/harness_0001.c")),
+        }
+    }
+
+    #[test]
+    fn c_sanitizer_memory_error_becomes_library_bug_with_dialect() {
+        let ev = c_evidence_with_asan();
+        let table = PanicTable::default();
+        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+
+        // 没有方言时：没有 panic 原文 → Unclassified（现状）
+        let plain = triage_with(&ev, &table, None).expect("triage");
+        assert_eq!(plain.verdict, Verdict::Unclassified);
+
+        // 带 C 方言：ASan 内存错误 + 库帧 → LibraryBug（确定）
+        let upgraded = triage_with(&ev, &table, Some(&d)).expect("triage");
+        assert_eq!(
+            upgraded.verdict,
+            Verdict::LibraryBug,
+            "ASan 堆溢出是硬证据，不该停在疑似：{}",
+            upgraded.rationale
+        );
+        assert!(upgraded.anchor.contains("parse.c:77"), "{}", upgraded.anchor);
+        assert!(upgraded.rationale.contains("heap-buffer-overflow"));
+    }
+
+    /// D2 的替身：heap-buffer-overflow **WRITE** 也必须判库缺陷，锚点落在库文件。
+    /// （省掉一次 campaign：campaign 只多验证了"能跑"，分类逻辑用日志就能钉死。）
+    #[test]
+    fn write_oob_is_library_bug() {
+        let top = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020";
+        let mut ev = c_evidence_with_asan();
+        for r in ev.replays.iter_mut() {
+            r.stack_top = Some(top.to_string());
+            r.message = Some(
+                "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n\
+                 WRITE of size 8 at 0x602000000010 thread T0\n\
+                 #0 0x1 in ParseHeadersInternal /src/src/dec/webp_dec.c:322:13\n"
+                    .to_string(),
+            );
+        }
+        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let t = triage_with(&ev, &PanicTable::default(), Some(&d)).expect("triage");
+        assert_eq!(t.verdict, Verdict::LibraryBug, "{}", t.rationale);
+        assert!(t.anchor.contains("webp_dec.c:322"), "锚点={}", t.anchor);
+    }
+
+    /// D3 的替身：UAF 且**释放点也在库内** → 库缺陷（不是 harness 误用）。
+    #[test]
+    fn uaf_freed_in_library_is_library_bug() {
+        let ev = c_evidence_with_asan();
+        let log = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6020\n\
+                   #0 0x1 in build_table /src/src/utils/huffman_utils.c:180:5\n\
+                   freed by thread T0 here:\n\
+                   #0 0x1 in free (/x+0x1)\n\
+                   #1 0x1 in VP8LBuildHuffmanTable /src/src/utils/huffman_utils.c:214:9\n";
+        // 释放点在库里 → 不是 harness 缺陷
+        assert_eq!(crash_is_harness_defect(log), None, "释放点在库内不该判 harness");
+        // 锚点应能抽到库帧
+        let mut ev2 = ev;
+        for r in ev2.replays.iter_mut() {
+            r.stack_top = Some("==1==ERROR: AddressSanitizer: heap-use-after-free".to_string());
+            r.message = Some(log.to_string());
+        }
+        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let t = triage_with(&ev2, &PanicTable::default(), Some(&d)).expect("triage");
+        assert_eq!(t.verdict, Verdict::LibraryBug, "{}", t.rationale);
+        assert!(
+            t.anchor.contains("huffman_utils.c"),
+            "锚点应落在库文件：{}",
+            t.anchor
+        );
+    }
+
+    #[test]
+    fn c_plain_signal_is_not_upgraded() {
+        let mut ev = c_evidence_with_asan();
+        let top = "==1== ERROR: libFuzzer: deadly signal";
+        for r in ev.replays.iter_mut() {
+            r.stack_top = Some(top.to_string());
+            r.message = Some("    #0 0x1 in parse /src/src/parse.c:77:11".to_string());
+        }
+        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let t = triage_with(&ev, &PanicTable::default(), Some(&d)).expect("triage");
+        assert_eq!(
+            t.verdict,
+            Verdict::Unclassified,
+            "裸信号不是内存错误，不该升级成确定"
+        );
+    }
+
+    #[test]
+    fn c_harness_frame_is_not_upgraded() {
+        let mut ev = c_evidence_with_asan();
+        let top = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x1";
+        for r in ev.replays.iter_mut() {
+            r.stack_top = Some(top.to_string());
+            r.message =
+                Some("    #0 0x1 in LLVMFuzzerTestOneInput /out/build/harness_0001.c:9:3".to_string());
+        }
+        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let t = triage_with(&ev, &PanicTable::default(), Some(&d)).expect("triage");
+        assert_eq!(
+            t.verdict,
+            Verdict::Unclassified,
+            "只有 harness 帧 → 不是库缺陷"
+        );
+    }
+
+    fn _unused_placeholder() {}
+
     use super::*;
     use crate::panic_table::PanicTable;
 
@@ -810,6 +1492,7 @@ mod tests {
                     exit_code: c,
                     stack_top: s.map(str::to_string),
                     message: Some("called `Result::unwrap()` on an `Err` value: CapacityError: insufficient capacity".to_string()),
+                    raw_stderr: None,
                 })
                 .collect(),
             table_sha: "deadbeef".to_string(),
@@ -923,16 +1606,19 @@ mod tests {
                     exit_code: 77,
                     stack_top: Some(format!("{}:{}:5", d.join("src/lib.rs").display(), line)),
                     message: Some("range start index 44 out of range for slice of length 2".to_string()),
+                    raw_stderr: None,
                 },
                 Replay {
                     exit_code: 77,
                     stack_top: Some(format!("{}:{}:5", d.join("src/lib.rs").display(), line)),
                     message: Some("range start index 44 out of range for slice of length 2".to_string()),
+                    raw_stderr: None,
                 },
                 Replay {
                     exit_code: 77,
                     stack_top: Some(format!("{}:{}:5", d.join("src/lib.rs").display(), line)),
                     message: Some("range start index 44 out of range for slice of length 2".to_string()),
+                    raw_stderr: None,
                 },
             ],
             table_sha: "sha".to_string(),
@@ -966,6 +1652,7 @@ mod tests {
                 exit_code: 77,
                 stack_top: Some(format!("{}:4:5", d.join("src/lib.rs").display())),
                 message: Some("attempt to subtract with overflow".to_string()),
+                    raw_stderr: None,
             })
             .collect();
         let e = CrashEvidence {
@@ -991,9 +1678,9 @@ mod tests {
             binary: PathBuf::from("/tmp/harness_0001"),
             panic_at: None,
             replays: vec![
-                Replay { exit_code: 77, stack_top: None, message: None },
-                Replay { exit_code: 77, stack_top: None, message: None },
-                Replay { exit_code: 77, stack_top: None, message: None },
+                Replay { exit_code: 77, stack_top: None, message: None, raw_stderr: None },
+                Replay { exit_code: 77, stack_top: None, message: None, raw_stderr: None },
+                Replay { exit_code: 77, stack_top: None, message: None, raw_stderr: None },
             ],
             table_sha: "deadbeef".to_string(),
             crate_src: None,
@@ -1104,6 +1791,7 @@ mod tests {
                         exit_code: 77,
                         stack_top: Some(c.panic_at.to_string()),
                         message: Some(c.message.to_string()),
+                    raw_stderr: None,
                     })
                     .collect(),
                 table_sha: "deadbeef".to_string(),
@@ -1171,6 +1859,7 @@ mod tests {
                     exit_code: *code,
                     stack_top: panic_at.map(str::to_string),
                     message: Some(message.to_string()),
+                    raw_stderr: None,
                 })
                 .collect(),
             table_sha: "sha".to_string(),

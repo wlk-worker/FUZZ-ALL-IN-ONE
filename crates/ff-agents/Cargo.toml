@@ -9,6 +9,8 @@ license.workspace = true
 # 因此这里不声明对它们的依赖（避免编译期被并行开发的实现绑死）。
 [dependencies]
 ff-core.workspace = true
+# 方向有效性判定需要 CoverageProfile / BranchCov（ff-cov 只依赖 ff-core，无循环）。
+ff-cov.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

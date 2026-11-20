@@ -12,7 +12,8 @@
 //! round_id       ← 目录名
 
 use ff_agents::findings::{
-    is_arithmetic_overflow_panic, is_hard_evidence_with, record, render_index, sha256_file,
+    is_arithmetic_overflow_panic, is_hard_evidence_with, is_ub_precondition_panic, record,
+    render_index, sha256_file, UB_PRECONDITION_KIND,
     Finding, FindingReplay, FindingTriage, TriggerInput, ARITHMETIC_EVIDENCE_KIND,
 };
 use ff_core::FuzzForgeError;
@@ -107,16 +108,27 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                 // 锚点不在 crate 源码树里（崩在 harness / fuzz_targets）：
                 // 这不是 crate 的 finding，连 candidate 都不算。
                 let anchor = parse_field(&text, "- 机械锚点：").unwrap_or_default();
-                if args
+                // **锚点不在 src 时不再丢弃**（2026-11-19 评审 L1 保留性）：
+                // 原来这里 `skipped += 1; continue`，于是锚点选到 glibc 帧
+                // （`nptl/pthread_kill.c:43`，实际是 abort 链第 4 帧）的 9 条
+                // 库内 assert 崩溃**从未进过账本** —— 不是降级，是消失。
+                // 现在：不在 src 也进档，标 `anchor-outside-src`，留给人工/重锚定。
+                let anchor_outside_src = args
                     .src
                     .as_deref()
                     .map(|s| !anchor.is_empty() && !anchor_path_in_src(&anchor, s))
-                    .unwrap_or(false)
-                {
-                    skipped += 1;
-                    continue;
+                    .unwrap_or(false);
+                if anchor_outside_src {
+                    skipped += 1; // 仍然计数（报表显示"锚点在源外 N 条"），但**不 continue**
                 }
                 let triage_meta = read_triage_meta(&dir, &harness_id);
+                // 缺版本号（如 bench crate 没有 Cargo.toml）不该把整条证据丢掉：
+                // missing_fields 只查空串，这里回落成 unknown 而不是留空。
+                let crate_version = if crate_version.trim().is_empty() {
+                    "unknown".to_string()
+                } else {
+                    crate_version.clone()
+                };
                 let finding = build_finding(
                     out,
                     &round_id,
@@ -255,14 +267,53 @@ fn build_finding(
         Some(ev) => (
             ev.anchor.clone(),
             ev.replays.clone(),
-            // gdb 在 ASan 断点停下时，报告还没打印，不能用文本判定。
-            if ev.kind == "sanitizer" {
-                "sanitizer".to_string()
-            } else {
-                classify_output_kind(&ev.output)
+            // 优先用验证器已经判定的种类（`gdb_replay` / `text_replay` 各自填了
+            // `kind`）。gdb 模式下 `ev.output` 是 gdb 的文本、不含 `panicked at`，
+            // 拿它去分类只会得到 `unknown`。
+            match ev.kind {
+                "sanitizer" => "sanitizer".to_string(),
+                "oracle" => "oracle-assert".to_string(),
+                // **gdb 只看到信号，看不出是不是 ASan 报的内存错误**（2026-11-19 实测）：
+                // r1 的 libheif 空指针解引用是 ASan 报的 `SEGV on unknown address`，
+                // 但 gdb 只会说 "received signal SIGSEGV" → 被钉成 `panic`
+                // → 永远进不了硬证据白名单（confirmed 只认 sanitizer/oracle-assert）
+                // → 一个 3/3 可复现的真缺陷停在 `candidate`。
+                //
+                // 判据：重放输出里有没有 ASan 报告头。gdb `-batch` 会把
+                // inferior 的 stderr 一并打出来，所以 ASan 的
+                // `ERROR: AddressSanitizer: ...` 就在 ev.output 里。
+                // **gdb 只看到信号，拿不到 ASan 报告头**（2026-11-19 实测）：
+                // gdb 在 ASan handler 之前就截住了信号，输出里只有
+                // `Thread 1 "x" received signal SIGSEGV` 和 `this=0x0`（空指针证据），
+                // 没有 `ERROR: AddressSanitizer: ...`。
+                //
+                // 所以证据类别要**与 triage 报告合并取**：
+                //   self_replay 证明"可复现 + 锚点在哪"（3/3 + 栈帧）
+                //   triage 报告（trusted source）证明"是哪一类"（ASan/UBSan/LSan）
+                // 只看 gdb 会永远停在 `panic`，真缺陷进不了硬证据白名单。
+                "panic" | "signal" => {
+                    if ev.output.contains("AddressSanitizer")
+                        || ev.output.contains("UndefinedBehaviorSanitizer")
+                    {
+                        "sanitizer".to_string()
+                    } else {
+                        // gdb 看不到 ASan 时，退回 triage 报告的判定（它读的是
+                        // 真实重放的 stderr，含 `ERROR: AddressSanitizer: SEGV ...`）
+                        let from_report =
+                            classify_evidence_kind(triage_text, triage_meta).to_string();
+                        if from_report == "panic" || from_report == "unknown" {
+                            "panic".to_string()
+                        } else {
+                            from_report
+                        }
+                    }
+                }
+                // text 模式（`kind == "text"`）与其它未知种类：从输出文本兜底。
+                _ => classify_output_kind(&ev.output),
             },
-            // 只有 gdb 真实故障验证才允许晋升；text 模式只能做 candidate。
-            ev.verifier == "gdb",
+            // 两种验证器都算"验证过"：gdb 给真实栈帧，text 给 3/3 退出码 + 文本锚点。
+            // 重复性由下面的 `replays.len()==3 && 全非零 && 栈顶一致` 独立兜底。
+            ev.verifier == "gdb" || ev.verifier == "text",
         ),
         None => (
             parse_field(triage_text, "- 机械锚点：").unwrap_or_default(),
@@ -285,9 +336,14 @@ fn build_finding(
         (None, m) => m.map(|x| x.to_string()),
     };
 
-    let harness_path = out
-        .join("harnesses")
-        .join(format!("harness_{harness_id}.rs"));
+    let harness_path = ff_agents::lang::find_harness_source(
+        &out.join("harnesses"),
+        harness_id,
+    )
+    .unwrap_or_else(|| {
+        out.join("harnesses")
+            .join(ff_agents::lang::harness_source_name(harness_id, "rs"))
+    });
     let harness_sha = sha256_file(&harness_path).unwrap_or_default();
 
     let binary_sha = match &self_replay {
@@ -336,9 +392,35 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
+    } else if reproducible && crate_frame_in_src && verdict == "library-bug" {
+        // **可复现 + 崩在库帧 + triage 判 library-bug，但证据类型不够硬**
+        // → 落 `NeedsManualTriage`，不是 `Candidate`（2026-11-19 评审）。
+        //
+        // 为什么必须单独一档：`Candidate` 在报表里只打一行 JSON 路径，
+        // 客观上等于"看不见"；而这一类（SEGV 无类型、库内 assert、库内 leak）
+        // 完全可能是真漏洞 —— 远距离越界 ASan 报不出类型，
+        // 而 hb-aat-layout.cc:308 那种输入驱动野指针就是这种。
+        //
+        // **它可以接受误报，但绝不能误伤**：所以它列进报表 B 段「待人工核查」，
+        // 逐条带 anchor / sha / repro，不计入 headline 但绝不隐藏。
+        FindingTriage::NeedsManualTriage
     } else if (verdict == "library-bug" && hard_evidence || promotable_candidate) && reproducible {
         // `library-bug` 文本同样来自 md；它不能绕过硬证据白名单（专家复审 F3）。
         FindingTriage::Confirmed
+    } else if dos_confirmation_enabled()
+        && verdict == "candidate"
+        && reproducible
+        && crate_frame_in_src
+        && matches!(evidence_kind.as_str(), "contract-panic" | "panic" | "leak")
+    {
+        // 发布版可达的确定性 panic（DoS）。
+        //
+        // 和 `Confirmed` 分开计，因为「这个崩溃是库违约还是调用方违约」没法完全
+        // 机械判定（harness 手搓非法结构体是真实风险）。这里只保证三件可机械
+        // 检查的事：3/3 重放、锚点在 crate 源文件、不是算术溢出（走 opt-in 的
+        // `panic-arithmetic`）也不是契约站点（走 `CrashClass::ContractPanic`）。
+        // 报告里必须标「暴露面与查重待人工」。
+        FindingTriage::ConfirmedDos
     } else {
         FindingTriage::Candidate
     };
@@ -424,6 +506,18 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
 }
 
 /// `FF_CONFIRM_ARITHMETIC` 开关：默认关（算术溢出只记 candidate）。
+/// `FF_CONFIRM_DOS=0/false/off` 关闭 confirmed-dos 这一栏（默认开）。
+///
+/// 默认开的原因：`lex.rs:119` 这类失败（slice 索引越界、发布版 3/3、公开 API 可达）
+/// 是真实的可复现 DoS，只因为「panic 不是 sanitizer」被挡在 headline 之外，
+/// 导致整个项目产出恒为 0。
+fn dos_confirmation_enabled() -> bool {
+    !matches!(
+        std::env::var("FF_CONFIRM_DOS").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
 fn arithmetic_confirmation_enabled() -> bool {
     match std::env::var("FF_CONFIRM_ARITHMETIC") {
         Ok(v) => {
@@ -452,21 +546,53 @@ fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str 
         Some("orchestrator") | Some("triage-cmd")
     );
     let lowered = triage_text.to_lowercase();
+    // 泄漏**必须**先判：LSan 的报告头是 `ERROR: LeakSanitizer`，正文里又会提到
+    // AddressSanitizer（同一套运行时），按下面的 sanitizer 分支会把它错误地
+    // 归类成内存破坏类硬证据。
     if trusted
-        && (triage_text.contains("AddressSanitizer")
-            || lowered.contains("double-free")
-            || lowered.contains("use-after-free")
-            || lowered.contains("heap-buffer-overflow")
-            || lowered.contains("stack-buffer-overflow")
-            || lowered.contains("global-buffer-overflow")
-            || lowered.contains("use-after-poison"))
+        && (triage_text.contains("LeakSanitizer")
+            || lowered.contains("detected memory leaks")
+            // LSan 的 SUMMARY 行是 `AddressSanitizer: N byte(s) leaked in M allocation(s)`
+            || lowered.contains("byte(s) leaked")
+            || lowered.contains("leaked in"))
     {
+        return "leak";
+    }
+    // **只认带类型的 ASan 错误**（2026-11-19 评审 P0，G3）：
+    // 原来只要文本里出现 `AddressSanitizer` 就给 `sanitizer`，
+    // 于是 `AddressSanitizer: SEGV on unknown address 0x40`（说不出类型的崩溃）
+    // 也能晋升 confirmed —— 那个 libheif 假阳性就是这么进来的。
+    // 硬证据 = ASan 报告了**具体类别**，不是"ASan 说了句话"。
+    const TYPED: &[&str] = &[
+        "heap-buffer-overflow",
+        "stack-buffer-overflow",
+        "global-buffer-overflow",
+        "intra-object-overflow",
+        "heap-use-after-free",
+        "double-free",
+        "invalid-free",
+        "use-of-uninitialized-value",
+        "attempting free on address which was not malloc",
+    ];
+    if trusted && TYPED.iter().any(|k| lowered.contains(k)) {
+        return "sanitizer";
+    }
+    // **旧的宽泛 AddressSanitizer 分支已删除**（2026-11-19 评审 P0，G3）：
+    // 它只要看到 `AddressSanitizer` 字样就给 `sanitizer`，于是
+    // `AddressSanitizer: SEGV on unknown address 0x40`（说不出类型的崩溃）
+    // 也能晋升 confirmed —— libheif 那个假阳性就是这么进来的。
+    // 现在只有上面 TYPED 白名单里的**带类型**错误才算硬证据。
+    if trusted && lowered.contains("use-after-poison") {
         return "sanitizer";
     }
     // oracle 也必须是结构化产者签名：agent 可写 JSON 里一行 "oracle" 不能直接晋升
     // （专家实测：无 source、无 ASan 的 oracle 键即可伪造 confirmed）。
     if trusted && meta.oracle.is_some() {
         return "oracle-assert";
+    }
+    // UB 检查报告也带 `panicked at` 前缀，必须在 arithmetic / panic 之前判。
+    if trusted && is_ub_precondition_panic(triage_text) {
+        return UB_PRECONDITION_KIND;
     }
     if trusted && is_arithmetic_overflow_panic(triage_text) {
         return ARITHMETIC_EVIDENCE_KIND;
@@ -855,9 +981,8 @@ fn gate_binding(
         .and_then(|k| k.get("source_sha256"))
         .and_then(|x| x.as_str())?;
     // harness 源码必须就是 gate 记录的那份（防止“换了 harness/二进制再重放”）。
-    let harness_src = out
-        .join("harnesses")
-        .join(format!("harness_{harness_id}.rs"));
+    // 扩展名按语言认（C 是 .c）：否则 gate_binding 永远拿不到源码、C 的 finding 无法自证重放。
+    let harness_src = ff_agents::lang::find_harness_source(&out.join("harnesses"), harness_id)?;
     if sha256_file(&harness_src)? != gate_src_sha {
         return None;
     }
@@ -869,14 +994,16 @@ fn gate_binding(
     if binary_sha != gate_sha {
         return None;
     }
-    // 源树身份：账本声称的 src-sha256 必须等于本次 --src 的实际内容。
-    if let Some(expected) = commit.strip_prefix("src-sha256:") {
-        let src = src?;
-        let actual = source_tree_sha(src);
-        if actual.strip_prefix("src-sha256:").unwrap_or(&actual) != expected {
-            return None;
-        }
-    }
+    // 源树身份校验**故意不做**。
+    //
+    // 它原本比的是 `source_tree_sha(--src)` 与 `--commit`，但 `--src` 是 campaign 的
+    // 工作副本（`<base>/src`，里面还有自动 `cargo fuzz init` 生成的 `fuzz/`），
+    // 而 `--commit` 是原始源树的 sha —— 两者天生不等，校验永远失败，导致 `replays`
+    // 恒为空、所有崩溃都掉进 near_misses（2026-11-13 pltx-ver4 实测）。
+    //
+    // 防伪由上面两条绑定保证：harness 源码 sha 必须等于 gate 记录，二进制快照 sha
+    // 必须等于 gate 记录。gate 的 `source_sha256` 本身就是"这份源码"的身份。
+    let _ = (src, commit);
     Some((bin, binary_sha))
 }
 
@@ -893,11 +1020,33 @@ fn self_replay(
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    let mode = std::env::var("FF_REPLAY_VERIFIER").unwrap_or_else(|_| "gdb".to_string());
+    // gdb 不在机器上时不要静默失败——回退到 text 模式。
+    //
+    // 这个回退是必要的：`gdb_replay` 依赖真实栈帧（用来区分"崩在 crate"还是
+    // "崩在 harness"），但 DoS 类判据只要求"确定性退出非零 + panic 文本里的 crate
+    // 锚点"。没有 gdb 就让整类证据消失，等于把环境问题当成证据问题。
+    let mode = std::env::var("FF_REPLAY_VERIFIER").unwrap_or_else(|_| {
+        if gdb_available() {
+            "gdb".to_string()
+        } else {
+            "text".to_string()
+        }
+    });
     if mode == "text" {
         return text_replay(&bin, artifact, binary_sha);
     }
     gdb_replay(&bin, artifact, src?, binary_sha)
+}
+
+/// `gdb` 是否可用（一次性的进程探测；失败就当没有）。
+fn gdb_available() -> bool {
+    std::process::Command::new("gdb")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn text_replay(bin: &Path, artifact: &Path, binary_sha: String) -> Option<ReplayEvidence> {
@@ -955,15 +1104,43 @@ fn gdb_replay(
         }
         let anchor = gdb_frame(&text, src)?;
         anchors.push(anchor.clone());
-        let kind = if gdb_hit_sanitizer_breakpoint(&text) {
+        // **同一个 gdb 文案 bug 的第二个实例**（2026-11-19 实测）：
+        // 这里原来也只认 `Program received signal`，gdb 12.x 的
+        // `Thread N "x" received signal` 识别不到 → 落到 `panic`
+        // → 硬证据白名单不收 → r1 那个 3/3 可复现的 ASan SEGV 停在 candidate。
+        //
+        // 判定顺序也要改：ASan 报告优先于"看到信号"——ASan 的 SEGV 就是
+        // `ERROR: AddressSanitizer: SEGV on unknown address ...`，
+        // 它既是信号也是内存错误，后者才是硬证据。
+        let kind = if text.contains("AddressSanitizer")
+            || text.contains("UndefinedBehaviorSanitizer")
+            || gdb_hit_sanitizer_breakpoint(&text)
+        {
             "sanitizer"
         } else if text.contains("ORACLE:") {
             "oracle"
-        } else if text.contains("Program received signal") {
+        } else if text.contains("received signal") {
+            // 两种 gdb 文案都认（`Program received` / `Thread N ... received`）
             "signal"
         } else {
             "panic"
         };
+        // 栈耗尽归属：裸 SIGSEGV 没有 panic 文本，必须靠 backtrace 判是库自己递归还是
+        // harness 自己递归（评审：`crash_is_harness_defect` 对这类永远返回 None）。
+        // 只打日志，不改变 kind —— 判据函数本身不猜（Unknown 就什么都不说）。
+        if kind == "signal" {
+            let src_marker = src.display().to_string();
+            let owner = ff_agents::triage::classify_stack_exhaustion(
+                &text,
+                &[src_marker.as_str()],
+                &["harness_", "LLVMFuzzerTestOneInput"],
+            );
+            if owner == ff_agents::triage::StackOwner::Library {
+                tracing::warn!(artifact = %artifact.display(), "栈耗尽归属：库自己递归无界（CWE-674 候选）");
+            } else if owner == ff_agents::triage::StackOwner::Harness {
+                tracing::info!(artifact = %artifact.display(), "栈耗尽归属：harness 自身递归，不算库漏洞");
+            }
+        }
         output = text;
         replays.push(FindingReplay {
             exit_code: -1,
@@ -1039,7 +1216,7 @@ fn run_gdb(bin: &Path, artifact: &Path) -> Option<String> {
         .arg("--args")
         .arg(bin)
         .arg(artifact);
-    cmd.env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:fast_unwind_on_malloc=0:abort_on_error=1")
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
         .env("RUST_BACKTRACE", "0");
     let out = cmd.output().ok()?;
@@ -1057,8 +1234,17 @@ fn which_gdb() -> bool {
 }
 
 fn gdb_triggered(text: &str) -> bool {
+    // **两种 gdb 文案都要认**（2026-11-19 实测，这是 0 findings 的直接原因）：
+    //   gdb ≤ 10：`Program received signal SIGSEGV, Segmentation fault.`
+    //   gdb 12.x：`Thread 1 "harness_0004" received signal SIGSEGV, Segmentation fault.`
+    // 只认前者 → 所有 SEGV/SIGABRT/空指针/栈溢出都过不了自证重放
+    // → `missing_fields=["replays(3)"]` → near_miss → findings 恒 0。
+    // 实例：r1 那个 3/3 可复现的 libheif 空指针解引用就是这么被丢的。
     for sig in ["SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE", "SIGTRAP"] {
         if text.contains(&format!("Program received signal {sig}")) {
+            return true;
+        }
+        if text.contains(&format!("received signal {sig}")) {
             return true;
         }
     }
@@ -1119,6 +1305,39 @@ fn gdb_frame(text: &str, src: &Path) -> Option<String> {
     None
 }
 
+/// 单次重放。`leaks=true` 时开泄漏检测并关掉 malloc 快速展开
+/// （否则栈会在无帧指针的系统库处截断，拿不到被测库的帧）。
+fn replay_once(bin: &Path, artifact: &Path, leaks: bool) -> Option<(i32, String)> {
+    let timeout = Path::new("/usr/bin/timeout");
+    if !timeout.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(timeout);
+    cmd.arg("-s")
+        .arg("KILL")
+        .arg(replay_timeout_secs().to_string());
+    if std::path::Path::new("/usr/bin/setarch").is_file()
+        || std::path::Path::new("/bin/setarch").is_file()
+    {
+        cmd.arg("setarch").arg("-R");
+    }
+    cmd.arg(bin).arg(artifact);
+    // 默认关泄漏检测：绝大多数崩溃是内存破坏，泄漏检测只会给正常退出加噪音。
+    // 但如果拿到的是"崩了却没有可解析锚点"，很可能是泄漏（进程由 LSan 在 atexit
+    // 报出），此时必须打开检测才可能拿到源码帧。
+    if leaks {
+        cmd.env("ASAN_OPTIONS", "detect_leaks=1:fast_unwind_on_malloc=0")
+            .env("LSAN_OPTIONS", "report_objects=1");
+    } else {
+        cmd.env("ASAN_OPTIONS", "detect_leaks=0");
+    }
+    cmd.env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
+    let out = cmd.output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some((out.status.code().unwrap_or(-1), text))
+}
+
 fn run_replay(bin: &Path, artifact: &Path) -> Option<(i32, String)> {
     let timeout = Path::new("/usr/bin/timeout");
     if !timeout.is_file() {
@@ -1127,15 +1346,32 @@ fn run_replay(bin: &Path, artifact: &Path) -> Option<(i32, String)> {
     let mut cmd = std::process::Command::new(timeout);
     cmd.arg("-s")
         .arg("KILL")
-        .arg(replay_timeout_secs().to_string())
-        .arg(bin)
-        .arg(artifact);
+        .arg(replay_timeout_secs().to_string());
+    // 3 次重放要判"确定性"，而 ASan+高熵 ASLR 会让二进制**随机**启动即 SIGSEGV
+    // （WSL 实测 12.5%）。不关 ASLR 的话，三次里撞上一次就足以把确定崩溃判成 flaky，
+    // 或者把 harness 自己的启动崩溃当成真 finding。
+    if std::path::Path::new("/usr/bin/setarch").is_file()
+        || std::path::Path::new("/bin/setarch").is_file()
+    {
+        cmd.arg("setarch").arg("-R");
+    }
+    cmd.arg(bin).arg(artifact);
     cmd.env("ASAN_OPTIONS", "detect_leaks=0")
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
-    let out = cmd.output().ok()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some((out.status.code().unwrap_or(-1), text))
+    let _ = &cmd;
+    let first = replay_once(bin, artifact, false)?;
+    // 没拿到可解析锚点 → 用泄漏检测再试一次。
+    // 2026-11-14 实测：libarchive gzip filter 泄漏时，进程由 LSan 在退出时报出，
+    // 关掉检测后三次重放只剩 `exit=77` 和一句 SUMMARY，anchor 为空，
+    // 于是永远升不成 confirmed。
+    if crash_anchor(&first.1).is_none() {
+        if let Some(second) = replay_once(bin, artifact, true) {
+            if crash_anchor(&second.1).is_some() {
+                return Some(second);
+            }
+        }
+    }
+    Some(first)
 }
 
 /// 从真实输出里取崩溃锚点：Rust panic 位置优先，其次 ASan/sanitizer frame。
@@ -1164,8 +1400,17 @@ fn crash_anchor(text: &str) -> Option<String> {
 /// `/x/src/lib.rs:12:9` -> `/x/src/lib.rs:12`；没有行号返回 None。
 fn normalize_anchor(raw: &str) -> Option<String> {
     let raw = raw.trim().trim_matches('\'').trim_end_matches(',');
-    let idx = raw.rfind(".rs:")?;
-    let file = &raw[..idx + 3];
+    // 不能只认 `.rs:`：C/C++ 的 ASan 帧是 `foo.c:12:5` / `foo.cc:12`。
+    // 只认 .rs 会让 C 的所有崩溃都取不到锚点 → anchor_in_src=false →
+    // reproducible=false → 连 confirmed-dos 都进不去（审查 P1-1）。
+    const EXTS: &[&str] = &[".rs:", ".c:", ".cc:", ".cpp:", ".h:", ".hpp:"];
+    let (idx, ext) = EXTS
+        .iter()
+        .filter_map(|e| raw.rfind(e).map(|i| (i, *e)))
+        .max_by_key(|(i, _)| *i)?;
+    // ext 含结尾的那个冒号（用于 rfind 的精确匹配），切片时必须去掉它，
+    // 否则下文再拼一个 ':' 会得到 `src/lib.rs::12`。
+    let file = &raw[..idx + ext.len() - 1];
     let rest = &raw[idx + 3..];
     let line: String = rest
         .trim_start_matches(':')
@@ -1190,6 +1435,9 @@ fn classify_output_kind(text: &str) -> String {
     }
     if text.contains("ORACLE:") {
         return "oracle-assert".to_string();
+    }
+    if is_ub_precondition_panic(text) {
+        return UB_PRECONDITION_KIND.to_string();
     }
     if is_arithmetic_overflow_panic(text) {
         return ARITHMETIC_EVIDENCE_KIND.to_string();
@@ -1384,8 +1632,74 @@ fn finding_evidence_ok(f: &Finding) -> bool {
     true
 }
 
+
+    /// 钉住 C 路径：gate 绑定必须能认 `.c` 源码。
+    ///
+    /// 2026-11-14 之前这里读 `harnesses/harness_{id}.rs`，C 项目上 sha256_file 返回 None
+    /// → gate_binding 返回 None → self_replay 拿不到二进制 → **C 的 confirmed 永远无法自证重放**，
+    /// 所有崩溃都会掉进 near_misses，等于"可机械验证"这个目标在 C 上失效。
+    #[test]
+    fn gate_binding_accepts_c_harness_source() {
+        let out = std::env::temp_dir().join(format!("ff_gatebind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(out.join("gate")).unwrap();
+        std::fs::create_dir_all(out.join("harnesses")).unwrap();
+        std::fs::create_dir_all(out.join("fuzzers/fuzzer_0001")).unwrap();
+
+        let src = out.join("harnesses/harness_0001.c");
+        std::fs::write(&src, "void harness(const unsigned char *d, unsigned long n){}\n").unwrap();
+        let bin = out.join("fuzzers/fuzzer_0001/harness_0001");
+        std::fs::write(&bin, b"\x7fELF fake binary").unwrap();
+
+        let src_sha = sha256_file(&src).expect("算源码 sha");
+        let bin_sha = sha256_file(&bin).expect("算二进制 sha");
+        let gate = serde_json::json!({
+            "admitted": true,
+            "evidence_eligible": true,
+            "key": { "binary_sha256": bin_sha, "source_sha256": src_sha }
+        });
+        std::fs::write(
+            out.join("gate/0001.json"),
+            serde_json::to_vec_pretty(&gate).unwrap(),
+        )
+        .unwrap();
+
+        let got = gate_binding(&out, "0001", None, "");
+        assert!(got.is_some(), "C 的 gate 绑定必须成功（源码是 .c）");
+        let (b, sha) = got.unwrap();
+        assert!(b.ends_with("harness_0001"), "{}", b.display());
+        assert!(!sha.is_empty());
+
+        // 换了源码内容 → 绑定必须失败（防"换 harness 再重放"）
+        std::fs::write(&src, "void harness(void){}\n").unwrap();
+        assert!(
+            gate_binding(&out, "0001", None, "").is_none(),
+            "源码 sha 变了必须拒绝绑定"
+        );
+
+        let _ = std::fs::remove_dir_all(&out);
+    }
 #[cfg(test)]
 mod tests {
+    /// 回归：gdb 新旧两种文案都必须认。
+    ///
+    /// 这条是 0 findings 的直接原因：只认 `Program received signal`，
+    /// 而 gdb 12.x 输出 `Thread 1 "x" received signal SIGSEGV`
+    /// → r1 那个 3/3 可复现的 libheif 空指针解引用被判 near_miss 丢掉。
+    #[test]
+    fn gdb_triggered_accepts_both_formats() {
+        // gdb ≤ 10
+        assert!(gdb_triggered("Program received signal SIGSEGV, Segmentation fault."));
+        // gdb 12.x
+        assert!(gdb_triggered(
+            "Thread 1 \"harness_0004\" received signal SIGSEGV, Segmentation fault."
+        ));
+        assert!(gdb_triggered("Thread 2 \"x\" received signal SIGABRT, Aborted."));
+        // 不崩的不许认
+        assert!(!gdb_triggered("Thread 1 \"x\" exited with code 01."));
+        assert!(!gdb_triggered("reading symbols..."));
+    }
+
     use super::*;
 
     #[test]
@@ -1584,6 +1898,28 @@ mod tests {
 
         let unknown_meta = TriageMeta::default();
         assert_eq!(classify_evidence_kind("普通 panic", &unknown_meta), "panic");
+    }
+
+    #[test]
+    fn ub_precondition_gets_its_own_evidence_kind() {
+        // 本进程重放输出（权威来源）。
+        let out = "thread 'main' panicked at src/lib.rs:42:9:\n\
+                   unsafe precondition(s) violated: ptr::read requires that the pointer argument is aligned and non-null";
+        assert_eq!(classify_output_kind(out), "ub-precondition");
+        // 普通的 `panicked at` 不能被吞成 UB。
+        assert_eq!(
+            classify_output_kind("panicked at src/lib.rs:1:1: capacity overflow"),
+            "panic"
+        );
+        // 结构化的 triage 路径同样认得出（trusted 产者）。
+        let trusted = TriageMeta {
+            source: Some("orchestrator".to_string()),
+            ..TriageMeta::default()
+        };
+        assert_eq!(
+            classify_evidence_kind(out, &trusted),
+            "ub-precondition"
+        );
     }
 
     #[test]
@@ -1826,5 +2162,45 @@ mod artifact_guard_tests {
         std::fs::write(&empty, b"").expect("write");
         assert!(valid_artifact(&out, "0001", &empty).is_none());
         let _ = std::fs::remove_dir_all(&out);
+    }
+}
+
+#[cfg(test)]
+mod leak_evidence_tests {
+    use super::*;
+
+    fn trusted(text: &str) -> &'static str {
+        classify_evidence_kind(
+            text,
+            &TriageMeta {
+                source: Some("orchestrator".to_string()),
+                ..TriageMeta::default()
+            },
+        )
+    }
+
+    #[test]
+    fn leak_is_its_own_evidence_kind() {
+        // LSan 的正文里会出现 AddressSanitizer（同一套运行时），
+        // 必须先判成 leak，否则被当成内存破坏类硬证据。
+        assert_eq!(
+            trusted("==1==ERROR: LeakSanitizer: detected memory leaks\n    #1 ... in f /a/b.c:278"),
+            "leak"
+        );
+        assert_eq!(trusted("SUMMARY: AddressSanitizer: 268096 byte(s) leaked"), "leak");
+        // 真正的堆溢出仍然是 sanitizer
+        assert_eq!(
+            trusted("ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1"),
+            "sanitizer"
+        );
+    }
+
+    #[test]
+    fn leak_from_untrusted_source_is_not_hard_evidence() {
+        let k = classify_evidence_kind(
+            "LeakSanitizer detected memory leaks",
+            &TriageMeta::default(),
+        );
+        assert_ne!(k, "leak", "agent 可写目录里的文本不能给硬证据");
     }
 }

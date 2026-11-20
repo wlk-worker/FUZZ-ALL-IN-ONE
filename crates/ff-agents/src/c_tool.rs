@@ -1,0 +1,984 @@
+//! C/C++ 的工具工厂：`compile_and_check_harness` 与 `run_and_check_build_script`。
+//!
+//! 这两个工具就是 Rust 侧 `tool_rust` 的等价物，但语义不同：
+//!
+//! - **Rust**：`cargo fuzz build` 一条命令把库和 target 一起编了。
+//! - **C**：库先由 `build/build.sh` 插桩构建（一次，7200s），每个 harness 只是
+//!   链接上去（秒级）。所以这里是**两个**工具而不是一个。
+//!
+//! 没有 `build.sh` 时退化为 T0 单文件模式：直接 `clang harness.c src/*.c`。
+
+use crate::tool::{CommandRunner, FileSandbox, ShellSpec, Tool, ToolError};
+use async_trait::async_trait;
+use ff_core::{BuildFacts, InstrumentationProof, ProofFailure, SourceShape};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// `build.sh` 的硬超时（对齐原 FuzzAgent 的 7200s）。
+pub const BUILD_SCRIPT_TIMEOUT: Duration = Duration::from_secs(7200);
+
+/// 插桩构建的产物目录。
+pub const BUILD_DIR: &str = "build";
+
+/// 三套插桩的分层目录（对齐原 FuzzAgent：basic / sanitizer / coverage）。
+pub fn tier_dir(src: &Path, tier: &str) -> PathBuf {
+    src.join(BUILD_DIR).join(tier)
+}
+
+/// 收集 `dir` 下所有 `.a` 静态库（按名字排序，保证链接顺序稳定）。
+pub fn collect_libs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("a") {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 从 `build/` 目录推断 `BuildFacts`。
+///
+/// 只填能**机械确定**的字段：库文件、编译器路径。`-I`/`-D` 无法从产物反推，
+/// 必须由 `build.sh` 写进 `build/facts.json`（缺省则该字段为空）。
+/// 这是刻意的：宁可少填，也不要猜错一个 `-D` 让所有 harness 编不过。
+pub fn facts_from_dir(src: &Path, compiler: Option<PathBuf>) -> BuildFacts {
+    let facts_path = src.join(BUILD_DIR).join("facts.json");
+    if let Ok(text) = std::fs::read_to_string(&facts_path) {
+        if let Ok(mut f) = serde_json::from_str::<BuildFacts>(&text) {
+            if f.compiler.is_none() {
+                f.compiler = compiler;
+            }
+            return f;
+        }
+    }
+    BuildFacts {
+        libs: collect_libs(&src.join(BUILD_DIR)),
+        compiler,
+        ..Default::default()
+    }
+}
+
+/// 组装一条 clang 编译命令。
+///
+/// 顺序：编译期参数 → `-o 输出` → 源文件 → 链接期参数（库在最后，链接顺序敏感）。
+pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &Path) -> String {
+    let mut parts: Vec<String> = vec![
+        compiler.display().to_string(),
+        "-g".into(),
+        "-O1".into(),
+        "-fno-omit-frame-pointer".into(),
+        // UBSan 一起链：整数溢出/移位/除零这类漏洞只靠 ASan 永远看不到（评审第③项）。
+        // 整数截断（保留）：截断更容易导致真实的尺寸/索引错误。
+        // **不启用 unsigned-integer-overflow**：C 里无符号回绕是定义良好的行为，
+        // 哈希函数与 UTF-8 解码器都故意依赖它 —— 2026-11-18 实测 harfbuzz 上
+        // 命中的 2 个 crash 全都是这类良性回绕，零真实价值。
+        "-fsanitize=fuzzer,address,undefined,implicit-integer-truncation,implicit-signed-integer-truncation".into(),
+        "-fno-sanitize-recover=all".into(),
+        // glibc 的 FORTIFY：把 memcpy/memset 换成带长度校验的版本。
+        // 编译期能确定目标缓冲区大小时，写超直接 abort（→ crash artifact）。
+        // 成本为零（只加长度比较），与 ASan 兼容。
+        "-D_FORTIFY_SOURCE=3".into(),
+    ];
+    parts.extend(facts.compile_args());
+    parts.push("-o".into());
+    parts.push(out.display().to_string());
+    parts.push(source.display().to_string());
+    // 共享内存镜像运行时：崩溃前把输入落到 /dev/shm（栈溢出时唯一能拿到输入的办法）。
+    // 找不到源文件就跳过 —— 可选机制不能让 harness 编不过。
+    if let Some(m) = mirror_runtime_source() {
+        parts.push(m.display().to_string());
+    }
+    parts.extend(facts.link_args());
+    parts.join(" ")
+}
+
+/// 共享内存镜像运行时的 C 源文件位置。
+///
+/// 依次找：仓库内 `crates/ff-exec/src/ffz_mirror.c`、可执行文件同目录旁、`/usr/share/rustfuzz/`。
+/// 找不到返回 `None`，镜像机制静默不启用（不能因为可选机制让 harness 编不过）。
+pub fn mirror_runtime_source() -> Option<std::path::PathBuf> {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        cands.push(std::path::Path::new(&manifest).join("../ff-exec/src/ffz_mirror.c"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("ffz_mirror.c"));
+        }
+    }
+    cands.push(std::path::PathBuf::from("/usr/share/rustfuzz/ffz_mirror.c"));
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// `compile_and_check_harness`：把 agent 写的 body 包成 TU，编译成 libFuzzer 二进制。
+pub struct CompileCHarnessTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+    facts: BuildFacts,
+    compiler: PathBuf,
+}
+
+impl CompileCHarnessTool {
+    pub fn new(
+        sb: FileSandbox,
+        runner: Arc<dyn CommandRunner>,
+        facts: BuildFacts,
+        compiler: PathBuf,
+    ) -> Self {
+        Self {
+            sb,
+            runner,
+            facts,
+            compiler,
+        }
+    }
+
+    fn body_path(&self, id: &str) -> PathBuf {
+        // 必须读 `<out>/harnesses`：agent 的写白名单只允许写 out 树
+        // （environment.rs 的 allowed_dir），prompt 也让它写 `harnesses/`。
+        // 之前读 `<src>/harnesses` 导致"文件放哪一边另一边都看不见"，
+        // 模型只能靠 bash cp 绕过（2026-11-13 审查 P0-1）。
+        self.sb.out_root().join("harnesses").join(format!("harness_{id}.c"))
+    }
+
+    fn compiled_path(&self, id: &str) -> PathBuf {
+        self.sb
+            .src_root()
+            .join(BUILD_DIR)
+            .join(format!("harness_{id}.c"))
+    }
+
+    fn binary_path(&self, id: &str) -> PathBuf {
+        self.sb.src_root().join(BUILD_DIR).join(format!("fuzz_{id}"))
+    }
+}
+
+#[async_trait]
+impl Tool for CompileCHarnessTool {
+    fn name(&self) -> &'static str {
+        "compile_and_check_harness"
+    }
+
+    fn description(&self) -> &str {
+        "把一个 harness body 包成完整翻译单元，用 clang + libFuzzer + ASan 编译；\
+         返回编译器诊断。body 里不要写 LLVMFuzzerTestOneInput（工具会生成）。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "harness_id": {
+                    "type": "string",
+                    "description": "harness 编号，例如 0001"
+                }
+            },
+            "required": ["harness_id"]
+        })
+    }
+
+    fn mutates_files(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let id = args
+            .get("harness_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::new("缺少 harness_id"))?;
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(ToolError::new("harness_id 只能是字母数字"));
+        }
+
+        let body_path = self.body_path(id);
+        let body = std::fs::read_to_string(&body_path).map_err(|e| {
+            ToolError::new(format!("读不到 {}：{e}", body_path.display()))
+        })?;
+
+        // 形态检查：agent 自己写了入口时必须拒绝，否则会得到两个入口的非法 TU。
+        match crate::c_lang::detect_shape(&body) {
+            SourceShape::Body => {}
+            SourceShape::LegacyFuzzTarget => {
+                return Err(ToolError::new(
+                    "body 里出现了 LLVMFuzzerTestOneInput：入口由工具生成，\
+                     请删掉它，只保留 void harness(const uint8_t*, size_t)。",
+                ))
+            }
+            SourceShape::MissingEntry => {
+                return Err(ToolError::new(format!(
+                    "没有找到入口函数。{}",
+                    crate::c_lang::body_contract()
+                )))
+            }
+        }
+
+        // 注入共享内存镜像调用：进入目标之前把输入落到 /dev/shm
+        let compiled = crate::c_lang::inject_mirror_record(crate::c_lang::wrap_body(&body));
+        let compiled_path = self.compiled_path(id);
+        if let Some(parent) = compiled_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::new(format!("建目录失败：{e}")))?;
+        }
+        // 先删旧二进制：下面用它是否「被真的重建了」当成功判据之一。
+        let binary_path = self.binary_path(id);
+        let _ = std::fs::remove_file(&binary_path);
+        std::fs::write(&compiled_path, &compiled)
+            .map_err(|e| ToolError::new(format!("写 {} 失败：{e}", compiled_path.display())))?;
+
+        let cmd = clang_command(&self.compiler, &self.facts, &compiled_path, &binary_path);
+        let out = self
+            .runner
+            .run(&ShellSpec {
+                command: cmd,
+                cwd: self.sb.src_root().to_path_buf(),
+                timeout: crate::c_lang::COMPILE_TIMEOUT,
+            })
+            .await
+            .map_err(|e| ToolError::new(format!("编译命令无法执行：{e}")))?;
+
+        if !out.success() {
+            return Err(ToolError::new(format!(
+                "编译失败。\n{}",
+                out.render()
+            )));
+        }
+
+        // 新鲜度：编译返回 0 不代表真的重建了（C 侧尤其常见「链的是上一次的 .a」）。
+        let bin_ok = binary_path.is_file();
+        let fresh = match (
+            std::fs::metadata(&binary_path).and_then(|m| m.modified()),
+            std::fs::metadata(&compiled_path).and_then(|m| m.modified()),
+        ) {
+            (Ok(b), Ok(s)) => b >= s,
+            _ => false,
+        };
+        if !bin_ok || !fresh {
+            return Err(ToolError::new(format!(
+                "编译命令返回成功，但 {} 没有产出或比源码旧——拒绝当作编译成功。\n{}",
+                binary_path.display(),
+                out.render()
+            )));
+        }
+
+        Ok(format!(
+            "编译成功：{}\n{}",
+            binary_path.display(),
+            out.render()
+        ))
+    }
+}
+
+/// `run_and_check_build_script`：跑插桩构建脚本，并验证「真的插桩了」。
+pub struct BuildScriptTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+    /// `nm` 可执行文件；`None` = 跳过符号检查（只跑脚本）。
+    nm: Option<PathBuf>,
+}
+
+impl BuildScriptTool {
+    pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>, nm: Option<PathBuf>) -> Self {
+        Self { sb, runner, nm }
+    }
+
+    fn script_path(&self) -> PathBuf {
+        self.sb.src_root().join(BUILD_DIR).join("build.sh")
+    }
+
+    /// 数一个文件里包含 `needle` 的符号行数。
+    async fn count_symbols(&self, file: &Path, needle: &str) -> u64 {
+        let Some(nm) = &self.nm else { return 0 };
+        let cmd = format!(
+            "{} -a '{}' 2>/dev/null | grep -c '{}'",
+            nm.display(),
+            file.display(),
+            needle
+        );
+        match self
+            .runner
+            .run(&ShellSpec {
+                command: cmd,
+                cwd: self.sb.src_root().to_path_buf(),
+                timeout: Duration::from_secs(120),
+            })
+            .await
+        {
+            Ok(o) => o.stdout.trim().parse().unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for BuildScriptTool {
+    fn name(&self) -> &'static str {
+        "run_and_check_build_script"
+    }
+
+    fn description(&self) -> &str {
+        "运行 build/build.sh 做插桩构建（libFuzzer 引擎 + ASan + 覆盖率三套），\
+         并验证产物里真的有插桩符号。成功后才能编译 harness。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn mutates_files(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, _args: &Value) -> Result<String, ToolError> {
+        let script = self.script_path();
+        if !script.is_file() {
+            return Err(ToolError::new(format!(
+                "没有找到构建脚本 {}。先写 build/build.sh：\
+                 它必须用 clang 把库编成静态库，并带上 \
+                 -fsanitize=fuzzer-no-link,address,undefined,implicit-integer-truncation,implicit-signed-integer-truncation -fno-sanitize-recover=all -D_FORTIFY_SOURCE=3 \
+                 -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION。",
+                script.display()
+            )));
+        }
+
+        let out = self
+            .runner
+            .run(&ShellSpec {
+                command: format!("bash '{}'", script.display()),
+                cwd: self.sb.src_root().to_path_buf(),
+                timeout: BUILD_SCRIPT_TIMEOUT,
+            })
+            .await
+            .map_err(|e| ToolError::new(format!("构建脚本无法执行：{e}")))?;
+
+        if !out.success() {
+            return Err(ToolError::new(format!(
+                "构建脚本失败（exit={}）。\n{}",
+                out.status,
+                out.render()
+            )));
+        }
+
+        // 插桩证明：命令成功但零插桩，是本系统最贵的静默失败。
+        let libs = collect_libs(&self.sb.src_root().join(BUILD_DIR));
+        if libs.is_empty() {
+            return Err(ToolError::new(format!(
+                "构建脚本返回成功，但 {} 下没有任何 .a 静态库——\
+                 库必须编成静态库才能被 harness 链接。",
+                self.sb.src_root().join(BUILD_DIR).display()
+            )));
+        }
+
+        let mut cov_total = 0u64;
+        for lib in &libs {
+            // clang 的插桩模式有两种：
+            //   - 默认 `-fsanitize-coverage=inline-8bit-counters` → __sanitizer_cov_8bit_counters_init
+            //   - `-fsanitize-coverage=trace-pc-guard`      → __sanitizer_cov_trace_pc_guard
+            // 只查后者会在 clang 14 上误报「没插桩」（2026-11-13 zlib 实测）。
+            cov_total += self.count_symbols(lib, "__sanitizer_cov").await;
+        }
+
+        // 只有拿到 nm 才能给出可信的证明；拿不到就明确说明，不假装通过。
+        if self.nm.is_some() {
+            let proof = InstrumentationProof {
+                cov_symbols_in_lib: cov_total,
+                asan_symbols_in_binary: 1, // 由 compile_and_check_harness 的链接参数保证
+                coverage_units: 1,
+            };
+            if let Err(f) = proof.verify() {
+                return Err(ToolError::new(format!(
+                    "构建产物没有插桩：{}\n（库 {} 共 {} 个 .a）",
+                    f.message(),
+                    self.sb.src_root().join(BUILD_DIR).display(),
+                    libs.len()
+                )));
+            }
+        }
+
+        // 链接完整性证明：插桩符号在 ≠ 库可用。
+        //
+        // whole-archive 会把**所有**成员拉进链接，任何「库内无人定义、外部也没
+        // 提供」的符号都会立刻暴露。2026-11-14 jq 实测：build.sh 声称 parser.c/
+        // lexer.c 预生成不需要 flex，却根本没编进 libjq.a → undefined `jq_parse`
+        // → 每个 harness 链接都失败，3 路各烧 20 epoch / 45 万 token 才烧光预算，
+        // 而 Builder 的自检只查 __sanitizer_cov，判了「通过」。
+        if let Err(msg) = self.probe_link(&libs).await {
+            return Err(ToolError::new(msg));
+        }
+
+        // 源文件覆盖率：**每个核心 .c 都要编进库**。
+        //
+        // whole-archive 链接探测只保证"被引用的符号都有定义"；没人引用的模块
+        // （libexif 的 apple/ MakerNote、各种可选后端）漏编时它完全看不出来。
+        // 2026-11-14 实测：libexif 的 build.sh 漏了整个 libexif/apple/ 目录，
+        // 库照常链接成功，但 Apple MakerNote 这块攻击面根本不在库里。
+        if let Err(msg) = self.check_source_coverage() {
+            return Err(ToolError::new(msg));
+        }
+
+        Ok(format!(
+            "构建成功：{} 个静态库，插桩符号 {} 处，whole-archive 链接探测通过。\n{}",
+            libs.len(),
+            cov_total,
+            out.render()
+        ))
+    }
+}
+
+impl BuildScriptTool {
+    /// whole-archive 链接探测：把库的全部成员拉进一次链接，验证「库是完整的」。
+    ///
+    /// 判据是**链接成功**，不是「符号看起来齐」：只要有一个库内符号没人定义、
+    /// 外部依赖也没覆盖，链接就会失败并打印出来。
+    async fn probe_link(&self, libs: &[std::path::PathBuf]) -> Result<(), String> {
+        // 现读 facts：Builder 刚写完它，链接参数与编译器都从这里来。
+        let facts = facts_from_dir(self.sb.src_root(), None);
+        let compiler = facts
+            .compiler
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "clang".to_string());
+        let dir = self.sb.src_root().join(BUILD_DIR);
+        let probe = dir.join("link_probe.bin");
+        let mut parts: Vec<String> = vec![
+            "-x".to_string(),
+            "c".to_string(),
+            "-".to_string(),
+            // 关键：`-x c` 会一直生效到后面的 .a，把归档当 C 源码读
+            // （实测报 "expected identifier or '('"，完全看不出真正的问题）。
+            "-x".to_string(),
+            "none".to_string(),
+            "-o".to_string(),
+            format!("'{}'", probe.display()),
+            // 库是带 ASan 插桩编的，探测链接也必须带运行时。
+            "-fsanitize=address".to_string(),
+            "-Wl,--whole-archive".to_string(),
+        ];
+        for l in libs {
+            parts.push(format!("'{}'", l.display()));
+        }
+        parts.push("-Wl,--no-whole-archive".to_string());
+        parts.extend(facts.link_args());
+
+        let cmd = format!(
+            "printf 'int main(void){{return 0;}}\\n' | '{}' {}",
+            compiler,
+            parts.join(" ")
+        );
+        let out = self
+            .runner
+            .run(&crate::tool::ShellSpec {
+                command: cmd,
+                cwd: self.sb.src_root().to_path_buf(),
+                timeout: std::time::Duration::from_secs(900),
+            })
+            .await
+            .map_err(|e| format!("链接探测无法执行：{e}"))?;
+        let _ = std::fs::remove_file(&probe);
+        if out.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "库不完整：whole-archive 链接探测失败（exit={}）。\n\
+             说明有符号是「库内没人定义、facts.link_flags 也没覆盖」——\
+             典型原因是构建脚本漏编了某些源文件（例如预生成的 parser/lexer）。\n\
+             请补齐 build.sh 后重跑本工具，不要靠 harness 侧绕过。\n{}",
+            out.status,
+            out.render()
+        ))
+    }
+}
+
+impl BuildScriptTool {
+    /// 检查源码树里的每个核心 `.c` 是否都产生了对应的 `.o`。
+    ///
+    /// 判据刻意保守，只报两类：
+    /// - 某目录里**部分**源文件没编（明显遗漏）；
+    /// - 某子目录**一个都没编**，但它的父目录编了（libexif 的 apple/ 就是这种）。
+    ///
+    /// 测试/示例/文档/平台专用目录一律跳过，避免误报。
+    fn check_source_coverage(&self) -> Result<(), String> {
+        const SKIP_DIRS: &[&str] = &[
+            "test", "tests", "doc", "docs", "example", "examples", "contrib", "win32",
+            "windows", "bench", "benchmark", "demo", "tool", "tools", "cli", "fuzz",
+            ".git", ".cargo", "target",
+        ];
+        const SKIP_SUFFIX: &[&str] = &[
+            "_win32.c", "_windows.c", "_wince.c", "_os2.c", "_amiga.c", "_beos.c",
+        ];
+
+        let src = self.sb.src_root().to_path_buf();
+        let build = src.join(BUILD_DIR);
+        let mut per_dir: std::collections::BTreeMap<std::path::PathBuf, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut missing: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            if dir == build {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() {
+                    if SKIP_DIRS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    stack.push(p);
+                    continue;
+                }
+                // **`.cc/.cpp/.cxx` 也要查**（2026-11-20 评审 P0-3）：
+                // 原来只认 `.c`，而 libheif 源码树有 303 个 `.cc`、只有 4 个 `.c`
+                // （还都在不该编的目录）→ 这道硬门对纯 C++ 项目是**空操作** →
+                // "60 个源文件没编、27 个特性 OFF"全程零告警。
+                let ext = std::path::Path::new(&name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if !matches!(ext, "c" | "cc" | "cpp" | "cxx")
+                    || SKIP_SUFFIX.iter().any(|s| name.ends_with(s))
+                {
+                    continue;
+                }
+                let stem = std::path::Path::new(&name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&name);
+                let obj = build.join(format!("{stem}.o"));
+                let ent = per_dir.entry(dir.clone()).or_insert((0, 0));
+                ent.0 += 1;
+                if obj.is_file() {
+                    ent.1 += 1;
+                } else {
+                    missing.push(p);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // 只报「部分缺失」或「父目录编了、自己一个没编」的目录
+        let mut report: Vec<String> = Vec::new();
+        for (dir, (total, compiled)) in &per_dir {
+            if *compiled == *total {
+                continue;
+            }
+            let suspect = *compiled > 0 || {
+                // 父目录是否编了东西
+                let mut parent = dir.parent();
+                let mut hit = false;
+                while let Some(pp) = parent {
+                    if pp == src {
+                        break;
+                    }
+                    if let Some((t2, c2)) = per_dir.get(pp) {
+                        if *c2 > 0 && t2 > &0 {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    parent = pp.parent();
+                }
+                hit
+            };
+            if !suspect {
+                continue;
+            }
+            let names: Vec<&str> = missing
+                .iter()
+                .filter(|m| m.parent() == Some(dir.as_path()))
+                .filter_map(|m| m.file_name().and_then(|n| n.to_str()))
+                .collect();
+            if !names.is_empty() {
+                let rel = dir.strip_prefix(&src).unwrap_or(dir);
+                report.push(format!("{}（{}/{} 个）：{}", rel.display(), compiled, total, names.join("、")));
+            }
+        }
+        if report.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "库不完整：以下源文件没有编进静态库，对应攻击面在 harness 里根本不存在。\n{}\n             请补齐 build.sh（把这些 .c 一起用同样的插桩参数编译并打进库），             如果它们确实不该编，说明原因并调整目录结构。",
+            report.join("\n")
+        ))
+    }
+}
+
+/// C/C++ 的工具工厂。
+pub struct CToolFactory {
+    /// 编译器路径；`None` = 不在 PATH 上，工具会返回明确的错误而不是 panic。
+    pub compiler: Option<PathBuf>,
+    /// `nm` 路径；`None` = 跳过符号检查。
+    pub nm: Option<PathBuf>,
+}
+
+impl CToolFactory {
+    pub fn new(compiler: Option<PathBuf>, nm: Option<PathBuf>) -> Self {
+        Self { compiler, nm }
+    }
+}
+
+impl crate::lang::LangToolFactory for CToolFactory {
+    fn make(
+        &self,
+        name: &str,
+        sb: &FileSandbox,
+        runner: &Arc<dyn CommandRunner>,
+    ) -> Option<Arc<dyn Tool>> {
+        match name {
+            "compile_and_check_harness" => {
+                let compiler = self.compiler.clone().or_else(|| {
+                    // 没显式指定就试 PATH 上的 clang；拿不到时工具仍会被造出来，
+                    // 但 invoke 会报「找不到编译器」——比静默少一个工具更好诊断。
+                    Some(PathBuf::from("clang"))
+                })?;
+                let facts = facts_from_dir(sb.src_root(), Some(compiler.clone()));
+                Some(Arc::new(CompileCHarnessTool::new(
+                    sb.clone(),
+                    Arc::clone(runner),
+                    facts,
+                    compiler,
+                )))
+            }
+            "run_and_check_build_script" => Some(Arc::new(BuildScriptTool::new(
+                sb.clone(),
+                Arc::clone(runner),
+                self.nm.clone(),
+            ))),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 源覆盖率检查：`libexif/apple/` 一个都没编时必须报错。
+    ///
+    /// 2026-11-14 真实事故：build.sh 只编了 libexif/ 和 libexif/olympus/，
+    /// 漏了整个 libexif/apple/（3 个 .c）——Apple MakerNote 的攻击面根本不在库里，
+    /// 而 whole-archive 链接探测因为没人引用这些符号而完全没发现。
+    #[test]
+    fn source_coverage_reports_missing_subdirectory() {
+        let f = Fixture::new("cov");
+        let src = f.sb.src_root().to_path_buf();
+        std::fs::create_dir_all(src.join("libexif/apple")).unwrap();
+        std::fs::create_dir_all(src.join("build")).unwrap();
+        std::fs::write(src.join("libexif/exif-data.c"), "int a;
+").unwrap();
+        std::fs::write(src.join("libexif/apple/exif-mnote-data-apple.c"), "int b;
+").unwrap();
+        std::fs::write(src.join("libexif/apple/mnote-apple-tag.c"), "int c;
+").unwrap();
+        // 只编了 exif-data.c
+        std::fs::write(src.join("build/exif-data.o"), b"x").unwrap();
+        let tool = BuildScriptTool::new(f.sb.clone(), Arc::new(ScriptedRunner::new(vec![])), None);
+        let err = tool.check_source_coverage().expect_err("漏编 apple/ 必须报错");
+        assert!(err.contains("apple"), "{err}");
+        assert!(err.contains("exif-mnote-data-apple.c"), "{err}");
+
+        // 补上之后应当通过
+        std::fs::write(src.join("build/exif-mnote-data-apple.o"), b"x").unwrap();
+        std::fs::write(src.join("build/mnote-apple-tag.o"), b"x").unwrap();
+        assert!(tool.check_source_coverage().is_ok());
+
+        // tests/ 这类目录不参与，避免误报
+        std::fs::create_dir_all(src.join("tests")).unwrap();
+        std::fs::write(src.join("tests/t.c"), "int t;
+").unwrap();
+        assert!(tool.check_source_coverage().is_ok());
+    }
+
+    use crate::environment::{AgentKind, Environment};
+    use crate::tool::ShellOutput;
+    use std::sync::Mutex;
+
+    /// 记录收到的命令，并按预设返回。
+    struct ScriptedRunner {
+        replies: Mutex<Vec<ShellOutput>>,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedRunner {
+        fn new(replies: Vec<ShellOutput>) -> Self {
+            Self {
+                replies: Mutex::new(replies),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl CommandRunner for ScriptedRunner {
+        async fn run(&self, spec: &ShellSpec) -> Result<ShellOutput, String> {
+            self.seen.lock().unwrap().push(spec.command.clone());
+            let mut q = self.replies.lock().unwrap();
+            if q.is_empty() {
+                Ok(ShellOutput {
+                    status: 0,
+                    ..Default::default()
+                })
+            } else {
+                Ok(q.remove(0))
+            }
+        }
+    }
+
+    fn ok() -> ShellOutput {
+        ShellOutput {
+            status: 0,
+            ..Default::default()
+        }
+    }
+
+    fn fail() -> ShellOutput {
+        ShellOutput {
+            status: 1,
+            stderr: "error: expected ';'".into(),
+            ..Default::default()
+        }
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        sb: FileSandbox,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ff-c-tool-{tag}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join("out/harnesses")).unwrap();
+            std::fs::create_dir_all(dir.join("out/build")).unwrap();
+            // 源码树里放 build/，与 CxxLanguage 的路径约定一致
+            std::fs::create_dir_all(dir.join("src/build")).unwrap();
+            // body 落在源码树的 harnesses/ 下（与 CxxLanguage 的约定一致）
+            std::fs::create_dir_all(dir.join("src/harnesses")).unwrap();
+            let env = Environment::new(dir.join("out"));
+            let sb = FileSandbox::new(env, AgentKind::Harness, dir.join("src"));
+            Self { dir, sb }
+        }
+        fn write_body(&self, id: &str, body: &str) {
+            // body 落在 **out** 树的 harnesses/ 下——与 agent 的写白名单一致
+            // （P0-1 修正后工具也从 out 读）。
+            std::fs::write(
+                self.sb.out_root().join("harnesses").join(format!("harness_{id}.c")),
+                body,
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const BODY: &str = "void harness(const uint8_t *d, size_t n) { (void)d; (void)n; }\n";
+
+    #[test]
+    fn clang_command_order_puts_libs_last() {
+        let facts = BuildFacts {
+            include_dirs: vec![PathBuf::from("/inc")],
+            defines: vec![("X".into(), "1".into())],
+            c_std: Some("c11".into()),
+            link_flags: vec!["-lm".into()],
+            libs: vec![PathBuf::from("/b/libfoo.a")],
+            ..Default::default()
+        };
+        let cmd = clang_command(
+            Path::new("clang"),
+            &facts,
+            Path::new("/b/harness_0001.c"),
+            Path::new("/b/fuzz_0001"),
+        );
+        assert!(cmd.contains("-fsanitize=fuzzer,address,undefined"), "{cmd}");
+        assert!(cmd.contains("-I/inc"), "{cmd}");
+        assert!(cmd.contains("-DX=1"), "{cmd}");
+        assert!(cmd.contains("-std=c11"), "{cmd}");
+        assert!(
+            cmd.ends_with("/b/libfoo.a"),
+            "静态库必须最后，链接顺序敏感：{cmd}"
+        );
+        assert!(cmd.find("-lm").unwrap() < cmd.find("/b/libfoo.a").unwrap());
+    }
+
+    #[test]
+    fn collect_libs_is_sorted_and_ignores_non_archives() {
+        let d = std::env::temp_dir().join("ff-c-tool-libs");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("libb.a"), b"x").unwrap();
+        std::fs::write(d.join("liba.a"), b"x").unwrap();
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        let libs = collect_libs(&d);
+        assert_eq!(libs.len(), 2);
+        assert!(libs[0].to_string_lossy().ends_with("liba.a"), "必须排序");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn compile_rejects_missing_body() {
+        let f = Fixture::new("missing");
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![]));
+        let tool = CompileCHarnessTool::new(
+            f.sb.clone(),
+            runner,
+            BuildFacts::default(),
+            PathBuf::from("clang"),
+        );
+        let err = tool.invoke(&json!({"harness_id":"0001"})).await.unwrap_err();
+        assert!(err.0.contains("读不到"), "{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn compile_rejects_agent_written_entry() {
+        let f = Fixture::new("legacy");
+        f.write_body(
+            "0001",
+            &format!("{BODY}\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) \
+                      {{ harness(d, n); return 0; }}\n"),
+        );
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![]));
+        let tool = CompileCHarnessTool::new(
+            f.sb.clone(),
+            runner,
+            BuildFacts::default(),
+            PathBuf::from("clang"),
+        );
+        let err = tool.invoke(&json!({"harness_id":"0001"})).await.unwrap_err();
+        assert!(err.0.contains("LLVMFuzzerTestOneInput"), "{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn compile_rejects_missing_entry() {
+        let f = Fixture::new("noentry");
+        f.write_body("0001", "int main(void) { return 0; }\n");
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![]));
+        let tool = CompileCHarnessTool::new(
+            f.sb.clone(),
+            runner,
+            BuildFacts::default(),
+            PathBuf::from("clang"),
+        );
+        let err = tool.invoke(&json!({"harness_id":"0001"})).await.unwrap_err();
+        assert!(err.0.contains("没有找到入口"), "{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn compile_surfaces_diagnostics_on_failure() {
+        let f = Fixture::new("diag");
+        f.write_body("0001", BODY);
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![fail()]));
+        let tool = CompileCHarnessTool::new(
+            f.sb.clone(),
+            runner,
+            BuildFacts::default(),
+            PathBuf::from("clang"),
+        );
+        let err = tool.invoke(&json!({"harness_id":"0001"})).await.unwrap_err();
+        assert!(err.0.contains("编译失败"), "{:?}", err.0);
+        assert!(err.0.contains("expected ';'"), "诊断必须回灌：{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn compile_rejects_success_without_rebuilt_binary() {
+        let f = Fixture::new("stale");
+        f.write_body("0001", BODY);
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![ok()]));
+        let tool = CompileCHarnessTool::new(
+            f.sb.clone(),
+            runner,
+            BuildFacts::default(),
+            PathBuf::from("clang"),
+        );
+        // runner 返回成功，但没有真的产出二进制
+        let err = tool.invoke(&json!({"harness_id":"0001"})).await.unwrap_err();
+        assert!(
+            err.0.contains("没有产出") || err.0.contains("比源码旧"),
+            "必须拒绝「命令成功但没重建」：{:?}",
+            err.0
+        );
+    }
+
+    #[tokio::test]
+    async fn build_script_missing_is_a_clear_error() {
+        let f = Fixture::new("noscript");
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![]));
+        let tool = BuildScriptTool::new(f.sb.clone(), runner, None);
+        let err = tool.invoke(&json!({})).await.unwrap_err();
+        assert!(err.0.contains("build.sh"), "{:?}", err.0);
+        assert!(err.0.contains("fuzzer-no-link"), "必须给出怎么修：{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn build_script_failure_carries_output() {
+        let f = Fixture::new("scriptfail");
+        std::fs::write(f.sb.src_root().join("build/build.sh"), "exit 1").unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![fail()]));
+        let tool = BuildScriptTool::new(f.sb.clone(), runner, None);
+        let err = tool.invoke(&json!({})).await.unwrap_err();
+        assert!(err.0.contains("构建脚本失败"), "{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn build_script_success_without_any_lib_is_rejected() {
+        let f = Fixture::new("nolib");
+        std::fs::write(f.sb.src_root().join("build/build.sh"), "true").unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![ok()]));
+        let tool = BuildScriptTool::new(f.sb.clone(), runner, None);
+        let err = tool.invoke(&json!({})).await.unwrap_err();
+        assert!(err.0.contains("没有任何 .a"), "{:?}", err.0);
+    }
+
+    #[tokio::test]
+    async fn factory_makes_both_tools_and_rejects_unknown() {
+        let f = Fixture::new("factory");
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![]));
+        let fac = CToolFactory::new(Some(PathBuf::from("/usr/bin/clang")), None);
+        use crate::lang::LangToolFactory;
+        assert!(fac.make("compile_and_check_harness", &f.sb, &runner).is_some());
+        assert!(fac.make("run_and_check_build_script", &f.sb, &runner).is_some());
+        assert!(fac.make("open", &f.sb, &runner).is_none(), "通用工具不归它管");
+    }
+
+    #[tokio::test]
+    async fn build_script_runs_with_the_expected_command() {
+        let f = Fixture::new("cmd");
+        std::fs::write(f.sb.src_root().join("build/build.sh"), "true").unwrap();
+        std::fs::write(f.sb.src_root().join("build/libfoo.a"), b"x").unwrap();
+        let runner = Arc::new(ScriptedRunner::new(vec![ok()]));
+        let tool = BuildScriptTool::new(f.sb.clone(), runner.clone(), None);
+        // 有库、无 nm → 跳过符号检查，应当成功
+        let msg = tool.invoke(&json!({})).await.unwrap();
+        assert!(msg.contains("构建成功"), "{msg}");
+        let seen = runner.seen();
+        // 两次：① 跑 build.sh ② whole-archive 链接完整性探测
+        assert_eq!(seen.len(), 2, "{:?}", seen);
+        assert!(seen[0].contains("bash"), "{:?}", seen[0]);
+        assert!(seen[0].contains("build.sh"), "{:?}", seen[0]);
+        assert!(
+            seen[1].contains("--whole-archive"),
+            "第二次必须是链接完整性探测：{:?}",
+            seen[1]
+        );
+    }
+}

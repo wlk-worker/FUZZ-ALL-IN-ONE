@@ -32,6 +32,10 @@ impl CampaignRunner for CliCampaignRunner {
             let (out, src) = gate_ctx(&plan);
             let gate = ff_agents::gate::Gate::new(&out, &src);
             if let Err(e) = gate.verify_plan(&plan) {
+                // 必须留痕：verify_plan 失败会被合成成 SpawnFailed，
+                // 而 round_outcome 只写 state，事后完全看不出原因
+                // （2026-11-18 libheif 实测：3 个槽静默失败，排了很久才定位到 gate key 失效）。
+                tracing::warn!(harness = %plan.id, error = %e, "二次准入失败（gate key/二进制已失效）");
                 gate_rejected.push(failed_result(&plan.id, format!("gate-key-mismatch: {e}")));
                 continue;
             }
@@ -46,8 +50,17 @@ impl CampaignRunner for CliCampaignRunner {
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
                 .to_path_buf();
+            // 探针也必须关 ASLR：它同样是"起 fuzz 二进制"。漏了就会 15% 概率撞上
+            // ASan 启动 SIGSEGV，把健康 harness 判成 early-crash 直接拒掉。
+            // 2026-11-14 实测：global 层整层被拒（账本 SpawnFailed/execs=0），
+            // 而同一路 harness 在 SP 层跑得好好的——差别只有这一个前缀。
             let spec = ff_agents::tool::ShellSpec {
-                command: format!("'{}' '{}' 2>&1", plan.binary.display(), empty.display()),
+                command: format!(
+                    "{}'{}' '{}' 2>&1",
+                    ff_agents::gate::aslr_off_prefix(),
+                    plan.binary.display(),
+                    empty.display()
+                ),
                 cwd: plan
                     .binary
                     .parent()
@@ -55,30 +68,49 @@ impl CampaignRunner for CliCampaignRunner {
                     .to_path_buf(),
                 timeout: std::time::Duration::from_secs(20),
             };
-            let probe = crate::runner::TokioRunner.run(&spec);
-            match probe.await {
-                Ok(o) if o.status == 0 => admitted.push(plan),
-                Ok(o) => {
-                    let text = format!("{}\n{}", o.stdout, o.stderr);
-                    if crash_in_src(&text, &src_root) {
-                        tracing::warn!(
-                            harness = %plan.id,
-                            status = o.status,
-                            "空输入崩在 crate 源码内：放行（真实脆弱入口）"
-                        );
-                        admitted.push(plan);
-                    } else {
-                        gate_rejected.push(failed_result(
-                            &plan.id,
-                            "early-crash-in-harness".to_string(),
-                        ));
+            // 探针失败要**重试一次**再判死：ASan 在高熵 ASLR 下会随机启动即
+            // SIGSEGV（实测 15%），一次非零退出不代表 harness 有问题。
+            // 2026-11-14 实测：global 层就是因为探针撞上这个被整层丢弃
+            // （账本只有 SpawnFailed/execs=0，真实原因被吞掉）。
+            let mut reject_reason: Option<String> = None;
+            for attempt in 0..2 {
+                match crate::runner::TokioRunner.run(&spec).await {
+                    Ok(o) if o.status == 0 => {
+                        reject_reason = None;
+                        break;
+                    }
+                    Ok(o) => {
+                        let text = format!("{}\n{}", o.stdout, o.stderr);
+                        if crash_in_src(&text, &src_root) {
+                            tracing::warn!(
+                                harness = %plan.id,
+                                status = o.status,
+                                "空输入崩在 crate 源码内：放行（真实脆弱入口）"
+                            );
+                            reject_reason = None;
+                            break;
+                        }
+                        if attempt == 0 {
+                            tracing::warn!(
+                                harness = %plan.id,
+                                status = o.status,
+                                "空输入探针非零退出，重试一次（ASan+ASLR 抖动会误杀健康 harness）"
+                            );
+                            continue;
+                        }
+                        reject_reason = Some("early-crash-in-harness".to_string());
+                    }
+                    Err(e) => {
+                        // 慢/hang 不再硬拒：交给 libFuzzer 的 -timeout 变成 crash 进 triage。
+                        tracing::warn!(harness = %plan.id, error = %e, "探针超时/失败：放行（slow-or-hang）");
+                        reject_reason = None;
+                        break;
                     }
                 }
-                Err(e) => {
-                    // 慢/hang 不再硬拒：交给 libFuzzer 的 -timeout 变成 crash 进 triage。
-                    tracing::warn!(harness = %plan.id, error = %e, "探针超时/失败：放行（slow-or-hang）");
-                    admitted.push(plan);
-                }
+            }
+            match reject_reason {
+                None => admitted.push(plan),
+                Some(reason) => gate_rejected.push(failed_result(&plan.id, reason)),
             }
             let _ = std::fs::remove_file(&empty);
         }
@@ -116,11 +148,10 @@ impl CampaignRunner for CliCampaignRunner {
                 crashes: o.crashes,
                 panic_at: o.panic_at,
                 class: None,
-                plateau: if o.plateau.reached {
-                    Some(format!("plateau@{}片", o.plateau.slices))
-                } else {
-                    None
-                },
+                // v2 三态（saturated/improving/insufficient）。
+                // 旧口径把「语料还在长但边已冻结」也写成「未收敛」，对这条
+                // 实测序列永远不触发（见 campaign_set::judge_plateau）。
+                plateau: Some(o.plateau_v2.clone()),
                 gate_reason: None,
             })
             .collect();
@@ -167,7 +198,13 @@ fn crash_in_src(text: &str, src_root: &std::path::Path) -> bool {
     let root = src_root.display().to_string();
     text.lines().any(|l| {
         let line = l.trim();
-        if !(line.contains(&root) && line.contains(".rs")) {
+        // 不能只认 `.rs`：C 的崩溃帧是 `foo.c:12`。只认 .rs 会把 C 的
+        // 真空输入崩溃（最高价值那类）判成 harness 错并静默丢弃（审查 P1-2）。
+        let looks_c = line.contains(&root)
+            && [".rs", ".c:", ".cc:", ".cpp:", ".h:"]
+                .iter()
+                .any(|e| line.contains(e));
+        if !looks_c {
             return false;
         }
         !line.contains("fuzz_targets") && !line.contains("/fuzz/")

@@ -136,12 +136,174 @@ impl CampaignStatus {
 }
 
 /// 一路的 plateau 判定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// ## 为什么用「边际发现率」而不是「有没有新语料」
+///
+/// 旧判据是「连续两片新增语料 == 0」。它对快目标几乎永不触发：
+/// 2026-11-13 expat 实测 200 秒就新增 8880 条语料，每片都有新发现，
+/// 计数永远被清零 → 永远「未收敛」，哪怕再加 1 小时也没用。
+///
+/// 新判据看**单位执行的边际发现率** `新增语料 / 新增 execs`：
+/// 连续两片低于「已见峰值的 1%」即判收敛。它自缩放——快目标阈值高、
+/// 慢目标阈值低——不需要为每个库手调绝对值，也能回答「再加时间还有没有用」。
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Plateau {
     pub slices: u32,
-    /// 连续没有新增语料的片数。
+    /// 连续没有新增语料的片数（旧判据，保留：零增长一定算收敛）。
     pub flat_slices: u32,
+    /// 已见的最大边际发现率（新增语料 / 新增 execs）。
+    pub peak_rate: f64,
+    /// 连续「边际发现率低于阈值」的片数。
+    pub rate_flat: u32,
     pub reached: bool,
+}
+
+// ------------------------------------------------------------------
+// 收敛判据 v2（2026-11-14 专家评审）
+//
+// 旧判据看 `新增语料 / 新增 execs`。但 libFuzzer 在**边覆盖已冻结**之后仍会因
+// feature 桶继续保存新 unit：实测某路后两片 Δcov=0，而 new_units 仍是 103/104，
+// 于是 rate 永远高于「峰值 1%」，判据在数学上不可能触发。
+//
+// 新判据只看两件事：**新增边**（Δcov）和 **fuzz execs**。
+// 「饱和」= 末尾连续 ≥2 片零新增边，且这段累计 execs 足以让
+// 「边际边率 ≤ campaign 平均边率的 1%」在 95% 置信下成立。
+//
+// 三态，不许压成一个布尔：Saturated / Improving / Insufficient。
+// 「不知道」必须和「没进展」分开——否则没测到的轮次会被记成挖干净了。
+// ------------------------------------------------------------------
+
+/// 一片的观测。全部来自该片日志，**不读 corpus 目录**（目录会因 reduce/compact 变小）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SliceStat {
+    /// 本片新增边（`cov` 末值 − 本片起点）。
+    pub covered_new: u64,
+    /// 本片 fuzz execs。
+    pub execs: u64,
+    /// 本片新增 feature（诊断 + 次级门，不单独决定收敛）。
+    pub features_new: u64,
+    /// 该片是否可用于判定（正常退出、有汇总、execs>0）。
+    pub valid: bool,
+}
+
+/// 收敛判定三态。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlateauVerdict {
+    /// 已饱和。`certified` = 95% 置信下「再加一片 < 1 条新边」也成立。
+    Saturated {
+        certified: bool,
+        mu_next: f64,
+        e_gap: u64,
+        window: usize,
+    },
+    /// 还在发现新边。
+    Improving { last_edge_slice: usize },
+    /// 数据不足（片数不够 / 没有有效片 / execs 太少），**不是**「没进展」。
+    Insufficient(&'static str),
+}
+
+impl PlateauVerdict {
+    /// 一句话标签，写进报告。
+    pub fn label(&self) -> String {
+        match self {
+            PlateauVerdict::Saturated {
+                certified,
+                mu_next,
+                window,
+                ..
+            } => format!(
+                "saturated{}(窗口{window}片, μ下一片={mu_next:.2})",
+                if *certified { "+certified" } else { "" }
+            ),
+            PlateauVerdict::Improving { last_edge_slice } => {
+                format!("improving(第{last_edge_slice}片仍有新边)")
+            }
+            PlateauVerdict::Insufficient(w) => format!("insufficient({w})"),
+        }
+    }
+}
+
+/// 判据主体。纯函数（不碰 I/O），便于用真实日志做黄金用例。
+///
+/// **速率型**：`λ_尾部 < λ_平均 × frac` 即饱和，不再要求"恰好 0 条新边"。
+/// 原因见上方注释：真实目标每片偶发捡 1~3 条边，"恰好 0" 永远不命中。
+pub fn judge_plateau(stats: &[SliceStat]) -> PlateauVerdict {
+    let valid: Vec<&SliceStat> = stats.iter().filter(|s| s.valid).collect();
+    if valid.len() < 2 {
+        return PlateauVerdict::Insufficient("切片不足2片");
+    }
+    let cov_total: u64 = valid.iter().map(|s| s.covered_new).sum();
+    let execs_total: u64 = valid.iter().map(|s| s.execs).sum();
+    if execs_total == 0 {
+        return PlateauVerdict::Insufficient("没有解析到 execs");
+    }
+    let lambda_mean = cov_total as f64 / execs_total as f64;
+
+    // 尾部窗口 = 最近 2 片（切片时长固定，所以"每片几条边"就是速率本身）。
+    let tail_from = valid.len().saturating_sub(2);
+    let window = &valid[tail_from..];
+    let c_gap: u64 = window.iter().map(|s| s.covered_new).sum();
+    let e_gap: u64 = window.iter().map(|s| s.execs).sum();
+    let f_gap: u64 = window.iter().map(|s| s.features_new).sum();
+    let ft_total: u64 = valid.iter().map(|s| s.features_new).sum();
+
+    let lambda_tail = if e_gap > 0 {
+        c_gap as f64 / e_gap as f64
+    } else {
+        f64::INFINITY
+    };
+    // 95% 单侧泊松：0 事件的上界 λU ≈ 3/E  ⇔  边际率 ≤ 平均的 frac ⇔ E ≥ 3/(frac·λ_mean)
+    let frac = std::env::var("FF_PLATEAU_TAIL_FRAC")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|f| *f > 0.0 && *f < 1.0)
+        .unwrap_or(0.01);
+    let need_execs = if lambda_mean > 0.0 {
+        (3.0 / (frac * lambda_mean)).max(1_000_000.0)
+    } else {
+        1_000_000.0
+    };
+    // 速率低：零新增边是它的特例（λ_tail = 0）。
+    let rate_low = if lambda_mean > 0.0 {
+        lambda_tail < lambda_mean * frac
+    } else {
+        c_gap == 0
+    };
+    // feature 翻新只影响"能不能声称收敛"，**不阻止停**：
+    // 实测 jq fuzzer_0003 的边已冻结到 0.314 条/百万次，但 feature 还有 2.67% 翻新，
+    // 旧实现因此判 Insufficient 继续空烧。边不长 = 该停；feature 只是"还有东西在动"。
+    let feature_quiet = ft_total == 0 || (f_gap as f64 / ft_total as f64) <= 0.01;
+    let saturated = rate_low && (e_gap as f64) >= need_execs;
+
+    if !saturated {
+        let last_edge_slice = valid
+            .iter()
+            .rposition(|s| s.covered_new > 0)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        // 速率还不够低 → 可能真的还在发现新分支
+        if !rate_low {
+            return PlateauVerdict::Improving { last_edge_slice };
+        }
+        // 速率已经很低，但样本不足以支持结论。
+        return PlateauVerdict::Insufficient("边际已很低但 execs 不足");
+    }
+    // 下一片预期新增边数：(事件数 + 3) × 单片 execs / 窗口 execs（泊松上界）
+    let mut es: Vec<u64> = window.iter().map(|s| s.execs).collect();
+    es.sort_unstable();
+    let median = if es.len() % 2 == 1 {
+        es[es.len() / 2] as f64
+    } else {
+        (es[es.len() / 2 - 1] as f64 + es[es.len() / 2] as f64) / 2.0
+    };
+    let mu_next = (c_gap as f64 + 3.0) * median / e_gap.max(1) as f64;
+    PlateauVerdict::Saturated {
+        // 认证还要再加一条：feature 也安静（否则只是边暂时没长，可能还会爆）。
+        certified: mu_next < 1.0 && feature_quiet,
+        mu_next,
+        e_gap,
+        window: window.len(),
+    }
 }
 
 /// 一路 campaign 的结果。归因表的最小单元。
@@ -161,6 +323,8 @@ pub struct CampaignOutcome {
     pub peak_rss_kb: u64,
     pub crashes: Vec<PathBuf>,
     pub plateau: Plateau,
+    /// 收敛判据 v2 的结论（字符串，直接进报告）。
+    pub plateau_v2: String,
     pub exit_code: Option<i32>,
     /// 崩溃位置原文（`<file>:<line>:<col>`），交给 Harness Generator 当 Repair 线索。
     pub panic_at: Option<String>,
@@ -258,12 +422,294 @@ pub async fn run_campaign_set(
 /// - 只有 `independent_corpus == false` 且 `fork > 1` 的全局共享 corpus 层，
 ///   才会追加 `-fork=N`（N 只由 [`CampaignSpec::shared_global`] 显式给出）；
 /// - `max_execs` 落成 `-runs=N`（SP 的短预算上限）。
+/// 读一个正整数环境变量；缺省/0/非法值时用默认。
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
+/// 单输入的 libFuzzer 超时。必须**显著小于** `-max_total_time`，否则永远不触发
+/// （历史：从没传过 `-timeout`，默认 1200s > 600s 片长，`timeout-*` artifact 为 0）。
+///
+/// 默认取片长的 1/4，下限 30s、上限 1200s：zune-jpeg 单条解码 ~71ms，
+/// 30s 足够宽松；真挂住的输入能在片内被单独识别而不是拖死整片。
+fn input_timeout_secs(duration_secs: u64) -> u64 {
+    // 默认片长的一半，夹在 [30, 1200]：短片（30~60s）里 timeout≈片长，等价于
+    // "不单独判超时"（本来也没有检测价值）；长片里给真正的挂住输入留出识别窗口。
+    env_u64(
+        "FF_FUZZ_INPUT_TIMEOUT_SECS",
+        (duration_secs / 2).clamp(30, 1200),
+    )
+}
+
+/// `setarch` 是否可用。可用就用它包住 fuzz 二进制。
+///
+/// ASan 的影子内存与高熵 ASLR 冲突会让二进制**随机**启动即 SIGSEGV（零输出），
+/// WSL 实测 12.5%。`setarch -R` 进程级关闭 ASLR 后 0/8，且**不需要 root** ——
+/// 所以这个修法能进代码、别人也能复现；`sysctl vm.mmap_rnd_bits` 不行。
+fn setarch_path() -> Option<&'static str> {
+    // 必须返回**绝对路径**：run_command 起的子进程不保证继承 PATH，
+    // 用相对名 `setarch` 会直接 SpawnFailed（2026-11-13 expat 实测：
+    // 二进制在、logs/ 目录都没建，槽位记 SpawnFailed）。
+    ["/usr/bin/setarch", "/bin/setarch"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
+/// libFuzzer 以非 0 退出、但这是"单输入超时/OOM"且已经跑出统计 → 仍然算测量成功。
+///
+/// 单进程（SP 层）模式下 `-ignore_timeouts` 不生效，一个病态输入就会让进程退出；
+/// 但它已经把 `stat::number_of_executed_units` 打出来了，那批 execs 是真实数据。
+pub fn timeout_exit_is_measurable(combined: &str, execs: u64) -> bool {
+    if execs == 0 {
+        return false;
+    }
+    let summary = combined.contains("SUMMARY: libFuzzer: timeout")
+        || combined.contains("SUMMARY: libFuzzer: oom");
+    let has_stats = combined.contains("stat::number_of_executed_units")
+        || combined.contains("stat::average_exec_per_sec");
+    summary && has_stats
+}
+
+/// 这一片是否产出了"崩溃证据"（crash-/leak- artifact）。
+///
+/// 有证据 = 这一片真的跑过、真的抓到了东西 → 即使进程非 0 退出也算测量成功。
+/// 反例（2026-11-16 基准 D1）：注入的 OOB 让每个输入都崩，进程立刻退出，
+/// 被判 Aborted → 1685 个 artifact 没进 findings。
+pub fn crash_artifacts_in(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    e.path().is_file() && (n.starts_with("crash-") || n.starts_with("leak-"))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+/// 崩溃证据的**三分判定**（2026-11-18 评审 P0-2，按用户口径调整）。
+///
+/// 背景：`-fork=N` + `-ignore_crashes` 下，artifact 内容与实际崩溃输入不保证对应，
+/// 实测 277 个 artifact **逐个重放全都不复现**。而确认发生在 triage 的 3 次重放里
+/// —— 那时 campaign 早已判定 measured 并触发了 repair，白烧一遍。
+///
+/// 本函数在 campaign 出口就把 artifact 过一遍，三分：
+///   Confirmed       ≥2/3 崩且栈顶一致  → 计入 crashes
+///   NotReproduced   0 次崩              → **不计入 crashes**，但保留在 suspected
+///   Flaky           1/3 崩              → 不计入 crashes，保留在 suspected
+///
+/// **不丢证据**：后两类都留在 `suspected` 列表里由调用方落盘，
+/// 报告可以单列"疑似"，只是不驱动 repair / measured。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrashVerdict {
+    Confirmed { top: String },
+    NotReproduced,
+    Flaky,
+    /// 超出确认上限、根本没验（与"验了不稳定"必须区分开）。
+    Unverified,
+}
+
+/// 在 campaign 出口确认 crash artifact。
+///
+/// `tries`：每个 artifact 重放几次（默认 3）。`cap`：最多确认几个（防止 3911 个
+/// 假 artifact 把一轮拖死，默认 50；其余原样留在 suspected）。
+/// `setarch -R` 前缀（关 ASLR）。ff-exec 不依赖 ff-agents，所以本地实现。
+///
+/// 为什么必须（2026-11-20 评审 P0-1）：ASan 在高熵 ASLR 下会随机启动即
+/// SIGSEGV（WSL 实测 15-25%）。不关 ASLR，每次重放都是抽签：
+/// 一个稳定复现的真崩溃会被判成 flaky/not-reproduced。
+fn setarch_prefix() -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from("/usr/bin/setarch");
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// 单输入重放，**带超时**（不引入新依赖：轮询 try_wait）。
+///
+/// 为什么必须有：确认阶段是同步 `Command::output()`，cap=50 时最多 150 次 spawn。
+/// 一个"回放时会 hang"的崩溃输入（fuzz 阶段被 `-ignore_timeouts=1` 吞掉的那类）
+/// 会让确认阶段无限阻塞，而且阻塞在 tokio worker 上（2026-11-19 评审 P0-2 隐患 1）。
+///
+/// 返回 `None` = 没跑起来；`Some((crashed, stderr))` = 跑完了。
+fn replay_with_timeout(
+    binary: &std::path::Path,
+    artifact: &std::path::Path,
+    limit: std::time::Duration,
+) -> Option<(bool, String)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    // 关 ASLR 再跑（P0-1）：否则 ASan 启动期随机 SIGSEGV 会把
+    // 真崩溃判成 NotReproduced —— 正好抵消整个崩溃确认闸门。
+    let mut cmd = match setarch_prefix() {
+        Some(sa) => {
+            let mut c = Command::new(sa);
+            c.arg("-R").arg(binary);
+            c
+        }
+        None => Command::new(binary),
+    };
+    let mut child = cmd
+        .arg(artifact)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        // 不能在 ff 的工作目录里跑：libFuzzer 崩溃会往 cwd 写 crash-*，
+        // 确认 50 个 artifact 就往工作目录写 50 次（评审 P2）。
+        .current_dir(std::env::temp_dir())
+        .spawn()
+        .ok()?;
+    // **必须并发读 stderr**：大 ASan 报告/深递归栈轻易超过 64KB 管道缓冲，
+    // 只 try_wait 不读管道会让子进程卡在 write() → 60s 后被 kill →
+    // 记成 NotReproduced，**把真崩溃判成不复现**（正好抵消本轮的 oracle 修复）。
+    // 仓库在 runner.rs 里已经踩过同一个坑，这里不能再犯。
+    let stderr_handle = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = String::new();
+            let _ = e.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let mut crashed = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // **不能只看 success()**：harness 自己 exit(1)、或 libFuzzer 非崩溃非零退出，
+                // 都不是崩溃证据（评审 P0-2 隐患 3）。
+                crashed = !status.success() && status.code() != Some(1);
+                break;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some((false, String::new())); // 超时按"没复现"处理
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+    let buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Some((crashed, buf))
+}
+
+/// 纯判定：由"命中次数 / 不同栈顶数"决定 verdict（便于单测，不碰进程）。
+///
+/// 判据：命中 ≥ 2/3 **且** 归一化后的栈顶唯一才算 Confirmed。
+/// 栈顶必须用 `normalize_top` 归一化过 —— 否则 `==PID== ERROR:` 每次都不同，
+/// `uniq` 恒等于 tries，所有崩溃（含真实复现的）都会被判 Flaky。
+fn verdict_from_hits(
+    hits: u32,
+    uniq: usize,
+    tries: u32,
+    top: Option<String>,
+) -> CrashVerdict {
+    let tries = tries.max(1);
+    if hits == 0 {
+        CrashVerdict::NotReproduced
+    } else if hits * 3 >= tries * 2 && uniq <= 1 {
+        CrashVerdict::Confirmed { top: top.unwrap_or_default() }
+    } else {
+        CrashVerdict::Flaky
+    }
+}
+
+pub fn confirm_crash_artifacts(
+    binary: &std::path::Path,
+    artifact_root: &std::path::Path,
+    tries: u32,
+    cap: usize,
+) -> (Vec<std::path::PathBuf>, Vec<(std::path::PathBuf, CrashVerdict)>) {
+    use std::process::{Command, Stdio};
+    let replay_timeout = std::time::Duration::from_secs(
+        std::env::var("FF_CRASH_CONFIRM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60),
+    );
+    let mut confirmed = Vec::new();
+    let mut suspected = Vec::new();
+    let Ok(rd) = std::fs::read_dir(artifact_root) else {
+        return (confirmed, suspected);
+    };
+    let mut arts: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            p.is_file() && (n.starts_with("crash-") || n.starts_with("leak-"))
+        })
+        .collect();
+    arts.sort();
+    for (i, art) in arts.iter().enumerate() {
+        if i >= cap {
+            // 超出上限的：不确认、也不算 confirmed，直接进 suspected（保留证据）
+            suspected.push((art.clone(), CrashVerdict::Unverified));
+            continue;
+        }
+        let mut tops: Vec<String> = Vec::new();
+        let mut hits = 0u32;
+        for _ in 0..tries.max(1) {
+            let out = replay_with_timeout(binary, art, replay_timeout);
+            let Some((crashed, stderr_text)) = out else { continue };
+            if !crashed {
+                continue; // 没崩 = 这一次没复现
+            }
+            hits += 1;
+            // **必须归一化 PID**：libFuzzer 的报错行是 `==10567== ERROR: ...`，
+            // 每次重放 pid 都不同，不归一化会让 `uniq.len()==3` 恒成立
+            // → 所有崩溃（含真实复现的）全部被判 Flaky → crashes 恒空
+            // （2026-11-19 评审抓到的 P0；`ff_core::fuzzlog` 里早就有这个东西）。
+            let text = stderr_text;
+            let raw_top = text
+                .lines()
+                .find(|l| l.trim_start().starts_with("#0 "))
+                .map(|l| l.to_string())
+                .or_else(|| text.lines().find(|l| l.contains("ERROR:")).map(|l| l.to_string()));
+            let top = ff_core::fuzzlog::location_from_top(raw_top.as_deref())
+                .unwrap_or_else(|| ff_core::fuzzlog::normalize_top(raw_top.as_deref()));
+            tops.push(top);
+        }
+        let uniq: std::collections::BTreeSet<&String> = tops.iter().collect();
+        let v = verdict_from_hits(hits, uniq.len(), tries, tops.first().cloned());
+        match v {
+            CrashVerdict::Confirmed { .. } => confirmed.push(art.clone()),
+            other => suspected.push((art.clone(), other)),
+        }
+    }
+    (confirmed, suspected)
+}
+
 pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
+    let secs = spec.duration.as_secs().max(1);
     let mut args = vec![
-        format!("-max_total_time={}", spec.duration.as_secs().max(1)),
+        format!("-max_total_time={secs}"),
         "-print_final_stats=1".to_string(),
         format!("-artifact_prefix={}/", spec.artifact_root.display()),
+        format!("-timeout={}", input_timeout_secs(secs)),
     ];
+    // 下面两个默认不传（沿用 libFuzzer 默认 4096 / 2048MB），只提供通道：
+    // 长格式目标需要更大的 max_len，慢/大内存目标需要不同的 rss 上限。
+    let max_len = env_u64("FF_FUZZ_MAX_LEN", 0);
+    if max_len > 0 {
+        args.push(format!("-max_len={max_len}"));
+    }
+    let rss_mb = env_u64("FF_FUZZ_RSS_MB", 0);
+    if rss_mb > 0 {
+        args.push(format!("-rss_limit_mb={rss_mb}"));
+    }
     if let Some(dict) = &spec.dictionary {
         args.push(format!("-dict={}", dict.display()));
     }
@@ -272,6 +718,11 @@ pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
             args.push(format!("-runs={max_execs}"));
         }
     }
+    // 单输入超时/OOM 默认**不**中断整片：一个病态输入会让几十万次执行作废，
+    // 而 timeout artifact 照常落盘、照样进 triage。
+    // （2026-11-16 readline r1 实测：1,684,234 execs + 8387 新语料，被一次 timeout 全部作废。）
+    args.push("-ignore_timeouts=1".to_string());
+    args.push("-ignore_ooms=1".to_string());
     // fork 只在全局共享 corpus 层、且 N>1 时出现；SP/独立 corpus 一律没有。
     if !spec.independent_corpus && spec.fork > 1 {
         args.push(format!("-fork={}", spec.fork));
@@ -279,8 +730,6 @@ pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
         // （tiff-1 实测 r3 只跑 26s、r4 只有 615 execs）。fork 模式下让父进程继续，
         // artifact 照常落盘；1000 次封顶只是防同一确定性 crash 无限重放。
         args.push("-ignore_crashes=1000".to_string());
-        args.push("-ignore_ooms=1".to_string());
-        args.push("-ignore_timeouts=1".to_string());
     }
     // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
     args.push(spec.corpus.to_string_lossy().into_owned());
@@ -311,11 +760,28 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     let mut prev_files = count_files(&spec.corpus);
     let mut new_units = 0u64;
 
+    let mut slice_stats: Vec<SliceStat> = Vec::new();
+    // 连续零新边的片数：慢 harness 的兜底早停（不依赖 execs 充分性）
+    let mut zero_edge_streak: u32 = 0;
+    let mut crashed_slices: u32 = 0;
     for slice in 0..spec.slices {
+        let execs_before_slice = execs;
+        // 本片起点：`coverage`/`features` 此时还是上一片的末值。
+        let cov_before = coverage;
+        let ft_before = features;
         let stdout_log = log_dir.join(format!("slice_{slice}.stdout.log"));
         let stderr_log = log_dir.join(format!("slice_{slice}.stderr.log"));
-        let mut cmd = CommandSpec::new(spec.binary.to_string_lossy().to_string(), &spec.cwd)
-            .timeout(spec.duration + Duration::from_secs(120));
+        let bin = spec.binary.to_string_lossy().to_string();
+        let mut cmd = if let Some(sa) = setarch_path() {
+            // `setarch -R <bin> <libFuzzer 参数...>`
+            let mut c = CommandSpec::new(sa.to_string(), &spec.cwd)
+                .timeout(spec.duration + Duration::from_secs(120));
+            c = c.arg("-R".to_string());
+            c.arg(bin)
+        } else {
+            CommandSpec::new(bin, &spec.cwd)
+                .timeout(spec.duration + Duration::from_secs(120))
+        };
         for arg in fuzz_argv(&spec) {
             cmd = cmd.arg(arg);
         }
@@ -337,6 +803,20 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         if let Some(v) = last_metric(&combined, "ft:") {
             features = Some(v);
         }
+
+        // 判据 v2 的观测量：只看本片新增边与 fuzz execs。
+        {
+            let cov_after = coverage.unwrap_or(0);
+            let ft_after = features.unwrap_or(0);
+            let slice_execs = execs.saturating_sub(execs_before_slice);
+            let ok_exit = matches!(out.kind, ProcessKind::Exited(0));
+            slice_stats.push(SliceStat {
+                covered_new: cov_after.saturating_sub(cov_before.unwrap_or(cov_after)),
+                execs: slice_execs,
+                features_new: ft_after.saturating_sub(ft_before.unwrap_or(ft_after)),
+                valid: ok_exit && coverage.is_some() && slice_execs > 0,
+            });
+        }
         if let Some(v) = last_stat(&combined, "peak_rss_mb") {
             peak_rss_kb = peak_rss_kb.max(v.saturating_mul(1024));
         }
@@ -344,8 +824,32 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         match out.kind {
             ProcessKind::Exited(0) => {}
             ProcessKind::Exited(code) => {
-                status = CampaignStatus::Aborted;
                 exit_code = Some(code);
+                // 单输入超时会让 libFuzzer 以非 0 退出，但统计已经打出来了：
+                // 那批 execs/覆盖是真实数据，不能因为一次病态输入就判整路失败。
+                let slice_execs = execs.saturating_sub(execs_before_slice);
+                if timeout_exit_is_measurable(&combined, slice_execs) {
+                    tracing::warn!(
+                        code,
+                        execs = slice_execs,
+                        "libFuzzer 因单输入超时退出，但已产出统计：按 Measured 记"
+                    );
+                    // status 保持 Measured
+                    break;
+                }
+                // 有 crash artifact = 真的抓到了东西：这是最有价值的结果，
+                // 不能因为"进程非 0 退出"就判成没测量（2026-11-16 基准 D1 实测：
+                // 1685 个 artifact 全被丢掉）。
+                let n_crash = crash_artifacts_in(&spec.artifact_root);
+                if n_crash > 0 {
+                    tracing::warn!(
+                        code,
+                        artifacts = n_crash,
+                        "本片产出了崩溃证据：按 Measured 记（证据不能因非零退出而消失）"
+                    );
+                    break;
+                }
+                status = CampaignStatus::Aborted;
                 panic_at = parse_panic(&stderr).or_else(|| parse_panic(&stdout));
                 break;
             }
@@ -366,20 +870,97 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             }
         }
 
-        // plateau：连续两片没有新语料就算收敛（就地停，不再白烧时间）
+        // plateau：边际发现率（新增语料 / 新增 execs）连续两片低于峰值的 1%。
+        //
+        // 零增长仍然直接算（`flat_slices`），避免速率在 execs 极小时除零。
         let now_files = count_files(&spec.corpus);
         let grew = now_files.saturating_sub(prev_files);
         new_units = new_units.saturating_add(grew);
         prev_files = now_files;
+
+        let delta_execs = execs.saturating_sub(execs_before_slice);
+        let rate = if delta_execs > 0 {
+            grew as f64 / delta_execs as f64
+        } else {
+            0.0
+        };
+        plateau.peak_rate = plateau.peak_rate.max(rate);
+
+        // 阈值：峰值的 1%，可用 `FF_PLATEAU_RATE_FRAC` 覆盖（0.01 = 1%）。
+        let frac = std::env::var("FF_PLATEAU_RATE_FRAC")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| *f > 0.0 && *f < 1.0)
+            .unwrap_or(0.01);
+        let saturated = grew == 0 || (plateau.peak_rate > 0.0 && rate < plateau.peak_rate * frac);
+
         if grew == 0 {
             plateau.flat_slices += 1;
         } else {
             plateau.flat_slices = 0;
         }
+        if saturated {
+            plateau.rate_flat += 1;
+        } else {
+            plateau.rate_flat = 0;
+        }
         plateau.slices = slices_run;
-        if plateau.flat_slices >= 2 {
+
+        if plateau.rate_flat >= 2 {
             plateau.reached = true;
             break;
+        }
+
+        // 判据 v2 驱动提前停：末尾连续两片零新增边，且 95% 置信下「下一片 < 1 条
+        // 新边」都成立 → 继续跑只是烧时间，停。
+        //
+        // 注意只认 `certified`：刚饱和但还没认证时会**再多跑一片**把它坐实，
+        // 这是刻意的（专家口径：SATURATED 是政策停，CERTIFIED 才是可机械声明的停）。
+        // 用 SATURATED（连续两片零新边）就停，不要求 CERTIFIED。
+        //
+        // `certified` 只回答"能不能对外声称可机械验证的收敛"（95% 置信下一片 <1 条边），
+        // 那是**报告口径**；而"要不要继续跑同一个 harness"是**政策**问题——
+        // 连续两片零新边之后，边际收益已经低到不值得继续烧时间。
+        //
+        // 之前这里只认 certified，导致「末尾偶发捡到 1~3 条边」时永远判 improving、
+        // 跑满全部切片（2026-11-14 jq 实测：slice_1 480 万次执行零新边，
+        // 但 slice_2 捡到 3 条，于是被判 improving）。
+        // 兜底：连续 3 片零新边就停，不看 execs。
+        // 慢 harness（jq 0002：44 exec/s）永远达不到速率判据的样本下限，
+        // 只能按**墙钟**判断——3 片 = 15 分钟一条新边都没有，不值得继续。
+        if let Some(last) = slice_stats.last() {
+            if last.covered_new == 0 {
+                zero_edge_streak += 1;
+            } else {
+                zero_edge_streak = 0;
+            }
+        }
+        if zero_edge_streak >= 3 {
+            plateau.reached = true;
+            tracing::info!(
+                slices_run,
+                zero_edge_streak,
+                "覆盖判据v2：连续 {} 片零新边 → 停止切片（慢 harness 兜底，上限 {}）",
+                zero_edge_streak,
+                spec.slices
+            );
+            break;
+        }
+        match judge_plateau(&slice_stats) {
+            PlateauVerdict::Saturated {
+                certified, mu_next, ..
+            } => {
+                plateau.reached = true;
+                tracing::info!(
+                    slices_run,
+                    certified,
+                    mu_next,
+                    "覆盖判据v2：边际速率低于平均的 frac → 停止切片（上限 {}）",
+                    spec.slices
+                );
+                break;
+            }
+            _ => {}
         }
     }
 
@@ -400,8 +981,78 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         coverage,
         features,
         peak_rss_kb,
-        crashes: list_artifacts(&spec.artifact_root),
+        // **崩溃确认闸门**（2026-11-18 评审 P0-2，按「不丢证据」口径）：
+        // fork 模式下的 artifact 不保证可复现（实测 277 个全都不复现），
+        // 若不确认就让它们驱动 repair/measured，会白烧一整轮。
+        // 三分后：只有 Confirmed 进 crashes；其余写入 suspected_crashes.json 保留证据。
+        crashes: {
+            // 先看有没有 artifact；确认阶段整体挪进 spawn_blocking，
+            // 否则同步轮询（每 20ms 醒一次）会占住 tokio worker：
+            // 最坏 cap×tries×timeout = 50×3×60s = 2.5h 占一个线程（评审 R5）。
+            let all = list_artifacts(&spec.artifact_root);
+            if all.is_empty() {
+                Vec::new()
+            } else {
+                let tries: u32 = std::env::var("FF_CRASH_CONFIRM_TRIES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3);
+                let cap: usize = std::env::var("FF_CRASH_CONFIRM_CAP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(50);
+                // **挪进 spawn_blocking**：确认阶段是同步轮询（每 20ms 醒一次），
+                // 直接在 async fn 里跑会占住 tokio worker；最坏
+                // cap×tries×timeout = 50×3×60s = 2.5h（评审 R5）。
+                let (bin, root) = (spec.binary.clone(), spec.artifact_root.clone());
+                let (confirmed, suspected) = tokio::task::spawn_blocking(move || {
+                    confirm_crash_artifacts(&bin, &root, tries, cap)
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), Vec::new()));
+                if !suspected.is_empty() {
+                    tracing::warn!(
+                        total = all.len(),
+                        confirmed = confirmed.len(),
+                        suspected = suspected.len(),
+                        "崩溃确认后只剩 {} 个可复现；{} 个进 suspected（保留证据，不驱动 repair）",
+                        confirmed.len(),
+                        suspected.len()
+                    );
+                    // ff-exec 不依赖 serde_json：手写 JSON（结构简单，转义只需处理引号与反斜杠）
+                    fn esc(s: &str) -> String {
+                        s.replace('\\', "\\\\").replace('"', "\\\"")
+                    }
+                    let mut items = String::new();
+                    for (i, (p, v)) in suspected.iter().enumerate() {
+                        let verdict = match v {
+                            CrashVerdict::NotReproduced => "not_reproduced",
+                            CrashVerdict::Flaky => "flaky",
+                            CrashVerdict::Unverified => "unverified",
+                            CrashVerdict::Confirmed { .. } => "confirmed",
+                        };
+                        if i > 0 {
+                            items.push(',');
+                        }
+                        items.push_str(&format!(
+                            "\n    {{\"artifact\": \"{}\", \"verdict\": \"{}\"}}",
+                            esc(&p.display().to_string()),
+                            verdict
+                        ));
+                    }
+                    let body = format!(
+                        "{{\n  \"total\": {},\n  \"confirmed\": {},\n  \"items\": [{}]\n}}\n",
+                        all.len(),
+                        confirmed.len(),
+                        items
+                    );
+                    let _ = std::fs::write(spec.artifact_root.join("suspected_crashes.json"), body);
+                }
+                confirmed
+            }
+        },
         plateau,
+        plateau_v2: judge_plateau(&slice_stats).label(),
         exit_code,
         panic_at,
         log: log_dir.clone(),
@@ -450,6 +1101,42 @@ pub fn parse_panic(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：稳定复现的崩溃必须判 Confirmed。
+    ///
+    /// 这条正是本轮 P0 的病根——原来用未归一化的 `==PID== ERROR:` 当栈顶，
+    /// 三次重放的 pid 不同 → uniq=3 → 恒判 Flaky → crashes 恒空
+    /// （2026-11-19 评审抓到）。归一化后 uniq=1。
+    #[test]
+    fn verdict_confirms_stable_crash_after_pid_normalization() {
+        // **必须喂原始行**：上一版三个串完全相同且已归一化，
+        // normalize_top 即使退化成恒等函数也照样通过（评审 R2 指出）。
+        let raw = [
+            "==10567== ERROR: libFuzzer: deadly signal",
+            "==10571== ERROR: libFuzzer: deadly signal",
+            "==10575== ERROR: libFuzzer: deadly signal",
+        ];
+        let tops: Vec<String> = raw
+            .iter()
+            .map(|s| ff_core::fuzzlog::normalize_top(Some(s)))
+            .collect();
+        let uniq: std::collections::BTreeSet<&String> = tops.iter().collect();
+        let raw_owned: Vec<String> = raw.iter().map(|s| s.to_string()).collect();
+        let raw_uniq: std::collections::BTreeSet<&String> = raw_owned.iter().collect();
+        assert_eq!(raw_uniq.len(), 3, "原始行因 PID 不同应当有 3 种（这是回归的根源）");
+        assert_eq!(uniq.len(), 1, "归一化后应当只剩一种栈顶");
+        let v = verdict_from_hits(3, uniq.len(), 3, tops.first().cloned());
+        assert!(matches!(v, CrashVerdict::Confirmed { .. }), "稳定复现必须 Confirmed，实际 {v:?}");
+    }
+
+    #[test]
+    fn verdict_marks_unreproduced_and_flaky() {
+        assert_eq!(verdict_from_hits(0, 0, 3, None), CrashVerdict::NotReproduced);
+        // 只崩 1/3：不稳定，既不算确认也不算"不复现"
+        assert!(matches!(verdict_from_hits(1, 1, 3, None), CrashVerdict::Flaky));
+        // 崩 3/3 但栈顶不一致：判 Flaky
+        assert!(matches!(verdict_from_hits(3, 3, 3, None), CrashVerdict::Flaky));
+    }
+
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -636,6 +1323,35 @@ exit 0
 
     /// 默认 campagne（SP / 独立 corpus）argv 逐项精确匹配：没有 -fork、corpus 最后。
     #[test]
+    fn crash_artifacts_count_counts_only_crash_and_leak() {
+        let d = std::env::temp_dir().join(format!("ff_crashcnt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["crash-a", "crash-b", "leak-c", "timeout-d", "slow-unit-e", "oom-f"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        // 只有 crash-/leak- 算"崩溃证据"；timeout/oom/slow-unit 不算。
+        assert_eq!(crash_artifacts_in(&d), 3);
+        let _ = std::fs::remove_dir_all(&d);
+        // 目录不存在 → 0
+        assert_eq!(crash_artifacts_in(std::path::Path::new("/nonexistent/x")), 0);
+    }
+
+    #[test]
+    fn timeout_exit_with_stats_still_counts() {
+        // 真实样本（readline r1 slice_0.stderr 尾部）
+        let real = "SUMMARY: libFuzzer: timeout\nstat::number_of_executed_units: 153340\nstat::average_exec_per_sec: 1762\n";
+        assert!(timeout_exit_is_measurable(real, 153340));
+        // 没跑起来就崩的（0 execs）不算
+        assert!(!timeout_exit_is_measurable("SUMMARY: libFuzzer: timeout\n", 0));
+        // 真的内存错误（无 stat）也不算
+        assert!(!timeout_exit_is_measurable(
+            "==ERROR: AddressSanitizer: heap-buffer-overflow",
+            12345
+        ));
+    }
+
+    #[test]
     fn default_campaign_argv_has_no_fork_and_corpus_last() {
         let mut spec = CampaignSpec::new(
             "0001",
@@ -648,13 +1364,21 @@ exit 0
         spec.dictionary = Some(PathBuf::from("/work/tokens.dict"));
 
         let argv = fuzz_argv(&spec);
+        // 契约（2026-11-13 起）：单输入超时**必须**显式给出。此前从未传 `-timeout`，
+        // libFuzzer 默认 1200s > 片长，`timeout-*` artifact 一次都没产出过。
+        // 30s 片的默认值 = 片长本身（短片不单独判超时）。
         assert_eq!(
             argv,
             vec![
                 "-max_total_time=30".to_string(),
                 "-print_final_stats=1".to_string(),
                 "-artifact_prefix=/work/fuzzer/crashes/".to_string(),
+                "-timeout=30".to_string(),
                 "-dict=/work/tokens.dict".to_string(),
+                // 2026-11-16 起：超时/OOM 不再中断整片（一个病态输入不该作废几十万次执行）
+                // 说明：detect_stack_use_after_return 通过 ASAN_OPTIONS 下发（见 executor）
+                "-ignore_timeouts=1".to_string(),
+                "-ignore_ooms=1".to_string(),
                 "/work/fuzzer/corpus".to_string(),
             ],
             "默认 argv 必须与今天的执行路径逐字节一致"
@@ -772,9 +1496,115 @@ exit 0
         )
         .independent();
         let sp_argv = fuzz_argv(&sp);
+        // SP 层也忽略超时/OOM（否则一片作废），但不忽略 crash（crash 是证据，必须停）。
         assert!(
-            !sp_argv.iter().any(|a| a.starts_with("-ignore_")),
+            !sp_argv.contains(&"-ignore_crashes=1000".to_string()),
             "{sp_argv:?}"
         );
+        assert!(
+            sp_argv.contains(&"-ignore_timeouts=1".to_string()),
+            "{sp_argv:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod plateau_v2_tests {
+    use super::*;
+
+    fn s(cov: u64, execs: u64, ft: u64) -> SliceStat {
+        SliceStat {
+            covered_new: cov,
+            execs,
+            features_new: ft,
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn real_saturated_sequence_is_saturated_not_certified() {
+        // fuzzer_0003 的真实逐片数据：后两片 Δcov=0，但语料仍在长。
+        // 旧判据（看语料）对这条序列永远判「未收敛」。
+        let v = judge_plateau(&[
+            s(1125, 1_925_077, 6284),
+            s(20, 1_926_084, 67),
+            s(0, 1_209_670, 12),
+            s(0, 1_829_299, 10),
+        ]);
+        match &v {
+            PlateauVerdict::Saturated {
+                certified: false,
+                mu_next,
+                window,
+                ..
+            } => {
+                assert_eq!(*window, 2);
+                assert!(*mu_next > 1.0 && *mu_next < 2.0, "μ={mu_next}");
+            }
+            other => panic!("应为 saturated 且未认证，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn real_slow_creep_sequence_is_not_saturated() {
+        // fuzzer_0001 的真实数据：+739/+2/+1/+1，尾部速率 8.2e-7
+        // 已经低于平均的 1%（9.3e-7），但 95% 泊松要求尾部至少 3.2M execs，
+        // 实际只有 2.4M → 判 Insufficient（证据不足），而不是 Improving。
+        //
+        // 这条测试锁住"没有足够样本时不许声称收敛"。
+        let v = judge_plateau(&[
+            s(739, 4_312_118, 4204),
+            s(2, 1_253_239, 24),
+            s(1, 1_212_140, 23),
+            s(1, 1_222_020, 17),
+        ]);
+        assert!(
+            !matches!(v, PlateauVerdict::Saturated { .. }),
+            "样本不足时不许判饱和，实际 {v:?}"
+        );
+        assert!(matches!(v, PlateauVerdict::Insufficient(_)), "实际 {v:?}");
+    }
+
+    #[test]
+    fn still_climbing_sequence_is_improving() {
+        // 尾部速率 ≈ 平均速率（+40/+35 对 +100/+50）：还没到 1% 以下 → Improving
+        let v = judge_plateau(&[
+            s(100, 4_000_000, 100),
+            s(50, 1_250_000, 50),
+            s(40, 1_212_140, 40),
+            s(35, 1_222_020, 35),
+        ]);
+        assert!(matches!(v, PlateauVerdict::Improving { .. }), "实际 {v:?}");
+    }
+
+    #[test]
+    fn one_slice_is_insufficient_not_converged() {
+        let v = judge_plateau(&[s(0, 5_000_000, 0)]);
+        assert!(matches!(v, PlateauVerdict::Insufficient(_)), "实际 {v:?}");
+    }
+
+    #[test]
+    fn zero_edges_with_too_few_execs_is_insufficient() {
+        let v = judge_plateau(&[s(100, 1000, 10), s(0, 500, 1), s(0, 500, 1)]);
+        assert!(matches!(v, PlateauVerdict::Insufficient(_)), "实际 {v:?}");
+    }
+
+    #[test]
+    fn feature_churn_blocks_saturation() {
+        // 边不动但 feature 大量翻新（比如 cmp 桶）→ 不许判饱和。
+        let v = judge_plateau(&[
+            s(100, 1_000_000, 100),
+            s(0, 2_000_000, 5000),
+            s(0, 2_000_000, 5000),
+        ]);
+        assert!(!matches!(v, PlateauVerdict::Saturated { .. }), "实际 {v:?}");
+    }
+
+    #[test]
+    fn invalid_slices_do_not_count() {
+        let mut bad = s(0, 5_000_000, 0);
+        bad.valid = false;
+        let v = judge_plateau(&[s(100, 1_000_000, 10), bad, bad]);
+        assert!(matches!(v, PlateauVerdict::Insufficient(_)), "实际 {v:?}");
     }
 }

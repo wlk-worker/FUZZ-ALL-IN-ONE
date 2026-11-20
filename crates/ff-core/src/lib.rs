@@ -4,15 +4,18 @@
 //! 所有跨 crate 的接口都定义在 `traits` 模块里，**只有 Lead 能改**。
 
 pub mod blocker;
+pub mod build;
 pub mod budget;
 pub mod config;
 pub mod coverage;
+pub mod crash;
 pub mod error;
 pub mod evidence;
 pub mod exec;
 pub mod fuzzlog;
 pub mod harness;
 pub mod ids;
+pub mod lex;
 pub mod outcome;
 pub mod profile;
 pub mod signals;
@@ -21,13 +24,16 @@ pub mod state;
 pub mod target;
 pub mod traits;
 
+pub use build::*;
 pub use budget::*;
 pub use config::*;
 pub use coverage::*;
+pub use crash::*;
 pub use error::*;
 pub use exec::*;
 pub use harness::*;
 pub use ids::*;
+pub use lex::Dialect;
 pub use outcome::*;
 pub use profile::*;
 pub use signals::*;
@@ -35,4 +41,4 @@ pub use state::*;
 pub use traits::*;
 
 /// 契约版本。任何字段/方法签名变更都必须递增。
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 4;

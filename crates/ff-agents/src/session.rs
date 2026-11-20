@@ -35,12 +35,49 @@ fn llm_request_budget() -> Duration {
 }
 
 /// 一次 send_agent_task 派活的硬超时；必须大于单个 agent 的 stage budget。
-fn dispatch_budget() -> Duration {
-    env_secs("FF_DISPATCH_TIMEOUT_SECS", 1800)
+/// 派活用的规范名 → [`AgentKind`]。未知名字走 `stage_budget` 的默认分支（600s）。
+fn kind_for(canonical: Option<&str>) -> AgentKind {
+    match canonical {
+        Some("harness") => AgentKind::Harness,
+        Some("seed") => AgentKind::Seed,
+        Some("coverage") => AgentKind::Coverage,
+        // Executor/Crash 等没有独立软预算，走 stage_budget 的默认 600s 分支。
+        _ => AgentKind::Crash,
+    }
+}
+
+fn dispatch_budget(canonical: Option<&str>) -> Duration {
+    // 硬超时 = 该 agent 的阶段软预算 + 余量。
+    //
+    // 不能用一个全局常数：各阶段预算差 3 倍（Seed 300s / Coverage 480s / Harness 900s）。
+    // 写死 1800 的话，Seed agent 卡住也要干等 30 分钟——它本来只该干 5 分钟。
+    //
+    // `FF_DISPATCH_TIMEOUT_SECS` 仍可整体覆盖（调试/长会话需要时）。
+    if let Ok(raw) = std::env::var("FF_DISPATCH_TIMEOUT_SECS") {
+        if let Ok(n) = raw.parse::<u64>() {
+            if n >= 60 {
+                return Duration::from_secs(n);
+            }
+        }
+    }
+    // executor 跑的是 campaign 本体，墙钟 ≈ `--fuzz-secs`，可能远超任何 agent 的
+    // 阶段预算。之前 `kind_for` 把它落到 `_ => Crash`（600+300=900s），
+    // `--fuzz-secs > 900` 时会把 Rust 主路径的合法 campaign 腰斩（审查 P1-5）。
+    if matches!(canonical, Some("executor")) {
+        return env_secs("FF_DISPATCH_EXECUTOR_SECS", 1800);
+    }
+    crate::orchestrator::stage_budget(kind_for(canonical)) + env_secs("FF_DISPATCH_MARGIN_SECS", 300)
 }
 
 /// 注入给 agent 的"下一步必须给出三段式推理"提醒。
 pub const NEXT_ACTION_PLANNING: &str = "**ACTION PLANNING**: 用 Reasoning / Thought / Action 三段说明下一步；一次只做一个动作。";
+
+/// 连续多少轮"一次工具都没调用"就终止会话。
+///
+/// 3 而不是 2：2026-11-14 实测，3 路 harness 在 epoch 13（已花 162K/450K 预算）时
+/// 只因连续 2 轮没调工具就被判死，还剩 7 个 epoch 没用上——属过早误杀。
+/// 3 轮给"先想清楚再动手"留出余地，同时仍能止住真空转。
+pub(crate) const EMPTY_TOOL_EPOCH_LIMIT: u32 = 3;
 
 /// 模型只说话不动作时的提醒。
 pub const NO_ACTION_REMINDER: &str =
@@ -53,7 +90,31 @@ pub const NO_ACTION_REMINDER: &str =
 
 /// 真 guidance 的判据：三节齐全、目标 API 组里至少 3 个反引号 API 名、
 /// 且不是“待核对/待补”的占位。`_degraded.md` 永远不是 guidance。
+/// C/C++ 正文里不该出现的 Rust 词汇（Coverage LLM 改写第 2/3 节时会带进来）。
+const RUST_ONLY_WORDS: &[&str] = &[
+    "try_", "catch_unwind", "is_char_boundary", "char boundary", "next_op",
+    "Vec<", "&mut ", "unwrap()", "cargo fuzz", "fuzz_target!",
+];
+
+/// C 版 guidance 是否混进了 Rust 词汇。
+pub fn guidance_has_rust_vocabulary(text: &str) -> bool {
+    RUST_ONLY_WORDS.iter().any(|w| text.contains(w))
+}
+
 pub fn guidance_text_ok(text: &str) -> bool {
+    guidance_text_ok_lang(text, "rust")
+}
+
+/// 带语言判断的版本：C/C++ 额外禁止 Rust 词汇。
+pub fn guidance_text_ok_lang(text: &str, lang_id: &str) -> bool {
+    let c_like = matches!(lang_id, "c" | "cc" | "cpp");
+    if c_like && guidance_has_rust_vocabulary(text) {
+        return false;
+    }
+    guidance_text_ok_inner(text)
+}
+
+fn guidance_text_ok_inner(text: &str) -> bool {
     const SECTIONS: [&str; 3] = ["目标 API 组", "必需 helper", "期望参数值"];
     if SECTIONS.iter().any(|s| !text.contains(s)) {
         return false;
@@ -61,33 +122,12 @@ pub fn guidance_text_ok(text: &str) -> bool {
     if text.contains("待核对") || text.contains("待补") {
         return false;
     }
-    let mut in_section = false;
-    let mut names = 0usize;
-    for line in text.lines() {
-        let tr = line.trim();
-        if tr.starts_with("## ") {
-            in_section = tr.contains("目标 API");
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        let parts: Vec<&str> = line.split('`').collect();
-        let mut i = 1;
-        while i < parts.len() {
-            let tok = parts[i].trim();
-            if !tok.is_empty()
-                && tok.len() <= 80
-                && tok
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == ':' || c == '_')
-            {
-                names += 1;
-            }
-            i += 2;
-        }
-    }
-    names >= 3
+    // 必须给出至少 3 个具体 API。
+    //
+    // 这里曾重复实现了一遍"扫第 1 节 + 字符白名单"，白名单写死成
+    // `[字母数字 : _]`，于是 C 的 `exif-content.c:func`（含 `.`/`-`）全被丢弃，
+    // 每轮都判 `0/3 valid`。现在统一走 guidance_api_names，只有一处需要维护。
+    guidance_api_names(text).len() >= 3
 }
 
 /// 从 guidance 的“目标 API 组”提取反引号 API 名（用于方向银行与集合相等校验）。
@@ -105,13 +145,41 @@ pub fn guidance_api_names(text: &str) -> Vec<String> {
         }
         for part in line.split('`').skip(1).step_by(2) {
             let tok = part.trim();
-            if !tok.is_empty()
-                && tok.len() <= 80
-                && tok
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == ':' || c == '_')
-                && !out.iter().any(|x: &String| x == tok)
+            // 512 而不是 80：Itanium ABI 修饰过的 C++ 符号很长
+            // （实测 harfbuzz 有两个 83 / 141 字节的模板实例化名，80 会把它们整条丢掉，
+            //  导致 guidance 校验 1/3 valid → 有效方向 0 个 → K 被降到 1 → 轮次 degraded）。
+            if tok.is_empty() || tok.len() > 512 {
+                continue;
+            }
+            // C/C++ 的 `file.c:func` 需要 `.` `-` `/`；Rust 的 `module::item` 不受影响。
+            if !tok
+                .chars()
+                // `$` 必须允许：C++ 局部实体修饰名形如 `_ZNK3$_0cl...`
+                // （实测 harfbuzz 三个这样的符号被整条丢掉 → s3 的 got 集合为 0）。
+                .all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '.' | '-' | '/' | '$'))
             {
+                continue;
+            }
+            // 文件路径与 `src/x.c:275:6` 这类 branch 引用不是 API 名。
+            // 历史 bug：C 项目下这些被当成 API 名，或（字符集过窄时）API 名被整条丢掉，
+            // 两种都会让第 1 节集合与 targets 键集合永不相等 → 0/3 valid。
+            if tok.contains('/') {
+                continue;
+            }
+            if !tok.chars().any(|c| c.is_alphabetic()) {
+                continue;
+            }
+            let colons = tok.matches(':').count();
+            if colons >= 2
+                && tok
+                    .rsplit(':')
+                    .next()
+                    .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if !out.iter().any(|x: &String| x == tok) {
                 out.push(tok.to_string());
             }
         }
@@ -283,6 +351,17 @@ pub trait ToolLlm: Send + Sync {
     fn tokens_used(&self) -> u64 {
         0
     }
+
+    /// 把每目标一次性的成本（Builder 建库）从本轮预算闸里豁免。
+    ///
+    /// 不豁免的话它会和本轮的 harness/coverage 抢额度：2026-11-14 jq 实测，
+    /// Builder 62.8 万 / 上限 150 万，剩 87 万分给 3 路 harness 全部饿死。
+    fn exempt_round_tokens(&self, _n: u64) {}
+
+    /// 计入本轮预算闸的用量（默认 = 真实用量）。
+    fn billed_tokens(&self) -> u64 {
+        self.tokens_used()
+    }
 }
 
 #[async_trait]
@@ -293,6 +372,14 @@ impl<T: LlmClient + ?Sized> ToolLlm for T {
 
     fn tokens_used(&self) -> u64 {
         LlmClient::tokens_used(self)
+    }
+
+    fn exempt_round_tokens(&self, n: u64) {
+        LlmClient::exempt_round_tokens(self, n)
+    }
+
+    fn billed_tokens(&self) -> u64 {
+        LlmClient::billed_tokens(self)
     }
 }
 
@@ -356,6 +443,12 @@ pub struct SessionConfig {
     pub completion: CompletionRule,
     /// 每 epoch 追加进度日志的路径（None = 不写）。
     pub progress_path: Option<std::path::PathBuf>,
+    /// SBFT 式空转终止：连续 N 个 epoch 既没有新产物、也没有验证成功就正常停止。
+    ///
+    /// 与 `completion` **正交**：`completion` 管"退出时要不要过门控"，
+    /// 本字段管"模型在空转时什么时候由系统叫停"。配了它就不必再靠壁钟硬超时
+    /// （`stage_budget`）来终止——那是"时间到了"，这是"没有进展"。
+    pub no_progress_epochs: Option<u32>,
 }
 
 impl Default for SessionConfig {
@@ -369,11 +462,28 @@ impl Default for SessionConfig {
             allow_exit: true,
             completion: CompletionRule::Artifact,
             progress_path: None,
+            no_progress_epochs: None,
         }
     }
 }
 
 /// 退出判据。
+/// 「连续 N 个 epoch 没派活」的纯判据（便于单测）。
+///
+/// `last_dispatch` = 最近一次成功派活的 epoch；`None` 表示还没派过。
+fn dispatch_starved(completion: &CompletionRule, last_dispatch: Option<u32>, epoch: u32) -> bool {
+    let CompletionRule::NoDispatch { epochs } = completion else {
+        return false;
+    };
+    let limit = (*epochs).max(1);
+    let idle = match last_dispatch {
+        Some(e) => epoch.saturating_sub(e),
+        // 从没派过活：从第 1 个 epoch 起就在计数。
+        None => epoch.saturating_add(1),
+    };
+    idle >= limit
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionRule {
     /// 只查 Environment：本轮该 agent 目录里必须出现新文件。
@@ -387,6 +497,13 @@ pub enum CompletionRule {
     /// 动因（M5.5 实测）：退出邀请 + 只查"有没有新文件"，会让 coverage agent 交一份
     /// 「待核对：公开方法清单」的骨架就下班——下游 harness 拿不到任何 API，进化链条断掉。
     GuidanceReady,
+    /// 连续 `epochs` 个 epoch **没有成功派过活**就正常收尾（Manager 用）。
+    ///
+    /// Manager 没有 `exit` 工具，旧实现只能跑满 `--manager-epochs`：即使它第 2 个
+    /// epoch 就无事可做，也要空转到第 8 个。而 Manager 的派活是**同步**的
+    /// （`handle_dispatch` 把子 agent 跑完才返回），所以"一个 epoch 没派活"
+    /// 就是"那一轮它什么有用的事都没干"。
+    NoDispatch { epochs: u32 },
     /// SBFT 式 agent 引导终止：连续 `epochs` 个 epoch **没有任何进展**（没有新产物、
     /// 也没有验证状态变化）就正常停止。
     ///
@@ -497,9 +614,13 @@ pub struct AgentSession {
     last_write_epoch: Option<u32>,
     /// 最近一次"验证类工具"成功的轮次。
     last_verified_epoch: Option<u32>,
+    /// 最近一次成功派活的 epoch（`send_agent_task` 成功）。Manager 的证据驱动判据用。
+    last_dispatch_epoch: Option<u32>,
     token_reminded: bool,
     /// 轮次预算 nudge 是否已经注入过。
     epoch_nudged: bool,
+    /// 连续多少轮**一次工具都没调用**。空转两轮就停：那不是探索，是死循环。
+    empty_tool_epochs: u32,
     /// 产物已齐后，模型无视"请 exit"邀请的连续次数。
     ignored_invites: u32,
     /// GuidanceReady 的基线：会话开始时 coverage_guidance 的快照
@@ -535,7 +656,12 @@ impl AgentSession {
             None
         };
         // NoProgress：只在启用时建快照，其它规则保持零 I/O 开销。
-        let progress_snapshot = if matches!(cfg.completion, CompletionRule::NoProgress { .. }) {
+        let progress_snapshot = if cfg.no_progress_epochs.is_some()
+            || matches!(
+                cfg.completion,
+                CompletionRule::NoProgress { .. } | CompletionRule::NoDispatch { .. }
+            )
+        {
             Some(snapshot_progress_dir(&env.dir(kind)))
         } else {
             None
@@ -551,8 +677,10 @@ impl AgentSession {
             stats: SessionStats::default(),
             last_write_epoch: None,
             last_verified_epoch: None,
+            last_dispatch_epoch: None,
             token_reminded: false,
             epoch_nudged: false,
+            empty_tool_epochs: 0,
             ignored_invites: 0,
             guidance_baseline,
             progress_snapshot,
@@ -585,8 +713,10 @@ impl AgentSession {
             stats: SessionStats::default(),
             last_write_epoch: None,
             last_verified_epoch: None,
+            last_dispatch_epoch: None,
             token_reminded: false,
             epoch_nudged: false,
+            empty_tool_epochs: 0,
             ignored_invites: 0,
             guidance_baseline: None,
             progress_snapshot: None,
@@ -818,12 +948,29 @@ impl AgentSession {
                 for note in pending_user.drain(..) {
                     self.history.push(ChatMessage::User { content: note });
                 }
+                // 空转计数：连着两轮只说话不干活就停，别把 epoch 烧光。
+                // 2026-11-14 实测：libarchive 的 3 路 harness 全部「轮次耗尽」，
+                // transcript 末尾正是「你没有发起任何工具调用」。
+                self.empty_tool_epochs = self.empty_tool_epochs.saturating_add(1);
+                // 只对**具体 agent**（kind=Some）且**有 exit 工具**的会话生效。
+                // Manager 的 kind 是 None，"先观察几轮再派活"是它的正常节奏；
+                // Manager 的收尾由 `CompletionRule::NoDispatch` 负责。
+                if self.kind.is_some()
+                    && self.cfg.allow_exit
+                    && self.empty_tool_epochs >= EMPTY_TOOL_EPOCH_LIMIT
+                {
+                    return Ok(SessionOutcome::NoProgress {
+                        epochs: self.stats.epochs,
+                        limit: self.empty_tool_epochs,
+                    });
+                }
                 self.history.push(ChatMessage::User {
                     content: NO_ACTION_REMINDER.to_string(),
                 });
                 continue;
             }
 
+            self.empty_tool_epochs = 0;
             let mut handled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             for call in resp.tool_calls.clone() {
                 if call.name == "send_agent_task" {
@@ -1025,8 +1172,21 @@ impl AgentSession {
     /// 进展 = 本 agent 产物目录新增/内容变化（复用 ExitGate 的目录快照判据），
     /// 或验证类工具成功（复用 `last_verified_epoch` 路径）。任何进展都清零连续计数。
     fn note_epoch_progress(&mut self, epoch: u32) -> Option<SessionOutcome> {
-        let limit = match &self.cfg.completion {
-            CompletionRule::NoProgress { epochs } => (*epochs).max(1),
+        // Manager：连续 N 个 epoch 没成功派活就收尾（证据驱动，不再靠 epoch 用完）。
+        if dispatch_starved(&self.cfg.completion, self.last_dispatch_epoch, epoch) {
+            let limit = match &self.cfg.completion {
+                CompletionRule::NoDispatch { epochs } => (*epochs).max(1),
+                _ => 1,
+            };
+            return Some(SessionOutcome::NoProgress {
+                epochs: self.stats.epochs,
+                limit,
+            });
+        }
+        // 新字段优先；旧的 `CompletionRule::NoProgress` 变体仍兼容。
+        let limit = match (self.cfg.no_progress_epochs, &self.cfg.completion) {
+            (Some(n), _) => n.max(1),
+            (None, CompletionRule::NoProgress { epochs }) => (*epochs).max(1),
             _ => return None,
         };
         let mut progressed = false;
@@ -1123,8 +1283,10 @@ impl AgentSession {
             self.push_tool_result(call, &obs);
             return;
         }
+        // 硬超时按该 agent 的阶段预算算，不按派活顺序算。
+        let budget = dispatch_budget(canonical);
         let dispatched =
-            tokio::time::timeout(dispatch_budget(), runner.dispatch(&agent, &task)).await;
+            tokio::time::timeout(budget, runner.dispatch(&agent, &task)).await;
         match dispatched {
             Ok(Ok(reason)) => {
                 tracing::info!(agent = %agent, reason = %reason, "子 agent 已结束");
@@ -1143,7 +1305,7 @@ impl AgentSession {
                     call,
                     &format!(
                         "派活超时（>{}s）：该子 agent 未在预算内结束，按失败处理",
-                        dispatch_budget().as_secs()
+                        budget.as_secs()
                     ),
                 );
             }
@@ -1194,13 +1356,18 @@ impl AgentSession {
         if ok && tool.mutates_files() {
             self.last_write_epoch = Some(epoch);
         }
+        // Manager 的证据驱动判据：成功派活就是"这一轮干了有用的事"。
+        if ok && call.name == "send_agent_task" {
+            self.last_dispatch_epoch = Some(epoch);
+        }
         if let CompletionRule::ArtifactAndVerified { tool: verified } = self.cfg.completion {
             if ok && call.name == verified {
                 self.last_verified_epoch = Some(epoch);
             }
         }
         // NoProgress：验证类工具成功就是一次"验证状态变化"，复用同一字段。
-        if matches!(self.cfg.completion, CompletionRule::NoProgress { .. })
+        if (self.cfg.no_progress_epochs.is_some()
+            || matches!(self.cfg.completion, CompletionRule::NoProgress { .. }))
             && ok
             && is_verification_tool(&call.name)
         {
@@ -1347,6 +1514,58 @@ mod timeout_budget_tests {
         std::env::remove_var("FF_TEST_ENV_SECS_XYZ");
     }
 }
+
+    #[test]
+    fn c_guidance_section_one_parses_file_colon_func() {
+        // 真实渲染格式（libexif R1 的 harness_0003_s1_guidance.md）：
+        // 第 1 节每条是 `file.c:func`，后面括号里有文件路径和 branch 引用。
+        // 旧解析器字符集只有 [字母数字 : _]，会把 API 名整条丢掉 → 0/3 valid。
+        let text = "\
+## 目标 API 组
+- `exif-content.c:remove_not_recorded`（module，文件 `/home/x/src/libexif/exif-content.c`，未覆盖分支 1/2，blocker=Unreached/HarnessRelated）
+  - branch: `src/libexif/exif-content.c:275:6`
+- `exif-data.c:exif_data_alloc`（module，文件 `/home/x/src/libexif/exif-data.c`，未覆盖分支 2/3）
+## 必需 helper
+- `u` 是输入
+";
+        let names = guidance_api_names(text);
+        assert_eq!(
+            names,
+            vec![
+                "exif-content.c:remove_not_recorded".to_string(),
+                "exif-data.c:exif_data_alloc".to_string()
+            ],
+            "路径与 branch 引用不能混进来，API 名不能被丢掉"
+        );
+    }
+
+    #[test]
+    fn c_guidance_passes_text_ok() {
+        // 今天两次栽在同一个地方：`guidance_text_ok` 曾自带一份字符白名单
+        // `[字母数字 : _]`，把 C 的 `file.c:func` 全丢掉 → names=0 → 判无效。
+        // 这条锁住"C 形态的 3 个目标必须判有效"。
+        let text = "\
+## 目标 API 组
+- `exif-content.c:remove_not_recorded`（module，文件 `/x/exif-content.c`）
+- `exif-data.c:cmp_func`（module，文件 `/x/exif-data.c`）
+- `exif-data.c:entry_set_byte_order`（module，文件 `/x/exif-data.c`）
+## 必需 helper
+- 先构造对象再调用
+## 期望参数值
+- 空输入 / 满容量各一组
+";
+        assert!(guidance_text_ok(text), "C 形态的 3 个 API 必须判有效");
+        // 少于 3 个仍然无效
+        let few = "\
+## 目标 API 组
+- `exif-content.c:only_one`（module）
+## 必需 helper
+- x
+## 期望参数值
+- 1
+";
+        assert!(!guidance_text_ok(few));
+    }
 
 #[cfg(test)]
 mod tests {
@@ -1575,7 +1794,12 @@ mod tests {
             SystemTime::now(),
         );
         let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
-        assert_eq!(outcome, SessionOutcome::EpochsExhausted { epochs: 2 });
+        // 阈值是 3：只有 2 轮空转时不该停（max_epochs=2 所以走到 EpochsExhausted）。
+        // 这条同时锁住"别又把阈值悄悄改回 2"——2026-11-14 那次误杀就是这么来的。
+        assert!(
+            matches!(outcome, SessionOutcome::EpochsExhausted { .. }),
+            "2 轮空转不该终止，实际 {outcome:?}"
+        );
         let history = format!("{:?}", s.history());
         assert!(history.contains("没有发起任何工具调用"), "{history}");
     }
@@ -2164,5 +2388,44 @@ mod tests {
         let outcome = s.run(llm.as_ref(), "sys", "task").await.expect("run");
         assert_eq!(outcome, SessionOutcome::EpochsExhausted { epochs: 2 });
         assert_eq!(s.stats().no_progress_epochs, 0);
+    }
+}
+
+#[cfg(test)]
+mod dispatch_starved_tests {
+    use super::*;
+
+    #[test]
+    fn manager_stops_after_idle_epochs() {
+        let rule = CompletionRule::NoDispatch { epochs: 3 };
+        assert!(!dispatch_starved(&rule, None, 0));
+        assert!(!dispatch_starved(&rule, None, 1));
+        assert!(dispatch_starved(&rule, None, 2));
+        assert!(!dispatch_starved(&rule, Some(3), 4));
+        assert!(!dispatch_starved(&rule, Some(3), 5));
+        assert!(dispatch_starved(&rule, Some(3), 6));
+    }
+
+    #[test]
+    fn other_rules_are_untouched() {
+        for rule in [
+            CompletionRule::Artifact,
+            CompletionRule::ArtifactAndVerified { tool: "x" },
+            CompletionRule::GuidanceReady,
+            CompletionRule::NoProgress { epochs: 2 },
+        ] {
+            assert!(!dispatch_starved(&rule, None, 99));
+        }
+    }
+}
+
+#[cfg(test)]
+mod empty_tool_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn threshold_is_three() {
+        // 与 `session.rs` 里的判定同源；改阈值必须同时改这里，否则测试会红。
+        assert_eq!(EMPTY_TOOL_EPOCH_LIMIT, 3);
     }
 }

@@ -603,6 +603,122 @@ fn line_stats(f: &Value) -> (u32, u32) {
     (total, covered)
 }
 
+
+/// 从 guidance 文本里抽出分支引用：`- branch: `src/x.c:275:6`` → ("src/x.c", 275, 6)。
+///
+/// guidance 用的是**相对路径**（`src/exif-content.c`），而 profile 里是绝对路径，
+/// 所以匹配时按"路径后缀"比较，不要求完全相等。
+pub fn parse_branch_refs(text: &str) -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        // Rust 版渲染成 `- branch: \`src/x.rs:1:2\``；C 版渲染成 `- 分支点：\`src/x.c:1:2\``。
+        // 只认前者会让 C 项目上"目标分支数"恒为 0（2026-11-15 两轮验收实测）。
+        let (pos, kw_len) = if let Some(p) = line.find("branch:") {
+            (p, "branch:".len())
+        } else if let Some(p) = line.find("分支点") {
+            let after = &line[p + "分支点".len()..];
+            let skip = after
+                .chars()
+                .take_while(|c| *c == '：' || *c == ':' || *c == ' ' || *c == '"')
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            (p, "分支点".len() + skip)
+        } else {
+            continue;
+        };
+        let rest = &line[pos + kw_len..];
+        // 取第一个反引号里的内容
+        let Some(a) = rest.find('`') else { continue };
+        let Some(b) = rest[a + 1..].find('`') else { continue };
+        let tok = rest[a + 1..a + 1 + b].trim();
+        // `path:line:col`（路径里可能有冒号？按最后两段数字解析更稳）
+        let parts: Vec<&str> = tok.rsplitn(3, ':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let (col, line, file) = (parts[0], parts[1], parts[2]);
+        let (Ok(col), Ok(line)) = (col.trim().parse::<u32>(), line.trim().parse::<u32>()) else {
+            continue;
+        };
+        if file.is_empty() {
+            continue;
+        }
+        if seen.insert((file.to_string(), line, col)) {
+            out.push((file.to_string(), line, col));
+        }
+    }
+    out
+}
+
+/// 一条方向目标分支是否被覆盖（`file` 用后缀匹配，兼容相对/绝对路径）。
+pub fn direction_hit(file_suffix: &str, line: u32, col: u32, branches: &[BranchCov]) -> bool {
+    let want = file_suffix.trim_start_matches("./");
+    branches.iter().any(|b| {
+        b.line == line
+            && b.col == col
+            && b.count > 0
+            && (b.file == want || b.file.ends_with(&format!("/{want}")) || b.file.ends_with(want))
+    })
+}
+
+/// 统计一份 guidance 的目标分支里有多少被这份 profile 真正覆盖。
+///
+/// 返回 (目标数, 命中数)。判定"这一路补丁到底有没有打出新覆盖"，
+/// 不能只看编译通过 —— 2026-11-15 json-c 实测：3 个"有效变体"，覆盖反而降。
+pub fn count_direction_hits(text: &str, branches: &[BranchCov]) -> (usize, usize) {
+    let refs = parse_branch_refs(text);
+    let hit = refs
+        .iter()
+        .filter(|(f, l, c)| direction_hit(f, *l, *c, branches))
+        .count();
+    (refs.len(), hit)
+}
+
+
+    #[test]
+    fn branch_refs_and_hits_are_matched_by_path_suffix() {
+        let guidance = "\
+## 目标 API 组
+- `arraylist.c:array_list_put_idx`（module，文件 `/abs/src/arraylist.c`）
+  - branch: `src/arraylist.c:152:6`
+- `json_object.c:json_object_put`（module）
+  - branch: `src/json_object.c:1147:7`
+";
+        let refs = parse_branch_refs(guidance);
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_eq!(refs[0], ("src/arraylist.c".to_string(), 152, 6));
+
+        // profile 里是绝对路径 + 计数
+        let branches = vec![
+            BranchCov {
+                function: "array_list_put_idx".into(),
+                file: "/home/u/runs/x/src/arraylist.c".into(),
+                line: 152,
+                col: 6,
+                count: 3,
+            },
+            BranchCov {
+                function: "json_object_put".into(),
+                file: "/home/u/runs/x/src/json_object.c".into(),
+                line: 1147,
+                col: 7,
+                count: 0, // 未覆盖
+            },
+        ];
+        let (total, hit) = count_direction_hits(guidance, &branches);
+        assert_eq!(total, 2, "两条目标分支");
+        assert_eq!(hit, 1, "只有 count>0 的那条算命中");
+    }
+    #[test]
+    fn branch_refs_parse_c_chinese_label() {
+        // C 版 guidance 的实际格式
+        let md = "## 目标 API 组\n- `arraylist.c:array_list_add`（module）\n  - 分支点：`src/arraylist.c:189:6`\n  - 进入条件：`if (idx > SIZE_T_MAX - 1)`\n";
+        let refs = parse_branch_refs(md);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0], ("src/arraylist.c".to_string(), 189, 6));
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;

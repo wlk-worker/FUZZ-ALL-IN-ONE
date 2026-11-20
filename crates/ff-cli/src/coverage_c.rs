@@ -1,0 +1,1084 @@
+//! C/C++ 的覆盖率准备：产出 `(profdata, 插桩二进制)` 给 `coverage_cmd` 复用。
+//!
+//! 为什么不能复用 Rust 那条路：`COVERAGE_SCRIPT` 与 `coverage_cmd` 的 Cargo 分支
+//! 有 6 处 Rust 假设（`cargo fuzz coverage`、`fuzz/coverage/*/coverage.profdata`、
+//! `target/*/release/<T>` 候选、`rustfilt`、`<src>/src/` 前缀、`harness_<id>` 命名）。
+//!
+//! 但**下游是通用的**：`llvm-cov export -format=text` + `ff_cov::profile::parse_export`
+//! 对 C 完全适用。所以这里只负责"把 profdata 和二进制弄出来"，其余交给原路径。
+//!
+//! 源文件清单的推导：不要求 build.sh 提供——直接从 `build/*.o` 的 basename 反推
+//! （`adler32.o` → `adler32.c`）。这样任何遵守"产物进 build/"的项目都能用。
+
+use std::path::{Path, PathBuf};
+
+/// 覆盖率插桩的编译参数。
+const COV_CFLAGS: &[&str] = &[
+    "-g",
+    "-O1",
+    "-fprofile-instr-generate",
+    "-fcoverage-mapping",
+];
+
+/// 在源码树里找 `<stem>.c` / `<stem>.cc` / `<stem>.cpp`。
+///
+/// 不能假设源文件就在 `<src>/<stem>.c`：expat 的解析器源码在 `lib/`，
+/// zlib 在根目录，很多库在 `src/` 或 `core/`。以前写死 `<src>/<stem>.c`
+/// 会让插桩构建直接失败（2026-11-13 expat 冒烟实测）。
+pub fn find_source(src: &Path, stem: &str) -> Option<PathBuf> {
+    // 先试常见位置，再下探两层。
+    for sub in ["", "lib", "src", "core", "src/lib"] {
+        for ext in ["c", "cc", "cpp"] {
+            let p = if sub.is_empty() {
+                src.join(format!("{stem}.{ext}"))
+            } else {
+                src.join(sub).join(format!("{stem}.{ext}"))
+            };
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    fn walk(dir: &Path, stem: &str, depth: u8) -> Option<PathBuf> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0 {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !matches!(name, "target" | ".git" | "node_modules" | "tests") {
+                        if let Some(f) = walk(&p, stem, depth - 1) {
+                            return Some(f);
+                        }
+                    }
+                }
+            } else {
+                let file_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if file_stem == stem && matches!(ext, "c" | "cc" | "cpp") {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    // 深度 6：harfbuzz 的 VARC.cc 在 src/OT/Var/VARC/ 下（3 层），
+    // 深度 2 会让这类 TU 被静默跳过 → 覆盖率链接失败（undefined reference）。
+    walk(src, stem, 6)
+}
+
+/// `build/*.o` → 源文件名（不含扩展名），排序稳定。
+pub fn object_stems(build_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(build_dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("o") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                out.push(stem.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 读 `build/facts.json`。缺失或解析失败返回 `None`（调用方要显式告警）。
+pub fn load_facts(src: &Path) -> Option<ff_core::BuildFacts> {
+    let p = src.join("build").join("facts.json");
+    let text = std::fs::read_to_string(&p).ok()?;
+    serde_json::from_str::<ff_core::BuildFacts>(&text).ok()
+}
+
+/// 从 `build/facts.json` 读 include / define（没有就只给源根）。
+
+/// 单参数 shell 引用。
+///
+/// **必须做**（2026-11-20 评审残留 1）：解析时按引号拆开了，发射时却用
+/// `argv.join(" ")` —— 源码路径含空格时（如 `/mnt/c/.../新建文件夹 (2)`）
+/// 会被 shell 再次按空格切开 → 编译失败。
+/// 只对确实需要的参数加单引号，保持可读性。
+fn shq(a: &str) -> String {
+    let need = a.is_empty()
+        || a.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '`' | '\\' | '&' | '|' | ';' | '(' | ')' | '<' | '>' | '*' | '?' | '[' | ']' | '{' | '}' | '!' | '#' | '~'));
+    if !need {
+        return a.to_string();
+    }
+    // 单引号内的单引号要写成 '\''
+    format!("'{}'", a.replace('\'', "'\\''"))
+}
+
+/// 引号感知的命令行拆分（替代 `split_whitespace`）。
+///
+/// 为什么必须（2026-11-20 评审 P2）：db 的 `command` 字段里可能出现
+/// `-DNAME="a b"` 或路径带空格；`split_whitespace()` 会拆成两个参数 →
+/// 宏值错、源文件路径断 → 编译失败或编错文件。
+/// 支持 `"..."`、`'...'` 与反斜杠转义（够覆盖 CMake/Ninja 生成的形态）。
+pub fn split_command_line(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    let mut has = false;
+    for ch in cmd.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            has = true;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    esc = true;
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+                has = true;
+            }
+            None => match ch {
+                '\\' => esc = true,
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    has = true;
+                }
+                c if c.is_whitespace() => {
+                    if has {
+                        out.push(std::mem::take(&mut cur));
+                        has = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    has = true;
+                }
+            },
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+/// 这一条 argv 元素是不是"编译器 driver"（需要从 db 行首剥掉）。
+///
+/// 评审 P2：原来只认 `contains("clang")/contains("gcc")/ends_with("++")`，
+/// 于是 `cc`、`c++`、`zig cc` 不被识别 → 行首残留 driver →
+/// 变成 `clang cc -c ...` 直接失败。改按 **basename** 精确匹配。
+fn is_driver(a: &str) -> bool {
+    let base = std::path::Path::new(a)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(a);
+    matches!(
+        base,
+        "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++"
+            | "zig" | "xcrun" | "tcc" | "icx" | "icpx"
+    ) || base.starts_with("clang")
+        || base.starts_with("gcc")
+        || base.starts_with("g++")
+}
+
+/// 从 `compile_commands.json` 里找出某个 stem 对应的编译条目。
+///
+/// **为什么必须用它而不是 `facts.json`**（2026-11-20 根因）：
+/// `facts.json` 在契约上是**给 harness 用的**（只有 public `-I`/`-D`，
+/// v3 的 build.sh 注释明写 "private HAVE_* macros are baked into the .a"）。
+/// 而覆盖率要重建**整个库**，缺 per-TU 私有宏就会出现：
+///   `init.cc` 的 `error_dlopen` 被 `#if ENABLE_PLUGIN_LOADING` 编掉，
+///   `plugins_unix.cc` 却无条件引用它 → `undefined reference` → 4 个槽位全 skip。
+///
+/// 查找顺序（CMake 项目现成可用，非 CMake 由 build.sh 落盘）：
+///   1. `$FF_COV_COMPILE_COMMANDS`
+///   2. `build/compile_commands.json`
+///   3. `build/*/compile_commands.json`（CMake 目录名由 Builder 自选，如 cmake-build）
+///   4. `src/compile_commands.json`
+pub fn discover_compile_db(src: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("FF_COV_COMPILE_COMMANDS") {
+        let p = std::path::PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let direct = src.join("build").join("compile_commands.json");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(rd) = std::fs::read_dir(src.join("build")) {
+        let mut cands: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path().join("compile_commands.json"))
+            .filter(|p| p.is_file())
+            .collect();
+        cands.sort();
+        if let Some(p) = cands.into_iter().next() {
+            return Some(p);
+        }
+    }
+    let top = src.join("compile_commands.json");
+    if top.is_file() {
+        return Some(top);
+    }
+    None
+}
+
+/// 一个 TU 的覆盖率编译计划。
+#[derive(Debug, Clone)]
+pub struct CovUnit {
+    pub stem: String,
+    pub workdir: std::path::PathBuf,
+    pub source: std::path::PathBuf,
+    /// 已剥离 `-o`/`-M*` 与旧覆盖率 flags，**其余原样**（含 -D/-I/-std/-fPIC/-fvisibility）。
+    pub argv: Vec<String>,
+}
+
+/// 从 db 里抽 stem → (workdir, source, argv)。
+///
+/// 只保留**真实构建也产出过的** stem（`object_stems` 给的集合），
+/// 两边取交集：db 多出来的是被宏关掉的，build 多出来的是真实"缺 TU"（要 WARN）。
+pub fn plan_from_compile_db(
+    db: &std::path::Path,
+    stems: &[String],
+) -> Option<Vec<CovUnit>> {
+    let text = std::fs::read_to_string(db).ok()?;
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+    let mut out: Vec<CovUnit> = Vec::new();
+    // TU 守恒（评审 P1）：db 里有、build/*.o 里没有的 stem 要计数并 WARN，
+    // 否则覆盖率分母会静默缩水 —— 这正是 capability_report 想防的同一类事。
+    let mut dropped_due_to_missing_o = 0usize;
+    for e in arr {
+        let file = e.get("file").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(stem) = std::path::Path::new(file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+        else {
+            continue;
+        };
+        if !stems.iter().any(|s| s == &stem) {
+            // 真实构建没编这个 TU（被 WITH_*=OFF 关掉）——不该进分母，但要记数
+            dropped_due_to_missing_o += 1;
+            continue;
+        }
+        let workdir = e
+            .get("directory")
+            .and_then(|x| x.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        // argv：优先 arguments 数组，其次拆 command
+        let mut argv: Vec<String> = if let Some(args) = e.get("arguments").and_then(|x| x.as_array()) {
+            args.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        } else if let Some(cmd) = e.get("command").and_then(|x| x.as_str()) {
+            // 引号感知（评审 P2）：`-DNAME="a b"`、带空格的路径不会被拆坏
+            split_command_line(cmd)
+        } else {
+            continue;
+        };
+        // 丢弃：编译器本身（我们自己指定）、-o 及其值、依赖生成、旧覆盖率 flags
+        let mut cleaned: Vec<String> = Vec::new();
+        let mut skip_next = false;
+        for a in argv.drain(..) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            // **融合形式也要处理**（评审 P2）：`-ofoo` / `-MFfoo` 不会命中 `a == "-o"`。
+            if a == "-o" || a == "-MT" || a == "-MF" || a == "-MQ" || a == "-MJ" {
+                skip_next = true;
+                continue;
+            }
+            if a.starts_with("-o") && a.len() > 2 {
+                continue; // -ofoo（融合）
+            }
+            if a.starts_with("-MF") || a.starts_with("-MT") || a.starts_with("-MQ") || a.starts_with("-MJ") {
+                continue; // 融合的依赖生成参数
+            }
+            // **`-MD` 是无参 flag**（评审 P2）：原来把它当带参 → 会把下一个真实参数吃掉
+            if a == "-MD" || a == "-MMD" {
+                continue;
+            }
+            // **`-c` 绝不能丢**（2026-11-20 评审 P0）：db 原行带 `-c`，
+            // 丢掉它 clang 会进入链接模式 → 第一个 TU 就
+            // `undefined reference to std::ios_base::Init()` → 4 槽位全 skip。
+            if matches!(a.as_str(), "-M" | "-MM") {
+                continue;
+            }
+            if a.starts_with("-fprofile-instr-generate") || a.starts_with("-fcoverage-mapping") {
+                continue;
+            }
+            cleaned.push(a);
+        }
+        // 去掉开头的编译器 driver（评审 P2：按 basename 精确识别，
+        // 兼容 `cc`/`c++`/`zig cc`/`xcrun`）
+        while !cleaned.is_empty() && is_driver(&cleaned[0]) {
+            cleaned.remove(0);
+        }
+        out.push(CovUnit {
+            stem,
+            workdir,
+            source: std::path::PathBuf::from(file),
+            argv: cleaned,
+        });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.sort_by(|a, b| a.stem.cmp(&b.stem));
+    // 守恒校验：rebuilt + dropped 应当覆盖 db 里的全部 TU
+    if dropped_due_to_missing_o > 0 {
+        tracing::warn!(
+            dropped = dropped_due_to_missing_o,
+            rebuilt = out.len(),
+            "覆盖率：db 里有 {dropped_due_to_missing_o} 个 TU 在 build/*.o 中不存在（应是被 WITH_*=OFF 关掉）——它们不进分母"
+        );
+    }
+    Some(out)
+}
+
+/// 从一组 argv 里收集 `-fsanitize=` 里的集合（链接行要用）。
+pub fn collect_sanitizers(units: &[CovUnit]) -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for u in units {
+        for a in &u.argv {
+            if let Some(rest) = a.strip_prefix("-fsanitize=") {
+                for s in rest.split(',') {
+                    if !s.trim().is_empty() {
+                        set.insert(s.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+pub fn facts_include_args(src: &Path) -> Vec<String> {
+    if let Some(f) = load_facts(src) {
+        if !f.include_dirs.is_empty() {
+            // **不能直接把 compile_args() 拿来用**：里面含 `-std=c11` 这类语言标准，
+            // 而覆盖率的 TU 可能全是 C++（libheif 的 96 个 .cc）。
+            // 实际后果（2026-11-18 实测）：clang 按扩展名把 .cc 当 C++，
+            // `-std=c11` 直接非法 → 第一个 TU 就失败 → 96 个一个都没编成
+            // → libcov.a 不存在 → 4 个槽位 coverage 全失败 → 轮次反复重试。
+            // 所以这里只保留 include 与 define，语言标准由 std_for_extension 按扩展名给。
+            let mut out: Vec<String> = Vec::new();
+            for inc in &f.include_dirs {
+                out.push(format!("-I{}", inc.display()));
+            }
+            for d in &f.defines {
+                // defines 是 (名字, 值) 元组：值为空时只写 -DNAME
+                if d.1.is_empty() {
+                    out.push(format!("-D{}", d.0));
+                } else {
+                    out.push(format!("-D{}={}", d.0, d.1));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    vec![format!("-I{}", src.display())]
+}
+
+/// 按源文件扩展名选语言标准（`.c` → C11，`.cc/.cpp/.cxx` → C++20）。
+///
+/// 为什么必须按扩展名：一个项目里可能混着 C 和 C++（覆盖率要编全部 TU），
+/// 而 `-std=c11` 对 `.cc` 是非法参数、`-std=c++20` 对 `.c` 会触发 C++ 方言。
+pub fn std_for_extension(srcfile: &Path) -> &'static str {
+    match srcfile.extension().and_then(|s| s.to_str()) {
+        Some("c") => "-std=c11",
+        _ => "-std=c++20",
+    }
+}
+
+
+/// 为单个 harness 准备覆盖率产物；失败返回 `None`（调用方跳过该槽位）。
+///
+/// 成功返回 `(profdata, 插桩二进制)`，与 Rust 分支同一形状，
+/// 后续 `llvm-cov export` + `parse_export` 完全复用。
+pub async fn prepare(
+    src: &Path,
+    cov_root: &Path,
+    id: &str,
+    corpus: &Path,
+    compiler: &Path,
+    runner: &dyn ff_agents::tool::CommandRunner,
+) -> Option<(PathBuf, PathBuf)> {
+    use ff_agents::tool::ShellSpec;
+
+    let stems = object_stems(&src.join("build"));
+    if stems.is_empty() {
+        tracing::warn!(harness = %id, "覆盖率跳过：build/ 下没有 .o，推导不出源文件清单");
+        return None;
+    }
+    let inc = facts_include_args(src);
+    // facts.json 缺失时不能静默链下去：链接行会缺 -lz/-lexpat 之类，
+    // 症状是「某个 harness 莫名插桩构建失败」，极难反推。
+    let facts = load_facts(src);
+    if facts.is_none() {
+        tracing::warn!(
+            harness = %id,
+            path = %src.join("build/facts.json").display(),
+            "覆盖率：读不到 facts.json，链接参数只能用空值（大概率会链接失败）"
+        );
+    }
+    let link_flags = facts.map(|f| f.link_flags).unwrap_or_default();
+    // **优先用 compile_commands.json 的逐 TU 真实命令行**（2026-11-20）。
+    // 退回 build_script（facts.json 口径）时会缺 per-TU 私有宏 → 链接失败。
+    let plan = discover_compile_db(src).and_then(|db| {
+        let units = plan_from_compile_db(&db, &stems)?;
+        tracing::info!(
+            db = %db.display(),
+            units = units.len(),
+            stems = stems.len(),
+            "覆盖率：使用 compile_commands.json 重建（逐 TU 真实宏）"
+        );
+        Some(units)
+    });
+    let build = match &plan {
+        Some(units) => build_script_from_plan(src, id, compiler, &inc, units, &link_flags)?,
+        None => {
+            tracing::warn!(
+                "覆盖率：找不到 compile_commands.json，退回 facts.json 口径（可能缺私有宏 → 链接失败）"
+            );
+            build_script(src, id, compiler, &inc, &stems, &link_flags)?
+        }
+    };
+    let p = paths(src, cov_root, id);
+
+    // **脚本落盘再执行**（2026-11-20 实测 P0）：
+    // 逐 TU 的真实命令行让脚本超过 128KB，而 runner 是
+    // `bash -lc <整段脚本>` —— 整段脚本就是一个 argv，超过 Linux 的
+    // `MAX_ARG_STRLEN`（128 KiB）→ `spawn()` 直接 E2BIG：
+    //   "无法启动 bash：Argument list too long (os error 7)"
+    // → 覆盖率 3/3 槽静默跳过 → 没有精英 → 整轮废。
+    // 落盘后 argv 只有几十字节，绕开限制。
+    let cov_dir = src.join("build").join("cov");
+    let _ = std::fs::create_dir_all(&cov_dir);
+    let script_path = cov_dir.join(format!("build_cov_{id}.sh"));
+    if let Err(e) = std::fs::write(&script_path, &build) {
+        tracing::warn!(harness = %id, error = %e, "覆盖率跳过：写插桩构建脚本失败");
+        return None;
+    }
+    let out = match runner
+        .run(&ShellSpec {
+            command: format!("bash {}", shq(&script_path.display().to_string())),
+            cwd: src.to_path_buf(),
+            timeout: std::time::Duration::from_secs(1800),
+        })
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            // 原来是 `.ok()?` —— runner 出错时**一行日志都没有**，
+            // 事后只能看到"所有槽位都跳过"，完全无法定位（2026-11-18 评审 P1-4）。
+            tracing::warn!(harness = %id, error = %e, "覆盖率跳过：执行插桩构建命令失败");
+            return None;
+        }
+    };
+    if !out.success() {
+        // 必须把编译器输出打出来：只报"插桩构建失败"时，2026-11-14 的实测
+        // 花了很久才反推出「链接行缺 -lz」这一条。
+        tracing::warn!(harness = %id, status = out.status, "覆盖率跳过：插桩构建失败");
+        // 取最后 10 行，但保持原始顺序（倒着读日志很难对）。
+        let tail: Vec<&str> = out.stderr.lines().rev().take(10).collect();
+        for line in tail.iter().rev() {
+            tracing::warn!("  构建输出: {line}");
+        }
+        return None;
+    }
+
+    let run = run_script(src, id, corpus, &p.profdata, &p.bin);
+    let out = match runner
+        .run(&ShellSpec {
+            command: run,
+            cwd: src.to_path_buf(),
+            timeout: std::time::Duration::from_secs(600),
+        })
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(harness = %id, error = %e, "覆盖率跳过：执行 corpus 回放命令失败");
+            return None;
+        }
+    };
+    if !out.success() || !p.profdata.is_file() {
+        tracing::warn!(harness = %id, "覆盖率跳过：跑 corpus 或合并 profdata 失败");
+        return None;
+    }
+    Some((p.profdata, p.bin))
+}
+
+/// 需要为 `harness_<id>` 准备的覆盖率产物路径。
+#[derive(Debug, Clone)]
+pub struct CovPaths {
+    /// 覆盖率插桩后的静态库
+    pub lib: PathBuf,
+    /// 覆盖率插桩的 fuzz 二进制
+    pub bin: PathBuf,
+    /// 合并后的 profdata
+    pub profdata: PathBuf,
+}
+
+/// 计算产物路径（纯函数，便于测试）。
+pub fn paths(src: &Path, cov_root: &Path, id: &str) -> CovPaths {
+    CovPaths {
+        lib: src.join("build").join("cov").join("libcov.a"),
+        bin: src.join("build").join("cov").join(format!("fuzz_cov_{id}")),
+        profdata: cov_root.join(format!("{id}.profdata")),
+    }
+}
+
+/// 组装"编译库 → 链二进制"的 shell 片段。
+///
+/// 返回 `None` 表示没有可推导的源文件（`build/*.o` 为空），调用方应跳过该槽位。
+/// `link_flags` 必传：静态库只拉取**被引用**的目标文件，所以「0001 链得过、
+/// 0002 链不过」完全可能发生 —— 取决于 harness 引用了哪些库函数。
+/// 不传 facts 里的 `-lz -lexpat …`，只有恰好没碰外部库的 harness 能链上，
+/// 其余槽位的覆盖率会静默丢失（2026-11-14 libarchive r1：0002/0003 被判
+/// 「插桩构建失败」，分母只剩 1 个二进制）。
+
+/// 用 `compile_commands.json` 的**逐 TU 真实命令行**生成覆盖率构建脚本。
+///
+/// 与 `build_script()` 的区别只在参数来源：这里每个 TU 都带它自己那套
+/// `-D/-I/-std/-fPIC/-fvisibility`，所以 `#if ENABLE_PLUGIN_LOADING` 这类
+/// 私有宏不会丢（那正是 `undefined reference to error_dlopen` 的根因）。
+pub fn build_script_from_plan(
+    src: &Path,
+    id: &str,
+    compiler: &Path,
+    _include_args: &[String],
+    units: &[CovUnit],
+    link_flags: &[String],
+) -> Option<String> {
+    if units.is_empty() {
+        return None;
+    }
+    let p = paths(src, &src.join("build"), id);
+    let cov_dir = src.join("build").join("cov");
+    let mut flags = COV_CFLAGS.join(" ");
+    if let Ok(extra) = std::env::var("FF_COV_CFLAGS") {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            flags.push(' ');
+            flags.push_str(extra);
+        }
+    }
+    let marker = cov_dir.join("lib_done_marker");
+    let lock = cov_dir.join("lib_lock");
+    let lk = lock.display();
+    // **计划指纹**：marker 里存它，参数一变就强制重建（评审 P0-2）
+    let fp = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for u in units {
+            u.stem.hash(&mut h);
+            u.workdir.hash(&mut h);
+            u.argv.hash(&mut h);
+        }
+        format!("{:x}", h.finish())
+    };
+
+    let mut s = String::from("set -eu\n");
+    s.push_str(&format!("mkdir -p '{}'\n", cov_dir.display()));
+    s.push_str(&format!(
+        "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; else LIB_OK=0; rm -f '{mk}'; fi\n",
+        lib = p.lib.display(),
+        mk = marker.display(),
+        fp = fp,
+    ));
+    s.push_str(&format!(
+        "if [ \"$LIB_OK\" = 0 ]; then WAIT_SECS=0; while ! mkdir '{lk}' 2>/dev/null; do\n"
+    ));
+    s.push_str(&format!(
+        "    if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; break; fi\n",
+        lib = p.lib.display(),
+        mk = marker.display(),
+        fp = fp,
+    ));
+    s.push_str("    WAIT_SECS=$((WAIT_SECS + 5))\n");
+    s.push_str("    if [ \"$WAIT_SECS\" -ge 1200 ]; then echo 'coverage: 等插桩库超时(1200s)' >&2; exit 1; fi\n");
+    s.push_str("    sleep 5\n  done\nfi\n");
+    s.push_str(&format!(
+        "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; fi\n",
+        lib = p.lib.display(),
+        mk = marker.display(),
+        fp = fp,
+    ));
+    s.push_str(&format!(
+        "if [ \"$LIB_OK\" = 0 ]; then\n  trap 'rmdir \"{lk}\" 2>/dev/null || true' EXIT\n"
+    ));
+    // 每个 TU：cd 到它的真实 workdir，用它自己的 argv
+    // 重建前清空 cov/*.o（评审 P1）：ar 用 glob，陈旧对象会以"错的宏"
+    // 形式混进档案，把根因藏回去。
+    s.push_str(&format!("  rm -f '{}'/*.o\n", cov_dir.display()));
+    for u in units {
+        // 逐参数引用（残留 1）：路径/宏值含空格时不会被 shell 再切一次
+        let args = u.argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ");
+        s.push_str(&format!(
+            "( cd '{}' && '{}' {args} {flags} -o '{}/{}.o' )\n",
+            u.workdir.display(),
+            compiler.display(),
+            cov_dir.display(),
+            u.stem,
+        ));
+    }
+    s.push_str(&format!(
+        "  rm -f '{lib}' && ar rcs '{lib}' '{}'/*.o\n",
+        cov_dir.display(),
+        lib = p.lib.display(),
+    ));
+    s.push_str(&format!(
+        "  printf '%s' '{fp}' > '{mk}'\n  rmdir '{lk}' 2>/dev/null || true\nfi\n",
+        mk = marker.display(),
+        fp = fp,
+    ));
+    // 链接行：sanitizer 集合从 argv 收集（fuzzer-no-link → fuzzer）
+    let mut san: Vec<String> = collect_sanitizers(units).into_iter().collect();
+    san.retain(|s| s != "fuzzer-no-link");
+    if !san.iter().any(|s| s == "fuzzer") {
+        san.push("fuzzer".to_string());
+    }
+    san.sort();
+    let san_flags = format!("-fsanitize={}", san.join(","));
+    let links = link_flags.join(" ");
+    s.push_str(&format!(
+        "'{}' {flags} {san_flags} {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
+         -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
+        compiler.display(),
+        p.bin.display(),
+        src.join("build").display(),
+        p.lib.display(),
+        inc = _include_args.join(" "),
+    ));
+    Some(s)
+}
+
+pub fn build_script(
+    src: &Path,
+    id: &str,
+    compiler: &Path,
+    include_args: &[String],
+    stems: &[String],
+    link_flags: &[String],
+) -> Option<String> {
+    if stems.is_empty() {
+        return None;
+    }
+    let p = paths(src, &src.join("build"), id);
+    let cov_dir = src.join("build").join("cov");
+    // 逃逸开关：调用方补编译参数（例：`-DHB_INTERNAL=` 去掉 C++ 库的 hidden visibility）。
+    let mut flags = COV_CFLAGS.join(" ");
+    if let Ok(extra) = std::env::var("FF_COV_CFLAGS") {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            flags.push(' ');
+            flags.push_str(extra);
+        }
+    }
+    let inc = include_args.join(" ");
+
+    let mut s = String::from("set -eu\n");
+    s.push_str(&format!("mkdir -p '{}'\n", cov_dir.display()));
+    // **库级缓存 + 串行锁**（2026-11-18 实测 k=4 卡死）：
+    // 原来每个 harness 的 coverage 都重编全部 74 个 TU 并写同一个 libcov.a。
+    // k=4 时就是 4 进程 × 74 次 clang，并发写同一批 .o —— 既慢又有覆盖风险，
+    // 最终把 coverage agent 的派活超时打爆，看门狗报 stall。
+    //
+    // 现在：第一个进程持 O_EXCL 锁建库；其余等 libcov.a 出现（最多 20 分钟）后只链接。
+    let marker = cov_dir.join("lib_done_marker");
+    let lock = cov_dir.join("lib_lock");
+    // **fallback 路径也给 marker 写指纹**（2026-11-20 评审残留 2）：
+    // 否则非 CMake 目标上一次失败留下的坏 libcov.a 会被后续轮次无条件复用。
+    let fp = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        stems.hash(&mut h);
+        compiler.hash(&mut h);
+        include_args.hash(&mut h);
+        format!("{:x}", h.finish())
+    };
+    s.push_str(&format!(
+        "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; else LIB_OK=0; rm -f '{mk}'; fi\n",
+        lib = p.lib.display(),
+        mk = marker.display(),
+        fp = fp,
+    ));
+    let lk = lock.display();
+    s.push_str(&format!(
+        "if [ \"$LIB_OK\" = 0 ]; then WAIT_SECS=0; while ! mkdir '{lk}' 2>/dev/null; do\n"
+    ));
+    s.push_str(&format!(
+        "    if [ -f '{lib}' ] && [ -f '{mk}' ]; then LIB_OK=1; break; fi\n",
+        lib = p.lib.display(),
+        mk = marker.display(),
+    ));
+    // deadline：持锁进程若被 SIGKILL，锁会残留；没有上限就会静默卡到外层 1200s 超时
+    s.push_str("    WAIT_SECS=$((WAIT_SECS + 5))\n");
+    s.push_str("    if [ \"$WAIT_SECS\" -ge 1200 ]; then echo 'coverage: 等插桩库超时(1200s)' >&2; exit 1; fi\n");
+    s.push_str("    sleep 5\n  done\nfi\n");
+    // **拿锁后必须复查 marker**：若别人已经建好库，本进程不该再全量重编
+    // （否则缓存命中率取决于"等待者醒来的时机"，最坏情况仍 96×N 次编译）
+    s.push_str(&format!(
+        "if [ -f '{lib}' ] && [ -f '{mk}' ]; then LIB_OK=1; fi\n",
+        lib = p.lib.display(),
+        mk = marker.display(),
+    ));
+    s.push_str(&format!(
+        "if [ \"$LIB_OK\" = 0 ]; then\n  trap 'rmdir \"{lk}\" 2>/dev/null || true' EXIT\n"
+    ));
+    for stem in stems {
+        // 源码不一定在 `<src>/<stem>.c`（expat 在 lib/）。找不到就跳过该 TU，
+        // 让其余 TU 仍然能产出覆盖率，而不是整条 coverage 直接失败。
+        let Some(srcfile) = find_source(src, stem) else {
+            continue;
+        };
+        s.push_str(&format!(
+            "'{}' {flags} {inc} {} -c '{}' -o '{}/{stem}.o'\n",
+            compiler.display(),
+            std_for_extension(&srcfile),
+            srcfile.display(),
+            cov_dir.display(),
+        ));
+    }
+    s.push_str(&format!(
+        "  rm -f '{lib}' && ar rcs '{lib}' '{}'/*.o\n",
+        cov_dir.display(),
+        lib = p.lib.display(),
+    ));
+    // 打 marker + 放锁，让等待中的进程立刻复用
+    s.push_str(&format!(
+        "  printf '%s' '{fp}' > '{mk}'\n  rmdir '{lk}' 2>/dev/null || true\nfi\n",
+        mk = marker.display(),
+        fp = fp,
+        lk = lock.display(),
+    ));
+    // harness 已由 compile_and_check_harness 包好入口，直接用。
+    // 外部库必须跟在静态库**后面**（链接顺序敏感）。
+    let links = link_flags.join(" ");
+    // --whole-archive：把**全部**对象拉进二进制。
+    //
+    // 不这么做的话，静态库只拉取 harness 引用到的对象，profile 里的分支站点只是
+    // "被引用的子集"，分母随之变成子集并集 —— 新 harness 打到新代码时，那些分支
+    // 会被算成"分母外"而不是"新覆盖"，覆盖看起来永远不进步
+    // （2026-11-15 json-c 实测：R2 raw=403 但只有 203 落在 R1 冻结的分母里）。
+    s.push_str(&format!(
+        // **`-x c` … `-x none` 是必须的**：链接行用的是 facts.json 的 compiler
+        // （libheif 上是 /usr/bin/clang++），而 harness 是 C 文件。
+        // clang++ 会把 LLVMFuzzerTestOneInput mangle 成 _Z22LLVMFuzzerTestOneInputPKhm，
+        // libFuzzer 的 main 找未修饰符号 → `undefined reference to LLVMFuzzerTestOneInput`
+        // → 链接必然失败（2026-11-18 libheif 实测：四路全 skip，fuzz_cov_* 一个都不存在）。
+        // `-x none` 必须紧跟 harness，否则会把后面的 libcov.a 当 C 源码读。
+        "'{}' {flags} -fsanitize=fuzzer {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
+         -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
+        compiler.display(),
+        p.bin.display(),
+        src.join("build").display(),
+        p.lib.display(),
+    ));
+    Some(s)
+}
+
+/// 跑 corpus 并合并 profdata 的 shell 片段。
+pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Path) -> String {
+    let profdir = profdata.with_extension("profraw.d");
+    let _ = src;
+    // **逐输入回放**（2026-11-20 必配修复）：
+    // 原来 `-runs=0 <dir>` 会先跑一个**空单元**，而 libheif 的 harness 在空输入
+    // 必定崩（`crash-da39a3ee…` = SHA1("")）→ 进程被信号打死 → profraw 0 字节
+    // → `test -s` 失败 → 覆盖率永远 null。
+    // 改成每个文件独立进程 + `%m` 区分 profraw，崩溃的只是那一个输入。
+    format!(
+        "set -eu\n\
+         rm -rf '{pd}' && mkdir -p '{pd}'\n\
+         for f in '{corpus}'/*; do\n\
+           [ -f \"$f\" ] || continue\n\
+           LLVM_PROFILE_FILE='{pd}/%m.profraw' '{bin}' -runs=1 \"$f\" >/dev/null 2>&1 || true\n\
+         done\n\
+         ls '{pd}'/*.profraw >/dev/null 2>&1 || {{ echo 'coverage: 一个 profraw 都没有' >&2; exit 1; }}\n\
+         llvm-profdata merge -sparse '{pd}'/*.profraw -o '{out}'\n\
+         test -s '{out}'\n",
+        pd = profdir.display(),
+        corpus = corpus.display(),
+        bin = bin.display(),
+        out = profdata.display(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    /// P2 回归：引号感知拆分。
+    ///
+    /// `split_whitespace` 会把 `-DNAME="a b"` 拆成两段 → 宏值错、路径断。
+    /// db 的 `command` 字段在 CMake/Ninja 下确实会带引号。
+    #[test]
+    fn split_command_line_respects_quotes() {
+        // 宏值带空格（CMake 常见）
+        assert_eq!(
+            split_command_line(r#"/usr/bin/clang++ -DNAME="a b" -c /src/a.cc"#),
+            vec![
+                "/usr/bin/clang++".to_string(),
+                "-DNAME=a b".to_string(),
+                "-c".to_string(),
+                "/src/a.cc".to_string(),
+            ]
+        );
+        // 路径带空格（必须加引号才不被拆）
+        assert_eq!(
+            split_command_line(r#"clang -c "/src/a b.cc""#),
+            vec!["clang".to_string(), "-c".to_string(), "/src/a b.cc".to_string()]
+        );
+        // 无引号时退化成普通按空格拆
+        assert_eq!(
+            split_command_line("clang -c x.cc"),
+            vec!["clang".to_string(), "-c".to_string(), "x.cc".to_string()]
+        );
+    }
+
+    /// P2 回归：driver 识别要覆盖 `cc`/`c++`/`zig cc`。
+    #[test]
+    fn is_driver_covers_common_drivers() {
+        for d in ["/usr/bin/cc", "c++", "/usr/bin/clang++", "gcc", "zig", "xcrun"] {
+            assert!(is_driver(d), "{d} 应被识别为 driver");
+        }
+        // 参数与源文件不能被当 driver
+        for d in ["-c", "/src/a.cc", "-DENABLE_PLUGIN_LOADING=1"] {
+            assert!(!is_driver(d), "{d} 不应被识别为 driver");
+        }
+    }
+
+    /// 回归：逐 TU 行**必须带 `-c`**（2026-11-20 评审 P0）。
+    ///
+    /// 这条是整条覆盖率链的生死线：db 的原行带 `-c`，丢掉它 clang 会进入
+    /// **链接**模式 → 第一个 TU 就 `undefined reference to std::ios_base::Init()`
+    /// → 4 个槽位全 skip → 轮次 degraded → 覆盖永远算不出来。
+    #[test]
+    fn build_script_from_plan_keeps_c_flag() {
+        let units = vec![
+            CovUnit {
+                stem: "alpha".into(),
+                workdir: std::path::PathBuf::from("/src/build/cmake-build/libheif"),
+                source: std::path::PathBuf::from("/src/libheif/alpha.cc"),
+                argv: vec![
+                    "-DENABLE_PLUGIN_LOADING=1".into(),
+                    "-std=c++20".into(),
+                    "-c".into(),
+                    "/src/libheif/alpha.cc".into(),
+                ],
+            },
+            CovUnit {
+                stem: "beta".into(),
+                workdir: std::path::PathBuf::from("/src/build/cmake-build/libheif"),
+                source: std::path::PathBuf::from("/src/libheif/beta.cc"),
+                argv: vec![
+                    "-DENABLE_PLUGIN_LOADING=1".into(),
+                    "-c".into(),
+                    "/src/libheif/beta.cc".into(),
+                ],
+            },
+        ];
+        let s = build_script_from_plan(
+            Path::new("/src"),
+            "0001",
+            Path::new("/usr/bin/clang++"),
+            &[],
+            &units,
+            &[],
+        )
+        .expect("应生成脚本");
+        // 每个 TU 一行带 -c
+        assert_eq!(s.matches(" -c ").count(), 2, "每个 TU 都必须带 -c：\n{s}");
+        // 私有宏必须原样保留（这就是 error_dlopen 的根因）
+        assert_eq!(s.matches("-DENABLE_PLUGIN_LOADING=1").count(), 2);
+        // 链接行仍要 -x c / -x none
+        assert!(s.contains("-x c"), "{s}");
+        assert!(s.contains("-x none"), "{s}");
+        // sanitizer 从 argv 派生（这里没有 → 默认 fuzzer）
+        assert!(s.contains("-fsanitize=fuzzer"), "{s}");
+    }
+
+    /// 回归：marker 必须带计划指纹，否则上一次失败的坏档案会被复用。
+    #[test]
+    fn build_script_from_plan_fingerprints_cache() {
+        let mk = |argv: Vec<String>| {
+            build_script_from_plan(
+                Path::new("/src"),
+                "0001",
+                Path::new("/usr/bin/clang++"),
+                &[],
+                &[CovUnit {
+                    stem: "a".into(),
+                    workdir: std::path::PathBuf::from("/w"),
+                    source: std::path::PathBuf::from("/s/a.cc"),
+                    argv,
+                }],
+                &[],
+            )
+            .unwrap()
+        };
+        let a = mk(vec!["-DA=1".into(), "-c".into(), "a.cc".into()]);
+        let b = mk(vec!["-DA=2".into(), "-c".into(), "a.cc".into()]);
+        // 提取指纹行
+        let fp = |s: &str| -> String {
+            s.lines()
+                .find(|l| l.contains("printf '%s'"))
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_ne!(fp(&a), fp(&b), "计划变了指纹必须变");
+    }
+
+    /// 回归：链接行必须带 `-x c`（harness 前）与 `-x none`（libcov.a 前）。
+    ///
+    /// 为什么这条必须有：生产路径的 compiler 是 `facts.json` 的 `/usr/bin/clang++`，
+    /// 它会把 `LLVMFuzzerTestOneInput` mangle 成 `_Z22LLVMFuzzerTestOneInputPKhm`，
+    /// libFuzzer 的 main 找未修饰符号 → `undefined reference` → 链接必然失败。
+    /// 而原来的测试传的是 `clang`（C 驱动），**结构上永远不可能复现这个 bug**
+    /// （2026-11-18 libheif 实测：四路全 skip，fuzz_cov_* 一个都不存在）。
+    #[test]
+    fn build_script_asserts_xc_and_xnone() {
+        let s = build_script(
+            Path::new("/src"),
+            "0001",
+            Path::new("/usr/bin/clang++"),   // ← 必须是 C++ 驱动，才能锁住 mangle 这个坑
+            &[],
+            &["alpha".to_string()],
+            &[],
+        )
+        .expect("应生成脚本");
+        let xc = s.find("-x c").expect("必须带 -x c");
+        let harness = s.find("harness_0001.c").expect("必须有 harness");
+        let xnone = s.find("-x none").expect("必须带 -x none");
+        // 注意：libcov.a 在缓存检查那行也会出现，所以要定位**链接行**里的 --whole-archive
+        let lib = s.find("--whole-archive").expect("必须有 --whole-archive 链接行");
+        assert!(xc < harness, "-x c 必须在 harness 之前：{s}");
+        assert!(harness < xnone, "-x none 必须在 harness 之后：{s}");
+        assert!(xnone < lib, "-x none 必须在 libcov.a 之前（否则归档会被当源码读）：{s}");
+    }
+
+    /// 回归：profraw 用 `test -s`（0 字节必须在 merge 前就失败）。
+    #[test]
+    fn run_script_asserts_nonempty_profraw() {
+        let s = run_script(
+            Path::new("/src"),
+            "0001",
+            Path::new("/corpus"),
+            Path::new("/cov/0001.profdata"),
+            Path::new("/bin/fuzz_0001"),
+        );
+        assert!(s.contains("test -s "), "必须用 test -s 而不是 test -f：{s}");
+        assert!(!s.contains("test -f "), "不得再用 test -f：{s}");
+    }
+
+    use super::*;
+
+    #[test]
+    fn object_stems_are_sorted_and_unique() {
+        let d = std::env::temp_dir().join("ff-cov-c-stems");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("b.o"), b"x").unwrap();
+        std::fs::write(d.join("a.o"), b"x").unwrap();
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        let stems = object_stems(&d);
+        assert_eq!(stems, vec!["a", "b"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn empty_build_dir_yields_no_script() {
+        assert!(build_script(
+            Path::new("/src"),
+            "0001",
+            Path::new("clang"),
+            &[],
+            &[],
+            &[]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn build_script_has_profile_flags_and_lib_last() {
+        // 必须用真实目录：build_script 现在靠 find_source 定位源文件，
+        // 假路径 /src 下找不到 inflate.c 就不会生成编译行。
+        let d = std::env::temp_dir().join("ff-cov-c-buildscript");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        std::fs::write(d.join("lib/inflate.c"), b"/* stub */").unwrap();
+
+        let s = build_script(
+            &d,
+            "0001",
+            Path::new("clang"),
+            &[format!("-I{}", d.display())],
+            &["inflate".to_string()],
+            &["-lz".to_string(), "-lexpat".to_string()],
+        )
+        .unwrap();
+        assert!(s.contains("-fprofile-instr-generate"), "{s}");
+        assert!(s.contains("-fcoverage-mapping"), "{s}");
+        assert!(s.contains("inflate.c"), "{s}");
+        assert!(s.contains("ar rcs"), "{s}");
+        // 链接顺序：只看那条 -fsanitize=fuzzer 的链接命令行——
+        // `ar rcs libcov.a` 那一行更早，用全局 find 会抓到错误的库路径。
+        let link = s
+            .lines()
+            .find(|l| l.contains("-fsanitize=fuzzer"))
+            .expect("必须有链接命令行");
+        let h = link.find("harness_0001.c").expect("链接行要有 harness 源");
+        let l = link.find("libcov.a").expect("链接行要有静态库");
+        // 分母口径：整库链接。没有 whole-archive，静态库只拉被引用的对象，
+        // 分母就退化成"子集并集"，跨轮不可比（2026-11-15 json-c 实测）。
+        let wa = link.find("--whole-archive").expect("必须 --whole-archive 整库链接");
+        let nwa = link.find("--no-whole-archive").expect("必须 --no-whole-archive 收尾");
+        assert!(wa < l && l < nwa, "静态库必须夹在 whole-archive 中间：{link}");
+        assert!(h < l, "静态库必须在 harness 之后：{link}");
+
+        // 回归：外部库必须出现在链接行里，且在静态库**之后**。
+        //
+        // 静态库只拉取被引用的目标文件，所以「不传 link_flags」不会让所有 harness
+        // 都失败 —— 恰好没引用外部符号的那一路能链上，其余的静默丢覆盖率。
+        // 2026-11-14 libarchive r1 就是这样：0001 链上、0002/0003 判「插桩构建失败」，
+        // 分母缩水成一个二进制。
+        let z = link.find("-lz").expect("链接行必须带 facts 的 link_flags");
+        let e = link.find("-lexpat").expect("link_flags 要全部带上");
+        assert!(l < z && l < e, "外部库必须在静态库之后：{link}");
+    }
+
+    #[test]
+    fn run_script_sets_profraw_and_merges() {
+        let s = run_script(
+            Path::new("/src"),
+            "0001",
+            Path::new("/corpus"),
+            Path::new("/cov/0001.profdata"),
+            Path::new("/src/build/cov/fuzz_cov_0001"),
+        );
+        assert!(s.contains("LLVM_PROFILE_FILE"), "{s}");
+        assert!(s.contains("0001.profraw"), "{s}");
+        assert!(s.contains("llvm-profdata merge"), "{s}");
+        assert!(s.contains("0001.profdata"), "{s}");
+    }
+
+    #[test]
+    fn paths_stay_inside_build_and_cov_root() {
+        let p = paths(Path::new("/src"), Path::new("/out/cov"), "0007");
+        assert_eq!(p.lib, PathBuf::from("/src/build/cov/libcov.a"));
+        assert_eq!(p.bin, PathBuf::from("/src/build/cov/fuzz_cov_0007"));
+        assert_eq!(p.profdata, PathBuf::from("/out/cov/0007.profdata"));
+    }
+}

@@ -38,6 +38,28 @@ pub enum FindingTriage {
     Confirmed,
     /// 注入靶子：地面真值已知，**必须和真 crate 分开计**。
     ConfirmedInjected,
+    /// 发布版可达的确定性 panic（DoS）。
+    ///
+    /// 判据（见 findings_cmd 的晋升块）：triage 判 `Candidate`（库帧、文档没承诺
+    /// `# Panics`）+ 3/3 重放 + 锚点在 crate 源文件 + 不是算术溢出（那是 opt-in 的
+    /// `panic-arithmetic`）。它和 `Confirmed` 分开计，因为「暴露面」和「是否已知」
+    /// 仍要人工核。
+    ConfirmedDos,
+    /// **待人工核查**：可复现 + 崩溃帧在库内，但证据类型不足以判"真"。
+    ///
+    /// 2026-11-19 评审引入。存在的理由是一条硬约束：
+    /// **可以接受误报，不能接受误伤（真的被丢掉）。**
+    ///
+    /// 它承接的文件类型：
+    /// - `SEGV on unknown address`（ASan 说不出类型 —— 远距离越界恰恰没类型）
+    /// - 库内 assert/abort（可能是真不变量被破，也可能是调用方违约）
+    /// - leak 且分配帧在库内（可能是库在错误路径泄漏）
+    /// - 锚点解析失败（选到了 glibc 帧，不能因此判死）
+    ///
+    /// 与 `Candidate` 的区别：Candidate 是"证据不足"，
+    /// NeedsManualTriage 是"证据充分到必须有人看，但机械判据不敢认"。
+    /// **两者都不计入 headline，但都必须在报表里逐条列出。**
+    NeedsManualTriage,
     /// 可复现但无法定性（例如无 panic 行）。不计入 headline。
     Candidate,
 }
@@ -62,6 +84,26 @@ pub const HARD_EVIDENCE_KINDS: [&str; 2] = ["sanitizer", "oracle-assert"];
 /// 是产品口径选择（对标 UBSan 的 integer-overflow），不能由代码替用户决定。
 pub const ARITHMETIC_EVIDENCE_KIND: &str = "panic-arithmetic";
 
+/// UB 前置条件违反证据：`unsafe precondition(s) violated: ...`。
+///
+/// 这是 rustc 的 UB 运行时检查（`-Zub-checks`），覆盖 `get_unchecked` 越界、
+/// `unreachable_unchecked`、空指针解引用、未对齐读写、`transmute` 出无效值等。
+///
+/// 为什么它和算术溢出不同、默认就算硬证据：
+/// - 算术溢出在 release 下是**有定义的回绕**，所以「会不会崩」取决于构建口径；
+/// - UB 在 release 下**仍然是 UB**，只是 `-Zub-checks` 不在 release 构建里注入检查。
+///   这和 ASan 的关系一样：ASan 只在 ASan 构建里报，但 UAF 是真的。
+///
+/// 为什么不需要额外构造成本：cargo-fuzz 强制 `-Cdebug-assertions`，而 `-Zub-checks`
+/// 跟随它 → 这个检查**已经在每次 fuzz 构建里生效**（Rust 专家实测：
+/// `get_unchecked` 越界 / `unreachable_unchecked` / 空指针 / 未对齐都 panic）。
+pub const UB_PRECONDITION_KIND: &str = "ub-precondition";
+
+/// 重放输出里是否是 rustc 的 UB 前置条件检查报告。
+pub fn is_ub_precondition_panic(text: &str) -> bool {
+    text.contains("unsafe precondition(s) violated")
+}
+
 /// `evidence_kind` 是否属于硬证据（不含算术溢出，保持历史语义）。
 pub fn is_hard_evidence(kind: &str) -> bool {
     HARD_EVIDENCE_KINDS.contains(&kind.trim())
@@ -69,7 +111,10 @@ pub fn is_hard_evidence(kind: &str) -> bool {
 
 /// 带口径开关的硬证据判定：`allow_arithmetic=false` 时与 [`is_hard_evidence`] 相同。
 pub fn is_hard_evidence_with(kind: &str, allow_arithmetic: bool) -> bool {
-    is_hard_evidence(kind) || (allow_arithmetic && kind.trim() == ARITHMETIC_EVIDENCE_KIND)
+    is_hard_evidence(kind)
+        // UB 不需要 opt-in：检查器已经随 debug-assertions 默认开启（见常量注释）。
+        || kind.trim() == UB_PRECONDITION_KIND
+        || (allow_arithmetic && kind.trim() == ARITHMETIC_EVIDENCE_KIND)
 }
 
 /// 重放输出里是否是 overflow-checks 触发的算术溢出 panic。
@@ -93,6 +138,8 @@ impl FindingTriage {
         match self {
             FindingTriage::Confirmed => "confirmed",
             FindingTriage::ConfirmedInjected => "confirmed-injected",
+            FindingTriage::ConfirmedDos => "confirmed-dos",
+            FindingTriage::NeedsManualTriage => "needs-triage",
             FindingTriage::Candidate => "candidate",
         }
     }
@@ -100,8 +147,15 @@ impl FindingTriage {
     pub fn counted(self) -> bool {
         matches!(
             self,
-            FindingTriage::Confirmed | FindingTriage::ConfirmedInjected
+            FindingTriage::Confirmed
+                | FindingTriage::ConfirmedInjected
+                | FindingTriage::ConfirmedDos
         )
+    }
+
+    /// 是否 `confirmed` 家族（headline 的一行）。`Candidate` 不是。
+    pub fn is_confirmed(self) -> bool {
+        self.counted()
     }
 }
 
@@ -133,6 +187,119 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// 把一次 triage 结论转成账本记录。
+    ///
+    /// 返回 `None`：说明这次崩溃不该入账（harness 自身缺陷 / flaky / 无证据）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_triage(
+        round_root: &Path,
+        crate_name: &str,
+        crate_version: &str,
+        commit: &str,
+        triage: &crate::triage::Triage,
+        evidence: &crate::triage::CrashEvidence,
+    ) -> Option<Finding> {
+        // 只有 **harness 自身缺陷** 才不入账（那不是目标库的问题）。
+        // 其余一律入账：「宁可错杀，不放过」——Flaky/Unclassified 也先记下来，
+        // 用 evidence_kind 标出置信度，由人工复核（2026-11-18 用户口径）。
+        if matches!(triage.verdict, crate::triage::Verdict::HarnessError) {
+            return None;
+        }
+        let artifact = &evidence.artifact;
+        let sha = sha256_file(artifact).unwrap_or_default();
+        let bytes = std::fs::metadata(artifact).map(|m| m.len()).unwrap_or(0);
+        if sha.is_empty() || bytes == 0 {
+            return None;
+        }
+        let repro = triage.repro_command.clone().unwrap_or_else(|| {
+            format!("'{}' '{}'", evidence.binary.display(), artifact.display())
+        });
+        let replays: Vec<FindingReplay> = evidence
+            .replays
+            .iter()
+            .map(|r| FindingReplay {
+                exit_code: r.exit_code,
+                stack_top: r.stack_top.clone().unwrap_or_default(),
+            })
+            .collect();
+        let panic_line = evidence
+            .replays
+            .iter()
+            .find_map(|r| r.stack_top.clone())
+            .unwrap_or_default();
+        // 证据种类 = 「是哪类证据」+「置信度」，让人工一眼看出该不该细看。
+        // 库断言（`Assertion ... failed`）单独标 contract-assert：
+        // 它多半是**调用方违约**（传了非法参数），不是库的内存安全缺陷；
+        // 不在 HARD_EVIDENCE_KINDS 里 → 不会被升成"确定"（评审口径）。
+        let is_assert = panic_line.contains("Assertion")
+            || panic_line.contains("__assert_fail")
+            || panic_line.contains("assertion failed");
+        let base_kind = if is_assert {
+            "contract-assert"
+        } else if panic_line.contains("AddressSanitizer")
+            || panic_line.contains("LeakSanitizer")
+        {
+            "sanitizer"
+        } else {
+            "signal"
+        };
+        let evidence_kind = match triage.verdict {
+            crate::triage::Verdict::Flaky => format!("{base_kind}-flaky"),
+            crate::triage::Verdict::Unclassified => format!("{base_kind}-unclassified"),
+            _ => base_kind.to_string(),
+        };
+        Some(Finding {
+            crate_name: crate_name.to_string(),
+            crate_version: crate_version.to_string(),
+            // 锚点就是"崩在哪"：修好之后它是 `文件:行`。
+            api_impl: triage.anchor.clone(),
+            api_public: None,
+            trigger_input: TriggerInput {
+                path: artifact.to_path_buf(),
+                sha256: sha,
+                bytes,
+            },
+            expected_vs_actual: format!(
+                "expected: 进程正常退出且无 sanitizer 报告；actual: {}",
+                truncate_line(&panic_line, 160)
+            ),
+            repro_command: repro,
+            replays,
+            triage: FindingTriage::Candidate,
+            // 账本要求非空：ASan 记为 asan，其余记 panic（不是"没有 oracle"）。
+            oracle_type: if evidence_kind == "sanitizer" {
+                "asan".to_string()
+            } else {
+                "panic".to_string()
+            },
+            evidence_kind: evidence_kind.to_string(),
+            // 账本要求有值；campaign 侧暂无精确归属，记 0（未知而不是伪造）。
+            cost_tokens: Some(0),
+            commit: commit.to_string(),
+            harness_sha256: evidence
+                .harness_src
+                .as_ref()
+                .and_then(|p| sha256_file(p))
+                .unwrap_or_default(),
+            binary_sha256: sha256_file(&evidence.binary).unwrap_or_default(),
+            round_id: round_root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            harness_id: evidence.harness_id.clone(),
+        })
+    }
+}
+
+fn truncate_line(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect::<String>() + "…"
+}
+
+impl Finding {
     /// 返回缺失字段名；空表示可以进 findings/。
     pub fn missing_fields(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
@@ -160,17 +327,37 @@ impl Finding {
         if blank(&self.repro_command) {
             missing.push("repro_command");
         }
-        if self.replays.len() != 3 {
+        // cost 类 finding（资源/复杂度 DoS）：崩溃类要求 3/3 重放，
+        // 但"超阈值"类缺陷重放 3 次成立的是"超过阈值"，不是"字节一致的崩溃"。
+        // 所以只要求 1 次确定性重放（AppSec：不拆这条，缺口 6 永远进不了账本）。
+        let is_cost = self.evidence_kind.starts_with("cost-");
+        if is_cost {
+            if self.replays.is_empty() {
+                missing.push("replays(>=1)");
+            } else if self.replays.iter().all(|r| r.exit_code == 0) {
+                missing.push("replays.cost(no-signal)");
+            }
+        } else if self.replays.len() != 3 {
             missing.push("replays(3)");
         } else {
             // 三次重放必须都崩、且栈顶一致（否则不是确定性 finding）
             if self.replays.iter().any(|r| r.exit_code == 0) {
                 missing.push("replays.deterministic(exit)");
             }
-            let tops: std::collections::BTreeSet<&str> =
-                self.replays.iter().map(|r| r.stack_top.as_str()).collect();
+            let tops: std::collections::BTreeSet<&str> = self
+                .replays
+                .iter()
+                .map(|r| r.stack_top.trim())
+                .filter(|s| !s.is_empty() && !s.starts_with("<no-stack"))
+                .collect();
             if tops.len() > 1 {
                 missing.push("replays.deterministic(stack)");
+            }
+            // 三次都崩却**一个栈顶都没抽到**：`<no-stack>` 彼此相等是假一致。
+            // 2026-11-14 实测：LSan 的行不被识别 → 三个 None 归一成 `<no-stack>` →
+            // 「栈顶一致」无效通过，一个不确定的泄漏被当成确定性崩溃。
+            if tops.is_empty() {
+                missing.push("replays.stack_top(empty)");
             }
         }
         if blank(&self.oracle_type) {
@@ -326,7 +513,11 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
 
     let mut real = 0usize;
     let mut injected = 0usize;
+    let mut dos = 0usize;
     let mut candidate = 0usize;
+    // needs_triage：可复现 + 崩在库帧，但证据类型不足以判真。
+    // **不计入 headline，但必须在报表里逐条列出**（L4 可见性）。
+    let mut needs_triage = 0usize;
     for p in &findings {
         if let Ok(text) = std::fs::read_to_string(p) {
             if let Ok(f) = serde_json::from_str::<Finding>(&text) {
@@ -337,13 +528,15 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
                 match f.triage {
                     FindingTriage::Confirmed => real += 1,
                     FindingTriage::ConfirmedInjected => injected += 1,
+                    FindingTriage::ConfirmedDos => dos += 1,
+                    FindingTriage::NeedsManualTriage => needs_triage += 1,
                     FindingTriage::Candidate => candidate += 1,
                 }
             }
         }
     }
     let mut s = format!(
-        "findings_real={real}  findings_injected={injected}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
+        "findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
         near.len(),
         if missing_note.is_empty() {
             String::new()
@@ -402,6 +595,134 @@ fn list_dirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+mod from_triage_tests {
+    /// 资源/成本类 finding：只要求 1 次确定性重放，不要求 3/3 崩溃。
+    #[test]
+    fn cost_finding_accepts_single_replay() {
+        let dir = std::env::temp_dir().join(format!("ff_cost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let input = dir.join("artifact");
+        std::fs::write(&input, b"x").unwrap();
+        let mut f = Finding::from_triage(&dir, "hb", "1", "s", &triage(Verdict::Candidate), &fixture(&dir))
+            .expect("fixture 应能产出 finding");
+        f.evidence_kind = "cost-timeout".to_string();
+        f.trigger_input.path = input.clone();
+        f.trigger_input.bytes = 1;
+        f.trigger_input.sha256 = crate::findings::sha256_file(&input).unwrap_or_default();
+        f.replays = vec![crate::findings::FindingReplay {
+            exit_code: 124,
+            stack_top: "<timeout>".to_string(),
+        }];
+        let missing = f.missing_fields();
+        assert!(
+            !missing.iter().any(|m| m.contains("replays(3)")),
+            "成本类不该要求 3/3：{missing:?}"
+        );
+        // 崩溃类仍然要求 3/3（回归保护）
+        f.evidence_kind = "sanitizer".to_string();
+        assert!(
+            f.missing_fields().iter().any(|m| m.contains("replays(3)")),
+            "崩溃类必须仍然要求 3/3"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use super::*;
+    use crate::triage::{CrashEvidence, Replay, Triage, Verdict};
+    use std::path::PathBuf;
+
+    fn fixture(dir: &std::path::Path) -> CrashEvidence {
+        std::fs::create_dir_all(dir).unwrap();
+        let artifact = dir.join("crash-abc");
+        std::fs::write(&artifact, b"RIFF\xff\xff....").unwrap();
+        let binary = dir.join("fuzz_0001");
+        std::fs::write(&binary, b"bin").unwrap();
+        CrashEvidence {
+            harness_id: "0001".into(),
+            artifact,
+            binary,
+            panic_at: None,
+            replays: (0..3)
+                .map(|_| Replay {
+                    exit_code: 1,
+                    stack_top: Some(
+                        "==1==ERROR: AddressSanitizer: heap-buffer-overflow".into(),
+                    ),
+                    message: None,
+                    raw_stderr: None,
+                })
+                .collect(),
+            table_sha: "t".into(),
+            crate_src: None,
+            harness_src: {
+                let hs = dir.join("harness_0001.c");
+                std::fs::write(&hs, b"int harness(void){return 0;}").unwrap();
+                Some(hs)
+            },
+        }
+    }
+
+    fn triage(verdict: Verdict) -> Triage {
+        Triage {
+            verdict,
+            anchor: "/src/src/dec/webp_dec.c:322".into(),
+            repro_command: Some("'./fuzz_0001' 'crash-abc'".into()),
+            replay_summary: None,
+            rationale: "ASan 内存错误".into(),
+            hint: String::new(),
+            doc_mismatch: false,
+            attribution: Default::default(),
+        }
+    }
+
+    #[test]
+    fn from_triage_builds_record_for_library_candidate() {
+        let dir = std::env::temp_dir().join(format!("ff_ft_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ev = fixture(&dir);
+        let f = Finding::from_triage(&dir, "webp", "1.3.1", "sha", &triage(Verdict::Candidate), &ev)
+            .expect("候选应能转成记录");
+        assert!(
+            f.missing_fields().is_empty(),
+            "字段不全：{:?}",
+            f.missing_fields()
+        );
+        assert_eq!(f.triage, FindingTriage::Candidate);
+        assert_eq!(f.evidence_kind, "sanitizer");
+        assert_eq!(f.harness_id, "0001");
+        assert!(f.api_impl.contains("webp_dec.c:322"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 「宁可错杀不放过」：Flaky 也要入账（标 -flaky），由人工复核。
+    #[test]
+    fn from_triage_keeps_flaky_as_suspect() {
+        let dir = std::env::temp_dir().join(format!("ff_ft3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ev = fixture(&dir);
+        let f = Finding::from_triage(&dir, "webp", "1", "s", &triage(Verdict::Flaky), &ev);
+        let f = f.expect("Flaky 不应被丢弃（人工复核前宁可保留）");
+        assert_eq!(f.triage, FindingTriage::Candidate, "只能进疑似，不能进确定");
+        assert!(f.evidence_kind.ends_with("-flaky"), "{}", f.evidence_kind);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_triage_skips_harness_defect() {
+        let dir = std::env::temp_dir().join(format!("ff_ft2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ev = fixture(&dir);
+        assert!(
+            Finding::from_triage(&dir, "webp", "1", "s", &triage(Verdict::HarnessError), &ev)
+                .is_none(),
+            "harness 自身缺陷不该入账"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -454,6 +775,25 @@ mod tests {
         // 原有两类不受开关影响
         assert!(is_hard_evidence_with("sanitizer", false));
         assert!(is_hard_evidence_with("oracle-assert", false));
+    }
+
+    #[test]
+    fn ub_precondition_is_hard_evidence_without_opt_in() {
+        // rustc 的 UB 运行时检查报告（位于 `panicked at` 之后）。
+        let text = "thread 'main' panicked at src/lib.rs:42:9:\n\
+                    unsafe precondition(s) violated: slice::get_unchecked requires that the index is within the slice";
+        assert!(is_ub_precondition_panic(text));
+        assert!(!is_ub_precondition_panic(
+            "panicked at src/lib.rs:1:1: capacity overflow"
+        ));
+        // 与算术溢出不同：不需要 opt-in（检查器随 debug-assertions 默认开启）。
+        assert!(is_hard_evidence_with(UB_PRECONDITION_KIND, false));
+        assert!(is_hard_evidence_with(UB_PRECONDITION_KIND, true));
+        // 但它不该污染历史语义的 is_hard_evidence（那两类保持原样）。
+        assert!(!is_hard_evidence(UB_PRECONDITION_KIND));
+        // 契约 panic / 普通 panic 仍不是硬证据。
+        assert!(!is_hard_evidence_with("contract-panic", true));
+        assert!(!is_hard_evidence_with("panic", true));
     }
 
     #[test]

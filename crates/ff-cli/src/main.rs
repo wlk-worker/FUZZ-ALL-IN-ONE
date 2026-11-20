@@ -24,8 +24,10 @@
 mod adapter;
 mod autoprofile;
 mod campaign_cmd;
+mod language;
 mod campaign_driver;
 mod campaign_runner;
+mod coverage_c;
 mod coverage_cmd;
 mod findings_cmd;
 mod findings_report;
@@ -131,6 +133,9 @@ struct AgentRoundArgs {
     /// 目标 crate 名称
     #[arg(long = "crate", value_name = "NAME")]
     crate_name: String,
+    /// 目标语言：rust（默认）或 c。C 走 clang + libFuzzer + ASan。
+    #[arg(long, value_name = "LANG", default_value = "rust")]
+    lang: String,
     /// crate 源码树（只读）
     #[arg(long, value_name = "PATH")]
     src: PathBuf,
@@ -216,6 +221,9 @@ struct CampaignCliArgs {
     /// 目标 crate 名称
     #[arg(long = "crate", value_name = "NAME")]
     crate_name: String,
+    /// 目标语言：rust（默认）或 c。C 走 clang + libFuzzer + ASan。
+    #[arg(long, value_name = "LANG", default_value = "rust")]
+    lang: String,
     /// crate 源码树（只读）
     #[arg(long, value_name = "PATH")]
     src: PathBuf,
@@ -232,11 +240,15 @@ struct CampaignCliArgs {
     k: Option<u32>,
     #[arg(long = "fuzz-secs", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     fuzz_secs: Option<u64>,
+    /// 每层切成几片（片间判 plateau，可提前停）。默认 1 = 一整片，行为与历史一致。
+    #[arg(long = "slices", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
+    slices: Option<u32>,
     #[arg(long = "agent-epochs", value_name = "N")]
     agent_epochs: Option<u32>,
     #[arg(long = "manager-epochs", value_name = "N")]
     manager_epochs: Option<u32>,
-    #[arg(long = "max-round-tokens", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    /// 一轮的 token 上限；**0 = 不设上限**
+    #[arg(long = "max-round-tokens", value_name = "N", value_parser = clap::value_parser!(u64).range(0..))]
     max_round_tokens: Option<u64>,
     /// crate 版本（写进 findings 账本）
     #[arg(long = "crate-version", value_name = "SEMVER")]
@@ -333,6 +345,9 @@ struct GuidancesCliArgs {
 /// `ff coverage` 的参数。
 #[derive(Debug, Args)]
 struct CoverageCliArgs {
+    /// 目标语言：rust（默认）或 c。
+    #[arg(long, value_name = "LANG", default_value = "rust")]
+    lang: String,
     /// crate 源码树
     #[arg(long, value_name = "PATH")]
     src: PathBuf,
@@ -368,6 +383,9 @@ struct CampaignSetCliArgs {
     /// 可选基础语料（每路复制一份快照）
     #[arg(long = "base-corpus", value_name = "PATH")]
     base_corpus: Option<PathBuf>,
+    /// 目标语言：rust（默认）/ c
+    #[arg(long, value_name = "LANG", default_value = "rust")]
+    lang: String,
 }
 
 /// `ff resume` / `ff status` 共用的参数。
@@ -438,6 +456,7 @@ async fn main() -> ExitCode {
             let runner = runner::TokioRunner;
             coverage_cmd::run(
                 coverage_cmd::CoverageArgs {
+                lang: args.lang.clone(),
                     src: args.src,
                     out: args.out,
                     harness: args.harness,
@@ -453,6 +472,7 @@ async fn main() -> ExitCode {
                 out: args.out,
                 slices: args.slices,
                 slice_secs: args.slice_secs,
+                lang: args.lang,
                 dictionary: args.dictionary,
                 base_corpus: args.base_corpus,
             })
@@ -486,12 +506,53 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
     }
     let (pk, pfs, pae, pme, pbudget) = preset;
     let base = args.base.clone();
+    // **同一个 --out 禁止并发**：两个 ff-cli 同时跑一个 run root 会互相覆盖
+    // gate/*.json、seeds/accepted.json、corpus_shared/ —— 这些共享文件没有版本号，
+    // 后启动的进程会让先启动进程的 gate_key 快照静默失效，
+    // 表现为 verify_plan 全拒 + SpawnFailed + measured=0（2026-11-18 libheif 实测）。
+    {
+        let lock = base.join(".ff.lock");
+        let mut acquired = false;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "pid={}", std::process::id());
+            acquired = true;
+        }
+        if !acquired {
+            // 锁已存在：用 pid 活性判断是不是上一个进程崩溃残留
+            let stale = std::fs::read_to_string(&lock)
+                .ok()
+                .and_then(|s| {
+                    s.trim()
+                        .strip_prefix("pid=")
+                        .and_then(|p| p.parse::<u32>().ok())
+                })
+                .map(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+                .unwrap_or(true);
+            if stale {
+                let _ = std::fs::write(&lock, format!("pid={}", std::process::id()));
+                tracing::warn!("清理残留的 .ff.lock（上一个进程已不在）");
+            } else {
+                return Err(FuzzForgeError::config(format!(
+                    "同一个 --out 已有进程在跑（{}）。并发跑同一 run root 会互相覆盖 \
+                     gate/seeds/corpus，导致轮次静默失败。先停掉那个进程，或换个 --base。",
+                    lock.display()
+                )));
+            }
+        }
+    }
     let res = campaign_driver::run(campaign_driver::CampaignArgs {
         crate_name: args.crate_name,
+        lang: args.lang,
         src: args.src,
         base: args.base,
         k: args.k.unwrap_or(pk),
         fuzz_secs: args.fuzz_secs.unwrap_or(pfs),
+        slices: args.slices.unwrap_or(1),
         agent_epochs: args.agent_epochs.unwrap_or(pae),
         manager_epochs: args.manager_epochs.unwrap_or(pme),
         max_round_tokens: args.max_round_tokens.unwrap_or(pbudget),
@@ -509,11 +570,81 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
 }
 
 /// 日志初始化：默认 info，可用 `RUST_LOG` 覆盖；输出到 stderr 以免污染 status。
+
+/// 无依赖的**非阻塞 stderr writer**。
+///
+/// `tracing_subscriber::fmt().with_writer(std::io::stderr)` 是同步写：stderr 被堵
+/// （无人 drain 的管道 / 慢终端 / 满盘）时，调用线程卡在 `write(2)`，而它此时**持着
+/// stderr 的 ReentrantLock**，其它线程全部 park 在同一个 futex 上。
+/// 现场就是「0% CPU + futex_wait + 心跳还在 + 日志彻底停」。
+///
+/// 这里改成：调用线程只把字节丢进有界队列（队列满就丢日志，绝不阻塞），
+/// 由一条后台线程负责真正写 stderr。
+struct NonBlockingStderr {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl NonBlockingStderr {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8192);
+        std::thread::Builder::new()
+            .name("log-writer".into())
+            .spawn(move || {
+                use std::io::Write;
+                let mut err = std::io::stderr();
+                while let Ok(bytes) = rx.recv() {
+                    // 写失败（EPIPE 等）就丢弃：日志不能再把进程拖死。
+                    let _ = err.write_all(&bytes);
+                }
+            })
+            .ok();
+        Self { tx }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingStderr {
+    type Writer = NonBlockingStderrGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        NonBlockingStderrGuard {
+            tx: self.tx.clone(),
+            buf: Vec::new(),
+        }
+    }
+}
+
+struct NonBlockingStderrGuard {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for NonBlockingStderrGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            // try_send：队列满就丢这一行，绝不阻塞调用线程。
+            let _ = self.tx.try_send(std::mem::take(&mut self.buf));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NonBlockingStderrGuard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = std::io::Write::flush(self);
+    }
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(NonBlockingStderr::new())
         .with_target(false)
         .try_init();
 }
@@ -599,7 +730,8 @@ async fn repair_command(args: RepairCliArgs) -> Result<(), FuzzForgeError> {
         model,
         ..LlmConfig::default()
     };
-    config.max_tokens = 4096;
+    // 12288：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
+    config.max_tokens = 16384;
     config.temperature = 0.4;
     let client = ff_llm::OpenAiLlmClient::from_env(config)?;
     let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
@@ -649,7 +781,8 @@ async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FuzzForgeError>
         model,
         ..LlmConfig::default()
     };
-    config.max_tokens = 4096;
+    // 12288：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
+    config.max_tokens = 16384;
     config.temperature = 0.5;
     let client = ff_llm::OpenAiLlmClient::from_env(config)?;
     let llm: std::sync::Arc<dyn ff_agents::session::ToolLlm> = std::sync::Arc::new(client);
@@ -672,7 +805,8 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         model: model.clone(),
         ..LlmConfig::default()
     };
-    config.max_tokens = 4096;
+    // 12288：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
+    config.max_tokens = 16384;
     config.temperature = 0.6;
     // 预算单一事实源：CLI 的 --max-round-tokens 同时给 LLM 客户端与编排器，
     // 避免"编排器以为有 3M、客户端在 2M 静默拒绝"的双源钳制。
@@ -689,6 +823,7 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         agent_epochs: args.agent_epochs,
         manager_epochs: args.manager_epochs,
         max_round_tokens: args.max_round_tokens,
+        focus_override: None,
         budget: if args.fuzz_secs >= 60 {
             Some(ff_core::budget::plan_budget(args.fuzz_secs, 1, args.k))
         } else {
@@ -709,12 +844,17 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         campaign_secs: 10,
     });
     let dispatcher = std::sync::Arc::new(
-        ff_agents::orchestrator::RoundDispatcher::new(
-            round_cfg,
-            llm,
-            command_runner,
-            Some(campaign_runner),
-        )?
+        {
+            let (lang, tools) = language::resolve(&args.lang)?;
+            ff_agents::orchestrator::RoundDispatcher::with_language(
+                round_cfg,
+                llm,
+                command_runner,
+                Some(campaign_runner),
+                lang,
+                tools,
+            )?
+        }
         .with_repairer(repairer),
     );
     let report = match dispatcher.run_round().await {

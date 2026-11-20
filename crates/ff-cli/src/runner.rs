@@ -56,9 +56,20 @@ impl CommandRunner for TokioRunner {
                 // （实测：准入探针超时后 harness_0001 又活了 10 分钟仍占 CPU）。
                 #[cfg(unix)]
                 if let Some(pid) = child.id() {
-                    // 只杀子进程树：先 kill -P 递归回收后代，再杀 bash 本身。
-                    // 不能用 `kill -pgid`：实测会误伤调用者自己的进程组。
                     if pid > 1 {
+                        // 子进程 spawn 时用了 process_group(0)，它自己是组长 →
+                        // `kill -9 -<pid>` 只影响这个组，连带孙进程（libFuzzer merge 内部
+                        // 还会再 spawn 一层 sh -c ... -merge_inner=1）一起收掉。
+                        // 只杀直接子进程会留下孤儿继续持有管道 → runner 永远等不到 EOF。
+                        // **必须用系统调用，不能调外部 `kill` 工具**：
+                        // `kill -9 -<pid>` 交给 procps-ng 时，`-<pid>` 会被吃成 pid 0，
+                        // 实际发出的是 `kill(0, SIGKILL)` = 杀**调用者自己的整个进程组**
+                        // —— ff-cli、包住它的 strace、以及 bench 的 bash 会在同一毫秒一起消失，
+                        // 表现为"跑批静默死亡、无 rc、无日志"（2026-11-18 用 strace 抓到：
+                        // /tmp/sig.25679 里 `14:26:57.948583 kill(0, SIGKILL)`，文件半行截断）。
+                        #[cfg(unix)]
+                        ff_exec::process::kill_group(pid);
+                        // 兜底：补一次子进程树回收（某些平台 pkill 语义不同）。
                         let _ = std::process::Command::new("pkill")
                             .args(["-9", "-P", &pid.to_string()])
                             .status();
@@ -70,8 +81,16 @@ impl CommandRunner for TokioRunner {
             }
         };
 
-        let stdout = out_task.await.unwrap_or_default();
-        let stderr = err_task.await.unwrap_or_default();
+        // 读取兜底：即使有孤儿进程仍持有管道，也不能无限等（超时场景专用）。
+        let grace = std::time::Duration::from_secs(5);
+        let stdout = match tokio::time::timeout(grace, out_task).await {
+            Ok(v) => v.unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let stderr = match tokio::time::timeout(grace, err_task).await {
+            Ok(v) => v.unwrap_or_default(),
+            Err(_) => String::new(),
+        };
 
         Ok(ShellOutput {
             status,

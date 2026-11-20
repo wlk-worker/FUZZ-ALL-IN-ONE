@@ -28,6 +28,8 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 pub struct CoverageArgs {
+    /// 目标语言：rust（默认）或 c。
+    pub lang: String,
     pub src: PathBuf,
     pub out: PathBuf,
     /// 只分析某一个 harness；None 表示全部有 corpus 的。
@@ -119,10 +121,28 @@ fn list_corpora(out: &Path, only: Option<&str>) -> Vec<(String, PathBuf)> {
                 continue;
             }
         }
-        let corpus = e.path().join("corpus");
-        if corpus.is_dir() && std::fs::read_dir(&corpus).map(|d| d.count()).unwrap_or(0) > 0 {
-            v.push((id.to_string(), corpus));
-        }
+        // 优先用该槽自己的 corpus；空则回退到 global 层的 corpus。
+        //
+        // 为什么需要回退：预算不足时 SP 层会被整体跳过
+        // （budget.rs 的 sp_layer_is_skipped_when_each_sp_cannot_get_a_second），
+        // 语料只写在 `fuzzers/global/corpus`，`fuzzer_<id>/corpus` 是空的。
+        // 以前只认后者 → coverage 报「没有带 corpus 的 fuzzer 目录」→ 整轮 degraded
+        // （2026-11-13 expat 冒烟实测：global 有 833 个文件，fuzzer_0001 是 0）。
+        let non_empty = |d: &Path| {
+            d.is_dir() && std::fs::read_dir(d).map(|it| it.count()).unwrap_or(0) > 0
+        };
+        let own = e.path().join("corpus");
+        let corpus = if non_empty(&own) {
+            own
+        } else {
+            let g = out.join("fuzzers").join("global").join("corpus");
+            if non_empty(&g) {
+                g
+            } else {
+                continue;
+            }
+        };
+        v.push((id.to_string(), corpus));
     }
     v.sort();
     v
@@ -156,11 +176,20 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             args.src.display()
         )));
     }
-    let llvm = llvm_bin_dir().ok_or_else(|| {
-        FuzzForgeError::config(
-            "找不到 llvm-cov：需要 rustup 的 llvm-tools 组件（或设置 LLVM_BIN 指向它）".to_string(),
-        )
-    })?;
+    let is_c = args.lang.eq_ignore_ascii_case("c");
+    // C 分支用的是 PATH 上的 llvm-cov（与 profdata 同源），不依赖 rustup 的
+    // llvm-tools。若这里无条件要求它，没装 rustup 组件的机器上 C 覆盖率会直接
+    // 失败，错误文案还把人指向 rustup（审查 P1-7）。
+    let llvm = if is_c {
+        std::path::PathBuf::new()
+    } else {
+        llvm_bin_dir().ok_or_else(|| {
+            FuzzForgeError::config(
+                "找不到 llvm-cov：需要 rustup 的 llvm-tools 组件（或设置 LLVM_BIN 指向它）"
+                    .to_string(),
+            )
+        })?
+    };
     let targets = list_corpora(&args.out, args.harness.as_deref());
     if targets.is_empty() {
         return Err(FuzzForgeError::config(format!(
@@ -170,7 +199,13 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     }
 
     let pub_apis = scan_pub_apis(&args.src);
-    let marker = format!("{}/", args.src.join("src").display());
+    // Rust：源码在 <src>/src/；C：源码就在 <src> 根（zlib 这类项目没有 src/ 子目录）。
+    // 这个前缀决定 parse_export 保留哪些函数，写死 "src/" 会让 C 得到空 profile。
+    let marker = if is_c {
+        format!("{}/", args.src.display())
+    } else {
+        format!("{}/", args.src.join("src").display())
+    };
 
     let mut collected: Vec<(String, PathBuf, ff_cov::profile::CoverageProfile)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -178,6 +213,53 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         let target = format!("harness_{id}");
         let cov_root = args.out.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
         std::fs::create_dir_all(&cov_root).map_err(|e| FuzzForgeError::io(&cov_root, e))?;
+
+        // C：用 llvm-profdata + llvm-cov 自己造，不经 cargo。
+        if is_c {
+            // 口径必须与 harness 构建一致：那边用 facts.json 的 compiler（常是 clang++），
+            // 这边原来用 $CC / 默认 clang —— 同一项目两条编译命令不同编译器，
+            // 会出现"harness 编得过、coverage 编不过"的二分失败（2026-11-18 评审）。
+            let compiler = std::path::PathBuf::from(
+                std::env::var("CC")
+                    .ok()
+                    .or_else(|| {
+                        crate::coverage_c::load_facts(&args.src)
+                            .and_then(|f| f.compiler.map(|c| c.to_string_lossy().into_owned()))
+                    })
+                    .unwrap_or_else(|| "clang".to_string()),
+            );
+            match crate::coverage_c::prepare(
+                &args.src, &cov_root, &id, &corpus, &compiler, runner,
+            )
+            .await
+            {
+                Some((profdata, covbin)) => {
+                    // 必须用 PATH 上的 llvm-cov：profdata 是同一套 clang 的
+                    // llvm-profdata 写的，混用 rustup 自带的 LLVM 版本会读不出来。
+                    let export = runner
+                        .run(&ShellSpec {
+                            command: format!(
+                                "llvm-cov export --instr-profile='{}' '{}' -format=text",
+                                profdata.display(),
+                                covbin.display(),
+                            ),
+                            cwd: args.src.clone(),
+                            timeout: Duration::from_secs(600),
+                        })
+                        .await
+                        .map_err(FuzzForgeError::Process)?;
+                    if !export.success() {
+                        tracing::warn!(harness = %id, "C 覆盖率：llvm-cov export 失败，跳过该槽位");
+                        skipped.push(id.clone());
+                        continue;
+                    }
+                    let profile = parse_export(&export.stdout, &marker)?;
+                    collected.push((id, cov_root, profile));
+                }
+                None => skipped.push(id.clone()),
+            }
+            continue;
+        }
 
         let cmd = format!(
             "RUSTFLAGS='-Zcoverage-options=branch' PATH='{}':$PATH cargo +nightly fuzz coverage {target} {}",
@@ -259,10 +341,24 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     // 固定 crate 级分母：所有已测 harness 的并集，冻结一次。
     // 不固定分母的话，一个"链接更少"的 harness 会拿到更高的百分比（100% 只是分母缩水）。
     if collected.is_empty() {
-        return Err(FuzzForgeError::State(format!(
-            "所有槽位 coverage 都失败（跳过 {} 个），无法冻结分母",
-            skipped.len()
-        )));
+        // **不能 Err**：coverage 是观测环节，它失败不该让整轮判死并反复重试。
+        // 实际后果（2026-11-18 libheif 实测）：coverage 全失败 → rc=1 →
+        // runner 重跑同一轮 7 次，每次同样失败（确定性），白烧 4 路 fuzz。
+        // 正确语义（架构评审）：记 null + degraded，轮次仍算"已执行"，下一轮继续。
+        tracing::warn!(
+            skipped = skipped.len(),
+            "所有槽位 coverage 都失败：本轮覆盖记 null（degraded），不阻塞后续轮次"
+        );
+        let _ = std::fs::write(
+            args.out.join("coverage/attempt.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "status": "degraded",
+                "reason": format!("coverage_all_slots_failed({})", skipped.len()),
+                "guidances": 0,
+            }))
+            .unwrap_or_default(),
+        );
+        return Ok(());
     }
     if !skipped.is_empty() {
         tracing::warn!(skipped = ?skipped, "coverage 有槽位被跳过（见各 fuzzer 日志）");

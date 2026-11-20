@@ -71,6 +71,25 @@ fn is_protocol_retry(body: &str) -> bool {
     body.contains("function.arguments") || body.contains("must be in JSON format")
 }
 
+/// LLM 请求最多尝试几次（默认 3，`FF_LLM_RETRIES` 可调，夹在 1..=8）。
+///
+/// 旧实现只有 **1 次重试**：2026-11-14 实测 api.deepseek.com 连挂两次就把整轮
+/// 打死，已花的 65 万 token 产物全废。网络抖动是常态，单次重试不够。
+fn llm_max_attempts() -> u32 {
+    std::env::var("FF_LLM_RETRIES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n >= 1 && *n <= 8)
+        .unwrap_or(3)
+}
+
+/// 结构性 400：盲重发同一个 body 必然再 400，必须直接放弃。
+fn is_structural_llm_error(text: &str) -> bool {
+    text.contains("invalid_request_error")
+        || text.contains("must be followed by tool messages")
+        || text.contains("tool_call_id")
+}
+
 impl OpenAiLlmClient {
     /// 用调用方注入的 api key 构造客户端。
     ///
@@ -255,11 +274,54 @@ impl OpenAiLlmClient {
     }
 
     /// 带工具的完整调用：同样的预算闸、重试一次、token 计数。
+    /// 把一次性成本从本轮预算闸里豁免（报告仍显示真实用量）。
+    pub fn exempt_round_tokens(&self, n: u64) {
+        self.tokens.exempt(n);
+    }
+
+    /// 发一次请求，失败按指数退避重试（默认共 3 次尝试）。
+    ///
+    /// 只重试**偶发**错误；结构性 400 立即放弃（盲重发只会得到同样的 400）。
+    async fn send_retry(&self, body: &Value) -> Result<Value, FuzzForgeError> {
+        let attempts = llm_max_attempts();
+        let mut last = String::new();
+        for attempt in 1..=attempts {
+            match self.send_once(body).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let text = e.to_string();
+                    if is_structural_llm_error(&text) {
+                        return Err(FuzzForgeError::Llm(format!(
+                            "不可重试的结构性 LLM 错误（已停止盲重发）：{text}"
+                        )));
+                    }
+                    last = text;
+                    if attempt < attempts {
+                        let backoff =
+                            self.retry_delay.saturating_mul(1u32 << (attempt - 1).min(4));
+                        tracing::warn!(
+                            error = %last,
+                            attempt,
+                            attempts,
+                            backoff_ms = backoff.as_millis(),
+                            "LLM 请求失败，退避后重试"
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+        Err(FuzzForgeError::Llm(format!(
+            "重试后仍失败（尝试 {attempts} 次；最后: {last}）"
+        )))
+    }
+
     async fn complete_tools_inner(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
         let limit = self.config.max_tokens_per_round;
-        if limit > 0 && self.tokens.get() >= limit {
+        if limit > 0 && self.tokens.billed() >= limit {
             return Err(FuzzForgeError::Llm(format!(
-                "本轮 token 预算已用完（已用 {}，上限 {limit}）",
+                "本轮 token 预算已用完（应计 {}，真实已用 {}，上限 {limit}）",
+                self.tokens.billed(),
                 self.tokens.get()
             )));
         }
@@ -271,10 +333,7 @@ impl OpenAiLlmClient {
             Ok(value) => value,
             Err(first) => {
                 let first_text = first.to_string();
-                if first_text.contains("invalid_request_error")
-                    || first_text.contains("must be followed by tool messages")
-                    || first_text.contains("tool_call_id")
-                {
+                if is_structural_llm_error(&first_text) {
                     // 结构性 400 不是偶发：盲重发同一个 body 必然再 400。
                     return Err(FuzzForgeError::Llm(format!(
                         "不可重试的结构性 LLM 错误（已停止盲重发）：{first_text}"
@@ -295,9 +354,8 @@ impl OpenAiLlmClient {
                 } else {
                     body.clone()
                 };
-                self.send_once(&retry_body).await.map_err(|second| {
-                    FuzzForgeError::Llm(format!("重试后仍失败（首次: {first}；重试: {second}）"))
-                })?
+                // 这一轮本身再按 send_retry 重试（退避 + 最多 3 次尝试）。
+                self.send_retry(&retry_body).await?
             }
         };
 
@@ -310,9 +368,10 @@ impl OpenAiLlmClient {
     /// 完整调用流程：预算闸 → 构造请求 → 失败重试一次 → 解析并计数。
     async fn complete_inner(&self, req: LlmRequest) -> Result<LlmResponse, FuzzForgeError> {
         let limit = self.config.max_tokens_per_round;
-        if limit > 0 && self.tokens.get() >= limit {
+        if limit > 0 && self.tokens.billed() >= limit {
             return Err(FuzzForgeError::Llm(format!(
-                "本轮 token 预算已用完（已用 {}，上限 {limit}）",
+                "本轮 token 预算已用完（应计 {}，真实已用 {}，上限 {limit}）",
+                self.tokens.billed(),
                 self.tokens.get()
             )));
         }
@@ -325,11 +384,8 @@ impl OpenAiLlmClient {
         let value = match self.send_once(&body).await {
             Ok(value) => value,
             Err(first) => {
-                tracing::warn!(error = %first, "LLM 请求失败，等待后重试一次");
-                tokio::time::sleep(self.retry_delay).await;
-                self.send_once(&body).await.map_err(|second| {
-                    FuzzForgeError::Llm(format!("重试后仍失败（首次: {first}；重试: {second}）"))
-                })?
+                let _ = &first;
+                self.send_retry(&body).await?
             }
         };
 
@@ -341,6 +397,14 @@ impl OpenAiLlmClient {
 }
 
 impl LlmClient for OpenAiLlmClient {
+    fn exempt_round_tokens(&self, n: u64) {
+        self.tokens.exempt(n);
+    }
+
+    fn billed_tokens(&self) -> u64 {
+        self.tokens.billed()
+    }
+
     fn tokens_used(&self) -> u64 {
         self.tokens.get()
     }
@@ -406,10 +470,26 @@ fn parse_tool_response(value: &Value) -> Result<ToolResponse, FuzzForgeError> {
         .pointer("/choices/0/message")
         .ok_or_else(|| FuzzForgeError::Llm("LLM 响应缺少 choices[0].message".to_string()))?;
 
-    let text = message
+    let mut text = message
         .get("content")
         .and_then(extract_content)
         .unwrap_or_default();
+    // completion 被 max_tokens 截断时，tool_calls 的 arguments 会变成非法 JSON，
+    // 而模型只看到"参数不是合法 JSON"，不知道是自己被截断了。
+    // 把这条事实直接写进助手文本，下一轮上下文里它就看得见。
+    let truncated = value
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        .map(|r| r == "length")
+        .unwrap_or(false);
+    if truncated {
+        tracing::warn!("LLM 输出被截断（finish_reason=length），tool_calls 可能不完整");
+        text.push_str(
+            "\n\n[输出被截断] 本轮回复撞到 max_tokens，工具参数可能不完整。\
+             下次写长文件请用 `write_file` 的 `mode=\"append\"` 分段追加，\
+             不要写片段文件、也不要用 bash cat >> 。",
+        );
+    }
 
     let mut tool_calls = Vec::new();
     if let Some(items) = message.get("tool_calls").and_then(|v| v.as_array()) {

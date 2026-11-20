@@ -181,6 +181,11 @@ impl GateReport {
 pub struct Gate {
     out: PathBuf,
     src: PathBuf,
+    /// 语言形状：二进制路径、compiled 副本路径、源码形态判定。
+    ///
+    /// 默认 Rust（`crate::lang::RustLanguage`）。换语言时由调用方 `with_lang` 注入——
+    /// gate 本身不认识任何语言。
+    lang: std::sync::Arc<dyn ff_core::HarnessShape>,
 }
 
 impl Gate {
@@ -188,7 +193,14 @@ impl Gate {
         Self {
             out: out.to_path_buf(),
             src: src.to_path_buf(),
+            lang: std::sync::Arc::new(crate::lang::RustLanguage),
         }
+    }
+
+    /// 换语言。
+    pub fn with_lang(mut self, lang: std::sync::Arc<dyn ff_core::HarnessShape>) -> Self {
+        self.lang = lang;
+        self
     }
 
     pub fn store(&self) -> GateStore {
@@ -196,17 +208,19 @@ impl Gate {
     }
 
     fn binary(&self, id: &str) -> PathBuf {
-        self.src.join(BIN_REL).join(format!("harness_{id}"))
+        self.lang.binary_path(&self.src, id)
     }
 
     fn source(&self, id: &str) -> PathBuf {
-        self.out.join("harnesses").join(format!("harness_{id}.rs"))
+        // 按扩展名解析：Rust 仍优先命中 `.rs`（行为不变），C 命中 `.c`。
+        // 都找不到时回落到 `.rs`，让下游照原样报「找不到 harness」。
+        let dir = self.out.join("harnesses");
+        crate::lang::find_harness_source(&dir, id)
+            .unwrap_or_else(|| dir.join(crate::lang::harness_source_name(id, "rs")))
     }
 
     fn compiled_source(&self, id: &str) -> PathBuf {
-        self.src
-            .join("fuzz/fuzz_targets")
-            .join(format!("harness_{id}.rs"))
+        self.lang.compiled_path(&self.src, id)
     }
 
     fn seeds_sha(&self) -> String {
@@ -258,9 +272,9 @@ impl Gate {
         // body 形态 -> 生成的 wrapper；旧写法 -> 原样。注意不是"和 harnesses 源相同"：
         // wrapper 协议下两者本来就不同，相同反而说明工具没生成入口。
         let source_text = std::fs::read_to_string(&src).unwrap_or_default();
-        let shape = crate::tool_rust::detect_shape(&source_text);
-        // 与 compile sweep 共用同一口径（tool_rust::expected_compiled），避免两份实现漂移。
-        let Some(expected) = crate::tool_rust::expected_compiled(&source_text) else {
+        let shape = self.lang.detect_shape(&source_text);
+        // 与 compile sweep 共用同一口径（`HarnessShape::expected_compiled`），避免两份实现漂移。
+        let Some(expected) = self.lang.expected_compiled(&source_text) else {
             return Ok(quarantined(
                 self,
                 id,
@@ -288,7 +302,7 @@ impl Gate {
                 ProtocolVersion::Unknown,
             ));
         }
-        let protocol = if shape == crate::tool_rust::SourceShape::Body {
+        let protocol = if shape == ff_core::SourceShape::Body {
             ProtocolVersion::V1
         } else {
             ProtocolVersion::Legacy
@@ -653,7 +667,10 @@ async fn run_smoke(
     }
     let spec = crate::tool::ShellSpec {
         command: format!(
-            "'{}' -max_total_time={} -print_final_stats=1 -artifact_prefix={}/ '{}'",
+            // -ignore_timeouts/-ignore_ooms：单输入病态不该让 smoke 直接被杀
+            //（readline 实测：一次超时就 no_final_stats → 整路隔离）。
+            "{}'{}' -max_total_time={} -ignore_timeouts=1 -ignore_ooms=1 -print_final_stats=1 -artifact_prefix={}/ '{}'",
+            aslr_off_prefix(),
             binary.display(),
             secs.max(1),
             artifacts.display(),
@@ -698,12 +715,46 @@ async fn run_smoke(
             report.stats_present = stats.execs.is_some();
             report.timed_out = o.timed_out;
             report.exit = o.status;
-            // smoke 是“活性检查”，不是“无崩溃证明”：
-            // - 崩溃是证据：保留 admitted，让 campaign/triage 去判，不能连证据一起隔离；
-            // - execs 低只是慢，不是违约，不能因此隔离真目标。
-            report.passed = report.stats_present && !report.timed_out && report.exit == 0;
-            report.reason = if report.passed {
-                "ok".to_string()
+            // smoke 是"活性检查"，不是"无崩溃证明"。策略（2026-11-15 明确，与代码一致）：
+            //  · 崩溃**来自库**（触发帧不在 harness）→ 放行，交给 campaign/triage 判；
+            //  · 崩溃**来自 harness 自身** → 隔离：那不是库的证据，放行只会烧 fuzz 预算；
+            //  · execs 低只是慢，不是违约，不因此隔离。
+            // 归属判定与 triage.rs 共用同一个 crash_is_harness_defect，避免两套口径打架。
+            let crashes_are_evidence = report.crashes > 0;
+            // 崩溃先判归属：触发帧在 harness 自身 → 那是 harness 缺陷，不是库的证据。
+            let harness_defect = if crashes_are_evidence {
+                crate::triage::crash_is_harness_defect(&text)
+            } else {
+                None
+            };
+            // 单输入超时（libFuzzer 自己 abort）→ 没有 stat:: 汇总，但也没崩溃。
+            // 这既不是 harness 缺陷，也不是库的证据 → 放行并标注，别隔离整路。
+            let slow_input_only = !report.stats_present
+                && !report.timed_out
+                && report.crashes == 0
+                && harness_defect.is_none()
+                && artifacts
+                    .read_dir()
+                    .map(|it| {
+                        it.flatten().any(|e| {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            n.starts_with("timeout-") || n.starts_with("slow-unit-")
+                        })
+                    })
+                    .unwrap_or(false);
+            report.passed = (report.stats_present
+                && !report.timed_out
+                && (report.exit == 0 || crashes_are_evidence)
+                && harness_defect.is_none())
+                || slow_input_only;
+            report.reason = if let Some(frame) = &harness_defect {
+                format!("harness_defect: 触发帧在 harness 自身（{frame}）")
+            } else if report.passed {
+                if slow_input_only {
+                    "slow_input_only（个别输入超时，无统计但无崩溃）".to_string()
+                } else {
+                    "ok".to_string()
+                }
             } else if report.crashes > 0 {
                 format!("crashed ({} artifact(s)，证据留给 campaign triage)", report.crashes)
             } else if !report.stats_present {
@@ -711,7 +762,28 @@ async fn run_smoke(
             } else if report.timed_out {
                 "timed_out".to_string()
             } else if report.exit != 0 {
-                format!("exit={}", report.exit)
+                // `exit=-1` 是被信号杀死，看不出是 SIGSEGV / SIGKILL(OOM) / 退出期崩溃。
+                // 带上 stderr 首行与 oom 产物数，省掉一轮"到底是什么"的排查。
+                let oom = std::fs::read_dir(&artifacts)
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|e| e.file_name().to_string_lossy().starts_with("oom-"))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let hint: String = o
+                    .stderr
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect();
+                format!(
+                    "exit={} (oom_artifacts={oom}; stderr={})",
+                    report.exit,
+                    if hint.is_empty() { "<空>" } else { hint.as_str() }
+                )
             } else {
                 format!(
                     "too_slow: execs={} < min={min_execs}",
@@ -759,6 +831,26 @@ impl Gate {
 
 /// 对已准入槽位跑 fast/full smoke；失败的槽位从白名单移除并把报告降为 Quarantined。
 /// 返回（通过的 `(id, key)`，失败的报告）。
+/// ASan 的影子内存与高熵 ASLR 冲突，会让 fuzz 二进制**随机**启动即 SIGSEGV
+/// （零输出、`no_final_stats`）。WSL 实测约 12.5%，关掉 ASLR 后 0/8。
+///
+/// `setarch -R` 走 `personality(ADDR_NO_RANDOMIZE)`，**不需要 root**，所以这个
+/// 修法可以进代码、跟着仓库走；而 `sysctl vm.mmap_rnd_bits` 那种环境级改动
+/// 别人复现不了。
+/// `setarch -R ` 前缀（关 ASLR），没有就返回空串。必须是绝对路径：子进程不保证继承 PATH。
+///
+/// 所有"起 fuzz 二进制"的地方都必须用它。ASan 在高熵 ASLR 下会随机启动即 SIGSEGV
+/// （本机实测 15%：20 次里 3 次 139）。漏一处就把健康 harness 误判成崩溃——
+/// 2026-11-14 空输入探针正是漏了这一处，global 层整层被拒。
+pub fn aslr_off_prefix() -> &'static str {
+    for p in ["/usr/bin/setarch", "/bin/setarch"] {
+        if std::path::Path::new(p).is_file() {
+            return "setarch -R ";
+        }
+    }
+    ""
+}
+
 pub async fn smoke_admit(
     gate: &Gate,
     runner: &dyn crate::tool::CommandRunner,
@@ -798,6 +890,33 @@ pub async fn smoke_admit(
             &seeds,
         )
         .await;
+        // ASLR 会让同一二进制约 12-15% 的启动直接 SIGSEGV 且零输出（本文件旧注释自己写过）。
+        // "非零退出 + 没有 crash/oom 产物 + 没有任何 sanitizer 输出" = 环境噪声，重试最多 2 次。
+        let mut attempt = 0;
+        while attempt < 2
+            && !report.passed
+            && !report.timed_out
+            && report.exit != 0
+            && report.crashes == 0
+        {
+            attempt += 1;
+            tracing::warn!(
+                harness = %id,
+                exit = report.exit,
+                attempt,
+                "smoke 非零退出且无产物（疑似 ASLR 噪声），重试"
+            );
+            report = run_smoke(
+                runner,
+                &gate.binary(&id),
+                &gate.smoke_work(&id),
+                cfg.mode,
+                secs,
+                min_execs,
+                &seeds,
+            )
+            .await;
+        }
         report.harness_id = id.clone();
         if let Err(e) = gate.record_smoke(&id, &report) {
             tracing::warn!(harness = %id, error = %e, "写 smoke 结论失败（不阻塞）");

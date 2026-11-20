@@ -84,10 +84,18 @@ pub async fn run_command(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
+            // cwd 不存在时 errno 同样是 ENOENT，但 `io::Error` 的文案只会点名 program。
+            // 照原样抛出去就是一次误诊（tomlc99：setarch 在，报"找不到"）。把 cwd 的
+            // 存在性一并写进 stderr_tail —— 这只是一句提示，不改变任何判定。
+            let cwd_hint = if spec.cwd.is_dir() {
+                String::new()
+            } else {
+                format!("（工作目录不存在：{}）", spec.cwd.display())
+            };
             return Ok(ProcessOutcome {
                 kind: ProcessKind::SpawnFailed,
                 duration: started.elapsed(),
-                stderr_tail: format!("spawn `{}` 失败: {error}", spec.program),
+                stderr_tail: format!("spawn `{}` 失败: {error}{cwd_hint}", spec.program),
             });
         }
     };
@@ -180,6 +188,17 @@ async fn terminate_group(pid: u32, child: &mut tokio::process::Child) {
 
 /// 向进程组发信号。`pid` 必须是刚刚 spawn、尚未被 `wait` 回收的子进程 pid。
 #[cfg(unix)]
+/// 向**进程组**发 SIGKILL（安全封装，供 ff-cli 复用）。
+///
+/// 为什么必须走系统调用而不是外部 `kill` 工具：`kill -9 -<pid>` 交给 procps-ng 时，
+/// `-<pid>` 会被解析成 pid 0，实际发出 `kill(0, SIGKILL)` = 杀调用者自己的整个进程组
+/// —— ff-cli、包住它的 strace、bench 的 bash 会在同一毫秒一起消失
+/// （2026-11-18 用 strace 抓到：`kill(0, SIGKILL)`，文件半行截断）。
+#[cfg(unix)]
+pub fn kill_group(pid: u32) {
+    signal_group(pid, libc::SIGKILL);
+}
+
 fn signal_group(pid: u32, signal: libc::c_int) {
     // SAFETY: `libc::kill` 只是系统调用，不涉及 Rust 侧内存安全。
     // 负 pid 表示"向该进程组发信号"；调用方保证 pid 来自本进程刚 spawn 的子进程，
@@ -338,6 +357,39 @@ mod tests {
 
         assert_eq!(outcome.kind, ProcessKind::SpawnFailed);
         assert!(outcome.stderr_tail.contains("spawn"));
+    }
+
+    #[tokio::test]
+    async fn missing_cwd_is_spawn_failed_and_names_the_directory() {
+        // program 存在、cwd 不存在：errno 同样是 ENOENT。旧文案只说 program 找不到，
+        // 2026-11-14 因此把一轮 tomlc99 误诊成"setarch 不存在"。
+        let dir = TestDir::new("spawn-bad-cwd");
+        let log = dir.join("stderr.log");
+        let spec = CommandSpec::new("/bin/true", dir.path().join("no-such-dir"))
+            .timeout(Duration::from_millis(100));
+
+        let outcome = run_command(&spec, None, Some(&log)).await.unwrap();
+
+        assert_eq!(outcome.kind, ProcessKind::SpawnFailed);
+        assert!(
+            outcome.stderr_tail.contains("工作目录不存在"),
+            "stderr_tail 必须点名 cwd，否则误诊会重演：{}",
+            outcome.stderr_tail
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_binary_keeps_a_plain_spawn_failure() {
+        // 反向锁：cwd 正常时不许加提示，免得把"二进制真的丢了"也归到目录上。
+        let dir = TestDir::new("spawn-fail-plain");
+        let log = dir.join("stderr.log");
+        let spec = CommandSpec::new("/definitely/not/a/binary", dir.path())
+            .timeout(Duration::from_millis(100));
+
+        let outcome = run_command(&spec, None, Some(&log)).await.unwrap();
+
+        assert_eq!(outcome.kind, ProcessKind::SpawnFailed);
+        assert!(!outcome.stderr_tail.contains("工作目录不存在"));
     }
 
     async fn wait_for_pid_file(path: &Path) -> u32 {
