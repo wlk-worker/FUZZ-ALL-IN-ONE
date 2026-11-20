@@ -2469,22 +2469,36 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                         .split_whitespace()
                         .filter(|tok| tok.starts_with('-'))
                         .collect();
-                    if !moved.is_empty() {
+                    // **只有当尾巴里除了 flag 什么都没有时才搬**（2026-11-20 评审）：
+                    // 无条件的搬移会毁掉两种极常见的写法：
+                    //   CFLAGS="..." ./configure --prefix=/usr   ← 参数被搬进 CFLAGS，
+                    //                                              configure 参数凭空消失
+                    //                                              → clang: unknown argument
+                    //   SAN_FLAGS="..."  # keep -O2 out          ← 注释里的 -O2 被搬进
+                    //                                              flags，静默改优化级别
+                    // v10 的真实形态恰好是"尾巴只有 flag"，所以这个条件不影响那条修复。
+                    let keep_other: String = tail
+                        .split_whitespace()
+                        .filter(|tok| !tok.starts_with('-'))
+                        .map(|tok| format!(" {tok}"))
+                        .collect();
+                    if !moved.is_empty() && keep_other.trim().is_empty() {
                         tracing::warn!(
                             moved = moved.len(),
                             "build.sh 有 flag 落在引号外（会被 shell 当命令 → exit 127），已搬进引号"
                         );
-                        let ins: String =
-                            moved.iter().map(|tok| format!(" {tok}")).collect();
-                        // 插到闭合引号之前，尾巴只保留非 flag 内容
-                        let keep_other: String = tail
-                            .split_whitespace()
-                            .filter(|tok| !tok.starts_with('-'))
+                        // 去重：已存在的 token 不再重复搬
+                        let ins: String = moved
+                            .iter()
+                            .filter(|tok| !l[..c].contains(*tok))
                             .map(|tok| format!(" {tok}"))
                             .collect();
-                        l = format!("{}{}\u{0022}{}", &l[..c], ins, keep_other)
-                            .trim_end()
-                            .to_string();
+                        l = format!("{}{}\"", &l[..c], ins).trim_end().to_string();
+                    } else if !moved.is_empty() {
+                        tracing::warn!(
+                            tail = %tail.trim(),
+                            "build.sh 的赋值行后面还有别的内容，不搬 flag（避免毁掉命令行参数/注释）"
+                        );
                     }
                 }
             }
@@ -10102,6 +10116,54 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：**不许把命令行参数 / 注释里的 flag 搬进赋值引号**。
+    ///
+    /// 2026-11-20 评审实测两个反例（无条件搬移会全中）：
+    ///   CFLAGS="..." ./configure --prefix=/usr
+    ///     → 参数被搬进 CFLAGS，configure 参数凭空消失，
+    ///       clang 报 unknown argument: '--prefix=/usr'
+    ///   SAN_FLAGS="..."  # keep -O2 out
+    ///     → 注释里的 -O2 被搬进 flags，静默改优化级别（毁帧指针）
+    #[test]
+    fn misplaced_flag_does_not_steal_configure_args() {
+        let dir = std::env::temp_dir().join(format!("ffsteal{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 反例 1：命令参数不能被搬
+        let sh1 = dir.join("b1.sh");
+        std::fs::write(
+            &sh1,
+            "#!/bin/bash\nset -eu\nCFLAGS=\"-g -fsanitize=fuzzer-no-link,address\" ./configure --prefix=/usr --disable-shared\n",
+        )
+        .unwrap();
+        crate::orchestrator::ensure_ubsan_flags(&sh1);
+        let out1 = std::fs::read_to_string(&sh1).unwrap();
+        assert!(
+            out1.contains("./configure --prefix=/usr"),
+            "configure 参数被搬进 CFLAGS 了：\n{out1}"
+        );
+
+        // 反例 2：注释里的 flag 不能被搬
+        let sh2 = dir.join("b2.sh");
+        std::fs::write(
+            &sh2,
+            "#!/bin/bash\nset -eu\nSAN_FLAGS=\"-fsanitize=fuzzer-no-link,address\"  # keep -O2 out\n",
+        )
+        .unwrap();
+        crate::orchestrator::ensure_ubsan_flags(&sh2);
+        let out2 = std::fs::read_to_string(&sh2).unwrap();
+        assert!(
+            !out2.contains("function -O2"),
+            "注释里的 -O2 被搬进 flags 了：\n{out2}"
+        );
+        assert!(
+            !out2.contains("vptr,function -O2"),
+            "注释里的 -O2 被搬进 flags 了：\n{out2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归（评审 R1）：**历史脚本里引号外的 flag 必须被搬进引号**。
     ///
     /// v10 的真实形态：
