@@ -1994,6 +1994,62 @@ pub fn verify_build_artifacts(
     Ok(())
 }
 
+/// **能力可达性门**（2026-11-21 评审）：把"缺依赖 → 特性被静默关掉"
+/// 变成**轮次开始时就能看到的事实**，而不是跑完 6 轮才发现零产出。
+///
+/// 为什么必须有：libheif v11 实测 —— `WITH_LIBDE265=ON` 看着正常，
+/// 但 `LIBDE265_INCLUDE_DIR-NOTFOUND` → 22 个解码器插件一个没编 →
+/// 760 万 execs 全打在容器解析上，零漏洞，而**没有任何一处提示过**。
+///
+/// 返回需要显式告警的项（空 = 能力面正常）。
+pub fn capability_gate_warnings(src: &std::path::Path) -> Vec<String> {
+    let missing = missing_dependencies(src);
+    let mut warns = Vec::new();
+
+    // ① 解码器/编解码器类依赖缺失 —— 这是最严重的，因为漏洞密集区
+    //    通常就在"解析不可信比特流"的那一层。
+    const CODEC_KEYS: &[&str] = &[
+        "DECODER", "ENCODER", "CODEC", "LIBDE265", "DAV1D", "AOM", "X265", "X264",
+        "OPENJPEG", "OPENH264", "VVDEC", "VVENC", "KVAZAAR", "RAV1E", "SVT", "UVG266",
+        "FFMPEG", "WEBP", "JPEG", "PNG", "TIFF", "UNCOMPRESSED", "LIBSHARPYUV",
+    ];
+    let codec_missing: Vec<&String> = missing
+        .iter()
+        .filter(|m| {
+            let u = m.to_ascii_uppercase();
+            CODEC_KEYS.iter().any(|k| u.contains(k))
+        })
+        .collect();
+    if !codec_missing.is_empty() {
+        warns.push(format!(
+            "缺 {} 个编解码相关依赖（{}）：解码/编码路径**大概率没编进去**，\
+             本轮攻击面会显著缩水。已知 libheif 这类库的 CVE 大多在解码器里。",
+            codec_missing.len(),
+            codec_missing
+                .iter()
+                .take(6)
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    // ② 整体缺依赖比例过高
+    if missing.len() >= 3 && codec_missing.is_empty() {
+        warns.push(format!(
+            "构建配置里有 {} 个 NOTFOUND 依赖（{}）：可能有特性被静默关掉",
+            missing.len(),
+            missing
+                .iter()
+                .take(6)
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    warns
+}
+
 /// 从构建系统的**配置缓存**里读出"缺什么依赖"。
 ///
 /// 为什么这是通用能力（2026-11-21 评审）：缺依赖时构建系统**不会报错**，
@@ -3847,6 +3903,13 @@ impl RoundDispatcher {
                 let out = self.ctx.env.root().parent().map(|p| p.to_path_buf());
                 if let Some(base) = out {
                     let _ = capability_report(&self.ctx.src, &base);
+                }
+                // **能力可达性门**（2026-11-21 评审）：缺依赖 → 特性被静默关掉。
+                // libheif v11 实测：22 个解码器插件一个没编（LIBDE265/AOM 全
+                // NOTFOUND），760 万 execs 全打在容器解析上，零产出，而
+                // **整轮没有任何一处提示**。这里把事实喊出来。
+                for w in capability_gate_warnings(&self.ctx.src) {
+                    tracing::warn!(gate = "capability", "{w}");
                 }
                 // 构建后置校验：插桩必须真的落地（2026-11-20 评审 P0-2）。
                 // 失败只 WARN 不阻断——但**必须显式可见**，否则会像 v4 那样
@@ -10221,6 +10284,55 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：缺编解码依赖时，能力门必须喊出来。
+    ///
+    /// 2026-11-21 libheif v11 实测：`WITH_LIBDE265=ON` 但
+    /// `LIBDE265_INCLUDE_DIR-NOTFOUND` → 22 个解码器插件一个没编 →
+    /// 760 万 execs 全打在容器解析上、零漏洞，而**整轮没有任何一处提示**。
+    #[test]
+    fn capability_gate_flags_missing_codec() {
+        let dir = std::env::temp_dir().join(format!("ffgate2{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("build").join("cmake-build");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("CMakeCache.txt"),
+            "WITH_LIBDE265:BOOL=ON\n\
+             LIBDE265_INCLUDE_DIR:PATH=LIBDE265_INCLUDE_DIR-NOTFOUND\n\
+             AOM_INCLUDE_DIR:PATH=AOM_INCLUDE_DIR-NOTFOUND\n\
+             X265_INCLUDE_DIR:PATH=X265_INCLUDE_DIR-NOTFOUND\n",
+        )
+        .unwrap();
+        let warns = crate::orchestrator::capability_gate_warnings(&dir);
+        assert!(!warns.is_empty(), "缺编解码依赖必须告警");
+        let joined = warns.join(" | ");
+        assert!(
+            joined.contains("编解码") || joined.contains("解码"),
+            "告警要指向解码路径：{joined}"
+        );
+
+        // 反例：没有 NOTFOUND → 不告警
+        let clean = dir.join("build").join("clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        std::fs::write(clean.join("CMakeCache.txt"), "WITH_LIBDE265:BOOL=ON\nLIBDE265_INCLUDE_DIR:PATH=/usr/include\n").unwrap();
+        // 注意 walk 会同时看到两个 cache，所以单独建一个干净目录测
+        let only_clean = std::env::temp_dir().join(format!("ffgate3{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&only_clean);
+        let c2 = only_clean.join("build");
+        std::fs::create_dir_all(&c2).unwrap();
+        std::fs::write(
+            c2.join("CMakeCache.txt"),
+            "LIBDE265_INCLUDE_DIR:PATH=/usr/include\nAOM_INCLUDE_DIR:PATH=/usr/include\n",
+        )
+        .unwrap();
+        assert!(
+            crate::orchestrator::capability_gate_warnings(&only_clean).is_empty(),
+            "没有 NOTFOUND 时不该告警"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&only_clean);
+    }
+
     /// 回归：**必须从构建配置里读出"缺什么依赖"**。
     ///
     /// 2026-11-21 实测根因：libheif 的 CMakeCache 里
