@@ -369,7 +369,6 @@ pub fn triage_with(
     Ok(mechanical)
 }
 
-/// 机械三分类（不附加语义归因）。
 /// 从 UBSan 报告里取出 `<file>:<line>:<col>` 作为锚点。
 ///
 /// 为什么需要独立函数（2026-11-21 实测）：UBSan 的输出形态和 ASan/panic 都不同：
@@ -414,6 +413,7 @@ pub fn is_ubsan_report(text: &str) -> bool {
     text.contains("runtime error:") || text.contains("UndefinedBehaviorSanitizer")
 }
 
+/// 机械三分类（不附加语义归因）。
 fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, TriageError> {
     if ev.replays.len() != 3 {
         return Err(TriageError(format!(

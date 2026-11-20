@@ -64,7 +64,11 @@ pub struct CampaignResult {
     pub panic_at: Option<String>,
     /// 按 panic 站点表的分类：ContractPanic / HarnessCode / Candidate / Unknown。
     pub class: Option<CrashClass>,
-    /// 是否已经平台期（原文，例如 `plateau@3片`）。
+    /// 是否已经平台期。**真实取值是 `plat_v2` 三态**：
+    /// `saturated(窗口N片, μ下一片=x.xx)` / `improving(第N片仍有新边)` /
+    /// `insufficient(原因)`。
+    /// （`plateau@3片` 是另一条展示链路 `CampaignOutcome::render_row` 的格式，
+    ///   不会回流本字段 —— 2026-11-21 评审指出文档写错了。）
     pub plateau: Option<String>,
     /// 准入/探针侧的补充原因（gate 拒绝、慢 harness、早崩等）；成功路径为 None。
     pub gate_reason: Option<String>,
@@ -124,8 +128,9 @@ impl CampaignResult {
     ///
     /// 判据三条同时成立：
     ///   ① execs 足够多（> 10 万，排除刚启动）
-    ///   ② 覆盖率完全没变（`cov_final == cov_inited`，说明跑完种子语料后零新增）
-    ///   ③ plateau 已饱和（libFuzzer 自己说没得挖了）
+    ///   ② 语料几乎没长（`corpus_files < 20`）—— 健康槽跑 10 万 execs 后通常几百上千
+    ///   ③ 不是在 improving（`improving` 是唯一"还在持续学"的信号，必须放过）
+
     ///
     /// 三条一起才判死 —— 只凭 ① 会误杀"慢但有效"的目标。
     pub fn is_dead_slot(&self) -> bool {

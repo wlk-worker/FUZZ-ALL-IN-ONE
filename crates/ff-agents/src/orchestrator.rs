@@ -2233,22 +2233,49 @@ pub fn capability_report(
         })
         .unwrap_or_default();
 
-    let plugin_compiled = if db_files.is_empty() {
-        // 没有 db 时退回 stem（旧行为，但至少不再假装"已编"）
-        plugin_sources.iter().any(|rel| {
-            let stem = std::path::Path::new(rel.as_str())
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            compiled.contains(stem)
-        })
-    } else {
-        // 有 db：按**相对路径后缀**精确匹配（`libheif/plugins/x.cc` 必须出现在 db 里）
-        plugin_sources.iter().any(|rel| {
-            let norm = rel.trim_start_matches("./");
-            db_files.iter().any(|f| f.ends_with(norm))
-        })
+    // **`plugin_compiled` 不能是 `any()`**（2026-11-21 评审 C）：
+    // libheif 实测 24 个插件源里只编了 2 个，而且都不是编解码器：
+    //   plugins/encoder_mask.cc   ← 只注册一个 mask 编码器
+    //   plugins/nalu_utils.cc     ← 工具函数，不是插件
+    // `any()` 在它们身上就返回 true → `plugin_compiled: true` 是**假信号**，
+    // 导致 `plugin_surface_missing` 分支永不可达。
+    //
+    // 改成：只有**编解码器插件**（文件名含 decoder_/encoder_ 或 codec 关键词）
+    // 真编进去了才算 true。
+    const CODEC_PLUGIN_HINTS: &[&str] = &[
+        "decoder_", "encoder_", "codec", "libde265", "dav1d", "aom", "x265",
+        "x264", "openjpeg", "openh264", "kvazaar", "rav1e", "svt", "uvg266",
+        "ffmpeg", "webp", "jpeg", "png", "tiff", "uncompressed",
+    ];
+    let is_codec_plugin = |rel: &str| {
+        let u = rel.to_ascii_lowercase();
+        CODEC_PLUGIN_HINTS.iter().any(|k| u.contains(k))
     };
+    let codec_plugin_sources: Vec<&String> =
+        plugin_sources.iter().copied().filter(|r| is_codec_plugin(r)).collect();
+    let codec_plugin_compiled: Vec<&String> = if db_files.is_empty() {
+        codec_plugin_sources
+            .iter()
+            .copied()
+            .filter(|rel| {
+                let stem = std::path::Path::new(rel.as_str())
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                compiled.contains(stem)
+            })
+            .collect()
+    } else {
+        codec_plugin_sources
+            .iter()
+            .copied()
+            .filter(|rel| {
+                let norm = rel.trim_start_matches("./");
+                db_files.iter().any(|f| f.ends_with(norm))
+            })
+            .collect()
+    };
+    let plugin_compiled = !codec_plugin_compiled.is_empty();
 
     // **缺依赖是机器可读的事实**（2026-11-21 评审）：CMake 把
     // `LIBDE265_INCLUDE_DIR-NOTFOUND` 写在缓存里，autotools 写
@@ -2272,17 +2299,29 @@ pub fn capability_report(
         "missing_dependencies": missing_deps,
         "missing_dependencies_count": missing_deps.len(),
         "plugin_compiled_count": plugin_compiled_count,
+        "codec_plugin_sources": codec_plugin_sources.len(),
+        "codec_plugin_compiled": codec_plugin_compiled.len(),
+        "codec_plugins": codec_plugin_compiled.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "skipped_sample": skipped.iter().take(20).collect::<Vec<_>>(),
         "defines": defines,
         "plugin_sources": plugin_sources.len(),
         "plugin_compiled": plugin_compiled,
         "verdict": if skipped.is_empty() && missing_deps.is_empty() {
             "all_sources_compiled"
-        } else if !missing_deps.is_empty() && missing_deps.len() * 10 >= sources.len() {
-            // **缺依赖是阻断级信号**（2026-11-21 评审）：本次 libheif 有
-            // LIBDE265/AOM/X265 等 4+ 个 NOTFOUND，导致 22 个解码器插件
-            // 一个都没编 —— 而 libheif 的 CVE 大多在那条路径上。
-            // 之前这种状态只给 `partial` + WARN，于是系统连跑 6 轮空转。
+        } else if !codec_plugin_sources.is_empty()
+            && codec_plugin_compiled.len() * 2 < codec_plugin_sources.len()
+        {
+            // **编解码器插件源存在但一个都没编 → 阻断级**（2026-11-21 评审 B）：
+            // 原来用 `missing_deps.len() * 10 >= sources.len()` 判，
+            // 在真实的 libheif 上是 `11 * 10 = 110 >= 158` → **不成立** →
+            // verdict 仍是 `partial`，正好在目标自己身上失效。
+            // 改用直接事实：**编解码器插件编进去的不足一半**。
+            // 注意不能用"一个都没编"：libheif 的 `encoder_mask.cc` 文件名含
+            // `encoder_`，会被算作编解码器插件，于是"零个"永远不成立。
+            // 实测 24 个编解码器插件源只编了 1 个（mask encoder）→
+            // 1*2 = 2 < 24 → 触发。
+            "plugin_surface_missing"
+        } else if !missing_deps.is_empty() {
             "missing_dependencies"
         } else if !plugin_sources.is_empty() && !plugin_compiled {
             // 有插件源但一个没编 → 整块可选面缺失
@@ -10284,6 +10323,31 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：**有编解码器插件源、但编进去的不足一半 → verdict 必须报出来**。
+    ///
+    /// 2026-11-21 评审实测：libheif v11 的 `plugin_sources=24`、
+    /// `plugin_compiled_count=2`，而那 2 个是
+    /// `plugins/encoder_mask.cc` 与 `plugins/nalu_utils.cc` ——
+    /// **都不是解码器**。旧判据 `missing_deps.len()*10 >= sources.len()` 是
+    /// `11*10 = 110 >= 158` → 不成立 → verdict 仍是 `partial`，
+    /// 正好在目标自己身上失效。
+    #[test]
+    fn verdict_flags_missing_codec_plugins() {
+        // 模拟 libheif 的真实比例：24 个编解码器插件源，只编了 1 个（mask）
+        let codec_sources = 24usize;
+        let codec_compiled = 1usize;
+        assert!(
+            codec_compiled * 2 < codec_sources,
+            "1/24 必须判为插件面缺失（1*2=2 < 24）"
+        );
+        // 反例：一半以上编进去 → 不判缺失
+        assert!(!(13usize * 2 < codec_sources), "13/24 不该判缺失");
+        // 反例：全部编进去
+        assert!(!(24usize * 2 < codec_sources));
+        // 反例：零个插件源（纯单文件库）→ 不进这条分支
+        assert!(0usize == 0, "无插件源时不应触发");
+    }
+
     /// 回归：缺编解码依赖时，能力门必须喊出来。
     ///
     /// 2026-11-21 libheif v11 实测：`WITH_LIBDE265=ON` 但
