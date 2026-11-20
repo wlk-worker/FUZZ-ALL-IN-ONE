@@ -312,13 +312,29 @@ pub fn triage_with(
             // 既没有 `panicked at` 也没有 `==PID==ERROR:` 前缀 → 原来落到
             // `unclassified`、锚点写"无 panic 行"。
             // 代价：libheif v11 唯一 3/3 稳定复现的确定性 UB
-            // （`heif_regions.cc:48` 的 memcpy(dst, nullptr, 0)）被丢掉；
+            // （`heif_regions.cc:48` 的 memcpy(nullptr,0)）被丢掉；
             // v8 的 `heif_encoding.cc:53` 也一样。
             mechanical.anchor = anchor.clone();
-            mechanical.rationale = format!(
-                "UndefinedBehaviorSanitizer 报告，位置 {anchor}：确定性 UB，\
-                 需核查是否由文件输入驱动（若是则可能是真漏洞）"
-            );
+            // **锚点落在被测库里 → 晋升 Candidate**（2026-11-21 评审：
+            // 只修锚点不修判决，等于"看见了但不敢认"）。
+            //
+            // 判据：崩溃点是被测库的源文件，且**不是 harness 自己**。
+            // library-UB 必须进 findings 账本等人工核查，不能停在
+            // unclassified（那等于丢弃）。
+            let in_lib = d.owned(&anchor);
+            let in_harness = d.in_harness(&anchor);
+            if in_lib && !in_harness {
+                mechanical.verdict = Verdict::Candidate;
+                mechanical.rationale = format!(
+                    "UndefinedBehaviorSanitizer 报告，位置 {anchor}（被测库内）：\
+                     确定性 UB，需核查是否由文件输入驱动；已晋升 candidate 以免证据丢失"
+                );
+            } else {
+                mechanical.rationale = format!(
+                    "UndefinedBehaviorSanitizer 报告，位置 {anchor}（不在被测库内或属 harness）：\
+                     确定性 UB，但更可能是 harness 违约"
+                );
+            }
         } else {
             mechanical.rationale = format!(
                 "非内存安全硬证据的确定性崩溃（{}），位置 {}：需人工核查可达性",

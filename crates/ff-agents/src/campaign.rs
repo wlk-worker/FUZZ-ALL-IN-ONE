@@ -148,10 +148,18 @@ impl CampaignResult {
         self.execs > DEAD_EXECS
             && self.corpus_files > 0
             && self.corpus_files < DEAD_CORPUS
-            && self
+            // **不能要求 `saturated`**（2026-11-21 实测踩到的坑）：
+            // r5/0004 的 plateau 实际是 `insufficient(边际已很低但 execs 不足)`
+            // —— 因为 `judge_plateau` 里 `need_execs` 有 **1,000,000 的硬下限**，
+            // 而该槽总 execs 只有 980,375，**在数学上永远不可能被判 saturated**。
+            // 只认 saturated 就会漏掉它（98 万 execs / 4 条语料，零学习）。
+            //
+            // 改为：只要**不是 improving**（即不是在持续学新东西）就算死。
+            // `improving` 是唯一"还在进步"的信号，必须放过。
+            && !self
                 .plateau
                 .as_deref()
-                .map(|p| p.starts_with("saturated"))
+                .map(|p| p.starts_with("improving"))
                 .unwrap_or(false)
     }
 }
@@ -382,18 +390,30 @@ mod tests {
             plateau: Some(plateau.to_string()),
             gate_reason: None,
         };
-        // 实测的两个死槽
-        assert!(mk(2_052_276, 6, "saturated").is_dead_slot(), "r3/0004 应判死");
-        assert!(mk(980_375, 4, "saturated").is_dead_slot(), "r5/0004 应判死");
+        // **用 attribution.md 里的真实 plateau 字符串**（不是手写的 "saturated"）
+        assert!(
+            mk(2_052_276, 6, "saturated(窗口2片, μ下一片=1.50)").is_dead_slot(),
+            "r3/0004 应判死（真实值 saturated(...)）"
+        );
+        assert!(
+            mk(980_375, 4, "insufficient(边际已很低但 execs 不足)").is_dead_slot(),
+            "r5/0004 应判死（真实值 insufficient(...)，因为 need_execs 硬下限 100 万）"
+        );
         // 健壮槽：语料涨到几百 → 不能判死
         assert!(
-            !mk(783_210, 540, "saturated").is_dead_slot(),
+            !mk(783_210, 540, "saturated(窗口2片, μ下一片=1.50)").is_dead_slot(),
             "语料 540 的槽不能判死"
         );
+        // **还在 improving → 不能判死**（这是唯一"在学"的信号）
+        assert!(
+            !mk(500_253, 6, "improving(第6片仍有新边)").is_dead_slot(),
+            "improving 的槽必须放过"
+        );
         // execs 太少（刚启动）→ 不判死
-        assert!(!mk(5_000, 6, "saturated").is_dead_slot(), "启动阶段不能判死");
-        // 没饱和 → 不判死
-        assert!(!mk(2_052_276, 6, "未收敛").is_dead_slot(), "未饱和不能判死");
+        assert!(
+            !mk(5_000, 6, "insufficient(切片不足2片)").is_dead_slot(),
+            "启动阶段不能判死"
+        );
         // 旧的 amplification 指标仍然会把 r3/0004 判成"有效"（证明方向反了）
         assert!(
             mk(2_052_276, 6, "saturated").amplification() > 100_000.0,

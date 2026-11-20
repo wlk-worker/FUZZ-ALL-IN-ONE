@@ -156,6 +156,28 @@ impl CampaignRunner for CliCampaignRunner {
             })
             .collect();
         results.extend(gate_rejected);
+        // **结构性死槽必须在这里被识别并落盘**（2026-11-21 评审：`is_dead_slot`
+        // 之前是纯死代码，零生产调用点，39.7% 的预算一分都救不回来）。
+        //
+        // 判据：跑了大量 execs 但语料几乎没长、且不是在 improving。
+        // 实测：libheif v11 的 r3/0004（205 万 execs / 6 条语料）与
+        // r5/0004（98 万 / 4 条）都中招，合计 3,032,651 execs
+        // = 全部 execs 的 39.7%，零新边 —— 它们早退在"取 encoder 失败"。
+        for r in results.iter_mut() {
+            if r.is_dead_slot() {
+                let reason = format!(
+                    "dead_slot: {} execs 只留下 {} 条语料且未在 improving（{}）                     —— 大概率早退在某个 return，本槽的 execs 应视为无效",
+                    r.execs,
+                    r.corpus_files,
+                    r.plateau.clone().unwrap_or_else(|| "无".to_string())
+                );
+                tracing::warn!(harness = %r.id, reason = %reason, "检测到结构性死槽");
+                // 用 gate_reason 承载（已有字段，下游报表会打印），不新增字段
+                if r.gate_reason.is_none() {
+                    r.gate_reason = Some(reason);
+                }
+            }
+        }
         Ok(results)
     }
 }
