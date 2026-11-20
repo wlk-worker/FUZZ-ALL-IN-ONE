@@ -2319,9 +2319,6 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 //   harness_0001.c:41:5: runtime error: ...
                 // → 一轮产生 **675 个假 artifact**（全指向那个桩）。
                 // vptr 检查对 C 库没有价值，直接关掉，桩也就不需要了。
-                if !l.contains("fno-sanitize=vptr") {
-                    l.push_str(" -fno-sanitize=vptr");
-                }
                 // **必须插在引号内**（2026-11-20 实测 P0）：
                 // Builder 会写成 `SAN_FLAGS="..." -fno-sanitize-recover=all ...`，
                 // 直接在行尾 push 会让后两个参数跑到引号**外面** →
@@ -2334,6 +2331,13 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 }
                 if !l.contains("FORTIFY_SOURCE") {
                     extra.push_str(" -D_FORTIFY_SOURCE=3");
+                }
+                // vptr 必须和上面两个一起走 flags_into_quote（进引号）。
+                // 2026-11-20 v10 实测教训：裸 push_str 让它跑到引号**外面**，
+                // 被 shell 当命令 → `set -euo pipefail` 下脚本第 37 行退出 →
+                // 库没重编 → 复用旧库 → `nm | grep -c __ubsan` = **0**。
+                if !l.contains("fno-sanitize=vptr") {
+                    extra.push_str(" -fno-sanitize=vptr");
                 }
                 if !extra.is_empty() {
                     l = flags_into_quote(&l, &extra);
@@ -3510,6 +3514,35 @@ impl RoundDispatcher {
         // 幂等，放前面无副作用。
         if script.is_file() {
             ensure_build_lock(&script);
+        }
+        // **构建校验必须挡住，不能只是 WARN**（2026-11-20 实测）：
+        // v10 的 build.sh 被写成 `SAN_FLAGS="..." -fno-sanitize=vptr`
+        // （flag 在引号外）→ `set -euo pipefail` 下脚本退出 → 库没重编 →
+        // 复用了旧的 ASan-only 库 → `nm | grep -c __ubsan` = 0，
+        // 而整轮照样跑完（16 分钟、9 个切片）才发现"UBSan 不见了"。
+        // 有产物就校验：插桩没落地 = 这个库不能用来 fuzz，直接失败重来。
+        if matches!(lang, "c" | "cc" | "cpp") && script.is_file() {
+            let lib_exists = std::fs::read_dir(self.ctx.src.join("build"))
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        matches!(
+                            e.path().extension().and_then(|s| s.to_str()),
+                            Some("a") | Some("so")
+                        )
+                    })
+                })
+                .unwrap_or(false);
+            if lib_exists {
+                match verify_build_artifacts(&self.ctx.src, true, true) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        // 库就在那儿但插桩没落地 —— 这是硬错误，不能带着跑
+                        return Err(format!(
+                            "库构建校验失败（插桩没落地，不能拿它 fuzz）：{e}"
+                        ));
+                    }
+                }
+            }
         }
         if !crate::lang::needs_build_script(lang, ready) {
             // Rust 走 cargo fuzz build（自带库构建）；脚本与 facts 都在则直接复用。
@@ -9908,6 +9941,23 @@ mod tests {
         assert!(
             out.contains("-fno-sanitize=vptr"),
             "必须同时关掉 vptr（否则 harness 侧缺 ubsan_cxx 运行时）：\n{out}"
+        );
+        // **关键断言：所有 flag 必须在引号内**
+        // 2026-11-20 v10 实测：裸 push_str 让 `-fno-sanitize=vptr` 跑到
+        // `SAN_FLAGS="..."` 的引号**外面** → 被 shell 当命令 →
+        // `set -euo pipefail` 下脚本退出 → 库没重编 → __ubsan = 0。
+        // 判据：取赋值行，断言最后一个 `"` 之后**没有** `-` 开头的参数。
+        let assign = out
+            .lines()
+            .find(|l| l.contains("SAN_FLAGS=") || l.contains("F=\""))
+            .unwrap_or_else(|| out.lines().next().unwrap());
+        let after_last_quote = match assign.rfind('"') {
+            Some(i) => &assign[i + 1..],
+            None => "",
+        };
+        assert!(
+            !after_last_quote.trim_start().starts_with('-'),
+            "flag 跑到引号外面了（会被 shell 当命令执行）：\n{assign}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
