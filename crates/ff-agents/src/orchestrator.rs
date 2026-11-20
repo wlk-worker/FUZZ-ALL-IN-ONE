@@ -1973,6 +1973,19 @@ pub fn verify_build_artifacts(
             return Err("请求了 ASan 但产物里 __asan 符号数为 0".to_string());
         }
     }
+    // **不能有 ubsan_cxx 专属 handler**（2026-11-20 评审 P1 的配套）：
+    // `__ubsan_handle_function_type_mismatch_v1_abort` /
+    // `__ubsan_handle_dynamic_type_cache_miss_abort` 在
+    // libclang_rt.ubsan_standalone_cxx 里，而 harness 只用 C 驱动链接
+    // ASan 运行时 → 拿不到 → **每个 harness 链接失败**（undefined reference）。
+    // 光查 `__ubsan > 0` 是查不出来的（这种库照样有 700+ __ubsan 符号），
+    // 所以必须显式查这两个。
+    let cxx_handlers = count("function_type_mismatch") + count("dynamic_type_cache");
+    if cxx_handlers > 0 {
+        return Err(format!(
+            "产物引用了 ubsan C++ 专属 handler（{cxx_handlers} 处）：             harness 用 C 驱动链接时拿不到 ubsan_standalone_cxx，会 undefined reference。             需要 -fno-sanitize=vptr,function"
+        ));
+    }
     tracing::info!(
         asan = count("__asan"),
         ubsan = count("__ubsan"),
@@ -2223,15 +2236,24 @@ pub fn ensure_collision_tolerance(build_sh: &std::path::Path) -> bool {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut patched = false;
-    for (i, line) in lines.iter().enumerate() {
+    // **窗口必须收紧**（2026-11-20 评审 P3）：原来取 ±8 行，只要附近有
+    // `collision` 字样就把任意 `exit 1` 改成 `continue` —— 而 `continue`
+    // 在循环外只是打印警告、不中断，于是**静默作废掉一个无关的致命检查**
+    // （例如"源文件缺失就退出"），构建继续跑到更莫名其妙的地方失败。
+    // 改为：只在 collision 行**之后**、遇到 `fi` 就停、且**只改第一个** exit 1。
+    let mut after_collision = false;
+    for line in lines.iter() {
         let mut l = line.to_string();
-        // 只在 collision 段落附近改
-        let near_collision = lines[i.saturating_sub(8)..=(i + 8).min(lines.len() - 1)]
-            .iter()
-            .any(|x| x.contains("collision"));
-        if near_collision && l.trim() == "exit 1" {
+        if line.contains("collision") {
+            after_collision = true;
+        }
+        if after_collision && line.trim_start().starts_with("fi") {
+            after_collision = false;
+        }
+        if after_collision && !patched && l.trim() == "exit 1" {
             l = l.replace("exit 1", "continue");
             patched = true;
+            after_collision = false; // 只改第一个
         }
         out.push(l);
         // 在第一处 collision 行前打标记（幂等用）
@@ -2338,7 +2360,23 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
     // FORTIFY：编译期能定大小时，memcpy 类写超直接 abort。
     let fortified = text.contains("FORTIFY_SOURCE");
     let has_int = text.contains("implicit-integer-truncation");
-    if text.contains("undefined") && text.contains("-fno-sanitize-recover") && has_int && fortified
+    // **早退门必须包含 vptr/function**（2026-11-20 三位评审一致指出的阻塞项）：
+    // 我们自己的报错文案（c_tool.rs）教 Builder 写的就是
+    //   `-fsanitize=fuzzer-no-link,address,undefined,implicit-integer-truncation,
+    //    implicit-signed-integer-truncation -fno-sanitize-recover=all -D_FORTIFY_SOURCE=3`
+    // —— **不含 vptr/function**。所以只要 Builder 照抄这四个标记，本函数就直接
+    // return，`-fno-sanitize=vptr,function` 永远注不进去，于是：
+    //   C++ 库 TU 引用 `__ubsan_handle_function_type_mismatch_v1_abort`
+    //   → C 驱动链接拿不到 ubsan_standalone_cxx → 每个 harness 链接失败
+    //   → 4 路各烧满 epoch → 整轮废。
+    // 而 `verify_build_artifacts` 只查 `__ubsan` 计数 > 0，这种库**能通过校验**。
+    let has_vptr_fn = text.contains("vptr,function")
+        || (text.contains("fno-sanitize=vptr") && text.contains("fno-sanitize=function"));
+    if text.contains("undefined")
+        && text.contains("-fno-sanitize-recover")
+        && has_int
+        && fortified
+        && has_vptr_fn
     {
         return;
     }
@@ -2407,7 +2445,12 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 //   dynamic_type_cache     引用 1 → 0
                 //   加 stub 探测：除这两个外没有别的 ubsan_cxx 依赖
                 // （`deflate/inflate` 是测试行没加 -lz，与库无关）
-                if !l.contains("fno-sanitize=vptr") {
+                // **必须判断 "vptr,function" 合体形态**：原来只查
+                // `fno-sanitize=vptr`，于是历史脚本里那个"引号外的
+                // `-fno-sanitize=vptr`"会命中该判断 → extra 为空 → 不修也不补。
+                let has_both = l.contains("vptr,function")
+                    || (l.contains("fno-sanitize=vptr") && l.contains("fno-sanitize=function"));
+                if !has_both {
                     extra.push_str(" -fno-sanitize=vptr,function");
                 }
                 if !extra.is_empty() {
@@ -9989,6 +10032,46 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归（三位评审一致指出的阻塞项）：**四标记齐全但缺 vptr/function 时，
+    /// 早退门必须放过，仍要补上 `-fno-sanitize=vptr,function`**。
+    ///
+    /// 为什么这条是 blocker：我们自己的报错文案（c_tool.rs）教 Builder 写的
+    /// 正是那四个标记（**不含 vptr/function**）。旧早退门只看那四个 →
+    /// 直接 return → function 永远关不掉 → C++ 库 TU 引用
+    /// `__ubsan_handle_function_type_mismatch_v1_abort` → C 驱动链接拿不到
+    /// ubsan_standalone_cxx → **每个 harness 链接失败**，4 路各烧满 epoch。
+    /// 而 `verify_build_artifacts` 只查 `__ubsan > 0`，这种库能通过校验。
+    #[test]
+    fn early_exit_gate_still_injects_vptr_function() {
+        let dir = std::env::temp_dir().join(format!("ffgate{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        // Builder 照抄的形态：四标记齐全，但**没有** vptr/function
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -euo pipefail\n\
+             SAN_FLAGS=\"-fsanitize=fuzzer-no-link,address,undefined,\
+             implicit-integer-truncation,implicit-signed-integer-truncation \
+             -fno-sanitize-recover=all -D_FORTIFY_SOURCE=3\"\n",
+        )
+        .unwrap();
+        crate::orchestrator::ensure_ubsan_flags(&sh);
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert!(
+            out.contains("vptr,function"),
+            "四标记齐全时也必须补 vptr,function（否则 harness 链接缺符号）：\n{out}"
+        );
+        // 幂等：第二次不应重复加
+        crate::orchestrator::ensure_ubsan_flags(&sh);
+        let again = std::fs::read_to_string(&sh).unwrap();
+        assert_eq!(
+            again.matches("vptr,function").count(),
+            1,
+            "不应重复注入：\n{again}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归：build.sh 的对象撞名检查必须改成容忍。
     ///
     /// 2026-11-20 隔离副本干净构建实测：libheif 的
