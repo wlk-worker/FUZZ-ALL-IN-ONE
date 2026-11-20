@@ -2191,6 +2191,58 @@ pub fn ensure_ubsan_flags_changed(build_sh: &std::path::Path) -> bool {
     before != after
 }
 
+/// 给 build.sh 注入**目录级 flock**（幂等）。
+///
+/// 为什么必须独立成函数（2026-11-20 评审）：原来这段写在
+/// `ensure_ubsan_flags` 的尾部，而那个函数在"四个标志已齐全"时会**早退**
+/// —— 目标当前生成的 build.sh 恰好齐了 → 早退 → flock 永不注入 → 死代码。
+///
+/// 竞态本身：build.sh 开头 `rm -rf cmake目录` + `rm -f build/*.o`，
+/// k 路 harness 并发跑同一脚本（共享 `<base>/src/build`）→ 互相删对方
+/// 的 CMakeTmp 临时文件与对象 → 报
+///   `clang: error: no such file or directory: .../CMakeTmp/testCXXCompiler.cxx`
+/// → 留下 facts.json / compile_commands.json 残缺的构建 → 覆盖率必挂。
+pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(build_sh) else {
+        return false;
+    };
+    const MARK: &str = "# FF_BUILD_LOCK";
+    if text.contains(MARK) {
+        return false; // 已注入（用专用标记，避免和 "flock -w 1800 9" 的字面不匹配）
+    }
+    // 锁文件落在脚本自己所在目录（build/），与 $0 无关
+    let lock_dir = build_sh
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| ".".to_string());
+    let mut out = String::with_capacity(text.len() + 400);
+    let mut injected = false;
+    for line in text.lines() {
+        out.push_str(line);
+        out.push('\n');
+        // 插在第一个 `set -` 之后：此时脚本刚开始，还没 rm 任何东西
+        if !injected && line.trim_start().starts_with("set -") {
+            out.push_str(&format!(
+                "# FF_BUILD_LOCK 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
+                 exec 9>\"{lock_dir}/.build.lock\" || true\n\
+                 if command -v flock >/dev/null 2>&1; then\n\
+                 \x20 # -w：卡死时不要让它永久占锁（其余槽位最多等 30 分钟）\n\
+                 \x20 flock -w 1800 9 || echo 'WARN: build.sh 等锁超时(1800s)' >&2\n\
+                 else\n\
+                 \x20 echo 'WARN: 没有 flock，build.sh 未串行化（并发可能互删）' >&2\n\
+                 fi\n"
+            ));
+            injected = true;
+        }
+    }
+    if !injected {
+        return false;
+    }
+    let _ = std::fs::write(build_sh, out);
+    tracing::info!(path = %build_sh.display(), "build.sh 已注入 flock 串行化");
+    true
+}
+
 pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
     let Ok(text) = std::fs::read_to_string(build_sh) else { return };
     // FORTIFY：编译期能定大小时，memcpy 类写超直接 abort。
@@ -2244,36 +2296,6 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
         out.push_str(&l);
         out.push('\n');
     }
-    // **注入 flock 串行化**（2026-11-20 评审 §5）：
-    // build.sh 开头会 `rm -rf cmake 目录` / `rm -f build/*.o`，而 k 路 harness
-    // 会**并发**跑同一个脚本（共享 `<base>/src/build`）→ 互相删对方的 cmake
-    // 临时文件与对象 → 实测报
-    //   `clang: error: no such file or directory: .../CMakeTmp/testCXXCompiler.cxx`
-    // 并留下 facts.json / compile_commands.json 缺失的残缺构建。
-    // 加了目录级 flock 后，所有调用者（我们的、agent 的）都被串行化。
-    if !out.contains("flock 9") {
-        let mut locked = String::with_capacity(out.len() + 200);
-        let mut injected = false;
-        for line in out.lines() {
-            locked.push_str(line);
-            locked.push('\n');
-            // 在第一个 `set -` 之后插（保证变量已定义前不会用到）
-            if !injected && line.trim_start().starts_with("set -") {
-                locked.push_str(
-                    "# 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
-                     _FF_LOCK_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
-                     exec 9>\"${_FF_LOCK_DIR}/.build.lock\"\n\
-                     if command -v flock >/dev/null 2>&1; then flock 9; fi\n",
-                );
-                injected = true;
-            }
-        }
-        if injected {
-            out = locked;
-            tracing::info!(path = %build_sh.display(), "build.sh 已注入 flock 串行化");
-        }
-    }
-
     if out != text && out.contains("undefined") {
         let _ = std::fs::write(build_sh, out);
         tracing::info!(path = %build_sh.display(), "build.sh 已补上 UBSan 参数");
@@ -3460,6 +3482,9 @@ impl RoundDispatcher {
         // libheif.a 里 `__ubsan` 符号数为 **0** —— 只有 harness 那个 TU 有 UBSan，
         // 库里的有符号溢出/移位/除零完全没被检测。
         if script.is_file() {
+            // **先注入锁**（无条件、幂等）：ensure_ubsan_flags 会早退，
+            // 锁不能依赖它（2026-11-20 评审：原实现是死代码）
+            ensure_build_lock(&script);
             ensure_ubsan_flags(&script);
         }
         // 脚本在、facts.json 缺 → 先自己跑一遍脚本补齐（确定性，不花 token）。
@@ -3542,6 +3567,8 @@ impl RoundDispatcher {
                 script.display()
             ));
         }
+        // Builder 刚写出来的脚本：先注入锁，再过 UBSan 校正
+        ensure_build_lock(&script);
         // Builder 刚写出来的脚本也立刻过一遍 UBSan 校正（不依赖模型照抄）。
         // **改了就必须重跑**：Builder 已经用旧脚本编过一次库，
         // 不重跑的话库仍是改前的（实测 `__ubsan` 恒为 0）。
@@ -9796,6 +9823,37 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：**四个标志已齐全时**也必须能注入 flock。
+    ///
+    /// 这是 2026-11-20 的真 bug：锁注入原来写在 `ensure_ubsan_flags` 尾部，
+    /// 而该函数在标志齐全时早退 → 目标当前的 build.sh 恰好齐全 → 死代码 →
+    /// k 路并发互删 cmake 目录 → facts.json/compile_commands.json 残缺。
+    #[test]
+    fn ensure_build_lock_covers_all_flags_present() {
+        let dir = std::env::temp_dir().join(format!("fflock{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        // 四个标志全齐（会触发 ensure_ubsan_flags 早退）
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -euo pipefail\n\
+             F=\"-fsanitize=fuzzer-no-link,address,undefined,implicit-integer-truncation \
+             -fno-sanitize-recover=all -D_FORTIFY_SOURCE=3\"\nrm -rf build\n",
+        )
+        .unwrap();
+        // ensure_ubsan_flags 会早退，但 ensure_build_lock 必须仍然注入
+        crate::orchestrator::ensure_ubsan_flags(&sh);
+        let injected = crate::orchestrator::ensure_build_lock(&sh);
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert!(injected, "应当注入");
+        assert!(out.contains("# FF_BUILD_LOCK"), "必须含锁标记：\n{out}");
+        assert!(out.contains("flock -w 1800 9"), "锁要有超时：\n{out}");
+        // 幂等：再调一次不再注入
+        assert!(!crate::orchestrator::ensure_build_lock(&sh), "应当幂等");
+        assert_eq!(out.matches("# FF_BUILD_LOCK").count(), 1, "幂等：不能重复注入");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::campaign::{CampaignResult, CampaignState};
     use crate::tool::{ShellOutput, ShellSpec};
