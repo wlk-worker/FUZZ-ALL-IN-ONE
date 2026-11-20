@@ -2308,6 +2308,20 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 if !l.contains("implicit-integer-truncation") {
                     l = l.replace("undefined", &format!("undefined{INT_FLAGS}"));
                 }
+                // **必须关掉 vptr 检查**（2026-11-20 实测）：
+                // `-fsanitize=undefined` 对 C++ 源默认包含 `vptr`，它会引用
+                // `__ubsan_vptr_type_cache` / `__ubsan_handle_dynamic_type_cache_miss_abort`
+                // —— 这两个符号在 `libclang_rt.ubsan_standalone_cxx` 里，
+                // 而 harness 只用 C 驱动链接 ASan 运行时，**拿不到它们**。
+                //
+                // 实测后果：harness agent 自己"聪明地"写了 weak 桩顶上，
+                // 但桩函数体本身也被 UBSan 插桩 → 每个输入都报
+                //   harness_0001.c:41:5: runtime error: ...
+                // → 一轮产生 **675 个假 artifact**（全指向那个桩）。
+                // vptr 检查对 C 库没有价值，直接关掉，桩也就不需要了。
+                if !l.contains("fno-sanitize=vptr") {
+                    l.push_str(" -fno-sanitize=vptr");
+                }
                 // **必须插在引号内**（2026-11-20 实测 P0）：
                 // Builder 会写成 `SAN_FLAGS="..." -fno-sanitize-recover=all ...`，
                 // 直接在行尾 push 会让后两个参数跑到引号**外面** →
@@ -9869,6 +9883,35 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：补 UBSan 时必须同时关掉 vptr 检查。
+    ///
+    /// 2026-11-20 libheif v9 实测：`-fsanitize=undefined` 对 C++ 源默认启用
+    /// `vptr`，它引用 `__ubsan_vptr_type_cache` /
+    /// `__ubsan_handle_dynamic_type_cache_miss_abort` —— 在
+    /// `libclang_rt.ubsan_standalone_cxx` 里，而 harness 只用 C 驱动链接
+    /// ASan 运行时，拿不到。harness agent 于是自己写 weak 桩顶上，
+    /// 但桩体也被插桩 → 每个输入都报 harness_0001.c:41:5: runtime error
+    /// → 一轮 675 个假 artifact。
+    #[test]
+    fn fno_sanitize_vptr_present_after_ubsan_fix() {
+        let dir = std::env::temp_dir().join(format!("ffvptr{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -euo pipefail\nF=\"-fsanitize=fuzzer-no-link,address\"\n",
+        )
+        .unwrap();
+        crate::orchestrator::ensure_ubsan_flags(&sh);
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert!(out.contains("undefined"), "应当补上 undefined：\n{out}");
+        assert!(
+            out.contains("-fno-sanitize=vptr"),
+            "必须同时关掉 vptr（否则 harness 侧缺 ubsan_cxx 运行时）：\n{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归：同一个 id 不能被判成"和自己重复"。
     ///
     /// 2026-11-20 libheif-v7 R1 全灭的根因之一：`list_harness_ids` 按**文件**
