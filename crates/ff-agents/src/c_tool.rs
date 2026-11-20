@@ -681,6 +681,54 @@ impl crate::lang::LangToolFactory for CToolFactory {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：`facts.c_std` 是 C++ 标准时，**不能**进 C TU 的命令行。
+    ///
+    /// 2026-11-20 libheif-v7 R1 全灭：build.sh 把库的标准写成 `"c++20"`，
+    /// 原样喂给 clang（C 驱动）编 `.c` → 每个槽位第一次 invoke 就
+    ///   error: invalid argument '-std=c++20' not allowed with 'C'
+    /// 四路各烧满 20 epoch 重写 harness，约 300 万 token 全废。
+    #[test]
+    fn clang_command_drops_cxx_std_for_c_tu() {
+        let facts = BuildFacts {
+            c_std: Some("c++20".into()),
+            ..Default::default()
+        };
+        let cmd = clang_command(
+            Path::new("clang"),
+            &facts,
+            Path::new("/b/harness_0001.c"),
+            Path::new("/b/fuzz_0001"),
+        );
+        assert!(!cmd.contains("-std=c++20"), "C++ 标准不能进 C TU：{cmd}");
+        assert!(!cmd.contains("-std="), "应为 clang 默认标准：{cmd}");
+
+        // gnu++ 变体同样丢掉
+        let gnu = BuildFacts {
+            c_std: Some("gnu++21".into()),
+            ..facts.clone()
+        };
+        let cmd = clang_command(
+            Path::new("clang"),
+            &gnu,
+            Path::new("/b/harness_0001.c"),
+            Path::new("/b/fuzz_0001"),
+        );
+        assert!(!cmd.contains("-std="), "{cmd}");
+
+        // C 标准必须**照旧透传**（zlib/expat 依赖这条）
+        let c11 = BuildFacts {
+            c_std: Some("c11".into()),
+            ..facts.clone()
+        };
+        let cmd = clang_command(
+            Path::new("clang"),
+            &c11,
+            Path::new("/b/harness_0001.c"),
+            Path::new("/b/fuzz_0001"),
+        );
+        assert!(cmd.contains("-std=c11"), "C 标准不能被误丢：{cmd}");
+    }
+
     use super::*;
 
     /// 源覆盖率检查：`libexif/apple/` 一个都没编时必须报错。

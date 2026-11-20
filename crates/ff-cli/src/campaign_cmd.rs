@@ -491,24 +491,28 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {
-    let mut ids = Vec::new();
+    // **按 id 去重**（2026-11-20，与 ff-agents 的同名函数同款修复）：
+    // 原来按**文件**收 id，`harness_0001.c` + `harness_0001.cpp`（agent 想
+    // "复制一份换个扩展名"时会出现）各 push 一次 → 同一个 harness 被编译
+    // 两次、`compiled` 里出现重复项、后续灌种子/编计划都按重复列表遍历。
+    // BTreeSet 自带排序，与原 `ids.sort()` 语义一致。
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if dir.is_dir() {
         let it = std::fs::read_dir(dir).map_err(|e| FuzzForgeError::io(dir, e))?;
         for e in it.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             // 按语言的扩展名认：Rust 是 .rs，C/C++ 是 .c/.cc/.cpp。
             if let Some(rest) = name.strip_prefix("harness_") {
-                for ext in [".rs", ".c", ".cc", ".cpp"] {
-                    if let Some(id) = rest.strip_suffix(ext) {
-                        ids.push(id.to_string());
+                for ext in ff_agents::lang::HARNESS_EXTS {
+                    if let Some(id) = rest.strip_suffix(&format!(".{ext}")) {
+                        ids.insert(id.to_string());
                         break;
                     }
                 }
             }
         }
     }
-    ids.sort();
-    Ok(ids)
+    Ok(ids.into_iter().collect())
 }
 
 

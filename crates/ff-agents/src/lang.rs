@@ -117,18 +117,28 @@ pub fn harness_id_from_name(name: &str) -> Option<&str> {
 ///
 /// Rust 项目里 `harnesses/` 只有 `.rs`，所以这个函数对 Rust 的返回值与旧实现完全相同。
 pub fn count_harnesses(dir: &Path) -> usize {
+    // **按 id 计数，不按文件**（2026-11-20 实测）：原来孪生文件
+    // `harness_0001.c` + `harness_0001.cpp` 算 2 个，于是 agent 只要
+    // "复制一份换个扩展名" 就会被读成"出现了新 harness"（
+    // `orchestrator` 的 `count_harnesses(...) > baseline.harnesses` 判据）。
+    // 而 `find_harness_source` 永远只认其中一个文件，另一份根本不参与编译
+    // —— 计数虚增、真实数量不变，属纯副作用。
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
-    rd.flatten()
-        .filter(|e| {
-            e.path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|ext| HARNESS_EXTS.contains(&ext))
-                .unwrap_or(false)
-        })
-        .count()
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix("harness_") {
+            for ext in HARNESS_EXTS {
+                if let Some(id) = rest.strip_suffix(&format!(".{ext}")) {
+                    ids.insert(id.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    ids.len()
 }
 
 /// 在 `dir` 下找 `harness_<id>.<ext>`，按 [`HARNESS_EXTS`] 顺序。
