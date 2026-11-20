@@ -81,9 +81,25 @@ impl BuildFacts {
     /// 链接参数：额外的 `-l`/`-m`/`-pthread` 在前，静态库在后（链接顺序敏感）。
     pub fn link_args(&self) -> Vec<String> {
         let mut v = self.link_flags.clone();
+        // **补齐常见系统库**（2026-11-20 实测）：
+        // `facts.json` 由 build.sh（LLM 写的）产出，`link_flags` 常常只列
+        // `-ldl -lpthread -lm -lstdc++`，而库里的 TU 可能引用 zlib：
+        //   `libheif.a(compression_zlib.cc.o)` → undefined reference to
+        //   `deflate` / `deflateInit2_` / `inflate` / `inflateEnd` …
+        // → **每个 harness 链接都失败**，而这是 LLM 无法预知的。
+        //
+        // 这些库对绝大多数 C/C++ 目标是常见依赖，且**没用到时链接器会忽略**
+        // （-lz 存在与否不影响不含 zlib 符号的目标），所以统一补齐是安全的。
+        // 这些库对绝大多数 C/C++ 目标是常见依赖，没用到时链接器会忽略。
+        for l in ["-lz", "-ldl", "-lpthread", "-lm", "-lstdc++"] {
+            if !v.iter().any(|x| x == l) {
+                v.push(l.to_string());
+            }
+        }
         v.extend(self.libs.iter().map(|p| p.display().to_string()));
         v
     }
+
 }
 
 /// 插桩证明：构建"成功"但没插桩是这套系统最贵的静默失败。
@@ -185,7 +201,29 @@ mod tests {
     #[test]
     fn link_args_put_libs_last() {
         let args = facts().link_args();
-        assert_eq!(args, vec!["-lz", "-lm", "/b/libfoo.a"]);
+        // 不变量：**归档必须最后**（链接器按顺序解析，库放在前面会漏符号）
+        assert_eq!(
+            args.last().map(|s| s.as_str()),
+            Some("/b/libfoo.a"),
+            "归档必须是最后一个参数：{args:?}"
+        );
+        // facts 自带的 flag 必须在
+        assert!(args.contains(&"-lz".to_string()), "{args:?}");
+        assert!(args.contains(&"-lm".to_string()), "{args:?}");
+        // **必须补齐常见系统库**（2026-11-20 实测）：facts.json 的 link_flags
+        // 常常只有 -ldl/-lpthread/-lm/-lstdc++，而库里的 compression_zlib.cc
+        // 引用 deflate/inflate → 不补 -lz 每个 harness 链接都失败。
+        for must in ["-lz", "-ldl", "-lpthread", "-lm", "-lstdc++"] {
+            assert!(
+                args.contains(&must.to_string()),
+                "缺 {must}（harness 链接会失败）：{args:?}"
+            );
+        }
+        // 不重复
+        let mut sorted = args.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), args.len(), "不应有重复 flag：{args:?}");
     }
 
     #[test]

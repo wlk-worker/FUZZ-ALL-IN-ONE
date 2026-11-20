@@ -2197,6 +2197,63 @@ pub fn ensure_ubsan_flags_changed(build_sh: &std::path::Path) -> bool {
     before != after
 }
 
+/// 把 build.sh 里"对象 stem 撞名即 `exit 1`"改成"保留第一个 + 跳过"。
+///
+/// 为什么通用（2026-11-20 实测）：C/C++ 构建脚本常把每个 `.o` 平铺成
+/// `<build>/<stem>.o` 供下游按 stem 反推源文件。一旦两个不同目录下有同名
+/// 源文件（libheif 的 `libheif/codecs/encoder.cc` 与 `heifio/encoder.cc`），
+/// 平铺就撞名 —— 脚本于是 `exit 1`，整个构建失败，覆盖率与 harness 全没。
+///
+/// 而撞名本身**不是致命错误**：`find_source(stem)` 本来就只能映射到一个
+/// 源文件，保留第一个是正确的语义；被跳过的那个 TU 仍在 `libheif.a` 里，
+/// 不损失运行时覆盖，只是覆盖率分母少一个 TU。
+///
+/// 实测（隔离副本干净构建）：
+///   改前 exit=1，`ERROR: object name collision for stem 'encoder'`
+///   改后 exit=0，125 objects，`__ubsan: 815`、`ubsan_vptr: 0`
+pub fn ensure_collision_tolerance(build_sh: &std::path::Path) -> bool {
+    const MARK: &str = "# FF_COLLISION_TOLERANT";
+    let Ok(text) = std::fs::read_to_string(build_sh) else {
+        return false;
+    };
+    if text.contains(MARK) || !text.contains("collision") {
+        return false;
+    }
+    // 找 `collision` 所在行，向后最多 8 行内的 `exit 1` → `continue`
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut patched = false;
+    for (i, line) in lines.iter().enumerate() {
+        let mut l = line.to_string();
+        // 只在 collision 段落附近改
+        let near_collision = lines[i.saturating_sub(8)..=(i + 8).min(lines.len() - 1)]
+            .iter()
+            .any(|x| x.contains("collision"));
+        if near_collision && l.trim() == "exit 1" {
+            l = l.replace("exit 1", "continue");
+            patched = true;
+        }
+        out.push(l);
+        // 在第一处 collision 行前打标记（幂等用）
+        if !patched && line.contains("collision") && line.contains("echo") {
+            out.push(format!("      {MARK}"));
+        }
+    }
+    if !patched {
+        return false;
+    }
+    // 标记必须写入（否则下次还会尝试）
+    if !out.iter().any(|l| l.contains(MARK)) {
+        out.insert(0, MARK.to_string());
+    }
+    let _ = std::fs::write(build_sh, out.join("\n") + "\n");
+    tracing::info!(
+        path = %build_sh.display(),
+        "build.sh 的对象撞名检查已改成容忍（保留第一个，跳过重复）"
+    );
+    true
+}
+
 /// 给 build.sh 注入**目录级 flock**（幂等）。
 ///
 /// 为什么必须独立成函数（2026-11-20 评审）：原来这段写在
@@ -2336,8 +2393,22 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 // 2026-11-20 v10 实测教训：裸 push_str 让它跑到引号**外面**，
                 // 被 shell 当命令 → `set -euo pipefail` 下脚本第 37 行退出 →
                 // 库没重编 → 复用旧库 → `nm | grep -c __ubsan` = **0**。
+                // **必须同时关掉 vptr 与 function**（2026-11-20 实测）：
+                // 这两个都是 C++ 专属检查，它们的 handler
+                // （`__ubsan_handle_dynamic_type_cache_miss_abort` /
+                //   `__ubsan_handle_function_type_mismatch_v1_abort`）
+                // 在 **libclang_rt.ubsan_standalone_cxx** 里，而 harness 只用
+                // C 驱动链接 ASan 运行时 → 拿不到 → harness 链接失败：
+                //   undefined reference to
+                //   `__ubsan_handle_function_type_mismatch_v1_abort`
+                //
+                // 隔离副本实测（关掉前 / 关掉后）：
+                //   function_type_mismatch 引用 1 → 0
+                //   dynamic_type_cache     引用 1 → 0
+                //   加 stub 探测：除这两个外没有别的 ubsan_cxx 依赖
+                // （`deflate/inflate` 是测试行没加 -lz，与库无关）
                 if !l.contains("fno-sanitize=vptr") {
-                    extra.push_str(" -fno-sanitize=vptr");
+                    extra.push_str(" -fno-sanitize=vptr,function");
                 }
                 if !extra.is_empty() {
                     l = flags_into_quote(&l, &extra);
@@ -3514,6 +3585,7 @@ impl RoundDispatcher {
         // 幂等，放前面无副作用。
         if script.is_file() {
             ensure_build_lock(&script);
+            ensure_collision_tolerance(&script);
         }
         // **构建校验必须挡住，不能只是 WARN**（2026-11-20 实测）：
         // v10 的 build.sh 被写成 `SAN_FLAGS="..." -fno-sanitize=vptr`
@@ -3656,6 +3728,7 @@ impl RoundDispatcher {
         }
         // Builder 刚写出来的脚本：先注入锁，再过 UBSan 校正
         ensure_build_lock(&script);
+        ensure_collision_tolerance(&script);
         // Builder 刚写出来的脚本也立刻过一遍 UBSan 校正（不依赖模型照抄）。
         // **改了就必须重跑**：Builder 已经用旧脚本编过一次库，
         // 不重跑的话库仍是改前的（实测 `__ubsan` 恒为 0）。
@@ -9916,6 +9989,43 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：build.sh 的对象撞名检查必须改成容忍。
+    ///
+    /// 2026-11-20 隔离副本干净构建实测：libheif 的
+    /// `libheif/codecs/encoder.cc` 与 `heifio/encoder.cc` 平铺成
+    /// `build/encoder.o` 撞名 → 脚本 `exit 1` → 整个构建失败、
+    /// 覆盖率与 harness 全没。改成"保留第一个 + 跳过"后：
+    ///   exit=0，125 objects，`__ubsan: 815`、`ubsan_vptr: 0`
+    #[test]
+    fn collision_tolerance_turns_exit_into_continue() {
+        let dir = std::env::temp_dir().join(format!("ffcoll{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -eu\n\
+             if [ -n \"${seen[$stem]:-}\" ]; then\n\
+             \x20 echo \"ERROR: object name collision for stem '$stem':\" >&2\n\
+             \x20 echo \"  ${seen[$stem]}\" >&2\n\
+             \x20 exit 1\n\
+             fi\n\
+             cp -f \"$obj\" \"$BUILD_DIR/$stem.o\"\n",
+        )
+        .unwrap();
+        let changed = crate::orchestrator::ensure_collision_tolerance(&sh);
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert!(changed, "应当改动");
+        assert!(
+            !out.contains("exit 1"),
+            "collision 段里的 exit 1 必须改成 continue：\n{out}"
+        );
+        assert!(out.contains("continue"), "要有 continue：\n{out}");
+        assert!(out.contains("# FF_COLLISION_TOLERANT"), "要有幂等标记：\n{out}");
+        // 幂等：第二次不再改
+        assert!(!crate::orchestrator::ensure_collision_tolerance(&sh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归：补 UBSan 时必须同时关掉 vptr 检查。
     ///
     /// 2026-11-20 libheif v9 实测：`-fsanitize=undefined` 对 C++ 源默认启用
@@ -9939,7 +10049,7 @@ mod tests {
         let out = std::fs::read_to_string(&sh).unwrap();
         assert!(out.contains("undefined"), "应当补上 undefined：\n{out}");
         assert!(
-            out.contains("-fno-sanitize=vptr"),
+            out.contains("-fno-sanitize=vptr,function"),
             "必须同时关掉 vptr（否则 harness 侧缺 ubsan_cxx 运行时）：\n{out}"
         );
         // **关键断言：所有 flag 必须在引号内**
