@@ -1994,6 +1994,78 @@ pub fn verify_build_artifacts(
     Ok(())
 }
 
+/// 从构建系统的**配置缓存**里读出"缺什么依赖"。
+///
+/// 为什么这是通用能力（2026-11-21 评审）：缺依赖时构建系统**不会报错**，
+/// 它会静默把那个特性关掉。libheif 实测：`WITH_LIBDE265=ON` 看起来正常，
+/// 但 `CMakeCache.txt` 里是
+///   `LIBDE265_INCLUDE_DIR:PATH=LIBDE265_INCLUDE_DIR-NOTFOUND`
+///   `AOM_INCLUDE_DIR:PATH=AOM_INCLUDE_DIR-NOTFOUND`
+/// → 22 个解码器插件一个都没编。而 `capability_report` 用 `any()` 判断
+/// "有插件编进去了吗"，`encoder_mask.cc` 恒在其中 → `plugin_compiled: true`
+/// → **系统认为插件面正常，继续跑 6 轮**，全部 execs 打在容器解析上。
+///
+/// 这里只做一件事：把配置缓存里所有 `*-NOTFOUND` 的键名读出来。
+/// 与目标无关 —— CMake / autotools（config.log 的 `checking for ... no`）
+/// 都留下机器可读的痕迹。
+pub fn missing_dependencies(src: &std::path::Path) -> Vec<String> {
+    let build = src.join("build");
+    let mut missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    // ① CMake：`X:FILEPATH=X-NOTFOUND` / `X:PATH=X-NOTFOUND`
+    //    找所有 CMakeCache.txt（Builder 可能用不同构建目录名）
+    fn walk_cache(dir: &std::path::Path, depth: u8, out: &mut std::collections::BTreeSet<String>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                // 只下探一层（build/cmake-build/ 这种）
+                if p.file_name().and_then(|s| s.to_str()) == Some("build") {
+                    continue;
+                }
+                walk_cache(&p, depth - 1, out);
+            } else if p.file_name().and_then(|s| s.to_str()) == Some("CMakeCache.txt") {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    for line in text.lines() {
+                        if !line.contains("NOTFOUND") || line.starts_with("//") {
+                            continue;
+                        }
+                        // `LIBDE265_INCLUDE_DIR:PATH=LIBDE265_INCLUDE_DIR-NOTFOUND`
+                        if let Some(key) = line.split(':').next() {
+                            if !key.is_empty() && !key.starts_with('#') {
+                                out.insert(key.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk_cache(&build, 3, &mut missing);
+
+    // ② autotools：config.log 里的 `checking for X... no`
+    for name in ["config.log", "configure.log"] {
+        let p = build.join(name);
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            for line in text.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("checking for ") {
+                    if rest.ends_with("... no") {
+                        let lib = rest.trim_end_matches("... no").trim();
+                        if !lib.is_empty() && lib.len() < 60 {
+                            missing.insert(format!("autotools:{lib}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    missing.into_iter().collect()
+}
+
 /// **能力报告**：编完之后，用机械手段说出"这次到底测到了什么、漏了什么"。
 ///
 /// 为什么需要（2026-11-19 实测）：libheif 跑了 11 轮才发现 build.sh
@@ -2122,16 +2194,40 @@ pub fn capability_report(
         })
     };
 
+    // **缺依赖是机器可读的事实**（2026-11-21 评审）：CMake 把
+    // `LIBDE265_INCLUDE_DIR-NOTFOUND` 写在缓存里，autotools 写
+    // `checking for X... no`。构建系统不会报错，它只是静默关掉那个特性。
+    let missing_deps = missing_dependencies(src);
+    // 真正编进去的插件数（不是 any() 的布尔）
+    let plugin_compiled_count = if db_files.is_empty() { 0 } else {
+        plugin_sources
+            .iter()
+            .filter(|rel| {
+                let norm = rel.trim_start_matches("./");
+                db_files.iter().any(|f| f.ends_with(norm))
+            })
+            .count()
+    };
+
     let report = serde_json::json!({
         "compiled_objects": compiled.len(),
         "source_files": sources.len(),
         "skipped_sources": skipped.len(),
+        "missing_dependencies": missing_deps,
+        "missing_dependencies_count": missing_deps.len(),
+        "plugin_compiled_count": plugin_compiled_count,
         "skipped_sample": skipped.iter().take(20).collect::<Vec<_>>(),
         "defines": defines,
         "plugin_sources": plugin_sources.len(),
         "plugin_compiled": plugin_compiled,
-        "verdict": if skipped.is_empty() {
+        "verdict": if skipped.is_empty() && missing_deps.is_empty() {
             "all_sources_compiled"
+        } else if !missing_deps.is_empty() && missing_deps.len() * 10 >= sources.len() {
+            // **缺依赖是阻断级信号**（2026-11-21 评审）：本次 libheif 有
+            // LIBDE265/AOM/X265 等 4+ 个 NOTFOUND，导致 22 个解码器插件
+            // 一个都没编 —— 而 libheif 的 CVE 大多在那条路径上。
+            // 之前这种状态只给 `partial` + WARN，于是系统连跑 6 轮空转。
+            "missing_dependencies"
         } else if !plugin_sources.is_empty() && !plugin_compiled {
             // 有插件源但一个没编 → 整块可选面缺失
             "plugin_surface_missing"
@@ -10125,6 +10221,81 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：**必须从构建配置里读出"缺什么依赖"**。
+    ///
+    /// 2026-11-21 实测根因：libheif 的 CMakeCache 里
+    ///   WITH_LIBDE265:BOOL=ON                  ← 看起来正常
+    ///   LIBDE265_INCLUDE_DIR:PATH=...NOTFOUND  ← 其实找不到，静默跳过
+    /// → 22 个解码器插件一个没编 → 6 轮 760 万 execs 全打在容器解析上 → 零漏洞。
+    /// 而 `plugin_compiled` 用 `any()`，`encoder_mask.cc` 恒在其中 → 恒 true
+    /// → 系统认为插件面正常，继续跑。
+    #[test]
+    fn missing_dependencies_reads_cmake_notfound() {
+        let dir = std::env::temp_dir().join(format!("ffdeps{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("build").join("cmake-build");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            cache_dir.join("CMakeCache.txt"),
+            "# This is the CMakeCache file.\n\
+             //Build AOM AV1 decoder\n\
+             WITH_AOM_DECODER:BOOL=ON\n\
+             AOM_DIR:PATH=AOM_DIR-NOTFOUND\n\
+             AOM_INCLUDE_DIR:PATH=AOM_INCLUDE_DIR-NOTFOUND\n\
+             LIBDE265_INCLUDE_DIR:PATH=LIBDE265_INCLUDE_DIR-NOTFOUND\n\
+             LIBDE265_LIBRARY:FILEPATH=LIBDE265_LIBRARY-NOTFOUND\n\
+             SOME_GOOD_PATH:PATH=/usr/include\n",
+        )
+        .unwrap();
+        let missing = crate::orchestrator::missing_dependencies(&dir);
+        assert!(
+            missing.iter().any(|m| m.contains("LIBDE265_INCLUDE_DIR")),
+            "必须读出 LIBDE265 缺头文件：{missing:?}"
+        );
+        assert!(
+            missing.iter().any(|m| m.contains("AOM_INCLUDE_DIR")),
+            "必须读出 AOM 缺头文件：{missing:?}"
+        );
+        assert!(
+            !missing.iter().any(|m| m.contains("SOME_GOOD_PATH")),
+            "正常路径不能算缺依赖：{missing:?}"
+        );
+        assert!(
+            !missing.iter().any(|m| m.contains("This is the CMakeCache")),
+            "注释行不能算：{missing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：autotools 的 `checking for X... no` 也要被读到。
+    #[test]
+    fn missing_dependencies_reads_autotools_config_log() {
+        let dir = std::env::temp_dir().join(format!("ffdeps2{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(
+            dir.join("build").join("config.log"),
+            "checking for zlib... yes\n\
+             checking for liblzma... no\n\
+             checking for openssl... no\n",
+        )
+        .unwrap();
+        let missing = crate::orchestrator::missing_dependencies(&dir);
+        assert!(
+            missing.iter().any(|m| m.contains("liblzma")),
+            "必须读出 liblzma：{missing:?}"
+        );
+        assert!(
+            missing.iter().any(|m| m.contains("openssl")),
+            "必须读出 openssl：{missing:?}"
+        );
+        assert!(
+            !missing.iter().any(|m| m.contains("zlib")),
+            "yes 的不能算：{missing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归：**不许把命令行参数 / 注释里的 flag 搬进赋值引号**。
     ///
     /// 2026-11-20 评审实测两个反例（无条件搬移会全中）：

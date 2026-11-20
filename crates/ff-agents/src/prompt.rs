@@ -611,6 +611,48 @@ pub fn builder_prompt_c(crate_name: &str, src_root: &str) -> String {
      - 非 CMake：在每个真实编译动作外包一层，记录 `$PWD` 和完整 argv，
        收尾写出标准 JSON（`directory`/`file`/`arguments` 或 `command`）。
 
+# 可选依赖必须先尝试安装（不可跳过）
+
+**这是你最容易漏掉、代价也最大的一步。**
+
+大多数 C/C++ 库把"解码器/编解码器/格式支持"做成可选依赖。缺依赖时构建系统
+**不会报错**，它会静默把那个特性关掉：
+
+```
+CMakeCache.txt:
+  WITH_LIBDE265:BOOL=ON                  ← 看起来正常
+  LIBDE265_INCLUDE_DIR:PATH=...NOTFOUND  ← 其实找不到，静默跳过
+```
+
+结果：库编出来了、能链、能跑，但**最核心的攻击面一行没编**。
+（2026-11-21 实测：libheif 因此漏掉 22 个解码器插件，6 轮 760 万次执行
+全部打在容器解析上，零漏洞产出。）
+
+所以在写 build.sh 之前，你必须：
+
+1. **列出这个库的可选特性**（CMakeLists/configure.ac/meson.build 里的
+   `option(...)` / `AC_ARG_WITH(...)`）。
+2. **判断哪些特性对"解析不可信输入"有价值**——解码器、格式解析器、
+   压缩/解压后端、图像/音视频编解码。**这些优先。**
+3. **尝试安装它们的开发包**（你有 bash 和 sudo）：
+   ```
+   apt-get install -y <lib>-dev      # 或 apt-get install -y lib<x>1-dev
+   ```
+   如果装不上（无网络/无权限），**在 facts.json 里明确记下来**，不要假装成功。
+4. **构建后用机器可读的方式验证**：
+   - CMake：`grep -c NOTFOUND <build>/CMakeCache.txt`
+   - autotools：`grep -c 'checking for .* no$' config.log`
+   数值 > 0 就说明有特性被静默关掉了。
+5. **在 `facts.json` 里写清楚**：
+   ```json
+   "enabled_features": ["libde265", "aom"],
+   "missing_dependencies": ["LIBDE265_INCLUDE_DIR", "..."],
+   "feature_notes": "装了 libde265-dev；aom 装不上（无网络）"
+   ```
+
+**判据**：如果这个库有解码器而你一个都没启用，你必须在 `feature_notes`
+里说明为什么——不能静默跳过。
+
 # 插桩要求（不可协商）
 
 - 每个 TU 都要带 `-fsanitize=fuzzer-no-link,address`（`fuzzer-no-link` 同时打开
