@@ -2236,7 +2236,34 @@ pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
         }
     }
     if !injected {
-        return false;
+        // fallback：没有 `set -` 行时插在 shebang 之后（否则锁永远注不进去）
+        let mut out2 = String::with_capacity(text.len() + 400);
+        let mut done = false;
+        for line in text.lines() {
+            out2.push_str(line);
+            out2.push('\n');
+            if !done && line.starts_with("#!") {
+                out2.push_str(&format!(
+                    "exec 9>\"{lock_dir}/.build.lock\" || true\n\
+                     if command -v flock >/dev/null 2>&1; then \n\
+                       flock -w 1800 9 || echo 'WARN: build.sh 等锁超时(1800s)' >&2\n\
+                     else \n\
+                       echo 'WARN: 没有 flock，build.sh 未串行化（并发可能互删）' >&2\n\
+                     fi\n"
+                ));
+                done = true;
+            }
+        }
+        if !done {
+            tracing::warn!(
+                path = %build_sh.display(),
+                "build.sh 没有 shebang 也没有 `set -`，无法安全注入锁"
+            );
+            return false;
+        }
+        tracing::info!(path = %build_sh.display(), "build.sh 已注入 flock（shebang 后）");
+        let _ = std::fs::write(build_sh, out2);
+        return true;
     }
     let _ = std::fs::write(build_sh, out);
     tracing::info!(path = %build_sh.display(), "build.sh 已注入 flock 串行化");
@@ -3457,6 +3484,13 @@ impl RoundDispatcher {
         // （2026-11-14 libarchive r1 实测：126 个 .o 与 libarchive.a 都编出来了，
         // 只差 facts.json，重启后不会再派 Builder 补）。
         let ready = script.is_file() && facts.is_file();
+        // **早退路径也要有锁**（2026-11-20 评审）：`needs_build_script` 只看
+        // `script_exists`（= script && facts 都在），于是 **Builder 越成功、
+        // 越可能直接 return，拿不到锁** → k 路并发互删 cmake 目录。
+        // 幂等，放前面无副作用。
+        if script.is_file() {
+            ensure_build_lock(&script);
+        }
         if !crate::lang::needs_build_script(lang, ready) {
             // Rust 走 cargo fuzz build（自带库构建）；脚本与 facts 都在则直接复用。
             // 复用已有构建时也要出能力报告 —— 否则"这块面没测"永远不可见。
