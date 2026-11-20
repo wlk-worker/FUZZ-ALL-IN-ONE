@@ -2247,7 +2247,10 @@ pub fn ensure_collision_tolerance(build_sh: &std::path::Path) -> bool {
         if line.contains("collision") {
             after_collision = true;
         }
-        if after_collision && line.trim_start().starts_with("fi") {
+        // **必须精确匹配 `fi`**（2026-11-20 评审）：`starts_with("fi")` 会把
+        // `file=`、`find ...`、`final_target=` 当成 `fi` → 窗口提前关闭
+        // → 该补的 `continue` 静默不补。
+        if after_collision && matches!(line.trim(), "fi" | "fi;" ) {
             after_collision = false;
         }
         if after_collision && !patched && l.trim() == "exit 1" {
@@ -2455,6 +2458,34 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 }
                 if !extra.is_empty() {
                     l = flags_into_quote(&l, &extra);
+                }
+                // **清掉引号外的残留 flag**（2026-11-20 评审 R1）：
+                // 历史脚本形态 `SAN_FLAGS="..." -fno-sanitize=vptr`，
+                // 那个尾巴会被 shell 当命令 → `set -euo pipefail` 下 exit 127
+                // → 脚本此后从未跑通。只"注入正确"不够，旧的必须搬进来。
+                if let Some(c) = l.rfind('"') {
+                    let tail = l[c + 1..].to_string();
+                    let moved: Vec<&str> = tail
+                        .split_whitespace()
+                        .filter(|tok| tok.starts_with('-'))
+                        .collect();
+                    if !moved.is_empty() {
+                        tracing::warn!(
+                            moved = moved.len(),
+                            "build.sh 有 flag 落在引号外（会被 shell 当命令 → exit 127），已搬进引号"
+                        );
+                        let ins: String =
+                            moved.iter().map(|tok| format!(" {tok}")).collect();
+                        // 插到闭合引号之前，尾巴只保留非 flag 内容
+                        let keep_other: String = tail
+                            .split_whitespace()
+                            .filter(|tok| !tok.starts_with('-'))
+                            .map(|tok| format!(" {tok}"))
+                            .collect();
+                        l = format!("{}{}\u{0022}{}", &l[..c], ins, keep_other)
+                            .trim_end()
+                            .to_string();
+                    }
                 }
             }
         }
@@ -3627,8 +3658,13 @@ impl RoundDispatcher {
         // 越可能直接 return，拿不到锁** → k 路并发互删 cmake 目录。
         // 幂等，放前面无副作用。
         if script.is_file() {
+            // **必须在校验/重建之前纠正脚本**（2026-11-20 评审 R2）：
+            // 原来 gate1 的重建用的是**未经纠正**的脚本 → 历史脚本在
+            // 第 37 行（引号外 flag）exit 127 → 重建必失败 → 老目录仍跑不动。
+            // 把三种改写提到 gate1 之前，老目录才有自愈机会。
             ensure_build_lock(&script);
             ensure_collision_tolerance(&script);
+            ensure_ubsan_flags(&script);
         }
         // **构建校验必须挡住，不能只是 WARN**（2026-11-20 实测）：
         // v10 的 build.sh 被写成 `SAN_FLAGS="..." -fno-sanitize=vptr`
@@ -10066,6 +10102,43 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归（评审 R1）：**历史脚本里引号外的 flag 必须被搬进引号**。
+    ///
+    /// v10 的真实形态：
+    ///   SAN_FLAGS="...-D_FORTIFY_SOURCE=3" -fno-sanitize=vptr
+    /// 尾巴会被 shell 当命令 → `set -euo pipefail` 下 **exit 127**
+    /// → 脚本此后从未跑通、复用了更早的 ASan-only 库。
+    /// 只"注入正确"不够，旧的残留必须清掉。
+    #[test]
+    fn misplaced_flag_gets_moved_inside_quotes() {
+        let dir = std::env::temp_dir().join(format!("ffmove{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -euo pipefail\n\
+             SAN_FLAGS=\"-fsanitize=fuzzer-no-link,address,undefined,\
+             implicit-integer-truncation -fno-sanitize-recover=all \
+             -D_FORTIFY_SOURCE=3\" -fno-sanitize=vptr\n",
+        )
+        .unwrap();
+        crate::orchestrator::ensure_ubsan_flags(&sh);
+        let out = std::fs::read_to_string(&sh).unwrap();
+        let assign = out
+            .lines()
+            .find(|l| l.contains("SAN_FLAGS="))
+            .expect("要有赋值行");
+        // 闭合引号之后不能有任何 - 开头的 token
+        let c = assign.rfind('"').expect("要有闭合引号");
+        let tail = assign[c + 1..].trim();
+        assert!(
+            !tail.split_whitespace().any(|t| t.starts_with('-')),
+            "引号外仍有 flag（会被 shell 当命令 → exit 127）：\n{assign}"
+        );
+        assert!(out.contains("vptr,function"), "还要补上 vptr,function：\n{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归（三位评审一致指出的阻塞项）：**四标记齐全但缺 vptr/function 时，
     /// 早退门必须放过，仍要补上 `-fno-sanitize=vptr,function`**。
     ///
