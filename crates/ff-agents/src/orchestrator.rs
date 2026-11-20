@@ -1094,7 +1094,13 @@ fn duplicate_harness_bodies(
             continue;
         };
         if let Some(first) = seen.get(&bytes) {
-            out.insert(id.clone(), first.clone());
+            // **同一个 id 不算重复**（2026-11-20 实测 bug）：原来无条件写
+            // `duplicate_of=自己`，配合 `list_harness_ids` 按文件收 id 的 bug，
+            // 每一路 harness 都会"和自己重复" → 全被隔离 → executor 无 harness。
+            // 这里做防御性短路：即使上游再传重复 id，也不能自判重复。
+            if first.as_str() != id.as_str() {
+                out.insert(id.clone(), first.clone());
+            }
         } else {
             seen.insert(bytes, id.clone());
         }
@@ -9748,7 +9754,14 @@ fn describe(outcome: &SessionOutcome) -> String {
 }
 
 fn list_harness_ids(dir: &Path) -> Vec<String> {
-    let mut ids = Vec::new();
+    // **按 id 去重**（2026-11-20 实测 bug）：原来按**文件**收 id，
+    // `harness_0001.c` 与 `harness_0001.cpp` 各 push 一次 "0001"。
+    // 而 `duplicate_harness_bodies` 的 `find_harness_source` 永远先命中 `.c`
+    // → 两轮读到**同一份字节** → 第二个 "0001" 与第一个比 → 判成
+    //   `duplicate_of=0001`（自己和自己重复）→ 该槽被隔离、永不编译
+    // → `executor: 没有任何可编译的 harness`（v7 R1 四路全灭）。
+    // BTreeSet 自带排序，与原 `ids.sort()` 语义一致。
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Ok(it) = std::fs::read_dir(dir) {
         for e in it.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -9761,15 +9774,14 @@ fn list_harness_ids(dir: &Path) -> Vec<String> {
                 // 而永远启动不了 campaign。
                 for ext in crate::lang::HARNESS_EXTS {
                     if let Some(id) = rest.strip_suffix(&format!(".{ext}")) {
-                        ids.push(id.to_string());
+                        ids.insert(id.to_string());
                         break;
                     }
                 }
             }
         }
     }
-    ids.sort();
-    ids
+    ids.into_iter().collect()
 }
 
 /// 给 C 变体写一个长度 `ELITE_SPAN + 64` 的确定性种子。
@@ -9857,6 +9869,48 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：同一个 id 不能被判成"和自己重复"。
+    ///
+    /// 2026-11-20 libheif-v7 R1 全灭的根因之一：`list_harness_ids` 按**文件**
+    /// 收 id（`harness_0001.c` + `harness_0001.cpp` 各给出一次 "0001"），
+    /// 而 `find_harness_source` 永远先命中 `.c` → 两轮读到同一份字节 →
+    /// `duplicate_of=0001`（自己和自己）→ 槽位隔离 → executor 无 harness。
+    #[test]
+    fn duplicate_harness_bodies_never_flags_itself() {
+        let d = std::env::temp_dir().join(format!("ff-dup-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // 孪生文件：内容不同，但 find_harness_source 两次都命中 .c
+        std::fs::write(d.join("harness_0001.c"), b"int a;\n").unwrap();
+        std::fs::write(d.join("harness_0001.cpp"), b"int b;\n").unwrap();
+        // 模拟修复前 list_harness_ids 的产物（同一 id 出现两次）
+        let ids = vec!["0001".to_string(), "0001".to_string()];
+        let dup = duplicate_harness_bodies(&d, &ids);
+        assert!(
+            dup.is_empty(),
+            "同一个 id 不能和自己判重，实际：{dup:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 回归：不同 id 内容相同仍要判重（不能因为修 ②b 就把真重复放过去）。
+    #[test]
+    fn duplicate_harness_bodies_still_flags_two_ids() {
+        let d = std::env::temp_dir().join(format!("ff-dup-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("harness_0001.c"), b"same bytes\n").unwrap();
+        std::fs::write(d.join("harness_0002.c"), b"same bytes\n").unwrap();
+        let ids = vec!["0001".to_string(), "0002".to_string()];
+        let dup = duplicate_harness_bodies(&d, &ids);
+        assert_eq!(
+            dup.get("0002").map(|s| s.as_str()),
+            Some("0001"),
+            "两个 id 内容相同必须判重：{dup:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 回归：**四个标志已齐全时**也必须能注入 flock。
     ///
     /// 这是 2026-11-20 的真 bug：锁注入原来写在 `ensure_ubsan_flags` 尾部，

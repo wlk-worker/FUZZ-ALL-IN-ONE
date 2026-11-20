@@ -69,6 +69,23 @@ pub fn facts_from_dir(src: &Path, compiler: Option<PathBuf>) -> BuildFacts {
 ///
 /// 顺序：编译期参数 → `-o 输出` → 源文件 → 链接期参数（库在最后，链接顺序敏感）。
 pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &Path) -> String {
+    // **harness TU 永远是 C**：body 由 `c_lang::wrap_body` 包成 C，
+    // 公开头（libheif/heif*.h）也是 C API。
+    // 但 `facts.c_std` 描述的是**库**的编译标准（libheif 的 build.sh 写 "c++20"），
+    // 原样喂给 C 驱动会得到：
+    //   error: invalid argument '-std=c++20' not allowed with 'C'
+    // → 每个槽位第一次 invoke 就失败（2026-11-20 libheif-v7 R1 实测 4/4，
+    //   四路各烧满 20 epoch 重写 harness，约 300 万 token 全废）。
+    //
+    // 只丢 C++ 标准：`c11` 之类照旧透传（zlib/expat 行为不变）；
+    // `c_std == None` 时保持 clang 默认（gnu17），实测可编可链。
+    let mut facts = facts.clone();
+    if let Some(std) = facts.c_std.as_deref() {
+        if std.starts_with("c++") || std.starts_with("gnu++") {
+            facts.c_std = None;
+        }
+    }
+    let facts = &facts;
     let mut parts: Vec<String> = vec![
         compiler.display().to_string(),
         "-g".into(),
