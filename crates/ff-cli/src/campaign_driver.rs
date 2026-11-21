@@ -895,7 +895,16 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))
             .collect();
         let round_deadline = round_timeout(&args);
-        let ok = match run_ff_env(
+        // **构建/基础设施类失败可重试**（2026-11-21 评审 P0-1）：
+        // 一次 build.sh 失败 = 一整轮作废（v14 实测 56 万 token 白烧）。
+        // 只对"这一轮根本没跑起来"（reason 以 `build_failed:` 开头）给机会，
+        // 且不吃轮次编号；业务失败（zero_measured / no_new_harness …）
+        // 各有自己的 streak 预算，不在此列。
+        const BUILD_RETRIES: u32 = 2;
+        let mut infra_attempt = 0u32;
+        let ok = loop {
+            infra_attempt += 1;
+            let attempt = run_ff_env(
             &[
                 "agent-round".to_string(),
                 "--crate".to_string(),
@@ -919,24 +928,39 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 "--max-round-tokens".to_string(),
                 args.max_round_tokens.to_string(),
             ],
-            &[frozen_env, elite_env.clone(), rustdoc_env.clone()].concat(),
+            &[frozen_env.clone(), elite_env.clone(), rustdoc_env.clone()].concat(),
             round_deadline,
             Some(out.join("state/heartbeat.json")),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                // 看门狗/启动失败也要落 report（缺测记 null），并且留下机器可读的 verdict。
-                let _ = write_report(&args);
-                let verdict = serde_json::json!({
-                    "status": "timeout",
-                    "reason": format!("agent-round 超时或被看门狗终止：{e}"),
-                    "stage": "Timeout",
-                    "marker_eligible": false,
-                });
-                let _ = ff_store::atomic_write_json(&out.join("round_verdict.json"), &verdict);
-                return Err(e);
+            )
+            .await;
+            match attempt {
+                Ok(v) => break v,
+                Err(e) => {
+                    // 看门狗/启动失败也要落 report（缺测记 null），并且留下机器可读的 verdict。
+                    let _ = write_report(&args);
+                    let reason = round_failure_reason(&out);
+                    if reason.starts_with("build_failed") && infra_attempt <= BUILD_RETRIES {
+                        // 构建脚本这一轮没跑通：保留现场（不删 out），先重试本轮。
+                        // **不吃轮次编号**，因为这一轮根本没有任何测量结果。
+                        println!(
+                            "[campaign] R{n} 构建失败（{}），第 {infra_attempt}/{BUILD_RETRIES} 次重试本轮",
+                            reason.lines().next().unwrap_or("")
+                        );
+                        continue;
+                    }
+                    let verdict = serde_json::json!({
+                        "status": "timeout",
+                        "reason": if reason.is_empty() {
+                            format!("agent-round 超时或被看门狗终止：{e}")
+                        } else {
+                            reason
+                        },
+                        "stage": "Timeout",
+                        "marker_eligible": false,
+                    });
+                    let _ = ff_store::atomic_write_json(&out.join("round_verdict.json"), &verdict);
+                    return Err(e);
+                }
             }
         };
         if !ok {
@@ -3010,6 +3034,17 @@ fn unplateaued_slots(out: &Path) -> Option<String> {
     }
 }
 
+/// 读本轮 `round_verdict.json` 的失败原因（拿不到就返回空串）。
+///
+/// 用途：区分"这一轮没跑起来"（构建失败，可重试）和"这个目标没漏洞"（不可重试）。
+fn round_failure_reason(out: &std::path::Path) -> String {
+    std::fs::read_to_string(out.join("round_verdict.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
 fn classify_degraded(reason: &str) -> DegradedKind {
     match reason {
         "zero_guidance_gain" | "no_measured_variant_after_repair" | "elite_only_no_variant" => {
@@ -3029,6 +3064,8 @@ fn classify_degraded(reason: &str) -> DegradedKind {
         "zero_measured" | "no_campaign" | "candidate_crash_without_measured" => {
             DegradedKind::Infra
         }
+        // **构建没跑通 = 基础设施故障**（2026-11-21 评审 P0-1）：不是"这个目标没漏洞"。
+        r if r.starts_with("build_failed") => DegradedKind::Infra,
         // 契约没满足（K 算法/guidance 数量）—— 只记录，不消耗 streak
         "k_overflow" | "no_measured_variant" | "coverage_attempted_zero_guidance"
         | "coverage_guidance_below_three" => DegradedKind::Contract,
@@ -3396,6 +3433,19 @@ mod tests {
     /// k_overflow 等）全落进 `Other` → 命中硬停分支 → 基础设施抖动被当成
     /// "没有进展"判死刑（2026-11-19 评审 P1-9）。
     #[test]
+    /// 回归（评审 P0-1）：构建失败必须被判成基础设施故障（可重试），
+    /// 而不是"未分级"→ 硬停 → 整轮作废。
+    #[test]
+    fn build_failure_is_infra_not_other() {
+        assert_eq!(
+            classify_degraded("build_failed: build.sh 失败（exit=1）"),
+            DegradedKind::Infra
+        );
+        assert!(classify_degraded("build_failed").eq(&DegradedKind::Infra));
+        // 业务失败不能被顺手归成 infra
+        assert_ne!(classify_degraded("no_new_harness"), DegradedKind::Infra);
+    }
+
     fn classify_degraded_covers_all_known_reasons() {
         // 基础设施没跑成 → 可重试
         for r in ["zero_measured", "no_campaign", "candidate_crash_without_measured"] {

@@ -310,6 +310,14 @@ pub fn failing_backends(log: &str, script_text: &str) -> Vec<String> {
         }
     }
     if out.len() > MAX_DISABLED_BACKENDS {
+        // **不能静默截断**（2026-11-21 评审）：被丢掉的后端仍在失败，下一轮会
+        // 再次命中同样的错误，但日志里看不出"我故意只关 N 个"。
+        eprintln!(
+            "[ff] 可关闭的后端有 {} 个，超过上限 {}，只关前 {} 个（其余仍会编译失败）",
+            out.len(),
+            MAX_DISABLED_BACKENDS,
+            MAX_DISABLED_BACKENDS
+        );
         out.truncate(MAX_DISABLED_BACKENDS);
     }
     out
@@ -393,16 +401,24 @@ fn with_flags_on(script_text: &str) -> Vec<(String, String)> {
     let bytes = script_text.as_bytes();
     let needle = b"-DWITH_";
     let mut i = 0usize;
-    while i + needle.len() < bytes.len() {
+    while i + needle.len() <= bytes.len() {
         if &bytes[i..i + needle.len()] == needle {
             let name_start = i + needle.len();
             let mut j = name_start;
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                 j += 1;
             }
-            let name = &script_text[name_start..j];
-            let value = &script_text[j..(j + 6).min(script_text.len())];
-            if value.starts_with("=ON") || value.starts_with("=1") || value.starts_with("=TRUE") {
+            // `get` 而不是切片：脚本里可能有中文注释，`&text[j..]` 会切在多字节
+            // 字符中间直接 panic（2026-11-21 评审小问题）。
+            let name = script_text.get(name_start..j).unwrap_or("");
+            let value = script_text.get(j..).unwrap_or("");
+            let v = value.trim_start_matches('=');
+            let v_head: String = v
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '"')
+                .collect();
+            let v_up = v_head.trim_matches('"').to_ascii_uppercase();
+            if v_up == "ON" || v_up == "1" || v_up == "TRUE" {
                 let flag = format!("WITH_{name}");
                 if !name.is_empty() && !out.iter().any(|(f, _)| f == &flag) {
                     out.push((flag, backend_key(name)));
@@ -422,13 +438,18 @@ pub fn disable_backends(build_sh: &Path, flags: &[String]) -> std::io::Result<Ve
     let mut out_text = text.clone();
     let mut changed = Vec::new();
     for flag in flags {
-        for value in ["ON", "1", "TRUE"] {
-            let from = format!("-D{flag}={value}");
-            if out_text.contains(&from) {
-                let to = format!("-D{flag}=OFF");
-                out_text = out_text.replace(&from, &to);
-                if !changed.contains(flag) {
-                    changed.push(flag.clone());
+        // 大小写/引号都要认：`=on`、`="ON"` 在 autotools 风格脚本里很常见，
+        // 不认就会"改了等于没改"，然后白跑满重试（2026-11-21 评审小问题）。
+        for value in ["ON", "on", "On", "1", "TRUE", "True", "true"] {
+            for from in [
+                format!("-D{flag}={value}"),
+                format!("-D{flag}=\"{value}\"", ),
+            ] {
+                if out_text.contains(&from) {
+                    out_text = out_text.replace(&from, &format!("-D{flag}=OFF"));
+                    if !changed.contains(flag) {
+                        changed.push(flag.clone());
+                    }
                 }
             }
         }
@@ -504,6 +525,9 @@ pub fn archive_source_stems(build_dir: &Path) -> Vec<String> {
         let Ok(o) = std::process::Command::new("ar").arg("t").arg(&a).output() else {
             continue;
         };
+        if o.status.success() && !o.stdout.is_empty() {
+            eprintln!("[ff] TU 清单来源：{}", a.display());
+        }
         if !o.status.success() {
             continue;
         }
@@ -555,7 +579,7 @@ pub fn record_heals(build_dir: &Path, disabled: &[String]) -> std::io::Result<()
 }
 
 /// 拼一份诊断日志：命令输出（build.sh 失败时会 tail 关键日志）+ `<build>/*.log` 的尾部。
-pub fn diagnostic_log(output: &str, build_dir: &Path) -> String {
+pub fn diagnostic_log(output: &str, build_dir: &Path, since: std::time::SystemTime) -> String {
     let mut s = String::from(output);
     let mut files: Vec<PathBuf> = std::fs::read_dir(build_dir)
         .map(|rd| {
@@ -567,13 +591,27 @@ pub fn diagnostic_log(output: &str, build_dir: &Path) -> String {
         .unwrap_or_default();
     files.sort();
     for f in files {
+        // **只认本轮写过的日志**（2026-11-21 评审 S4）：build.sh 常把 cmake 输出
+        // 追加进同一个 `cmake_build.log`。不过滤的话，上一轮残留的
+        // `decoder_jpeg.cc: fatal error` 会让这一轮因为完全无关的原因去关后端。
         if let Ok(meta) = std::fs::metadata(&f) {
-            // 只取尾部 64KB：cmake 构建日志可能几十 MB
-            let keep = meta.len().min(64 * 1024) as usize;
-            let Ok(bytes) = std::fs::read(&f) else { continue };
-            let tail = &bytes[bytes.len().saturating_sub(keep)..];
+            if let Ok(modified) = meta.modified() {
+                if modified < since {
+                    continue;
+                }
+            }
+            // 只读尾部 64KB：cmake 构建日志可能几十 MB（用 seek 而不是整文件读）
+            let keep = meta.len().min(64 * 1024) as u64;
+            let Ok(mut fh) = std::fs::File::open(&f) else { continue };
+            let mut buf = Vec::new();
+            if std::io::Seek::seek(&mut fh, std::io::SeekFrom::Start(meta.len() - keep)).is_err() {
+                continue;
+            }
+            if std::io::Read::read_to_end(&mut fh, &mut buf).is_err() {
+                continue;
+            }
             s.push('\n');
-            s.push_str(&String::from_utf8_lossy(tail));
+            s.push_str(&String::from_utf8_lossy(&buf));
         }
     }
     s

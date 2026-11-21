@@ -71,13 +71,9 @@ pub fn find_source(src: &Path, stem: &str) -> Option<PathBuf> {
 ///
 /// CMake/Ninja 的产物是 `<src>.o`（如 `box.cc.o`），`file_stem()` 只去掉 `.o`，
 /// 所以还要再剥一层源扩展名才能和"源文件名（不含扩展名）"对齐。
+/// 扩展名归一（**全项目一份实现**：`ff_agents::build_heal::normalize_obj_stem`）。
 fn normalize_stem(stem: &str) -> &str {
-    for ext in [".cc", ".cpp", ".cxx", ".c"] {
-        if let Some(s) = stem.strip_suffix(ext) {
-            return s;
-        }
-    }
-    stem
+    ff_agents::build_heal::normalize_obj_stem(stem)
 }
 
 /// `build/*.o` → 源文件名（不含扩展名），排序稳定（实现见 `ff_agents::build_heal`）。

@@ -2170,12 +2170,8 @@ pub fn capability_report(
     // → `verdict` 的第一条分支 `skipped.is_empty()` 永远为假。
     // 这与 `coverage_c::normalize_stem` 是同一个坑。
     fn strip_src_ext(stem: &str) -> &str {
-        for ext in [".cc", ".cpp", ".cxx", ".c"] {
-            if let Some(s) = stem.strip_suffix(ext) {
-                return s;
-            }
-        }
-        stem
+        // 扩展名归一只有一份实现（2026-11-21 评审：曾经四份各写一遍）
+        crate::build_heal::normalize_obj_stem(stem)
     }
     // **必须用共享口径**（2026-11-21 v14 教训）：这里原来自己扫了一遍 `build/*.o`，
     // 于是和覆盖率犯同一个错 —— build.sh 没导出 .o 时两者一起瞎：
@@ -4010,6 +4006,7 @@ impl RoundDispatcher {
             .unwrap_or_else(|| self.ctx.src.clone());
         let mut disabled: Vec<String> = Vec::new();
         for attempt in 1..=3u32 {
+            let attempt_started = std::time::SystemTime::now();
             let cmd = crate::build_heal::build_command(script, &build_dir);
             let spec = crate::tool::ShellSpec {
                 command: cmd,
@@ -4029,7 +4026,7 @@ impl RoundDispatcher {
                 }
                 Ok(o) => {
                     let out = format!("{}\n{}", o.stdout, o.stderr);
-                    let log = crate::build_heal::diagnostic_log(&out, &build_dir);
+                    let log = crate::build_heal::diagnostic_log(&out, &build_dir, attempt_started);
                     let script_text = std::fs::read_to_string(script).unwrap_or_default();
                     let flags = crate::build_heal::failing_backends(&log, &script_text);
                     let changed = if flags.is_empty() {
@@ -4341,6 +4338,20 @@ impl RoundDispatcher {
         );
         // 库构建是 harness 的前提：缺脚本就现在造，造不出来立刻失败。
         if let Err(e) = self.ensure_library_build().await {
+            // **必须留下机器可读的失败原因**（2026-11-21 评审 P0-1）：
+            // 构建失败是"这一轮没跑起来"，不是"这个目标没漏洞"。driver 靠
+            // `reason` 前缀区分两者：只有 `build_failed:` 才允许重试本轮。
+            // v14 实测：一次构建失败 → 整轮作废 → 56 万 token 白烧。
+            let verdict = serde_json::json!({
+                "status": "failed",
+                "reason": format!("build_failed: {e}"),
+                "stage": "CampaignPending",
+                "marker_eligible": false,
+            });
+            let _ = std::fs::write(
+                self.ctx.env.root().join("round_verdict.json"),
+                serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
+            );
             return Err(FuzzForgeError::State(e));
         }
         // 输入/输出分离：本轮输出目录必须从空开始。

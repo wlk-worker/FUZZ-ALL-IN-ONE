@@ -49,20 +49,56 @@ pub fn collect_libs(dir: &Path) -> Vec<PathBuf> {
 /// 必须由 `build.sh` 写进 `build/facts.json`（缺省则该字段为空）。
 /// 这是刻意的：宁可少填，也不要猜错一个 `-D` 让所有 harness 编不过。
 pub fn facts_from_dir(src: &Path, compiler: Option<PathBuf>) -> BuildFacts {
+    match try_facts_from_dir(src, compiler.clone()) {
+        Ok(f) => f,
+        Err(_) => BuildFacts {
+            libs: collect_libs(&src.join(BUILD_DIR)),
+            compiler,
+            ..Default::default()
+        },
+    }
+}
+
+/// `facts.json` 的**严格**读取：文件不在、JSON 不合法、schema 不认识都要报错。
+///
+/// 为什么必须严格（2026-11-21 评审 P0-5）：原来 `serde` 解析失败会**静默**退回
+/// "只填 libs" 的默认值 —— 于是 `-I`/`-D` 全空，每条 harness "找不到头文件"，
+/// K 路各烧 20 个 epoch 重写 harness。一个字段类型写错，换掉一整轮预算，
+/// 而错因（`build/facts.json` 里 `defines` 写成了字符串数组）永远不会出现在日志里。
+pub fn try_facts_from_dir(
+    src: &Path,
+    compiler: Option<PathBuf>,
+) -> Result<BuildFacts, String> {
     let facts_path = src.join(BUILD_DIR).join("facts.json");
-    if let Ok(text) = std::fs::read_to_string(&facts_path) {
-        if let Ok(mut f) = serde_json::from_str::<BuildFacts>(&text) {
-            if f.compiler.is_none() {
-                f.compiler = compiler;
-            }
-            return f;
-        }
+    let text = std::fs::read_to_string(&facts_path).map_err(|e| {
+        format!(
+            "读不到 {}（harness 的编译参数无从得知）：{e}",
+            facts_path.display()
+        )
+    })?;
+    let mut f: BuildFacts = serde_json::from_str(&text).map_err(|e| {
+        // **把 schema 错误原文吐出来**：只写"facts.json 解析失败"时，
+        // 上一轮实测花了很久才反推出是 `defines` 的二维数组写成了字符串数组。
+        let head: String = text.lines().take(40).collect::<Vec<_>>().join("\n");
+        format!(
+            "{} 不是合法的 BuildFacts JSON：{e}\n-- 前 40 行 --\n{head}",
+            facts_path.display()
+        )
+    })?;
+    if f.compiler.is_none() {
+        f.compiler = compiler;
     }
-    BuildFacts {
-        libs: collect_libs(&src.join(BUILD_DIR)),
-        compiler,
-        ..Default::default()
+    if f.libs.is_empty() {
+        f.libs = collect_libs(&src.join(BUILD_DIR));
     }
+    if f.libs.is_empty() {
+        return Err(format!(
+            "{} 里没有 libs，且 {} 下也没有 .a —— 库必须编成静态库",
+            facts_path.display(),
+            src.join(BUILD_DIR).display()
+        ));
+    }
+    Ok(f)
 }
 
 /// 组装一条 clang 编译命令。
@@ -399,6 +435,19 @@ impl Tool for BuildScriptTool {
                 "构建脚本返回成功，但 {} 下没有任何 .a 静态库——\
                  库必须编成静态库才能被 harness 链接。",
                 self.sb.src_root().join(BUILD_DIR).display()
+            )));
+        }
+
+        // **facts.json 必须存在且 schema 合法**（2026-11-21 评审 P0-5）：
+        // 提示词一直承诺"工具会读回 build/facts.json 并做类型校验"，但代码里
+        // 从来没有这一步。于是 Builder 交了一个 `defines` 类型写错的 facts，
+        // 工具照样返回成功，直到 K 路 harness 全部编不过才发现。
+        // 在这里挡住，错误信息直接回给 Builder，让它下一轮改对。
+        if let Err(e) = try_facts_from_dir(&self.sb.src_root(), None) {
+            return Err(ToolError::new(format!(
+                "构建脚本本身跑通了，但产物契约不满足：{e}\n\
+                 请修好 build/facts.json（必填：libs / include_dirs / defines[[名, 值]] / \
+                 c_std / link_flags / manifest_sha256），然后重新调用本工具。"
             )));
         }
 
@@ -1040,6 +1089,12 @@ mod tests {
         let f = Fixture::new("cmd");
         std::fs::write(f.sb.src_root().join("build/build.sh"), "true").unwrap();
         std::fs::write(f.sb.src_root().join("build/libfoo.a"), b"x").unwrap();
+        // 契约要求 facts.json 必须存在且 schema 合法（2026-11-21 评审 P0-5）
+        std::fs::write(
+            f.sb.src_root().join("build/facts.json"),
+            r#"{"libs":[],"include_dirs":[],"defines":[],"c_std":null,"link_flags":[],"manifest_sha256":"t"}"#,
+        )
+        .unwrap();
         let runner = Arc::new(ScriptedRunner::new(vec![ok()]));
         let tool = BuildScriptTool::new(f.sb.clone(), runner.clone(), None);
         // 有库、无 nm → 跳过符号检查，应当成功

@@ -392,15 +392,6 @@ impl InstrumentationProof {
 
 #[cfg(test)]
 mod tests {
-    /// 结构回归：**任何链接行都必须用 `rpath_args`**。
-    ///
-    /// 2026-11-21 实测踩了两次同一个坑：
-    /// ① 先给 `BuildFacts::link_args()` 加 rpath → harness 好了
-    /// ② 但覆盖率的链接行在 `coverage_c.rs` 里自己拼 `link_flags`
-    ///    → `fuzz_cov_XXXX` 仍 `exit=127` → profraw 0 个 → 覆盖率永远 null
-    ///
-    /// 这条测试读源码，断言所有 `link_flags` 的消费点都经过 `rpath_args`，
-    /// 而不是各自 `join(" ")`。加新链接行时它会立刻红。
     /// 回归：`-L` 目录里悬空的 `lib*.so` 软链必须被指到系统运行库。
     ///
     /// 2026-11-21 v14：`-dev` deb 解进私有前缀、运行时包没解，
@@ -472,6 +463,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 结构回归：**任何链接行都必须用 `rpath_args`**。
+    ///
+    /// 2026-11-21 实测踩了两次同一个坑：
+    /// ① 先给 `BuildFacts::link_args()` 加 rpath → harness 好了
+    /// ② 但覆盖率的链接行在 `coverage_c.rs` 里自己拼 `link_flags`
+    ///    → `fuzz_cov_XXXX` 仍 `exit=127` → profraw 0 个 → 覆盖率永远 null
+    ///
+    /// 这条测试读源码，断言所有 `link_flags` 的消费点都经过 `rpath_args`，
+    /// 而不是各自 `join(" ")`。加新链接行时它会立刻红。
     #[test]
     fn every_link_line_must_use_rpath_args() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

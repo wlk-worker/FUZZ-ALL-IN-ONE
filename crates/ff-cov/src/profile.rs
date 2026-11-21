@@ -391,17 +391,18 @@ fn file_label(file: &str) -> String {
     }
 }
 
-/// 取"最外层"的末段名：只在**尖括号外**的 `::` 上切，并去掉泛型参数。
-///
-/// `arrayvec::ArrayVec<u8, 10>::drain::<core::iter::Cloned<..>>` → `drain`
 /// 归属过滤是否"几乎全丢"（塌缩判定）。
 ///
 /// 判据：存活文件 < 总数的 10% 且总数 >= 10。
 /// 2026-11-21 v14：223 个文件保住 191 个 → 不得报警。
+/// 2026-11-21 v13：212 个文件只剩 1 个 → 必须报警。
 pub fn dropped_almost_everything(total_files: usize, kept_files: usize) -> bool {
     total_files >= 10 && kept_files * 10 < total_files
 }
 
+/// 取"最外层"的末段名：只在**尖括号外**的 `::` 上切，并去掉泛型参数。
+///
+/// `arrayvec::ArrayVec<u8, 10>::drain::<core::iter::Cloned<..>>` → `drain`
 pub fn short_name(name: &str) -> String {
     let mut depth = 0i32;
     let mut cut = 0usize;
@@ -573,10 +574,16 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                     };
                     let line = arr[0].as_u64().unwrap_or(0) as u32;
                     let col = arr[1].as_u64().unwrap_or(0) as u32;
-                    // 只认 true 方向的执行次数：把"只走了 false 方向"的区域算成未覆盖
-                    // 是**故意**的（本项目硬约束：宁可多报 gap，也不能漏掉真 bug）。
-                    // llvm-cov 自己把两个方向各算一条分支，那是它的口径。
-                    let bcount = arr[4].as_u64().unwrap_or(0);
+                    // 覆盖判定按 llvm-cov 的口径：**任一方向走过就算这个分支区域被覆盖**
+                    // （2026-11-21 评审 P0）。原来只认 `execution_count`，于是"只走了
+                    // false 方向"的 538 条区域被记成未覆盖 —— 这类区域其实**已经被执行到**
+                    // 了，把它当 gap 会让 guidance 去追不存在的洞，白烧 token。
+                    // 取 max 而不是加：`count` 的语义是"该区域被执行过多少次"，
+                    // 不是两个方向之和。
+                    let bcount = arr[4]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .max(arr[5].as_u64().unwrap_or(0));
                     let file_idx = arr[6].as_u64().unwrap_or(0) as usize;
                     // 关键：分支的文件下标索引的是函数自己的 filenames，
                     // 只有函数没带 filenames 时才回退到顶层 files（两套下标空间）。
@@ -953,10 +960,11 @@ mod tests {
         assert_eq!(p.branches[0].count, 3);
     }
 
-    /// 有意为之（本项目硬约束：宁可多报 gap 也不能漏真 bug）：
-    /// 只走了 false 方向（execution_count=0, false_execution_count=5）算**未覆盖**。
+    /// 按 llvm-cov 口径：只走了 false 方向的区域**算被覆盖**（评审 P0）。
+    ///
+    /// 这类区域已经被执行到了；记成未覆盖会让 guidance 去追不存在的洞。
     #[test]
-    fn false_only_branch_stays_uncovered_on_purpose() {
+    fn false_only_branch_counts_as_covered() {
         let json = r#"{"data":[{
             "files":[{"filename":"/x/src/a.cc"}],
             "functions":[{"name":"f","count":1,
@@ -965,7 +973,8 @@ mod tests {
         }]}"#;
         let p = parse_export(json, "/x/src/").expect("parse");
         assert_eq!(p.branches.len(), 1);
-        assert_eq!(p.branches[0].count, 0, "false-only 必须仍算未覆盖");
+        assert_eq!(p.branches[0].count, 5, "false 方向的执行次数必须被计入");
+        assert_eq!(p.branch_totals(), (1, 1), "必须算已覆盖");
     }
 
     /// 回归：v14 的真实比例（223 个文件保住 191 个）不得报警；
