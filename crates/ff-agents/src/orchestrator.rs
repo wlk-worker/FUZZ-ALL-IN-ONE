@@ -2043,7 +2043,7 @@ pub fn capability_gate_warnings(src: &std::path::Path) -> Vec<String> {
     if !codec_missing.is_empty() {
         warns.push(format!(
             "缺 {} 个编解码相关依赖（{}）：解码/编码路径**大概率没编进去**，\
-             本轮攻击面会显著缩水。已知 libheif 这类库的 CVE 大多在解码器里。",
+             本轮攻击面会显著缩水。已知这类「解析不可信输入」的库，CVE 大多落在解码器里。",
             codec_missing.len(),
             codec_missing
                 .iter()
