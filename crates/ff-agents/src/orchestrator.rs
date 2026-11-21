@@ -2533,6 +2533,36 @@ fn elite_points_at_current_round(elite: &std::path::Path, round_root: &std::path
     elite.starts_with(round_root.join("harnesses"))
 }
 
+/// K 钳制原因（**纯函数**：不持锁、不加锁、不读盘）。
+///
+/// 为什么强调"纯"：它在 `harness_fanout` 的 `k_plan` 守卫内被调用。原来这段逻辑
+/// 内联在守卫里、并且调了 `self.stage()` → 那条路径会回锁 `k_plan`（`round_inputs`），
+/// 同线程重入 `std::sync::Mutex` → 永久死锁（2026-11-21 实测两个 20+ 分钟卡死）。
+///
+/// 文案是 `round_report.json` 的机器可读字段，逐字保持原样。
+#[allow(clippy::too_many_arguments)]
+fn k_clamp_reason(
+    requested: u32,
+    actual: u32,
+    stage: Stage,
+    max_round_tokens: u64,
+    spent: u64,
+    per_slot: u64,
+    assumed: bool,
+) -> String {
+    if actual >= requested {
+        return "无钳制".to_string();
+    }
+    if matches!(stage, Stage::RepairPending) {
+        format!("RepairPending 收敛到单槽补丁（请求 {requested}，实际 1；与预算无关）")
+    } else if max_round_tokens == 0 {
+        format!("k 被上限钳到 12（请求 {requested}；本轮不设 token 上限）")
+    } else {
+        let remaining = max_round_tokens.saturating_sub(spent);
+        format!("预算钳制（remaining={remaining}, per_slot={per_slot}, assumed={assumed}, 请求 {requested}）")
+    }
+}
+
 /// 确保 build.sh 带上 UBSan：`-fsanitize=...address` → `...,undefined` + 不可恢复。
 ///
 /// 为什么需要确定性后处理：提示词里给了带 undefined 的示例，
@@ -4797,35 +4827,40 @@ impl RoundDispatcher {
             ));
         }
         let mut k = self.cfg.k.clamp(1, 12).min(affordable.max(1));
+        // **`stage()` 必须在拿 `k_plan` 锁之前算**（2026-11-21 死锁根因）。
+        //
+        // 现场：日志停在 `dispatch:harness:begin` 之后 20+ 分钟，CPU 0、无 socket、
+        // 无新 session，1200s 的 tokio timeout 也没触发。原因是同一线程上的
+        // **std::sync::Mutex 自重入**：
+        //   harness_fanout:4807  self.k_plan.lock()
+        //   → harness_fanout:4809 self.stage()
+        //   → evaluate_round() → decide_round(round_inputs())
+        //   → round_inputs:8702  self.k_plan.lock()   ← 同一把非重入锁，永久阻塞
+        // std Mutex 在同步 futex 上阻塞，不返回 Pending，所以 `tokio::time::timeout`
+        // 里包的 future 连第一次 poll 都没完成 → deadline 计时器根本没注册。
+        //
+        // 触发条件是 `k < cfg.k`（RepairPending 夹到 1 / 预算夹小 / k>12 夹到 12），
+        // 也就是说：**任何 repair 轮都必挂**。历史上 libheif-v2 的 47 分钟 stall、
+        // harfbuzz-v2 的 stall 都是它。
+        let stage_now = self.stage();
         // 规则 2：RepairPending 阶段只走补丁路径（单槽），不再 K 路全量重生成。
         // 实测（M5.5 R2）：3 个 harness 会话烧掉 135 万 tokens 仍 0 measured。
-        if matches!(self.stage(), Stage::RepairPending) && k > 1 {
+        if matches!(stage_now, Stage::RepairPending) && k > 1 {
             tracing::warn!(from = k, to = 1, "RepairPending：收敛到单槽补丁路径");
             k = 1;
         }
-        // K 钳制必须显式：请求 K / 实际 K / 原因 进轮报告（此前注释承诺不降、代码静默降）
+        // K 钳制必须显式：请求 K / 实际 K / 原因 进轮报告（此前注释承诺不降、代码静默降）。
+        // `k_clamp_reason` 是纯函数：**不碰锁**（它在 k_plan 守卫内被调用）。
+        let reason = k_clamp_reason(
+            self.cfg.k,
+            k,
+            stage_now,
+            self.cfg.max_round_tokens,
+            spent,
+            per_slot,
+            assumed,
+        );
         if let Ok(mut g) = self.k_plan.lock() {
-            let reason = if k < self.cfg.k {
-                if matches!(self.stage(), Stage::RepairPending) {
-                    format!(
-                        "RepairPending 收敛到单槽补丁（请求 {}，实际 1；与预算无关）",
-                        self.cfg.k
-                    )
-                } else if self.cfg.max_round_tokens == 0 {
-                    format!(
-                        "k 被上限钳到 12（请求 {}；本轮不设 token 上限）",
-                        self.cfg.k
-                    )
-                } else {
-                    let remaining = self.cfg.max_round_tokens.saturating_sub(spent);
-                    format!(
-                        "预算钳制（remaining={remaining}, per_slot={per_slot}, assumed={assumed}, 请求 {}）",
-                        self.cfg.k
-                    )
-                }
-            } else {
-                "无钳制".to_string()
-            };
             *g = (self.cfg.k, k, reason);
         }
         let fanout_t0 = std::time::Instant::now();
@@ -8405,6 +8440,8 @@ impl RoundDispatcher {
     }
 
     /// 当前阶段。**这是 Manager 合法动作的唯一来源**（内部只调 evaluate_round）。
+    /// 约束：**调用方不得持有本结构体的任何 Mutex**（尤其 `k_plan`）——
+    /// 本函数会经 `evaluate_round` → `round_inputs` 回读它（2026-11-21 自死锁事故）。
     fn stage(&self) -> Stage {
         self.evaluate_round().stage
     }
@@ -8699,7 +8736,22 @@ impl RoundDispatcher {
             // 这里无法同口径，所以**如实返回 false**：
             // 宁可让轮次判 degraded 被看见，也不要白送 complete 掩盖平台期。
             elite_improved: false,
-            k_actual: self.k_plan.lock().map(|g| g.1).unwrap_or(0),
+            // **必须 try_lock**（2026-11-21 自死锁教训）：本函数会被 `stage()` →
+            // `evaluate_round()` 调用，而 `harness_fanout` 曾在持有 `k_plan` 守卫时
+            // 调 `stage()` → 同一线程重入 std Mutex → 永久阻塞（tokio timeout 也救不了：
+            // 同步阻塞不返回 Pending，deadline 计时器压根没注册）。
+            // 退回 try_lock 后，再犯也只是 k_actual=0 + 一条 warn，不会挂死整轮。
+            k_actual: match self.k_plan.try_lock() {
+                Ok(g) => g.1,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    tracing::warn!(
+                        step = "k_plan:reentrant",
+                        "round_inputs 在 k_plan 守卫内被调用（会自死锁）：已降级为 k_actual=0"
+                    );
+                    0
+                }
+                Err(_) => 0,
+            },
             // campaign_attempts 在每次 run_campaign_set 开头 +1，所以第一次评估时
             // 已经是 1。这里换成"修复后重跑次数"（0 = 初次），否则 RepairPending 死分支。
             repair_attempts: self
@@ -10607,6 +10659,61 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归（2026-11-21 自死锁）：`harness_fanout` 曾在 `k_plan` 守卫内调用
+    /// `stage()`（4807→4809→8409→8725→8702→`k_plan.lock()`），同一线程重入
+    /// std Mutex → 永久阻塞；日志停在 `RepairPending：收敛到单槽补丁路径`，
+    /// 1200s 的 tokio timeout 也不触发（同步阻塞不返回 Pending，计时器压根没注册）。
+    ///
+    /// **断言不能用 tokio timeout**（它正是失效的那一环），必须线程 + recv_timeout，
+    /// 否则测试自己也会挂死。
+    #[test]
+    fn stage_must_not_reenter_k_plan() {
+        use super::*;
+        let fx = fixture("kplan-reentry", 4);
+        let disp = std::sync::Arc::new(
+            RoundDispatcher::new(
+                fx.cfg.clone(),
+                std::sync::Arc::new(RoleLlm::new()),
+                std::sync::Arc::new(FakeCmd {
+                    seen: std::sync::Mutex::new(Vec::new()),
+                }),
+                None,
+            )
+            .expect("disp"),
+        );
+        let d = std::sync::Arc::clone(&disp);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let guard = d.k_plan.lock().expect("k_plan");
+            let stage = d.stage();
+            drop(guard);
+            let _ = tx.send(stage);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "stage() 在 k_plan 守卫内重入锁 → harness_fanout 会永久卡死"
+        );
+    }
+
+    /// 回归：K 钳制文案是 `round_report.json` 的机器可读字段，重构后必须逐字不变。
+    #[test]
+    fn k_clamp_reason_text_is_stable() {
+        use super::*;
+        assert_eq!(k_clamp_reason(4, 4, Stage::RoundComplete, 0, 0, 1, false), "无钳制");
+        assert_eq!(
+            k_clamp_reason(4, 1, Stage::RepairPending, 0, 0, 1, false),
+            "RepairPending 收敛到单槽补丁（请求 4，实际 1；与预算无关）"
+        );
+        assert_eq!(
+            k_clamp_reason(4, 1, Stage::RoundComplete, 400_000, 50_000, 350_000, true),
+            "预算钳制（remaining=350000, per_slot=350000, assumed=true, 请求 4）"
+        );
+        assert_eq!(
+            k_clamp_reason(20, 12, Stage::RoundComplete, 0, 0, 1, false),
+            "k 被上限钳到 12（请求 20；本轮不设 token 上限）"
+        );
+    }
+
     /// 回归（评审 E）：`alpha.cc.o` 的 stem 必须归一成 `alpha`，否则
     /// `skipped_sources` 恒等于 `source_files`（实测 158/158），
     /// 让 `verdict` 的第一条分支 `skipped.is_empty()` 永远为假。
