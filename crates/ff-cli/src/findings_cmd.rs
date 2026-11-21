@@ -148,7 +148,37 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                 rejected.extend(res.rejected);
             }
             "unclassified" => unclassified += 1,
-            _ => skipped += 1, // harness-error / flaky
+            // **flaky 也要进账本**（2026-11-21 实测）：同一次输入 20 次重放全部崩溃，
+            // 但其中 8 次是 SIGSEGV、12 次是 UBSan —— 栈顶不一致被 triage 判 flaky。
+            // 原来 `_ => skipped` 把它**整条丢掉**（不是降级，是消失），与
+            // "宁可多报不可误伤"冲突。现在按 candidate 入账（进"疑似"栏），
+            // 由人工判断；harness-error 仍然丢弃（那不是库的问题）。
+            "flaky" => {
+                let triage_meta = read_triage_meta(&dir, &harness_id);
+                let crate_version = if crate_version.trim().is_empty() {
+                    "unknown".to_string()
+                } else {
+                    crate_version.clone()
+                };
+                let finding = build_finding(
+                    out,
+                    &round_id,
+                    &harness_id,
+                    &crate_name,
+                    &crate_version,
+                    &commit,
+                    cost_tokens,
+                    &text,
+                    args.src.as_deref(),
+                    args.injected,
+                    &triage_meta,
+                );
+                let artifact = finding.trigger_input.path.clone();
+                let res = record(out, finding, Some(&artifact));
+                accepted.extend(res.accepted);
+                rejected.extend(res.rejected);
+            }
+            _ => skipped += 1, // harness-error
         }
     }
 
@@ -168,11 +198,16 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
                                     .and_then(|x| x.as_str())
                                     .map(|s| s.to_string())
                             })
-                            .map(|v| v == "candidate" || v == "library-bug")
+                            // flaky 也要保留（2026-11-21）：同输入 20 次全崩但模式不同，
+                            // 撤销它等于把真实但不稳定的证据消失掉。
+                            .map(|v| v == "candidate" || v == "library-bug" || v == "flaky")
                             .unwrap_or_else(|| {
                                 let md = dir.join(format!("harness_{}_triage.md", f.harness_id));
-                                std::fs::read_to_string(&md)
-                                    .map(|t| t.contains("candidate") || t.contains("library-bug"))
+                                std::fs::read_to_string(&md).map(|t| {
+                                    t.contains("candidate")
+                                        || t.contains("library-bug")
+                                        || t.contains("flaky")
+                                })
                                     .unwrap_or(false)
                             });
                         if !ok {
@@ -457,6 +492,9 @@ fn build_finding(
             "panic/asan".to_string()
         },
         evidence_kind,
+        // 这个构造点是把 triage 报告转成账本（带 evidence 元数据），
+        // UBSan 子类别由 `from_triage` 那条路径填；这里按无处理。
+        ub_kind: String::new(),
         cost_tokens,
         commit: commit.to_string(),
         harness_sha256: harness_sha,
@@ -1796,6 +1834,7 @@ mod tests {
                 .collect(),
             triage: FindingTriage::Confirmed,
             oracle_type: "panic/asan".to_string(),
+            ub_kind: String::new(),
             evidence_kind: "contract-panic".to_string(),
             cost_tokens: Some(1),
             commit: "abc".to_string(),

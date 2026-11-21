@@ -26,6 +26,11 @@ enum Bucket {
     Confirmed,
     /// 发布版可达的确定性 panic（DoS）：机械上成立，但暴露面与查重待人工。
     Dos,
+    /// **确定性 UB，但不是内存安全缺陷**（2026-11-21 实测）：
+    /// 例如 `decoder_aom.cc:260` 的"读越界枚举值"——真实 UB，但既没有越界访问
+    /// 也没有释放后使用，库随后还会校验并返回 Invalid_input。
+    /// 它不能和 ASan 内存错误混在同一栏里，否则报告会谎报内存破坏。
+    Ub,
     Suspected,
 }
 
@@ -41,6 +46,7 @@ struct Hit {
     evidence: String,
     api: String,
     triage: String,
+    ub_kind: String,
 }
 
 struct Group {
@@ -54,6 +60,8 @@ struct Group {
 
 fn group_key(h: &Hit) -> (Bucket, bool, String) {
     let bucket = match h.triage.as_str() {
+        // **UBSan 类确定性缺陷单独分档**：有 ub_kind 说明是"非内存安全 UB"
+        "confirmed" | "confirmed-injected" if !h.ub_kind.is_empty() => Bucket::Ub,
         "confirmed" | "confirmed-injected" => Bucket::Confirmed,
         "confirmed-dos" => Bucket::Dos,
         _ => Bucket::Suspected,
@@ -254,6 +262,11 @@ fn hit_of(round: u32, f: &Value) -> Hit {
             .and_then(|s| s.as_str())
             .unwrap_or("candidate")
             .to_string(),
+        ub_kind: f
+            .get("ub_kind")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
         anchor: anchor_of(top),
     }
 }
@@ -292,6 +305,7 @@ fn group(hits: Vec<Hit>) -> Vec<Group> {
 /// 渲染报告文本。
 pub fn render(base: &Path, groups: &[Group]) -> String {
     let confirmed: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Confirmed).collect();
+    let ub: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Ub).collect();
     let dos: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Dos).collect();
     let suspected: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Suspected).collect();
     let crate_name = groups
@@ -318,6 +332,7 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     out.push_str(&format!("- 来源：`{}`\n", base.display()));
     out.push_str(&format!(
         "- 已确认的内存安全缺陷（E0/E1：可复现 + sanitizer 硬证据；**可达性与影响未证**）：**{}** 条（{} 次命中{}）\n\
+         - 确定性 UB（非内存安全：UBSan 检查报告；**不影响内存安全，需人工定级**）：**{}** 条（{} 次命中）\n\
          - DoS（发布版可达的确定性崩溃，需人工核对责任归属）：**{}** 条（{} 次命中）\n\
          - 疑似（证据不足或非确定性，需人工判断）：**{}** 条（{} 次命中，按源码位置合并）\n",
         confirmed.len(),
@@ -327,6 +342,8 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
         } else {
             String::new()
         },
+        ub.len(),
+        hits_of(&ub),
         dos.len(),
         hits_of(&dos),
         suspected.len(),
@@ -339,6 +356,10 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     );
     out.push_str("\n> 疑似条目多半是 panic 类。判断危害时，先按发布版语义重放（关掉\n> overflow-checks / debug-assertions）：只在调试断言下成立的应排除。\n");
 
+    out.push_str(
+        "\n> UB 栏 = UBSan 报出的确定性未定义行为，但**不是**越界或释放后使用；\n\
+         > 提交上游时按「加固 / UB」报，不要写成内存破坏。\n",
+    );
     let mut section = |title: &str, rows: &[&Group], empty: &str| {
         out.push_str(&format!("\n## {title}\n\n"));
         if rows.is_empty() {
@@ -388,9 +409,10 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
             }
         }
     };
-    section("一、确定的漏洞", &confirmed, "（无）");
-    section("二、可复现的 DoS（暴露面与查重待人工）", &dos, "（无）");
-    section("三、疑似漏洞（需人工判断）", &suspected, "（无）");
+    section("一、确定的内存安全漏洞", &confirmed, "（无）");
+    section("二、确定性 UB（非内存安全，需人工定级）", &ub, "（无）");
+    section("三、可复现的 DoS（暴露面与查重待人工）", &dos, "（无）");
+    section("四、疑似漏洞（需人工判断）", &suspected, "（无）");
     out
 }
 
@@ -519,6 +541,32 @@ mod tests {
         );
     }
 
+    /// 回归（2026-11-21）：UBSan 类确定性缺陷必须进"UB 栏"，不能混进内存安全栏。
+    #[test]
+    fn ub_kind_separates_from_memory_safety() {
+        let mk = |ub: &str, anchor: &str| {
+            serde_json::json!({
+                "triage": "confirmed",
+                "evidence_kind": "sanitizer",
+                "ub_kind": ub,
+                "api_impl": anchor,
+                "trigger_input": {"path": "/x/a"},
+                "expected_vs_actual": "boom",
+                "repro_command": "/bin/h /x/a",
+                "replays": [{"stack_top": anchor}],
+            })
+        };
+        let groups = group(vec![
+            hit_of(1, &mk("enum-load", "src/a.cc:260")),
+            hit_of(1, &mk("", "src/b.cc:10")),
+        ]);
+        let md = render(std::path::Path::new("/base"), &groups);
+        assert!(md.contains("## 二、确定性 UB"), "{md}");
+        assert!(md.contains("src/a.cc:260"), "UB 条目必须在 UB 栏：{md}");
+        assert!(md.contains("## 一、确定的内存安全漏洞"), "{md}");
+        assert!(md.contains("src/b.cc:10"), "{md}");
+    }
+
     #[test]
     fn two_sections_and_merge_by_anchor() {
         let b = base("two");
@@ -529,8 +577,8 @@ mod tests {
         let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
         assert_eq!(groups.len(), 2, "确定/疑似各一组，不跨桶合并");
         let md = render(&b, &groups);
-        assert!(md.contains("## 一、确定的漏洞"));
-        assert!(md.contains("## 三、疑似漏洞"));
+        assert!(md.contains("## 一、确定的内存安全漏洞"));
+        assert!(md.contains("## 四、疑似漏洞"));
         assert!(md.contains("Image::from_reader"));
         assert!(md.contains("/x/src/decoder/image.rs:373"));
     }

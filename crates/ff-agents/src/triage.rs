@@ -182,6 +182,10 @@ pub struct Triage {
     /// Phase 3：语义归因；旧 JSON 缺该字段时按 Unknown 解析。
     #[serde(default)]
     pub attribution: Attribution,
+    /// UBSan 子类别（`enum-load` / `null-argument` / …）；空 = 不是 UBSan 报告。
+    /// 有值时它是**确定性 UB 但不是内存安全缺陷**，报告必须单列。
+    #[serde(default)]
+    pub ub_kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +319,7 @@ pub fn triage_with(
             // （`heif_regions.cc:48` 的 memcpy(nullptr,0)）被丢掉；
             // v8 的 `heif_encoding.cc:53` 也一样。
             mechanical.anchor = anchor.clone();
+            mechanical.ub_kind = ub_kind(&joined).unwrap_or("other-ub").to_string();
             // **锚点落在被测库里 → 晋升 Candidate**（2026-11-21 评审：
             // 只修锚点不修判决，等于"看见了但不敢认"）。
             //
@@ -395,6 +400,49 @@ pub fn triage_with(
 /// v8 那个 `heif_encoding.cc:53` 也一样。
 ///
 /// 只取**落在被测源码树里**的那一行（`owned` 过滤在调用方做）。
+/// UBSan 报告的子类别（**非内存安全** UB 的细分）。
+///
+/// 为什么要有（2026-11-21 实测）：`decoder_aom.cc:260` 的
+/// `load of value 70, which is not a valid value for type 'aom_matrix_coefficients_t'`
+/// 被当成"已确认的**内存安全**缺陷"写进报告 —— 过头了。这类负载没有越界、
+/// 没有释放后使用，libheif 随后还会 `heif_nclx_color_profile_set_*` 校验失败返回
+/// `Invalid_input`。单独分级既不丢掉真实 UB，也不谎报内存破坏。
+///
+/// 返回 `None` 表示不是 UBSan 报告（ASan/SIGSEGV 由别的分支处理）。
+pub fn ub_kind(text: &str) -> Option<&'static str> {
+    if !text.contains("runtime error:") {
+        return None;
+    }
+    if text.contains("not a valid value for type") || text.contains("load of value") {
+        return Some("enum-load");
+    }
+    if text.contains("null pointer passed as argument")
+        || text.contains("null pointer passed to")
+        || text.contains("null pointer arithmetic")
+    {
+        return Some("null-argument");
+    }
+    if text.contains("signed integer overflow") {
+        return Some("signed-overflow");
+    }
+    if text.contains("shift exponent") || text.contains("left shift of") {
+        return Some("shift");
+    }
+    if text.contains("misaligned address") || text.contains("misaligned pointer") {
+        return Some("alignment");
+    }
+    if text.contains("applying non-zero offset") || text.contains("pointer index expression") {
+        return Some("pointer-overflow");
+    }
+    if text.contains("division by zero") {
+        return Some("div-by-zero");
+    }
+    if text.contains("out of bounds") {
+        return Some("array-bounds");
+    }
+    Some("other-ub")
+}
+
 pub fn anchor_from_ubsan(text: &str) -> Option<String> {
     for line in text.lines() {
         // 形态：`<path>:<line>:<col>: runtime error: ...`
@@ -473,6 +521,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             rationale: format!("3 次重放只有 {crashed} 次崩：不是确定性崩溃"),
             hint: "非确定性：先固定输入重放 10 次看栈顶分布".to_string(),
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         });
     }
@@ -485,6 +534,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             rationale: format!("3 次都崩但栈顶有 {} 种（很可能是 UB）", tops.len()),
             hint: "栈顶不一致：优先找未初始化读 / UB，不要用 guard 掩盖".to_string(),
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         });
     }
@@ -505,6 +555,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             rationale: format!("crate 明确未实现该 API（unimplemented），是 harness 选错调用面：{}", truncate(&message)),
             hint: "换一个已实现的 API 或 no-op；不要把这个计入 crate 缺陷".to_string(),
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         });
     }
@@ -524,6 +575,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                 ),
                 hint: "这是 harness 自己的边界/释放错误：修 harness，不要当成库漏洞。".to_string(),
                 attribution: Attribution::harness_violation(format!("触发帧在 harness：{frame}")),
+                ub_kind: String::new(),
                 doc_mismatch: false,
             });
         }
@@ -544,6 +596,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             hint: "ASan 报告是硬证据：先最小化输入，再核对分配/释放栈是否落在 crate 源码；不要加 guard 掩盖。"
                 .to_string(),
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         });
     }
@@ -569,6 +622,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             ),
             hint,
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         }),
         CrashClass::HarnessCode { file, line } => {
@@ -589,6 +643,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                     rationale: format!("oracle 断言失败（value oracle）：{inv}。原文：{}", truncate(&message)),
                     hint: "这是语义 oracle 抓到的值错误：去查被调用 API 的返回值/不变量，不要改 oracle".to_string(),
                     attribution: Attribution::default(),
+                    ub_kind: String::new(),
                     doc_mismatch: false,
                 });
             }
@@ -600,6 +655,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             rationale: format!("panic 落在 harness 自己的源文件里。原文：{}", truncate(&message)),
             hint,
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
             })
         }
@@ -618,6 +674,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
             ),
             hint,
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         }),
         CrashClass::Candidate { file, line } => {
@@ -640,6 +697,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                         ),
                         hint,
                         attribution: Attribution::default(),
+                        ub_kind: String::new(),
                         doc_mismatch: false,
                     });
                 }
@@ -666,6 +724,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                 ),
                 hint,
                 attribution: Attribution::default(),
+                ub_kind: String::new(),
                 doc_mismatch,
             })
         }
@@ -698,6 +757,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                             ),
                             hint,
                             attribution: Attribution::default(),
+                            ub_kind: String::new(),
                             doc_mismatch: false,
                         });
                     }
@@ -712,6 +772,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                     .to_string(),
                 hint,
                 attribution: Attribution::default(),
+                ub_kind: String::new(),
                 doc_mismatch: false,
             })
         }
@@ -1822,6 +1883,7 @@ mod tests {
             rationale: "非契约站点".to_string(),
             hint: hint_for("CapacityError: insufficient capacity"),
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         };
         let text = render_repair(&t, "0001", "/tmp/crash");
@@ -1855,6 +1917,7 @@ mod tests {
             rationale: "harness 自身".to_string(),
             hint: "容量".to_string(),
             attribution: Attribution::default(),
+            ub_kind: String::new(),
             doc_mismatch: false,
         };
         let text = render_repair(&t, "0008", "/tmp/c");

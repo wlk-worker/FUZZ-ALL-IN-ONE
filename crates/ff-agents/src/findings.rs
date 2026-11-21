@@ -178,6 +178,10 @@ pub struct Finding {
     /// Phase 3：证据种类（sanitizer / oracle-assert / contract-panic / panic），对外单列。
     #[serde(default)]
     pub evidence_kind: String,
+    /// UBSan 子类别（`enum-load` 等）。非空 = **确定性 UB 但不是内存安全缺陷**，
+    /// 报告必须单列，不能混进"已确认的内存安全缺陷"（2026-11-21 实测）。
+    #[serde(default)]
+    pub ub_kind: String,
     pub cost_tokens: Option<u64>,
     pub commit: String,
     pub harness_sha256: String,
@@ -243,6 +247,7 @@ impl Finding {
         } else {
             "signal"
         };
+        let ub_kind = triage.ub_kind.clone();
         let evidence_kind = match triage.verdict {
             crate::triage::Verdict::Flaky => format!("{base_kind}-flaky"),
             crate::triage::Verdict::Unclassified => format!("{base_kind}-unclassified"),
@@ -273,6 +278,7 @@ impl Finding {
                 "panic".to_string()
             },
             evidence_kind: evidence_kind.to_string(),
+            ub_kind,
             // 账本要求有值；campaign 侧暂无精确归属，记 0（未知而不是伪造）。
             cost_tokens: Some(0),
             commit: commit.to_string(),
@@ -671,6 +677,7 @@ mod from_triage_tests {
             replay_summary: None,
             rationale: "ASan 内存错误".into(),
             hint: String::new(),
+            ub_kind: String::new(),
             doc_mismatch: false,
             attribution: Default::default(),
         }
@@ -754,6 +761,7 @@ mod tests {
             triage: FindingTriage::ConfirmedInjected,
             oracle_type: "panic/asan".to_string(),
             evidence_kind: "sanitizer".to_string(),
+            ub_kind: String::new(),
             cost_tokens: Some(1234),
             commit: "abc123".to_string(),
             harness_sha256: "h".to_string(),
