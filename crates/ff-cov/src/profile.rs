@@ -427,6 +427,41 @@ pub fn short_name(name: &str) -> String {
 }
 
 /// 解析 llvm-cov export JSON，只保留 `crate_marker` 下的函数与分支。
+/// 判断某个文件路径是否"属于被测源码树"。
+///
+/// **不能只做绝对前缀匹配**（2026-11-21 实测）：`crate_marker` 是
+/// `/home/wlk/runs/libheif-v13/src/`，而 debug info 里的路径可能因为
+/// 构建目录迁移/符号链接/复制而不同（实测：cp -a 之后所有库文件都指向
+/// v12，211 个库文件全被过滤，分母从 212 缩到 1 —— 只剩 harness，
+/// 而**没有任何告警**）。
+///
+/// 三级回退：
+///   ① 绝对前缀（正常情况）
+///   ② 相对路径后缀：取 marker 里的 `src/` 之后的部分，看文件路径是否以它结尾
+///   ③ 同名前缀：marker 最后两级目录 + 文件名
+fn belongs_to_marker(path: &str, crate_marker: &str) -> bool {
+    if path.contains(crate_marker) {
+        return true;
+    }
+    // ② 相对后缀：`.../libheif/box.cc` vs marker `.../src/`
+    let tail = crate_marker
+        .rsplit_once("/src/")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    if !tail.is_empty() && path.contains(&format!("/src/{tail}")) {
+        return true;
+    }
+    // ③ 退化：marker 的倒数第二级目录名 + 路径后缀
+    if let Some(parent) = std::path::Path::new(crate_marker.trim_end_matches('/')).parent() {
+        if let Some(name) = parent.file_name().and_then(|s| s.to_str()) {
+            if !name.is_empty() && path.contains(&format!("/{name}/src/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, FuzzForgeError> {
     if text.trim().is_empty() {
         return Err(FuzzForgeError::Coverage("llvm-cov export 为空".to_string()));
@@ -440,6 +475,22 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
 
     let mut functions = Vec::new();
     let mut branches = Vec::new();
+    // 供"过滤丢太多"的告警用
+    let total_files: usize = data
+        .iter()
+        .map(|e| {
+            e.get("files")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0)
+                .max(
+                    e.get("functions")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0),
+                )
+        })
+        .sum();
 
     for entry in data {
         let Some(fns) = entry.get("functions").and_then(Value::as_array) else {
@@ -479,7 +530,7 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                     fn_files.iter().collect()
                 };
                 pool.into_iter()
-                    .find(|p| p.contains(crate_marker))
+                    .find(|p| belongs_to_marker(p, crate_marker))
                     .map(|p| (*p).to_string())
             };
 
@@ -507,7 +558,7 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                     // 下标解析不出来时兜底到函数自己的 crate 文件：
                     // 分支归属的正确性靠"函数"保证，文件名只用于展示与过滤。
                     let file = resolved
-                        .filter(|f| f.contains(crate_marker))
+                        .filter(|f| belongs_to_marker(f, crate_marker))
                         .map(|f| f.to_string())
                         .or_else(|| fn_file.clone())
                         .unwrap_or_default();
@@ -557,6 +608,33 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
             .then(a.line.cmp(&b.line))
             .then(a.col.cmp(&b.col))
     });
+    // **过滤掉绝大多数文件时必须喊出来**（2026-11-21 实测）：
+    // 实测 v13 的 llvm-cov export 有 212 个文件（211 个库 + 1 个 harness），
+    // 但 `crate_marker` 是 `/…/libheif-v13/src/` 而 debug info 指向
+    // `/…/libheif-v12/src/`（构建目录迁移/复制导致）→ 211 个库文件全被过滤，
+    // **分母从 212 塌缩到 1，只剩 harness，而且零告警**。
+    // 这种状态下游会以为是"库只覆盖了 47%"，实际是"库根本没被统计"。
+    //
+    // 判据：过滤后涉及的文件数 < 总数的 10% 且总数 >= 10。
+    if total_files >= 10 {
+        let kept_files: std::collections::BTreeSet<&str> =
+            branches.iter().map(|b| b.file.as_str()).collect();
+        if kept_files.len() * 10 < total_files {
+            tracing::error!(
+                filter_dropped_almost_everything = true,
+                total_files,
+                kept_files = kept_files.len(),
+                crate_marker = %crate_marker,
+                "覆盖率归属过滤丢弃了 {}% 的文件（{}/{}）：\
+                 大概率是 debug info 的路径与 crate_marker 不一致\
+                 （构建目录迁移/符号链接/复制）。分母会塌缩，覆盖数字不可信",
+                100 - kept_files.len() * 100 / total_files,
+                kept_files.len(),
+                total_files
+            );
+        }
+    }
+
     Ok(CoverageProfile {
         crate_marker: crate_marker.to_string(),
         functions,
