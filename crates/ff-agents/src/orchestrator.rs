@@ -3896,7 +3896,30 @@ impl RoundDispatcher {
     /// 为什么要 fail fast：没有构建脚本时 harness 编译 100% 失败，但系统会先把
     /// K 路 harness 全跑完才报错（2026-11-14 libarchive r1：40 秒、约 24 万 token
     /// 换来的只是"没有构建脚本"这一条错误）。
+    /// **单一出口的能力报告 + 能力门**（2026-11-21）。
+    ///
+    /// 为什么加这一层：`capability_report` 原来散在三个 `return Ok(())` 旁边，
+    /// 于是**只要新增/漏改一条路径就会出现"构建成功了却没出能力报告"**。
+    /// 实测踩过：全新 base 走 Builder 分支，第一轮完全没有能力报告与
+    /// 缺依赖告警，而 r2 才因为复用构建而正常 —— 一轮白跑才发现。
+    ///
+    /// 现在把内层改成 `ensure_library_build_inner`，由本函数统一在
+    /// **成功返回前**做这两件事。结构上不可能漏。
     async fn ensure_library_build(&self) -> Result<(), String> {
+        let r = self.ensure_library_build_inner().await;
+        if r.is_ok() {
+            if let Some(base) = self.ctx.env.root().parent() {
+                let _ = capability_report(&self.ctx.src, &base.to_path_buf());
+            }
+            // 能力可达性门：缺依赖 → 特性被静默关掉 → 必须开轮就喊出来
+            for w in capability_gate_warnings(&self.ctx.src) {
+                tracing::warn!(gate = "capability", "{w}");
+            }
+        }
+        r
+    }
+
+    async fn ensure_library_build_inner(&self) -> Result<(), String> {
         let lang = self.ctx.toolbox.lang.id();
         let script = self.ctx.src.join("build").join("build.sh");
         let facts = self.ctx.src.join("build").join("facts.json");
@@ -3986,25 +4009,12 @@ impl RoundDispatcher {
         }
         if !crate::lang::needs_build_script(lang, ready) {
             // Rust 走 cargo fuzz build（自带库构建）；脚本与 facts 都在则直接复用。
-            // 复用已有构建时也要出能力报告 —— 否则"这块面没测"永远不可见。
-            if matches!(lang, "c" | "cc" | "cpp") && script.is_file() {
-                let out = self.ctx.env.root().parent().map(|p| p.to_path_buf());
-                if let Some(base) = out {
-                    let _ = capability_report(&self.ctx.src, &base);
-                }
-                // **能力可达性门**（2026-11-21 评审）：缺依赖 → 特性被静默关掉。
-                // libheif v11 实测：22 个解码器插件一个没编（LIBDE265/AOM 全
-                // NOTFOUND），760 万 execs 全打在容器解析上，零产出，而
-                // **整轮没有任何一处提示**。这里把事实喊出来。
-                for w in capability_gate_warnings(&self.ctx.src) {
-                    tracing::warn!(gate = "capability", "{w}");
-                }
-                // 构建后置校验：插桩必须真的落地（2026-11-20 评审 P0-2）。
-                // 失败只 WARN 不阻断——但**必须显式可见**，否则会像 v4 那样
-                // 用 ASan-only 的旧库跑完 4 轮、整类 UB 漏洞不可见。
-                if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
-                    tracing::warn!(error = %e, "构建后置校验失败：本轮插桩可能不完整");
-                }
+            // 能力报告 + 能力门由 `ensure_library_build` 的包装统一做（单一出口）。
+            // 构建后置校验：插桩必须真的落地（2026-11-20 评审 P0-2）。
+            // 失败只 WARN 不阻断——但**必须显式可见**，否则会像 v4 那样
+            // 用 ASan-only 的旧库跑完 4 轮、整类 UB 漏洞不可见。
+            if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                tracing::warn!(error = %e, "构建后置校验失败：本轮插桩可能不完整");
             }
             return Ok(());
         }
@@ -4041,9 +4051,6 @@ impl RoundDispatcher {
                         exit = o.status,
                         "自动重跑 build.sh 成功：facts.json 已生成"
                     );
-                    if let Some(base) = self.ctx.env.root().parent() {
-                        let _ = capability_report(&self.ctx.src, &base.to_path_buf());
-                    }
                     if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
                         tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
                     }
@@ -4155,9 +4162,6 @@ impl RoundDispatcher {
             if let Ok(o) = self.ctx.toolbox.runner.run(&spec).await {
                 if facts.is_file() {
                     tracing::info!(exit = o.status, "补跑成功：facts.json 已生成");
-                    if let Some(base) = self.ctx.env.root().parent() {
-                        let _ = capability_report(&self.ctx.src, &base.to_path_buf());
-                    }
                     if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
                         tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
                     }
