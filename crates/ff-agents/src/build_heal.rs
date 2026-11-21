@@ -46,21 +46,27 @@ pub fn deps_include_dirs(build_dir: &Path) -> Vec<PathBuf> {
         if inc.is_dir() {
             out.push(inc.clone());
             if let Ok(rd) = std::fs::read_dir(&inc) {
-                let mut subs: Vec<PathBuf> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir())
-                    .filter(|p| {
-                        let n = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        n.contains("linux-gnu") || n.contains("linux-musl") || is_versioned_dir(&n)
-                    })
-                    .collect();
-                subs.sort();
-                out.extend(subs);
+                let mut multiarch: Vec<PathBuf> = Vec::new();
+                let mut versioned: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+                for p in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+                    let n = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if n.contains("linux-gnu") || n.contains("linux-musl") {
+                        multiarch.push(p);
+                    } else if is_versioned_dir(&n) {
+                        versioned.push((version_key(&n), p));
+                    }
+                }
+                multiarch.sort();
+                out.extend(multiarch);
+                // **版本高的排前面**（2026-11-21 评审 S1）：实测前缀里同时存在
+                // `openjpeg-2.1/` 与 `openjpeg-2.4/`，按字典序 2.1 先命中 →
+                // 头是 2.1、链接的 .so 是 2.4 → 头/库版本错配。
+                versioned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                out.extend(versioned.into_iter().map(|(_, p)| p));
             }
         }
     }
@@ -108,6 +114,18 @@ pub fn deps_pkgconfig_dirs(build_dir: &Path) -> Vec<PathBuf> {
         }
     }
     dedup_paths(out)
+}
+
+/// `openjpeg-2.4` → `[2, 4]`（按数值比较版本，不按字符串）。
+fn version_key(name: &str) -> Vec<u64> {
+    name.rsplit_once('-')
+        .map(|(_, ver)| {
+            ver.split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn dep_usr_roots(build_dir: &Path) -> Vec<PathBuf> {
@@ -177,13 +195,18 @@ pub fn env_assignments(build_dir: &Path) -> Vec<String> {
     let pc = deps_pkgconfig_dirs(build_dir);
     let mut env = Vec::new();
     if !inc.is_empty() {
-        env.push(format!("CPATH={}", sh_quote(&join_path_list(&inc))));
+        // 追加而不是覆盖：交叉工具链/上游脚本可能已经设了 CPATH。
+        // **`${...}` 必须放在引号外**（2026-11-21 评审 S2）：`sh_quote` 用单引号
+        // 会把 `${CPATH:+...}` 变成字面量，于是"追加"从未生效、原值被整体丢掉。
+        env.push(format!(
+            "CPATH={}${{CPATH:+:$CPATH}}",
+            sh_quote(&join_path_list(&inc))
+        ));
     }
     if !pc.is_empty() {
-        // 保留脚本自己设置的路径：追加在后面，让脚本的优先
         env.push(format!(
-            "PKG_CONFIG_PATH={}",
-            sh_quote(&format!("{}${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}", join_path_list(&pc)))
+            "PKG_CONFIG_PATH={}${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}",
+            sh_quote(&join_path_list(&pc))
         ));
     }
     env
@@ -313,6 +336,17 @@ fn failing_tu_keys(log: &str) -> Vec<String> {
         if !(lower.contains("error") || lower.contains("fatal")) {
             continue;
         }
+        // **路径类错误不能算到后端头上**（2026-11-21 评审 B2）：
+        // `fatal error: 'jconfig.h' file not found` 是 include 路径问题，
+        // 正确解法是把 deps 的头文件目录注进 CPATH。若把它归类成"后端版本不兼容"，
+        // 就会把 jpeg/openjpeg/aom 的**解码器**（这个项目最值钱的那一半）
+        // 静默关掉 —— 那正是 v11 花了 760 万 exec 才发现的失效模式。
+        if lower.contains("file not found")
+            || lower.contains("no such file or directory")
+            || lower.contains("cannot find -l")
+        {
+            continue;
+        }
         // 取行首出现的第一个带源码扩展名的路径
         let bytes = line.as_bytes();
         let mut start = 0usize;
@@ -383,10 +417,8 @@ fn with_flags_on(script_text: &str) -> Vec<(String, String)> {
 }
 
 /// 把脚本里的 `-DWITH_<flag>=ON|=1|=TRUE` 改成 `=OFF`，返回**真正被改**的开关名。
-pub fn disable_backends(build_sh: &Path, flags: &[String]) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(build_sh) else {
-        return Vec::new();
-    };
+pub fn disable_backends(build_sh: &Path, flags: &[String]) -> std::io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(build_sh)?;
     let mut out_text = text.clone();
     let mut changed = Vec::new();
     for flag in flags {
@@ -402,9 +434,11 @@ pub fn disable_backends(build_sh: &Path, flags: &[String]) -> Vec<String> {
         }
     }
     if !changed.is_empty() && out_text != text {
-        let _ = std::fs::write(build_sh, out_text);
+        // **写失败必须上报**（2026-11-21 评审 S3）：吞掉 IO 错误会让上层以为
+        // "已关闭后端"，实际脚本没变 → 同样失败 → 白跑满 3 次重试（最长 1.5 小时）。
+        std::fs::write(build_sh, out_text)?;
     }
-    changed
+    Ok(changed)
 }
 
 /// "这轮到底编了哪些 TU"的唯一口径。**所有消费方必须用它**（2026-11-21 v14 教训：
@@ -601,7 +635,18 @@ mod tests {
         let cmd = build_command(&script, &b);
         assert!(cmd.contains("CPATH="), "{cmd}");
         assert!(cmd.contains("x86_64-linux-gnu"), "{cmd}");
-        assert!(cmd.ends_with("bash '") || cmd.contains("build.sh'"), "{cmd}");
+        // 原来的断言是 `ends_with("bash '") || contains("build.sh'")` —— 后半句恒真，
+        // 等于什么都没测（评审 S8）。改成检查真正的结构：env 前缀 + 单引号包裹的脚本路径。
+        let quoted = format!("'{}'", script.display());
+        assert!(
+            cmd.contains(&format!("CPATH=")) && cmd.trim_end().ends_with(&quoted),
+            "命令行必须以 env KEY=V 开头、以被单引号包住的脚本路径结尾：{cmd}"
+        );
+        assert!(cmd.starts_with("env "), "有 CPATH 时必须用 env 前缀：{cmd}");
+        assert!(
+            cmd.contains("${CPATH:+:$CPATH}"),
+            "必须追加而不是覆盖已有的 CPATH：{cmd}"
+        );
         // 没有 deps 前缀时不要画蛇添足
         let bare = tmpdir("cmd2");
         let cmd2 = build_command(&bare.join("build.sh"), &bare);
@@ -612,7 +657,11 @@ mod tests {
 
     #[test]
     fn failing_backends_maps_real_libheif_log() {
-        // 摘自媒体真实的 cmake_build.log（2026-11-21 libheif v14）
+        // 摘自媒体真实的 cmake_build.log（2026-11-21 libheif v14）。
+        // 注意语义分类（评审 B2）：
+        //   - encoder_svt.cc: `undeclared identifier` → **版本不兼容**，必须关后端
+        //   - decoder_jpeg / decoder_openjpeg: `file not found` → **路径问题**，
+        //     交给 CPATH，**不得**关掉解码器（那是本项目最值钱的攻击面）
         let log = "\
 /home/x/src/libheif/plugins/encoder_svt.cc:943:37: error: use of undeclared identifier 'SvtAv1PredStructure'
 /home/x/src/libheif/plugins/decoder_jpeg.cc:33:10: fatal error: 'jconfig.h' file not found
@@ -625,13 +674,51 @@ mod tests {
   -DWITH_OpenJPEG_DECODER=ON -DWITH_OpenJPEG_ENCODER=ON \\
 ";
         let got = failing_backends(log, script);
-        assert!(got.contains(&"WITH_SvtEnc".to_string()), "{got:?}");
-        assert!(got.contains(&"WITH_JPEG_DECODER".to_string()), "{got:?}");
-        assert!(got.contains(&"WITH_OpenJPEG_DECODER".to_string()), "{got:?}");
-        assert!(
-            !got.contains(&"WITH_LIBDE265".to_string()),
-            "没失败的开关不能动：{got:?}"
+        assert_eq!(
+            got,
+            vec!["WITH_SvtEnc".to_string()],
+            "只应关版本不兼容的那个后端，缺头文件的两个解码器必须留下"
         );
+        assert!(!got.contains(&"WITH_LIBDE265".to_string()));
+    }
+
+    /// 回归（评审 B2）：**缺头文件是路径问题，不是后端有罪**。
+    ///
+    /// 把它归类成"后端版本不兼容"会静默关掉 jpeg/openjpeg/aom 的解码器 ——
+    /// 而解码器正是这个项目最值钱的攻击面（v11 的 760 万 exec 教训）。
+    #[test]
+    fn missing_header_alone_must_not_disable_backend() {
+        let log = "\n/home/x/src/libheif/plugins/decoder_jpeg.cc:33:10: fatal error: 'jconfig.h' file not found\n";
+        let script = "  -DWITH_JPEG_DECODER=ON -DWITH_JPEG_ENCODER=ON\n";
+        assert!(
+            failing_backends(log, script).is_empty(),
+            "只有 file-not-found 时不得关闭 jpeg 后端"
+        );
+        // 同一 TU 同时出现语义错误（版本不兼容）时才可以关
+        let log2 = "\n/plugins/encoder_svt.cc:943:37: error: use of undeclared identifier 'SvtAv1PredStructure'\n";
+        assert_eq!(
+            failing_backends(log2, "  -DWITH_SvtEnc=ON\n"),
+            vec!["WITH_SvtEnc".to_string()]
+        );
+    }
+
+    #[test]
+    fn versioned_dirs_sort_by_number_not_string() {
+        let d = tmpdir("ver");
+        let inc = d.join("deps/deps_root/usr/include");
+        for v in ["openjpeg-2.1", "openjpeg-2.4", "openjpeg-2.10"] {
+            std::fs::create_dir_all(inc.join(v)).unwrap();
+        }
+        let got = deps_include_dirs(&d);
+        let pos: Vec<usize> = ["openjpeg-2.10", "openjpeg-2.4", "openjpeg-2.1"]
+            .iter()
+            .map(|v| got.iter().position(|p| p.ends_with(v)).unwrap())
+            .collect();
+        assert!(
+            pos[0] < pos[1] && pos[1] < pos[2],
+            "版本必须按数值降序（2.10 > 2.4 > 2.1），实际 {got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -645,7 +732,7 @@ mod tests {
         let d = tmpdir("dis");
         let s = d.join("build.sh");
         std::fs::write(&s, "cmake -DWITH_A=ON -DWITH_B=OFF -DWITH_C=ON\n").unwrap();
-        let changed = disable_backends(&s, &["WITH_A".into(), "WITH_B".into()]);
+        let changed = disable_backends(&s, &["WITH_A".into(), "WITH_B".into()]).unwrap();
         assert_eq!(changed, vec!["WITH_A".to_string()]);
         let after = std::fs::read_to_string(&s).unwrap();
         assert!(after.contains("-DWITH_A=OFF"), "{after}");

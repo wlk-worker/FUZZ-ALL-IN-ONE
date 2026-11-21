@@ -364,10 +364,20 @@ impl Tool for BuildScriptTool {
             )));
         }
 
+        // **必须和 orchestrator 用同一个命令行构造**（2026-11-21 评审 P0-2）：
+        // Builder 亲手跑 build.sh（本工具的 `run_and_check_build_script`）原来是裸
+        // `bash <script>` —— 不注入 deps 的 `CPATH`、不自愈重试。于是 v14 的真实顺序是：
+        //   Builder 自己验证 → jconfig.h 找不到 → 报错给 LLM → LLM 花 60 万 token 修
+        //   → 没修好 → 编排层事后重跑 → 自愈才生效。
+        // 自愈只在 LLM 已经烧完之后发生，等于白花钱。这里改成共用同一个构造。
+        let build_dir = script
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.sb.src_root().to_path_buf());
         let out = self
             .runner
             .run(&ShellSpec {
-                command: format!("bash '{}'", script.display()),
+                command: crate::build_heal::build_command(&script, &build_dir),
                 cwd: self.sb.src_root().to_path_buf(),
                 timeout: BUILD_SCRIPT_TIMEOUT,
             })

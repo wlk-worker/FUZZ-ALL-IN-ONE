@@ -34,6 +34,64 @@ pub fn extract(src_root: &Path) -> String {
 /// **不许返回降级清单**：如果 impl 存在却一个 owner 都解析不出来，说明 schema 变了，
 /// 返回空让行扫描兜底（上一版返回 `crate::push()` 之类无 owner/无签名的名字，
 /// 反而覆盖了原本可用的行扫描）。
+/// C/C++ 的公共 API 面：**公共头文件里的函数声明名**。
+///
+/// 为什么必须有（2026-11-21 libheif v14）：`extract()` 只认 Rust 的 `pub fn`
+/// 与 rustdoc，C/C++ 目标上恒为空。空 API 面的后果不是"少一条提示"，而是
+/// `coverage_cmd` 的摘要 `## api` 段恒为空 → 确定性分组 0 →
+/// `guidance_llm_empty`；以及 guidance 校验把所有 LLM 写出的 API 名判成"未验证"。
+/// 这不是 libheif 特有，是整条链路对 C 语言的通用缺口。
+///
+/// "公共"的判定：路径里含 `include` / `api` / `public` 目录段（大小写不敏感）。
+/// 只扫头文件，不扫 `.c/.cc`（实现文件里的 static 函数不是 API）。
+pub fn extract_c(src_root: &Path) -> Vec<String> {
+    const SKIP_DIRS: [&str; 10] = [
+        "build", "cmake-build", "target", ".git", "test", "tests", "example", "examples",
+        "fuzz", "fuzzing",
+    ];
+    let mut names: Vec<String> = Vec::new();
+    let mut stack = vec![src_root.to_path_buf()];
+    let mut guard = 0usize;
+    while let Some(dir) = stack.pop() {
+        guard += 1;
+        if guard > 4000 {
+            break;
+        }
+        let Ok(it) = std::fs::read_dir(&dir) else { continue };
+        for e in it.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let skip = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| SKIP_DIRS.contains(&n))
+                    .unwrap_or(false);
+                if !skip {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+            if !matches!(ext, "h" | "hpp" | "hxx" | "hh") {
+                continue;
+            }
+            let pl = p.to_string_lossy().to_ascii_lowercase();
+            let public = pl.contains("/include/")
+                || pl.contains("/api/")
+                || pl.contains("/public/")
+                || pl.ends_with("/include");
+            if !public {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            names.extend(crate::orchestrator::header_function_names(&text));
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn extract_rustdoc(json: &str) -> String {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
         return String::new();
@@ -435,5 +493,33 @@ mod tests {
         assert!(s.contains("Push one element"), "{s}");
         assert!(!s.contains("private"), "私有 fn 不能进清单: {s}");
         assert!(!s.contains("Panics"), "只取 doc 首句: {s}");
+    }
+}
+#[cfg(test)]
+mod extract_c_tests {
+    use super::*;
+
+    /// 回归（2026-11-21 评审 B1）：头文件里有中文/Doxygen 行时**不能 panic**，
+    /// 且公共头里的声明必须被扫到、非公共目录的必须被排除。
+    #[test]
+    fn extract_c_skips_private_headers_and_survives_non_ascii() {
+        let d = std::env::temp_dir().join(format!("ffapi{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let inc = d.join("libheif/api/libheif");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::write(
+            inc.join("heif.h"),
+            "/* \note 调用者必须释放内存 (见 heif_context_free) */\n\
+             LIBHEIF_API struct heif_context* heif_context_alloc(void);\n\
+             void heif_free(int);\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.join("libheif/internal")).unwrap();
+        std::fs::write(d.join("libheif/internal/x.h"), "void internal_only(void);\n").unwrap();
+        let names = extract_c(&d);
+        assert!(names.contains(&"heif_context_alloc".to_string()), "{names:?}");
+        assert!(names.contains(&"heif_free".to_string()), "{names:?}");
+        assert!(!names.contains(&"internal_only".to_string()), "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

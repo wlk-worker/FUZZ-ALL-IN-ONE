@@ -2006,6 +2006,26 @@ pub fn capability_gate_warnings(src: &std::path::Path) -> Vec<String> {
     let missing = missing_dependencies(src);
     let mut warns = Vec::new();
 
+    // ⓪ **构建自愈关掉过可选后端**（2026-11-21 评审 P0-4）：
+    // 这是"确定性缩小攻击面"，比缺依赖更该喊，因为它连 NOTFOUND 都没有 ——
+    // 是我们自己为了把构建跑通而做的取舍。
+    if let Ok(t) = std::fs::read_to_string(src.join("build/build_heals.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+            let list: Vec<&str> = v
+                .get("disabled_backends")
+                .and_then(|a| a.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            if !list.is_empty() {
+                warns.push(format!(
+                    "构建自愈关闭了 {} 个可选后端（{}）：这些解码/编码路径本轮**完全没有被 fuzz**。                     若其中含解码器，攻击面已显著缩水（详见 capability_report 的 backends_disabled）",
+                    list.len(),
+                    list.iter().take(6).copied().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+    }
+
     // ① 解码器/编解码器类依赖缺失 —— 这是最严重的，因为漏洞密集区
     //    通常就在"解析不可信比特流"的那一层。
     const CODEC_KEYS: &[&str] = &[
@@ -2352,6 +2372,23 @@ pub fn capability_report(
     // `LIBDE265_INCLUDE_DIR-NOTFOUND` 写在缓存里，autotools 写
     // `checking for X... no`。构建系统不会报错，它只是静默关掉那个特性。
     let missing_deps = missing_dependencies(src);
+    // **自愈关掉了哪些可选后端**（2026-11-21 评审 S5/P0-4）：`build_heals.json`
+    // 以前只写不读，于是"本轮静默关掉了解码器"这件事不会进能力报告、不进 verdict，
+    // 只有一条会滚出终端的 warn。这正是 v11 花了 760 万 exec 才发现的那类失效。
+    let disabled_backends: Vec<String> = std::fs::read_to_string(build.join("build_heals.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("disabled_backends")
+                .and_then(|a| a.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                })
+        })
+        .unwrap_or_default();
+
     // 真正编进去的插件数（不是 any() 的布尔）
     let plugin_compiled_count = if db_files.is_empty() { 0 } else {
         plugin_sources
@@ -2380,7 +2417,12 @@ pub fn capability_report(
         "defines": defines,
         "plugin_sources": plugin_sources.len(),
         "plugin_compiled": plugin_compiled,
-        "verdict": if skipped.is_empty() && missing_deps.is_empty() {
+        "build_heals_disabled": disabled_backends,
+        // **后端被自愈关掉 = 攻击面确定性缩水**，必须优先于其它一切 verdict：
+        // 否则会带着"更小的解码面"跑完一轮，还被判成"测到了"。
+        "verdict": if !disabled_backends.is_empty() {
+            "backends_disabled"
+        } else if skipped.is_empty() && missing_deps.is_empty() {
             "all_sources_compiled"
         } else if !codec_plugin_sources.is_empty()
             && codec_plugin_compiled.len() * 2 < codec_plugin_sources.len()
@@ -3993,7 +4035,15 @@ impl RoundDispatcher {
                     let changed = if flags.is_empty() {
                         Vec::new()
                     } else {
-                        crate::build_heal::disable_backends(script, &flags)
+                        match crate::build_heal::disable_backends(script, &flags) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return Err(format!(
+                                    "build.sh 失败（exit={}），且无法改写脚本关闭可选后端（{e}）：                                     脚本可能是只读的",
+                                    o.status
+                                ))
+                            }
+                        }
                     };
                     if changed.is_empty() {
                         return Err(format!(
@@ -7313,7 +7363,15 @@ impl RoundDispatcher {
                 self.record(run);
             }
             // LLM 凭记忆写出的 API 不能直接变成下一轮 target：逐个对照真实 API 面。
-            let api_surface = crate::api_surface::extract(&self.cfg.src);
+            // **必须按语言分派**（2026-11-21 评审）：`extract()` 只认 Rust 的 `pub fn`
+            // 与 rustdoc，C/C++ 目标上恒为空 → 所有 API 名都算"未验证" → valid==0
+            // → `guidance_llm_unverified_targets`。这正是 deterministic 分组修好之后
+            // 仍然卡住 C 目标的下一道门。
+            let api_surface = if matches!(self.ctx.toolbox.lang.id(), "c" | "cc" | "cpp") {
+                crate::api_surface::extract_c(&self.cfg.src).join(" ")
+            } else {
+                crate::api_surface::extract(&self.cfg.src)
+            };
             let api_words: std::collections::BTreeSet<&str> = api_surface
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .filter(|w| !w.is_empty())

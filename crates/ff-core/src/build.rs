@@ -263,25 +263,44 @@ fn repair_dangling_dev_symlinks(
             // 软链指向的版本名系统里没有（例如 `libwebpdemux.so -> libwebpdemux.so.2.0.9`
             // 而系统只有 `.so.2`）→ 按 `libX.so*` 前缀再找一次。
             let stem = name.trim_end_matches(".so");
-            'outer: for d in system_dirs {
+            // **必须匹配 `<stem>.so.` 而不仅是 `<stem>`**（2026-11-21 评审 S6）：
+            // `libfoo.so` 悬空时，`libfoobar.so.1` 以前也满足 `starts_with("libfoo")`，
+            // 于是把 `-lfoo` 指到了 `libfoobar` —— 链接能过、运行期符号错位，
+            // 比 `cannot find -lfoo` 难查一百倍。
+            let want = format!("{stem}.so.");
+            let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
+            for d in system_dirs {
                 let Ok(rd2) = std::fs::read_dir(d) else {
                     continue;
                 };
-                let mut cands: Vec<std::path::PathBuf> = rd2
-                    .flatten()
-                    .map(|x| x.path())
-                    .filter(|x| {
-                        x.file_name()
-                            .and_then(|s| s.to_str())
-                            .map(|n| n.starts_with(stem) && n.contains(".so."))
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                cands.sort();
-                if let Some(c) = cands.into_iter().next() {
-                    found = Some(c);
-                    break 'outer;
+                for x in rd2.flatten().map(|e| e.path()) {
+                    // 候选自身必须**能解析**：否则会把软链指向另一个悬空目标，
+                    // 日志却报"已修复"（假成功），且每次调用都重写一遍（不幂等）。
+                    if !x.exists() {
+                        continue;
+                    }
+                    let Some(n) = x.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Some(rest) = n.strip_prefix(&want) else {
+                        continue;
+                    };
+                    // 版本按**数值**比较：`.so.10` 必须大于 `.so.2`（字符串序会反过来）。
+                    let ver: Vec<u64> = rest
+                        .split('.')
+                        .filter_map(|p| p.parse::<u64>().ok())
+                        .collect();
+                    if ver.is_empty() {
+                        continue;
+                    }
+                    match &best {
+                        Some((bv, _)) if bv >= &ver => {}
+                        _ => best = Some((ver, x)),
+                    }
                 }
+            }
+            if let Some((_, c)) = best {
+                found = Some(c);
             }
         }
         match found {
@@ -408,6 +427,47 @@ mod tests {
             assert!(prefix.join("libfoo.so").exists(), "libfoo.so 必须能解析");
             assert!(prefix.join("libbar.so").exists(), "libbar.so 必须能解析");
             assert!(repair_link_dirs_in(&flags, &dirs).is_empty(), "必须幂等");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回归（2026-11-21 评审 S6）：`libfoo.so` 悬空时**不得**指到 `libfoobar.so.1`，
+    /// 且版本必须按数值取最大（`.so.10` > `.so.2`）。
+    #[test]
+    fn link_dir_repair_does_not_cross_match_library_names() {
+        let base = std::env::temp_dir().join(format!("fflnk2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("prefix");
+        let sysdir = base.join("sys");
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(&sysdir).unwrap();
+        // 系统里只有 libfoobar，没有 libfoo
+        std::fs::write(sysdir.join("libfoobar.so.1"), b"x").unwrap();
+        std::fs::write(sysdir.join("libbaz.so.2"), b"x").unwrap();
+        std::fs::write(sysdir.join("libbaz.so.10"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("libfoo.so.1", prefix.join("libfoo.so")).unwrap();
+            std::os::unix::fs::symlink("libbaz.so.1", prefix.join("libbaz.so")).unwrap();
+            let flags = vec![format!("-L{}", prefix.display())];
+            let dirs = vec![sysdir.clone()];
+            let acts = repair_link_dirs_in(&flags, &dirs);
+            // libfoo 必须报"找不到"，绝不能被 libfoobar 顶替
+            assert!(
+                !prefix.join("libfoo.so").exists()
+                    || std::fs::read_link(prefix.join("libfoo.so"))
+                        .map(|t| !t.to_string_lossy().contains("foobar"))
+                        .unwrap_or(true),
+                "libfoo.so 被错误地指到了 libfoobar：{acts:?}"
+            );
+            assert!(acts.iter().any(|a| a.contains("libfoo")), "必须报告 libfoo 无法修复：{acts:?}");
+            // libbaz 必须指到版本号最大的 .so.10
+            let t = std::fs::read_link(prefix.join("libbaz.so")).unwrap();
+            assert!(
+                t.to_string_lossy().ends_with("libbaz.so.10"),
+                "必须按数值取最大版本，实际 {}",
+                t.display()
+            );
         }
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -558,14 +558,26 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
             let mut fn_branches = Vec::new();
             if let Some(bs) = f.get("branches").and_then(Value::as_array) {
                 for b in bs {
+                    // **`branches` 元组的字段顺序（llvm-cov export v2）**：
+                    //   [line_start, col_start, line_end, col_end,
+                    //    execution_count, false_execution_count,
+                    //    file_id, expanded_file_id, region_kind]
+                    // 2026-11-21 实测：`arr[5]` 是**假分支计数**，不是 file_id。
+                    // 拿它当下标在 9381 条分支里有 **1350 条**（14%）越界/指错文件，
+                    // 于是同一份覆盖率两次导出会得到不同的 (file,line,col) 键 →
+                    // 冻结分母对不上 → 跨轮把 41% 的覆盖算成"回退"。
+                    // 必须用 `arr[6]`：实测 9381 条**全部**在 filenames 范围内。
                     let arr = match b.as_array() {
-                        Some(a) if a.len() >= 6 => a,
+                        Some(a) if a.len() >= 7 => a,
                         _ => continue,
                     };
                     let line = arr[0].as_u64().unwrap_or(0) as u32;
                     let col = arr[1].as_u64().unwrap_or(0) as u32;
+                    // 只认 true 方向的执行次数：把"只走了 false 方向"的区域算成未覆盖
+                    // 是**故意**的（本项目硬约束：宁可多报 gap，也不能漏掉真 bug）。
+                    // llvm-cov 自己把两个方向各算一条分支，那是它的口径。
                     let bcount = arr[4].as_u64().unwrap_or(0);
-                    let file_idx = arr[5].as_u64().unwrap_or(0) as usize;
+                    let file_idx = arr[6].as_u64().unwrap_or(0) as usize;
                     // 关键：分支的文件下标索引的是函数自己的 filenames，
                     // 只有函数没带 filenames 时才回退到顶层 files（两套下标空间）。
                     let resolved = if fn_files.is_empty() {
@@ -916,6 +928,44 @@ mod tests {
             assert!(d.contains(level), "缺 {level}:\n{d}");
         }
         assert!(d.contains("push"), "{d}");
+    }
+
+    /// 回归（2026-11-21 评审，P0）：`branches` 元组的第 6 个字段是 `file_id`，
+    /// 第 5 个是 `false_execution_count`。原来把第 5 个当下标用：
+    /// 9381 条分支里 1350 条（14%）指错文件 → 同一份覆盖率两次导出得到不同的
+    /// (file,line,col) 键 → 冻结分母对不上 → 跨轮把 41% 的覆盖算成回退。
+    #[test]
+    fn branch_file_id_comes_from_sixth_field() {
+        // filenames[0]=a.cc, filenames[1]=b.cc；arr[5]=0（false 计数），arr[6]=1（真实的 file_id）
+        let json = r#"{"data":[{
+            "files":[{"filename":"/x/src/a.cc"},{"filename":"/x/src/b.cc"}],
+            "functions":[{"name":"f","count":3,
+                "filenames":["/x/src/a.cc","/x/src/b.cc"],
+                "branches":[[10,2,10,3,3,0,1,1,2]]}]
+        }]}"#;
+        let p = parse_export(json, "/x/src/").expect("parse");
+        assert_eq!(p.branches.len(), 1);
+        assert!(
+            p.branches[0].file.ends_with("b.cc"),
+            "必须按 arr[6]=1 归到 b.cc，而不是按 arr[5]=0 归到 a.cc：{:?}",
+            p.branches[0]
+        );
+        assert_eq!(p.branches[0].count, 3);
+    }
+
+    /// 有意为之（本项目硬约束：宁可多报 gap 也不能漏真 bug）：
+    /// 只走了 false 方向（execution_count=0, false_execution_count=5）算**未覆盖**。
+    #[test]
+    fn false_only_branch_stays_uncovered_on_purpose() {
+        let json = r#"{"data":[{
+            "files":[{"filename":"/x/src/a.cc"}],
+            "functions":[{"name":"f","count":1,
+                "filenames":["/x/src/a.cc"],
+                "branches":[[10,2,10,3,0,5,0,0,2]]}]
+        }]}"#;
+        let p = parse_export(json, "/x/src/").expect("parse");
+        assert_eq!(p.branches.len(), 1);
+        assert_eq!(p.branches[0].count, 0, "false-only 必须仍算未覆盖");
     }
 
     /// 回归：v14 的真实比例（223 个文件保住 191 个）不得报警；
