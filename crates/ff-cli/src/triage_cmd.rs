@@ -138,6 +138,8 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         "anchor": verdict.anchor,
         "repro_command": verdict.repro_command,
         "doc_mismatch": verdict.doc_mismatch,
+        // UBSan 子类别（enum-load 等）：findings 靠它把"确定性 UB"与内存安全分开
+        "ub_kind": verdict.ub_kind,
         "table_sha": table_sha,
         "crate_frame": crate_frame,
         // Phase 3：机械 Verdict 与语义 Attribution 分开落盘，供 findings 证据分类使用。
