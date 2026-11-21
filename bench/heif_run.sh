@@ -1,7 +1,7 @@
 #!/bin/bash
 cd /home/wlk/rustfuzz || exit 1
 NOTE=/tmp/heif.log
-B=/home/wlk/runs/libheif-v12
+B=/home/wlk/runs/libheif-v13
 if pgrep -f 'ff-cli campai[g]n' > /dev/null 2>&1; then
   echo "[heif] $(date +%H:%M:%S) 已有 campaign 在跑，跳过" >> "$NOTE"; exit 0
 fi
@@ -18,7 +18,7 @@ for i in $(seq 1 12); do
   echo "[heif] 第 $i 次启动 $(date +%H:%M:%S)" >> "$NOTE"
   ./target/release/ff-cli campaign \
     --crate libheif --src /home/wlk/targets/libheif --base "$B" --lang c \
-    --k 4 --fuzz-secs 600 --slices 6 --total-secs 10080 \
+    --k 1 --fuzz-secs 90 --slices 2 --total-secs 10080 \
     --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
     >> "$B.log" 2>&1
   rc=$?

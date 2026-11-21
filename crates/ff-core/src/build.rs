@@ -95,6 +95,11 @@ impl BuildFacts {
     ///
     /// 与目标无关：任何把依赖装到本地前缀的项目都有这个问题。
     fn rpath_from_link_flags(link_flags: &[String]) -> Vec<String> {
+        rpath_args(link_flags)
+    }
+
+    #[allow(dead_code)]
+    fn _unused_rpath_from_link_flags(link_flags: &[String]) -> Vec<String> {
         let mut out = Vec::new();
         for f in link_flags {
             if let Some(dir) = f.strip_prefix("-L") {
@@ -135,6 +140,34 @@ impl BuildFacts {
         v
     }
 
+}
+
+/// 从 `-L<dir>` 派生 `-Wl,-rpath,<dir>`（**两处链接行共用**）。
+///
+/// **必须是自由函数，不能各自实现一遍**（2026-11-21 实测）：
+/// 先把 rpath 加进 `BuildFacts::link_args()`（harness 链接走这条），
+/// 但**覆盖率的链接行在 `coverage_c.rs` 里自己拼 `link_flags`**，
+/// 不经过 `link_args()` → 覆盖率的 `fuzz_cov_XXXX` 仍然：
+///   `error while loading shared libraries: libde265.so.0` → exit=127
+/// → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
+///
+/// 这是本项目反复出现的"散点接线"错误。所以提成一对 pub 函数，
+/// 任何新增的链接行都必须调 `rpath_args()`。
+pub fn rpath_args(link_flags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in link_flags {
+        if let Some(dir) = f.strip_prefix("-L") {
+            // 只对绝对路径派生（相对路径在不同 cwd 下不可靠）
+            if dir.is_empty() || !dir.starts_with('/') {
+                continue;
+            }
+            let rp = format!("-Wl,-rpath,{dir}");
+            if !out.iter().any(|x| x == &rp) {
+                out.push(rp);
+            }
+        }
+    }
+    out
 }
 
 /// 插桩证明：构建"成功"但没插桩是这套系统最贵的静默失败。
@@ -201,6 +234,36 @@ impl InstrumentationProof {
 
 #[cfg(test)]
 mod tests {
+    /// 结构回归：**任何链接行都必须用 `rpath_args`**。
+    ///
+    /// 2026-11-21 实测踩了两次同一个坑：
+    /// ① 先给 `BuildFacts::link_args()` 加 rpath → harness 好了
+    /// ② 但覆盖率的链接行在 `coverage_c.rs` 里自己拼 `link_flags`
+    ///    → `fuzz_cov_XXXX` 仍 `exit=127` → profraw 0 个 → 覆盖率永远 null
+    ///
+    /// 这条测试读源码，断言所有 `link_flags` 的消费点都经过 `rpath_args`，
+    /// 而不是各自 `join(" ")`。加新链接行时它会立刻红。
+    #[test]
+    fn every_link_line_must_use_rpath_args() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cov = root
+            .parent()
+            .unwrap()
+            .join("ff-cli/src/coverage_c.rs");
+        let src = std::fs::read_to_string(&cov).expect("读 coverage_c.rs");
+        // 不允许出现裸的 link_flags.join(" ") —— 那会丢掉 rpath
+        assert!(
+            !src.contains("let links = link_flags.join(\" \");"),
+            "coverage_c.rs 里有裸的 `link_flags.join(\" \")`：\
+             必须改成先过 rpath_args（否则 fuzz_cov 会 exit=127，覆盖率永远 null）"
+        );
+        // 必须真的调用 rpath_args
+        assert!(
+            src.contains("rpath_args"),
+            "coverage_c.rs 的链接行没有用 rpath_args"
+        );
+    }
+
     /// 回归：**必须从 `-L<dir>` 派生 `-Wl,-rpath,<dir>`**。
     ///
     /// 2026-11-21 v12 白跑的直接原因：

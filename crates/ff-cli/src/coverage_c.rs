@@ -718,7 +718,19 @@ pub fn build_script_from_plan(
     }
     san.sort();
     let san_flags = format!("-fsanitize={}", san.join(","));
-    let links = link_flags.join(" ");
+    // **覆盖率链接行也必须带 rpath**（2026-11-21 实测）：
+    // 之前只给 `BuildFacts::link_args()` 加了 rpath（harness 链接走那条），
+    // 而这里自己拼 `link_flags` → `fuzz_cov_XXXX` 仍然：
+    //   `error while loading shared libraries: libde265.so.0` → exit=127
+    // → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
+    // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
+    let mut link_parts: Vec<String> = link_flags.to_vec();
+    for rp in ff_core::build::rpath_args(link_flags) {
+        if !link_parts.iter().any(|x| x == &rp) {
+            link_parts.push(rp);
+        }
+    }
+    let links = link_parts.join(" ");
     s.push_str(&format!(
         "'{}' {flags} {san_flags} {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
          -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
@@ -847,7 +859,19 @@ pub fn build_script(
     ));
     // harness 已由 compile_and_check_harness 包好入口，直接用。
     // 外部库必须跟在静态库**后面**（链接顺序敏感）。
-    let links = link_flags.join(" ");
+    // **覆盖率链接行也必须带 rpath**（2026-11-21 实测）：
+    // 之前只给 `BuildFacts::link_args()` 加了 rpath（harness 链接走那条），
+    // 而这里自己拼 `link_flags` → `fuzz_cov_XXXX` 仍然：
+    //   `error while loading shared libraries: libde265.so.0` → exit=127
+    // → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
+    // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
+    let mut link_parts: Vec<String> = link_flags.to_vec();
+    for rp in ff_core::build::rpath_args(link_flags) {
+        if !link_parts.iter().any(|x| x == &rp) {
+            link_parts.push(rp);
+        }
+    }
+    let links = link_parts.join(" ");
     // --whole-archive：把**全部**对象拉进二进制。
     //
     // 不这么做的话，静态库只拉取 harness 引用到的对象，profile 里的分支站点只是
