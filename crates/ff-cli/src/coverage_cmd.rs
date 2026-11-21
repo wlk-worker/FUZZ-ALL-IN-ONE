@@ -38,8 +38,139 @@ pub struct CoverageArgs {
     pub denominator: Option<PathBuf>,
 }
 
-/// 扫描源码里的 public API 名（`pub fn` / `pub const fn`）。
+/// 扫描源码里的 public API 名。
+///
+/// - Rust：`pub fn` / `pub const fn` / `pub unsafe fn` / `pub async fn`（`.rs`）
+/// - C/C++：**公共头文件里的函数声明**（`.h/.hpp/.hxx/.hh`，且路径里有
+///   `include` / `api` / `public` 目录段）
+///
+/// 为什么必须支持 C（2026-11-21 v14 实测）：原来只认 `pub fn`，于是
+/// **所有 C/C++ 目标的 pub 名单恒为空** → 摘要的 `## api` 段恒为空
+/// → `gap_candidates` 恒空 → `deterministic_groups=0`
+/// → `guidance_llm_empty` → 每一轮都 degraded。
+/// 这不是 libheif 特有，是整条 guidance 链对 C 语言的通用缺口。
 pub fn scan_pub_apis(src_root: &Path) -> Vec<String> {
+    let mut names = scan_rust_pub_apis(src_root);
+    names.extend(scan_header_apis(src_root));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// C/C++ 公共头文件里的函数声明名。
+pub fn scan_header_apis(src_root: &Path) -> Vec<String> {
+    const SKIP_DIRS: [&str; 8] = ["build", "cmake-build", "test", "tests", "example", "examples", "fuzz", "fuzzing"];
+    const RESERVED: [&str; 14] = [
+        "if", "while", "for", "switch", "sizeof", "return", "defined", "static_assert", "else", "do",
+        "catch", "decltype", "alignof", "noexcept",
+    ];
+    let mut names = Vec::new();
+    let mut stack = vec![src_root.to_path_buf()];
+    let mut guard = 0usize;
+    while let Some(dir) = stack.pop() {
+        guard += 1;
+        if guard > 4000 {
+            break;
+        }
+        let Ok(it) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in it.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let skip = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| SKIP_DIRS.contains(&n))
+                    .unwrap_or(false);
+                if !skip {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+            if !matches!(ext, "h" | "hpp" | "hxx" | "hh") {
+                continue;
+            }
+            let pstr = p.to_string_lossy();
+            let public = pstr.contains("/include/")
+                || pstr.contains("/api/")
+                || pstr.contains("/public/")
+                || pstr.ends_with("/include");
+            if !public {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            for line in text.lines() {
+                if let Some(n) = header_fn_name(line, &RESERVED) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 从一行头文件里抠出被声明的函数名（`LIBHEIF_API void foo_bar(int);` → `foo_bar`）。
+fn header_fn_name(line: &str, reserved: &[&str]) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty()
+        || t.starts_with('#')
+        || t.starts_with("//")
+        || t.starts_with("/*")
+        || t.starts_with('*')
+        || t.starts_with("typedef")
+        || t.starts_with("struct")
+        || t.starts_with("class")
+        || t.starts_with("enum")
+        || t.starts_with("union")
+        || t.starts_with("using")
+        || t.starts_with("namespace")
+        || t.starts_with("template")
+        || t.starts_with("return")
+        || t.starts_with("} ")
+    {
+        return None;
+    }
+    let open = t.find('(')?;
+    let head = &t[..open];
+    // 取 `(` 前面最后一个标识符
+    let mut end = head.len();
+    let bytes: Vec<char> = head.chars().collect();
+    while end > 0 && !(bytes[end - 1].is_alphanumeric() || bytes[end - 1] == '_') {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_alphanumeric() || bytes[start - 1] == '_') {
+        start -= 1;
+    }
+    let name: String = bytes[start..end].iter().collect();
+    if name.is_empty() || reserved.contains(&name.as_str()) {
+        return None;
+    }
+    // 名字前面必须还有内容（返回类型或导出宏），否则是 `foo(` 这种调用行
+    if start == 0 {
+        return None;
+    }
+    // 纯数字开头不是标识符
+    if !name.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false) {
+        return None;
+    }
+    // 名字后面紧跟 `(` 且该行以 `;` 或 `{` 结尾才算声明（过滤宏调用 `FOO(x)`）
+    if !(t.ends_with(';') || t.ends_with('{') || t.contains(");")) {
+        return None;
+    }
+    Some(name)
+}
+
+fn scan_rust_pub_apis(src_root: &Path) -> Vec<String> {
     let mut names = Vec::new();
     let mut stack = vec![src_root.join("src")];
     while let Some(dir) = stack.pop() {

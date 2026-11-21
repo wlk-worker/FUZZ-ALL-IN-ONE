@@ -250,14 +250,25 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
 
 fn first_harness_with_coverage(out: &Path) -> Option<String> {
     let it = std::fs::read_dir(out.join("fuzzers")).ok()?;
+    // **绝不能在这里用 `?`**（2026-11-21 v14 实测，代价是整条 guidance 链）：
+    // `<round>/fuzzers/` 里除了 `fuzzer_0001` 还有**全局层**的 `global/`。
+    // 原来写的是 `let id = name.strip_prefix("fuzzer_")?;` —— `?` 在函数里，
+    // 遇到第一个不匹配的目录（readdir 顺序不保证，`global` 常常先出来）
+    // 就**整个函数返回 None** → 上报"没有找到带 coverage 的 harness" →
+    // 确定性分组 0 → `guidance_llm_empty` → 每轮 degraded。
+    // 现场证据：v13 明明有 2 个 profile.json，deterministic_groups 却是 0。
+    let mut ids: Vec<String> = Vec::new();
     for e in it.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        let id = name.strip_prefix("fuzzer_")?;
+        let Some(id) = name.strip_prefix("fuzzer_") else {
+            continue;
+        };
         if e.path().join("coverage/profile.json").is_file() {
-            return Some(id.to_string());
+            ids.push(id.to_string());
         }
     }
-    None
+    ids.sort();
+    ids.into_iter().next()
 }
 
 /// 按**未覆盖分支数**取候选，排除 0/0 的直筒函数。
@@ -645,5 +656,27 @@ mod tests {
         assert!(!is_api_name("pub fn push(&mut self)"));
         assert!(!is_api_name("src/arrayvec.rs:309"));
         assert!(!is_api_name("self.drain(index..index + 1).next()"));
+    }
+}
+
+#[cfg(test)]
+mod first_harness_tests {
+    use super::*;
+
+    /// 回归：`fuzzers/` 里有非 `fuzzer_*` 目录（全局层 `global`）时，
+    /// 必须继续往后找，而不是整个函数返回 None。
+    ///
+    /// 2026-11-21 v14：就是这个 `?` 让 deterministic_groups 恒为 0，
+    /// 明明 profile.json 是存在的。
+    #[test]
+    fn skips_non_harness_dirs_like_global() {
+        let d = std::env::temp_dir().join(format!("ffguid{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let cov = d.join("fuzzers/fuzzer_0007/coverage");
+        std::fs::create_dir_all(&cov).unwrap();
+        std::fs::write(cov.join("profile.json"), b"{}").unwrap();
+        std::fs::create_dir_all(d.join("fuzzers/global")).unwrap();
+        assert_eq!(first_harness_with_coverage(&d).as_deref(), Some("0007"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

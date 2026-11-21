@@ -394,6 +394,14 @@ fn file_label(file: &str) -> String {
 /// 取"最外层"的末段名：只在**尖括号外**的 `::` 上切，并去掉泛型参数。
 ///
 /// `arrayvec::ArrayVec<u8, 10>::drain::<core::iter::Cloned<..>>` → `drain`
+/// 归属过滤是否"几乎全丢"（塌缩判定）。
+///
+/// 判据：存活文件 < 总数的 10% 且总数 >= 10。
+/// 2026-11-21 v14：223 个文件保住 191 个 → 不得报警。
+pub fn dropped_almost_everything(total_files: usize, kept_files: usize) -> bool {
+    total_files >= 10 && kept_files * 10 < total_files
+}
+
 pub fn short_name(name: &str) -> String {
     let mut depth = 0i32;
     let mut cut = 0usize;
@@ -475,22 +483,35 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
 
     let mut functions = Vec::new();
     let mut branches = Vec::new();
-    // 供"过滤丢太多"的告警用
-    let total_files: usize = data
-        .iter()
-        .map(|e| {
-            e.get("files")
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0)
-                .max(
+    // 供"过滤丢太多"的告警用：**只数文件**，不能拿函数数来凑。
+    // 2026-11-21 v14 实测：原来取 max(files, functions)，libheif 有 223 个文件、
+    // 4225 个函数 → total_files 变成 4225，而 kept 是文件数 191 →
+    // 误报"丢弃 96%，分母会塌缩"。假告警比没告警更贵：它会让人去查一个不存在的问题。
+    let total_files: usize = {
+        let mut set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for e in data {
+            if let Some(arr) = e.get("files").and_then(Value::as_array) {
+                for f in arr {
+                    if let Some(n) = f.get("filename").and_then(Value::as_str) {
+                        set.insert(n);
+                    }
+                }
+            }
+        }
+        if !set.is_empty() {
+            set.len()
+        } else {
+            // 极端情况：export 只给了 functions 没给 files（老版 llvm-cov）
+            data.iter()
+                .map(|e| {
                     e.get("functions")
                         .and_then(Value::as_array)
                         .map(|a| a.len())
-                        .unwrap_or(0),
-                )
-        })
-        .sum();
+                        .unwrap_or(0)
+                })
+                .sum()
+        }
+    };
 
     for entry in data {
         let Some(fns) = entry.get("functions").and_then(Value::as_array) else {
@@ -617,9 +638,21 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
     //
     // 判据：过滤后涉及的文件数 < 总数的 10% 且总数 >= 10。
     if total_files >= 10 {
-        let kept_files: std::collections::BTreeSet<&str> =
-            branches.iter().map(|b| b.file.as_str()).collect();
-        if kept_files.len() * 10 < total_files {
+        // 存活文件数：函数的 file 与分支的 file 都要算（0 分支文件也要算进去，
+        // 否则"只保住了没有分支的头文件"会被误判成塌缩）
+        let mut kept: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for f in &functions {
+            if !f.file.is_empty() {
+                kept.insert(f.file.as_str());
+            }
+        }
+        for b in &branches {
+            if !b.file.is_empty() {
+                kept.insert(b.file.as_str());
+            }
+        }
+        let kept_files = kept;
+        if dropped_almost_everything(total_files, kept_files.len()) {
             tracing::error!(
                 filter_dropped_almost_everything = true,
                 total_files,
@@ -883,6 +916,17 @@ mod tests {
             assert!(d.contains(level), "缺 {level}:\n{d}");
         }
         assert!(d.contains("push"), "{d}");
+    }
+
+    /// 回归：v14 的真实比例（223 个文件保住 191 个）不得报警；
+    /// v13 的塌缩（212 个文件只剩 1 个）必须报警。
+    #[test]
+    fn dropped_almost_everything_matches_v14() {
+        assert!(!dropped_almost_everything(223, 191), "v14 是正常状态，不能误报");
+        assert!(dropped_almost_everything(212, 1), "v13 塌缩必须报警");
+        assert!(!dropped_almost_everything(9, 0), "样本太小不判");
+        assert!(dropped_almost_everything(100, 9));
+        assert!(!dropped_almost_everything(100, 10));
     }
 
     #[test]
