@@ -6711,6 +6711,8 @@ impl RoundDispatcher {
             "anchor": t.anchor,
             "repro_command": t.repro_command,
             "doc_mismatch": t.doc_mismatch,
+            // UBSan 子类别（enum-load 等）：findings 靠它把"确定性 UB"与内存安全分开
+            "ub_kind": &t.ub_kind,
             "table_sha": table_sha,
             "crate_frame": crate_frame,
             // 结构化归因：findings 只信这里的字段，不再从 md 文本反推。

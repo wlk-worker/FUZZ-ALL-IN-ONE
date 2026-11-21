@@ -492,9 +492,8 @@ fn build_finding(
             "panic/asan".to_string()
         },
         evidence_kind,
-        // 这个构造点是把 triage 报告转成账本（带 evidence 元数据），
-        // UBSan 子类别由 `from_triage` 那条路径填；这里按无处理。
-        ub_kind: String::new(),
+        // UBSan 子类别来自 triage json（orchestrator 写的结构化字段）
+        ub_kind: triage_meta.ub_kind.clone(),
         cost_tokens,
         commit: commit.to_string(),
         harness_sha256: harness_sha,
@@ -507,6 +506,8 @@ fn build_finding(
 /// triage 报告里与 finding 证据相关的结构化字段。
 #[derive(Debug, Default, Clone)]
 struct TriageMeta {
+    /// UBSan 子类别（非空 = 确定性 UB 但不是内存安全缺陷）
+    ub_kind: String,
     crate_frame: Option<String>,
     attribution_kind: Option<String>,
     oracle: Option<String>,
@@ -532,6 +533,11 @@ fn read_triage_meta(dir: &Path, harness_id: &str) -> TriageMeta {
                 .get("oracle")
                 .and_then(|x| x.as_str())
                 .map(|x| x.to_string());
+            meta.ub_kind = value
+                .get("ub_kind")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             meta.source = value
                 .get("source")
                 .and_then(|x| x.as_str())
