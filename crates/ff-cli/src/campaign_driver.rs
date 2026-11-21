@@ -1050,9 +1050,29 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         select_elite(&args, n)?;
 
         // D18：跨轮总预算。用尽即显式停止（写 report，返回错误码，不静默继续）。
+        //
+        // **必须先把本轮的完成标记写掉再返回**（2026-11-21 实测）：原来这个检查
+        // 在 marker 之前，于是"这一轮全部成功、只是预算刚好用尽"的轮次**没有标记** →
+        // 下次 resume 判定它未完成 → 整轮重做（r3 因此被重跑了一遍，白烧约 200 万 token）。
         let used = sum_round_tokens(&args.base);
         if let Some(budget) = args.total_budget {
             if used >= budget {
+                let status = std::fs::read_to_string(out.join("round_verdict.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_else(|| "complete".to_string());
+                let body = serde_json::json!({
+                    "round": n,
+                    "status": status,
+                    "continued": false,
+                    "reason": "budget_exhausted",
+                    "completed_at": chrono_now(),
+                });
+                let _ = std::fs::write(
+                    &out.join("campaign_round_complete.json"),
+                    serde_json::to_vec_pretty(&body).unwrap_or_default(),
+                );
                 let _ = write_report(&args);
                 return Err(FuzzForgeError::State(format!(
                     "总预算用尽（已用 {used} / 上限 {budget}）：停在 R{n}，report.md 已写"
