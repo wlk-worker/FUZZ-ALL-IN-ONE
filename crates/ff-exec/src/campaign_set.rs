@@ -861,10 +861,14 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                     tracing::warn!(
                         code,
                         execs = slice_execs,
-                        "libFuzzer 因单输入超时退出，但已产出统计：按 Measured 记"
+                        "libFuzzer 因单输入超时退出，但已产出统计：按 Measured 记，继续下一片"
                     );
-                    // status 保持 Measured
-                    break;
+                    // **不 break**（2026-11-21）：一次病态输入不该结束整个槽位。
+                    // 本片的 execs/覆盖是真实数据，标 valid 后继续用剩余预算切下一片。
+                    if let Some(last) = slice_stats.last_mut() {
+                        last.valid = true;
+                    }
+                    continue;
                 }
                 // 有 crash artifact = 真的抓到了东西：这是最有价值的结果，
                 // 不能因为"进程非 0 退出"就判成没测量（2026-11-16 基准 D1 实测：
@@ -874,9 +878,17 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                     tracing::warn!(
                         code,
                         artifacts = n_crash,
-                        "本片产出了崩溃证据：按 Measured 记（证据不能因非零退出而消失）"
+                        "本片产出了崩溃证据：按 Measured 记，继续下一片（不因一次崩溃结束整个槽位）"
                     );
-                    break;
+                    // **不 break**（2026-11-21 实测）：libFuzzer 默认遇到第一个 crash 就退出，
+                    // 原来这里直接 break → 一个解码器崩溃就把整路槽位结束（r3 的 0001 只跑了
+                    // 17.7K execs，同轮其它槽位 54 万）。改成继续切下一片：每片一次崩溃机会，
+                    // 剩下的预算仍然用来找**其它**崩溃。artifact 会累积，轮末统一 triage。
+                    if let Some(last) = slice_stats.last_mut() {
+                        // 崩溃片的 execs/覆盖是真实的，别让它把 plateau 判据算成无效片
+                        last.valid = last.execs > 0;
+                    }
+                    continue;
                 }
                 status = CampaignStatus::Aborted;
                 panic_at = parse_panic(&stderr).or_else(|| parse_panic(&stdout));

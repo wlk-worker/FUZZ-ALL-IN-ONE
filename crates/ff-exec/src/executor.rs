@@ -426,6 +426,21 @@ pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
     spec.args.push(format!("-seed={}", ctx.seed));
     spec.args.push(format!("-artifact_prefix={artifact_prefix}"));
     spec.args.push(format!("-max_total_time={max_total_time}"));
+    // **崩溃后继续跑**（2026-11-21 实测）：libFuzzer 默认遇到第一个 crash 就退出，
+    // 于是"解码器里一崩就整个槽位停"——r3 的 0001 只跑了 17.7K execs（其它槽位
+    // 54 万），一轮里 3/4 的时间被浪费，而它本来能继续抓别的崩溃。
+    // `-ignore_crashes=1` 让 libFuzzer 写完 artifact 后继续 fuzz；artifacts 会累积
+    // 到 artifact_prefix 里，由轮末统一 triage（triage 本来就是按 artifact 逐条做的）。
+    // 想回到"一崩就停"的行为：`FF_IGNORE_CRASHES=0`。
+    let ignore_crashes = std::env::var("FF_IGNORE_CRASHES")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    if ignore_crashes {
+        spec.args.push("-ignore_crashes=1".to_string());
+        // OOM / 超时同理：它们也是"证据"，不该让整个槽位停。
+        spec.args.push("-ignore_ooms=1".to_string());
+        spec.args.push("-ignore_timeouts=1".to_string());
+    }
     // 没有这个旗标，libFuzzer 不会输出 `stat::number_of_executed_units` /
     // `stat::peak_rss_mb` / `stat::new_units_added` 等最终统计行，parse_stats 永远拿不到数据。
     spec.args.push("-print_final_stats=1".to_string());
