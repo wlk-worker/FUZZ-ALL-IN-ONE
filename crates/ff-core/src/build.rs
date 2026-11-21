@@ -114,13 +114,10 @@ impl BuildFacts {
     }
 
     pub fn link_args(&self) -> Vec<String> {
-        let mut v = self.link_flags.clone();
-        // 运行期库搜索路径：从 -L 派生（见 rpath_from_link_flags 的说明）
-        for rp in Self::rpath_from_link_flags(&self.link_flags) {
-            if !v.iter().any(|x| x == &rp) {
-                v.push(rp);
-            }
-        }
+        // **唯一渲染路径**：rpath 与系统库补齐都在 `complete_link_flags` 里，
+        // harness 与覆盖率共用（2026-11-21 评审：覆盖率自己拼 link_flags 时
+        // 只加了 rpath、没补系统库 → `undefined reference to deflate` 这个隐患一直存在）。
+        let v = complete_link_flags(&self.link_flags);
         // **补齐常见系统库**（2026-11-20 实测）：
         // `facts.json` 由 build.sh（LLM 写的）产出，`link_flags` 常常只列
         // `-ldl -lpthread -lm -lstdc++`，而库里的 TU 可能引用 zlib：
@@ -130,22 +127,35 @@ impl BuildFacts {
         //
         // 这些库对绝大多数 C/C++ 目标是常见依赖，且**没用到时链接器会忽略**
         // （-lz 存在与否不影响不含 zlib 符号的目标），所以统一补齐是安全的。
-        // **链接前修悬空 dev 软链**（2026-11-21 v14 实测）：Builder 把 `-dev` deb
-        // 解到私有前缀、运行时包没解进去 → `libdav1d.so -> libdav1d.so.5` 悬空 →
-        // `ld: cannot find -ldav1d` → 每条 harness 都链不上，而 .a 早已"成功"产出。
-        for w in repair_link_dirs(&self.link_flags) {
-            eprintln!("[ff] 依赖目录软链: {w}");
-        }
-        // 这些库对绝大多数 C/C++ 目标是常见依赖，没用到时链接器会忽略。
-        for l in ["-lz", "-ldl", "-lpthread", "-lm", "-lstdc++"] {
-            if !v.iter().any(|x| x == l) {
-                v.push(l.to_string());
-            }
-        }
+        // 悬空 `.so` 软链的修复**不在**这里做（2026-11-21 评审：`link_args()` 是
+        // 纯渲染 getter，塞文件系统副作用会让测试/报告/dry-run 都去改磁盘）。
+        // 由调用方在链接前显式调用 `ff_agents::build_heal::repair_link_dirs`。
+        let mut v = v;
         v.extend(self.libs.iter().map(|p| p.display().to_string()));
         v
     }
 
+}
+
+/// 把 rpath（从 `-L` 派生）与常见系统库补齐到链接参数。
+///
+/// **harness 链接与覆盖率链接都必须走这里**：两边各自拼过 `link_flags`，
+/// 结果覆盖率的 `fuzz_cov_*` 缺 `-lz` 之类，症状是 `undefined reference to deflate`
+/// —— 只有恰好没碰到外部库的 harness 能链上（2026-11-14 实测踩过）。
+pub fn complete_link_flags(link_flags: &[String]) -> Vec<String> {
+    let mut v = link_flags.to_vec();
+    for rp in rpath_args(link_flags) {
+        if !v.iter().any(|x| x == &rp) {
+            v.push(rp);
+        }
+    }
+    // 这些库对绝大多数 C/C++ 目标是常见依赖，**没用到时链接器会忽略**。
+    for l in ["-lz", "-ldl", "-lpthread", "-lm", "-lstdc++"] {
+        if !v.iter().any(|x| x == l) {
+            v.push(l.to_string());
+        }
+    }
+    v
 }
 
 /// 从 `-L<dir>` 派生 `-Wl,-rpath,<dir>`（**两处链接行共用**）。
@@ -171,158 +181,6 @@ pub fn rpath_args(link_flags: &[String]) -> Vec<String> {
             if !out.iter().any(|x| x == &rp) {
                 out.push(rp);
             }
-        }
-    }
-    out
-}
-
-/// 系统运行库目录（按优先级）。
-const SYSTEM_LIB_DIRS: [&str; 4] = [
-    "/usr/lib/x86_64-linux-gnu",
-    "/lib/x86_64-linux-gnu",
-    "/usr/lib",
-    "/lib",
-];
-
-/// 修 `-L` 目录里**悬空的 `-dev` 软链**，返回做过的事（供调用方告警）。
-///
-/// 为什么必须（2026-11-21 libheif v14 实测）：Builder 用
-/// `apt-get download <x>-dev` + `dpkg-deb -x` 解到私有前缀，但**运行时包**
-/// （`libdav1d5` / `libx265-199` 之类）没有一起解 —— 于是 `-dev` 包里那条
-/// `libdav1d.so -> libdav1d.so.5` 是悬空软链：
-///
-/// ```text
-/// /usr/bin/ld: cannot find -ldav1d
-/// ```
-///
-/// 而 `build/libheif.a` **已经成功编出来了**（静态库不链接），所以整条链路
-/// 看起来"构建成功"，直到每条 harness 都链不上才发现。系统里其实装着
-/// 同名运行库（`/lib/x86_64-linux-gnu/libdav1d.so.5`），把软链指过去即可。
-///
-/// 只动**悬空的 `lib*.so` 软链**，不碰普通文件、不碰能解析的软链。
-pub fn repair_link_dirs(link_flags: &[String]) -> Vec<String> {
-    let dirs: Vec<std::path::PathBuf> = SYSTEM_LIB_DIRS.iter().map(std::path::PathBuf::from).collect();
-    repair_link_dirs_in(link_flags, &dirs)
-}
-
-/// `repair_link_dirs` 的可注入版本（测试用：不能依赖系统里恰好有某个库）。
-pub fn repair_link_dirs_in(
-    link_flags: &[String],
-    system_dirs: &[std::path::PathBuf],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for f in link_flags {
-        let Some(dir) = f.strip_prefix("-L") else {
-            continue;
-        };
-        if dir.is_empty() || !dir.starts_with('/') {
-            continue;
-        }
-        out.extend(repair_dangling_dev_symlinks(std::path::Path::new(dir), system_dirs));
-    }
-    out
-}
-
-fn repair_dangling_dev_symlinks(
-    dir: &std::path::Path,
-    system_dirs: &[std::path::PathBuf],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(md) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if !md.file_type().is_symlink() || p.exists() {
-            continue;
-        }
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".so") {
-            continue;
-        }
-        let target = std::fs::read_link(&p)
-            .ok()
-            .and_then(|t| t.file_name().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_default();
-        let mut found: Option<std::path::PathBuf> = None;
-        if !target.is_empty() {
-            for d in system_dirs {
-                let c = d.join(&target);
-                if c.exists() {
-                    found = Some(c);
-                    break;
-                }
-            }
-        }
-        if found.is_none() {
-            // 软链指向的版本名系统里没有（例如 `libwebpdemux.so -> libwebpdemux.so.2.0.9`
-            // 而系统只有 `.so.2`）→ 按 `libX.so*` 前缀再找一次。
-            let stem = name.trim_end_matches(".so");
-            // **必须匹配 `<stem>.so.` 而不仅是 `<stem>`**（2026-11-21 评审 S6）：
-            // `libfoo.so` 悬空时，`libfoobar.so.1` 以前也满足 `starts_with("libfoo")`，
-            // 于是把 `-lfoo` 指到了 `libfoobar` —— 链接能过、运行期符号错位，
-            // 比 `cannot find -lfoo` 难查一百倍。
-            let want = format!("{stem}.so.");
-            let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
-            for d in system_dirs {
-                let Ok(rd2) = std::fs::read_dir(d) else {
-                    continue;
-                };
-                for x in rd2.flatten().map(|e| e.path()) {
-                    // 候选自身必须**能解析**：否则会把软链指向另一个悬空目标，
-                    // 日志却报"已修复"（假成功），且每次调用都重写一遍（不幂等）。
-                    if !x.exists() {
-                        continue;
-                    }
-                    let Some(n) = x.file_name().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    let Some(rest) = n.strip_prefix(&want) else {
-                        continue;
-                    };
-                    // 版本按**数值**比较：`.so.10` 必须大于 `.so.2`（字符串序会反过来）。
-                    let ver: Vec<u64> = rest
-                        .split('.')
-                        .filter_map(|p| p.parse::<u64>().ok())
-                        .collect();
-                    if ver.is_empty() {
-                        continue;
-                    }
-                    match &best {
-                        Some((bv, _)) if bv >= &ver => {}
-                        _ => best = Some((ver, x)),
-                    }
-                }
-            }
-            if let Some((_, c)) = best {
-                found = Some(c);
-            }
-        }
-        match found {
-            Some(t) => {
-                #[cfg(unix)]
-                {
-                    let _ = std::fs::remove_file(&p);
-                    if std::os::unix::fs::symlink(&t, &p).is_ok() {
-                        out.push(format!("{name} → {}（原本悬空）", t.display()));
-                    } else {
-                        out.push(format!("{name} 悬空且重建软链失败（目标 {}）", t.display()));
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    out.push(format!("{name} 悬空（非 unix 平台不修复）"));
-                }
-            }
-            None => out.push(format!(
-                "{name} 悬空且系统里找不到 {}：链接会用不了这个依赖",
-                if target.is_empty() { name } else { &target }
-            )),
         }
     }
     out
@@ -392,86 +250,20 @@ impl InstrumentationProof {
 
 #[cfg(test)]
 mod tests {
-    /// 回归：`-L` 目录里悬空的 `lib*.so` 软链必须被指到系统运行库。
-    ///
-    /// 2026-11-21 v14：`-dev` deb 解进私有前缀、运行时包没解，
-    /// `libdav1d.so -> libdav1d.so.5` 悬空 → 每条 harness 都 `cannot find -ldav1d`。
+    /// 回归：链接参数渲染只有一条路径（rpath + 系统库补齐）。
     #[test]
-    fn repair_link_dirs_fixes_dangling_dev_symlinks() {
-        let base = std::env::temp_dir().join(format!("fflnk{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let prefix = base.join("prefix");
-        let sysdir = base.join("sys");
-        std::fs::create_dir_all(&prefix).unwrap();
-        std::fs::create_dir_all(&sysdir).unwrap();
-        std::fs::write(sysdir.join("libfoo.so.1"), b"x").unwrap();
-        std::fs::write(sysdir.join("libbar.so.2.0.9"), b"x").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("libfoo.so.1", prefix.join("libfoo.so")).unwrap();
-            // 版本名对不上、只能按前缀找的情况
-            std::os::unix::fs::symlink("libbar.so.9.9.9", prefix.join("libbar.so")).unwrap();
-            let flags = vec![format!("-L{}", prefix.display())];
-            let dirs = vec![sysdir.clone()];
-            let acts = repair_link_dirs_in(&flags, &dirs);
-            assert_eq!(acts.len(), 2, "{acts:?}");
-            assert!(prefix.join("libfoo.so").exists(), "libfoo.so 必须能解析");
-            assert!(prefix.join("libbar.so").exists(), "libbar.so 必须能解析");
-            assert!(repair_link_dirs_in(&flags, &dirs).is_empty(), "必须幂等");
+    fn complete_link_flags_adds_rpath_and_system_libs() {
+        let flags = vec!["-L/tmp/prefix".to_string(), "-lfoo".to_string()];
+        let got = complete_link_flags(&flags);
+        assert!(got.contains(&"-Wl,-rpath,/tmp/prefix".to_string()), "{got:?}");
+        for l in ["-lz", "-ldl", "-lpthread", "-lm", "-lstdc++"] {
+            assert!(got.contains(&l.to_string()), "缺 {l}: {got:?}");
         }
-        let _ = std::fs::remove_dir_all(&base);
+        // 幂等：再跑一遍不重复加
+        let twice = complete_link_flags(&got);
+        assert_eq!(got.len(), twice.len(), "{twice:?}");
     }
 
-    /// 回归（2026-11-21 评审 S6）：`libfoo.so` 悬空时**不得**指到 `libfoobar.so.1`，
-    /// 且版本必须按数值取最大（`.so.10` > `.so.2`）。
-    #[test]
-    fn link_dir_repair_does_not_cross_match_library_names() {
-        let base = std::env::temp_dir().join(format!("fflnk2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let prefix = base.join("prefix");
-        let sysdir = base.join("sys");
-        std::fs::create_dir_all(&prefix).unwrap();
-        std::fs::create_dir_all(&sysdir).unwrap();
-        // 系统里只有 libfoobar，没有 libfoo
-        std::fs::write(sysdir.join("libfoobar.so.1"), b"x").unwrap();
-        std::fs::write(sysdir.join("libbaz.so.2"), b"x").unwrap();
-        std::fs::write(sysdir.join("libbaz.so.10"), b"x").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("libfoo.so.1", prefix.join("libfoo.so")).unwrap();
-            std::os::unix::fs::symlink("libbaz.so.1", prefix.join("libbaz.so")).unwrap();
-            let flags = vec![format!("-L{}", prefix.display())];
-            let dirs = vec![sysdir.clone()];
-            let acts = repair_link_dirs_in(&flags, &dirs);
-            // libfoo 必须报"找不到"，绝不能被 libfoobar 顶替
-            assert!(
-                !prefix.join("libfoo.so").exists()
-                    || std::fs::read_link(prefix.join("libfoo.so"))
-                        .map(|t| !t.to_string_lossy().contains("foobar"))
-                        .unwrap_or(true),
-                "libfoo.so 被错误地指到了 libfoobar：{acts:?}"
-            );
-            assert!(acts.iter().any(|a| a.contains("libfoo")), "必须报告 libfoo 无法修复：{acts:?}");
-            // libbaz 必须指到版本号最大的 .so.10
-            let t = std::fs::read_link(prefix.join("libbaz.so")).unwrap();
-            assert!(
-                t.to_string_lossy().ends_with("libbaz.so.10"),
-                "必须按数值取最大版本，实际 {}",
-                t.display()
-            );
-        }
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// 结构回归：**任何链接行都必须用 `rpath_args`**。
-    ///
-    /// 2026-11-21 实测踩了两次同一个坑：
-    /// ① 先给 `BuildFacts::link_args()` 加 rpath → harness 好了
-    /// ② 但覆盖率的链接行在 `coverage_c.rs` 里自己拼 `link_flags`
-    ///    → `fuzz_cov_XXXX` 仍 `exit=127` → profraw 0 个 → 覆盖率永远 null
-    ///
-    /// 这条测试读源码，断言所有 `link_flags` 的消费点都经过 `rpath_args`，
-    /// 而不是各自 `join(" ")`。加新链接行时它会立刻红。
     #[test]
     fn every_link_line_must_use_rpath_args() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

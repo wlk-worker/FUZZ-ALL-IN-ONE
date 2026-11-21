@@ -735,15 +735,11 @@ pub fn build_script_from_plan(
     // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
     // 同一批 `-L` 目录里的悬空 dev 软链也要先修（`libdav1d.so -> libdav1d.so.5` 之类），
     // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
-    for w in ff_core::build::repair_link_dirs(link_flags) {
+    for w in ff_agents::build_heal::repair_link_dirs(link_flags) {
         tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
     }
-    let mut link_parts: Vec<String> = link_flags.to_vec();
-    for rp in ff_core::build::rpath_args(link_flags) {
-        if !link_parts.iter().any(|x| x == &rp) {
-            link_parts.push(rp);
-        }
-    }
+    // 与 harness 共用同一套渲染（含系统库补齐），见 `complete_link_flags`
+    let link_parts = ff_core::build::complete_link_flags(link_flags);
     let links = link_parts.join(" ");
     s.push_str(&format!(
         "'{}' {flags} {san_flags} {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
@@ -887,15 +883,11 @@ pub fn build_script(
     // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
     // 同一批 `-L` 目录里的悬空 dev 软链也要先修（`libdav1d.so -> libdav1d.so.5` 之类），
     // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
-    for w in ff_core::build::repair_link_dirs(link_flags) {
+    for w in ff_agents::build_heal::repair_link_dirs(link_flags) {
         tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
     }
-    let mut link_parts: Vec<String> = link_flags.to_vec();
-    for rp in ff_core::build::rpath_args(link_flags) {
-        if !link_parts.iter().any(|x| x == &rp) {
-            link_parts.push(rp);
-        }
-    }
+    // 与 harness 共用同一套渲染（含系统库补齐），见 `complete_link_flags`
+    let link_parts = ff_core::build::complete_link_flags(link_flags);
     let links = link_parts.join(" ");
     // --whole-archive：把**全部**对象拉进二进制。
     //

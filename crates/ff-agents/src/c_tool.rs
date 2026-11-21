@@ -148,6 +148,10 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
     if let Some(m) = mirror_runtime_source() {
         parts.push(m.display().to_string());
     }
+    // 链接前修悬空 dev 软链（`link_args()` 是纯渲染 getter，不做 I/O；2026-11-21 评审）
+    for w in crate::build_heal::repair_link_dirs(&facts.link_flags) {
+        eprintln!("[ff] 依赖目录软链: {w}");
+    }
     parts.extend(facts.link_args());
     parts.join(" ")
 }
@@ -540,7 +544,11 @@ impl BuildScriptTool {
             parts.push(format!("'{}'", l.display()));
         }
         parts.push("-Wl,--no-whole-archive".to_string());
-        parts.extend(facts.link_args());
+        // 链接前修悬空 dev 软链（`link_args()` 是纯渲染 getter，不做 I/O；2026-11-21 评审）
+    for w in crate::build_heal::repair_link_dirs(&facts.link_flags) {
+        eprintln!("[ff] 依赖目录软链: {w}");
+    }
+    parts.extend(facts.link_args());
 
         let cmd = format!(
             "printf 'int main(void){{return 0;}}\\n' | '{}' {}",
