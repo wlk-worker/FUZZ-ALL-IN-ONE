@@ -31,6 +31,11 @@ pub struct FunctionCov {
     pub lines_covered: u32,
     pub branches_total: u32,
     pub branches_covered: u32,
+    /// 还有"至少一个方向没走到"的分支数（方向口径的 gap）。
+    /// 与 `branches_total - branches_covered`（区域口径）不是一回事：
+    /// 只走了 false 的区域算"区域已覆盖"，但**方向仍是 gap**。
+    #[serde(default)]
+    pub branches_untaken: u32,
 }
 
 /// 一个分支区域的覆盖情况。
@@ -71,7 +76,11 @@ pub struct LevelEntry {
     pub branches_total: u32,
     pub branches_covered: u32,
     pub functions: u32,
+    /// 区域口径的未覆盖数（`total - covered`）
     pub uncovered: u32,
+    /// 方向口径：还有方向没走到的分支数（>= uncovered）
+    #[serde(default)]
+    pub untaken: u32,
 }
 
 impl LevelEntry {
@@ -125,11 +134,13 @@ impl CoverageProfile {
                 branches_covered: 0,
                 functions: 0,
                 uncovered: 0,
+                untaken: 0,
             });
             e.functions += 1;
             e.branches_total += f.branches_total;
             e.branches_covered += f.branches_covered;
             e.uncovered += f.branches_total - f.branches_covered;
+            e.untaken += f.branches_untaken;
         }
         sorted(map)
     }
@@ -145,11 +156,13 @@ impl CoverageProfile {
                 branches_covered: 0,
                 functions: 0,
                 uncovered: 0,
+                untaken: 0,
             });
             e.functions += 1;
             e.branches_total += f.branches_total;
             e.branches_covered += f.branches_covered;
             e.uncovered += f.branches_total - f.branches_covered;
+            e.untaken += f.branches_untaken;
         }
         sorted(map)
     }
@@ -164,6 +177,7 @@ impl CoverageProfile {
                 branches_covered: f.branches_covered,
                 functions: 1,
                 uncovered: f.branches_total - f.branches_covered,
+                untaken: f.branches_untaken,
             })
             .collect::<Vec<_>>()
             .tap_sort()
@@ -181,6 +195,7 @@ impl CoverageProfile {
                     branches_covered: f.branches_covered,
                     functions: 1,
                     uncovered: f.branches_total - f.branches_covered,
+                    untaken: f.branches_untaken,
                 });
             }
         }
@@ -247,22 +262,26 @@ impl CoverageProfile {
         }
         for e in apis.iter().take(max_rows) {
             s.push_str(&format!(
-                "- `{}`: branch {}/{}\n",
+                "- `{}`: branch {}/{}，未走方向 {}\n",
                 short_name(&e.key),
                 e.branches_covered,
-                e.branches_total
+                e.branches_total,
+                e.untaken
             ));
         }
 
-        s.push_str("\n## function（未覆盖分支最多）\n");
+        s.push_str("\n## function（未覆盖分支最多；`未走方向` 是方向口径的 gap）\n");
         for e in self.by_function().iter().take(max_rows) {
-            if e.uncovered == 0 {
+            if e.uncovered == 0 && e.untaken == 0 {
                 continue;
             }
+            // **必须两个数都给**（2026-11-21 评审 P2）：只给区域口径会把"区域走到了
+            // 但某个方向从未执行"藏起来，而那正是最可能藏 bug 的方向。
             s.push_str(&format!(
-                "- `{}`: 未覆盖分支 {}\n",
+                "- `{}`: 未覆盖分支 {}，未走方向 {}\n",
                 short_name(&e.key),
-                e.uncovered
+                e.uncovered,
+                e.untaken
             ));
         }
 
@@ -420,6 +439,32 @@ fn file_label(file: &str) -> String {
 /// 2026-11-21 v13：212 个文件只剩 1 个 → 必须报警。
 pub fn dropped_almost_everything(total_files: usize, kept_files: usize) -> bool {
     total_files >= 10 && kept_files * 10 < total_files
+}
+
+/// 旧 `profile.json` 的方向字段回填。
+///
+/// `true_count`/`false_count` 是 2026-11-21 才加的（`#[serde(default)]` 默认 0）。
+/// 直接从磁盘读旧文件时两个方向都是 0 → 每条分支都会被算成"两个方向都没走"，
+/// blockers 直接爆表。回填规则：`count > 0` 且两个方向都为 0 时，视为两个方向
+/// 都走过 `count` 次（这是旧数据唯一能支持的解释）。
+pub fn normalize_legacy_profile(p: &mut CoverageProfile) {
+    for b in &mut p.branches {
+        if b.true_count == 0 && b.false_count == 0 && b.count > 0 {
+            b.true_count = b.count;
+            b.false_count = b.count;
+        }
+    }
+    for f in &mut p.functions {
+        if f.branches_untaken == 0 && f.branches_total > 0 {
+            let n = p
+                .branches
+                .iter()
+                .filter(|b| b.function == f.name && b.file == f.file)
+                .filter(|b| b.has_untaken_direction())
+                .count() as u32;
+            f.branches_untaken = n.min(f.branches_total);
+        }
+    }
 }
 
 /// 取"最外层"的末段名：只在**尖括号外**的 `::` 上切，并去掉泛型参数。
@@ -649,6 +694,11 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
             let (lines_total, lines_covered) = line_stats(f);
             let btot = fn_branches.len() as u32;
             let bcov = fn_branches.iter().filter(|b| b.count > 0).count() as u32;
+            // 方向口径：任一方向没走的区域数（>= btot - bcov）
+            let buntaken = fn_branches
+                .iter()
+                .filter(|b| b.has_untaken_direction())
+                .count() as u32;
 
             functions.push(FunctionCov {
                 name: name.to_string(),
@@ -659,6 +709,7 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                 lines_covered,
                 branches_total: btot,
                 branches_covered: bcov,
+                branches_untaken: buntaken,
             });
             branches.extend(fn_branches);
         }
@@ -804,13 +855,17 @@ pub fn parse_branch_refs(text: &str) -> Vec<(String, u32, u32)> {
     out
 }
 
-/// 一条方向目标分支是否被覆盖（`file` 用后缀匹配，兼容相对/绝对路径）。
+/// 一条方向目标分支是否**真的**被覆盖（`file` 用后缀匹配，兼容相对/绝对路径）。
+///
+/// 判据是"两个方向都执行过"（2026-11-21 评审 P2）：只走了 false 的区域虽然
+/// `count > 0`，但那正是 `has_untaken_direction()` 认定的 gap；把它判成"命中"
+/// 会让 guidance 验证把没打到目标方向的补丁算成功。
 pub fn direction_hit(file_suffix: &str, line: u32, col: u32, branches: &[BranchCov]) -> bool {
     let want = file_suffix.trim_start_matches("./");
     branches.iter().any(|b| {
         b.line == line
             && b.col == col
-            && b.count > 0
+            && !b.has_untaken_direction()
             && (b.file == want || b.file.ends_with(&format!("/{want}")) || b.file.ends_with(want))
     })
 }
@@ -970,6 +1025,47 @@ mod tests {
         assert_eq!(gaps.len(), 2, "{gaps:?}");
         // blockers 必须把这两条都算成未覆盖方向
         assert_eq!(p.blockers(10).iter().map(|b| b.uncovered).sum::<u32>(), 2);
+    }
+
+    /// 回归（评审 P2）：`by_function` 也必须暴露方向 gap，不能只藏在 blockers 里。
+    ///
+    /// digest 的 `## function` 段喂给 LLM，只给区域口径会让"区域走到了但某个方向
+    /// 从未执行"完全不可见。
+    #[test]
+    fn by_function_reports_direction_gaps() {
+        let json = r#"{"data":[{
+            "files":[{"filename":"/x/src/a.cc"}],
+            "functions":[{"name":"f","count":2,
+                "filenames":["/x/src/a.cc"],
+                "branches":[[10,2,10,3,5,5,0,0,2],[11,2,11,3,0,5,0,0,2]]}]
+        }]}"#;
+        let p = parse_export(json, "/x/src/").expect("parse");
+        let f = &p.by_function()[0];
+        assert_eq!(f.branches_total, 2);
+        assert_eq!(f.branches_covered, 2, "两条区域都被执行到");
+        assert_eq!(f.uncovered, 0, "区域口径没有未覆盖");
+        assert_eq!(f.untaken, 1, "方向口径：第 2 条只走了 false");
+        assert_eq!(p.by_module()[0].untaken, 1, "module 级也要带上方向 gap");
+    }
+
+    /// 回归（评审 P3）：旧 profile.json 没有方向字段，回填后不能把所有分支都算成 gap。
+    #[test]
+    fn normalize_legacy_profile_backfills_direction_counts() {
+        let json = r#"{"data":[{
+            "files":[{"filename":"/x/src/a.cc"}],
+            "functions":[{"name":"f","count":1,
+                "filenames":["/x/src/a.cc"],
+                "branches":[[10,2,10,3,5,5,0,0,2]]}]
+        }]}"#;
+        let mut p = parse_export(json, "/x/src/").expect("parse");
+        // 模拟旧文件：方向字段缺失（serde 默认 0）
+        for b in &mut p.branches {
+            b.true_count = 0;
+            b.false_count = 0;
+        }
+        assert!(p.branches[0].has_untaken_direction(), "未回填时会被误判成两个方向都没走");
+        normalize_legacy_profile(&mut p);
+        assert!(!p.branches[0].has_untaken_direction(), "回填后应视为两个方向都走过");
     }
 
     #[test]

@@ -300,9 +300,17 @@ pub fn gap_candidates(digest: &str) -> Vec<(String, u32)> {
             continue;
         };
         let frac = &tail[bpos + 7..];
+        // **只取数字部分**（2026-11-21 实测回归）：digest 的 api 行现在会带
+        // "，未走方向 N" 后缀，`"24，未走方向 24".parse::<u32>()` 直接失败 →
+        // total=0 → 所有 gap 被静默丢掉 → `guidance_llm_empty` 又回来了。
+        fn leading_u32(s: &str) -> u32 {
+            let t = s.trim_start();
+            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        }
         let mut it = frac.split('/');
-        let covered: u32 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        let total: u32 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let covered: u32 = it.next().map(leading_u32).unwrap_or(0);
+        let total: u32 = it.next().map(leading_u32).unwrap_or(0);
         let uncovered = total.saturating_sub(covered);
         if uncovered == 0 {
             continue; // 0/0 或全covered：不是 gap
@@ -316,6 +324,28 @@ pub fn gap_candidates(digest: &str) -> Vec<(String, u32)> {
 }
 
 
+
+#[cfg(test)]
+mod gap_parse_tests {
+    use super::*;
+
+    /// 回归（2026-11-21）：api 行带"未走方向"后缀时，gap 不能被丢掉。
+    #[test]
+    fn gap_candidates_tolerates_direction_suffix() {
+        let digest = "
+## api（只列源码里确认是 pub 的函数）
+                      - `heif_x`: branch 0/24，未走方向 24
+                      - `heif_y`: branch 5/10，未走方向 3
+                      - `heif_z`: branch 7/7，未走方向 0
+";
+        let gaps = gap_candidates(digest);
+        assert_eq!(
+            gaps,
+            vec![("heif_x".to_string(), 24), ("heif_y".to_string(), 5)],
+            "{gaps:?}"
+        );
+    }
+}
 
 /// 轮转分组成 K 份，尽量均匀；空组也保留（slot 编号不能跳）。
 pub fn partition(items: &[String], k: u32) -> Vec<Vec<String>> {

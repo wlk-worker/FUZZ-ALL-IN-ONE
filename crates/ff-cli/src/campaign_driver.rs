@@ -903,12 +903,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let mut infra_attempt = 0u32;
         let ok = loop {
             infra_attempt += 1;
-            // **清掉上一 attempt 的 verdict**（2026-11-21 评审 P2）：重试保留现场，
-            // 若不清，上一次的 `build_failed:` 会被当成这一次的失败原因 ——
-            // 于是"构建成功但随后超时"会被误判成构建失败，再重试两次。
-            if infra_attempt > 1 {
-                let _ = std::fs::remove_file(out.join("round_verdict.json"));
-            }
+            // **无条件清掉上一 attempt 的 verdict**（2026-11-21 评审 P2）：
+            // 重试保留现场，若不清，上一次（或 resume 之前）留下的 `build_failed:`
+            // 会被当成这一次的失败原因 —— "构建成功但随后超时"会被误判成构建失败，
+            // 再重试两次；resume 场景下第一次 attempt 同样会读到旧文件。
+            let _ = std::fs::remove_file(out.join("round_verdict.json"));
             let attempt = run_ff_env(
             &[
                 "agent-round".to_string(),

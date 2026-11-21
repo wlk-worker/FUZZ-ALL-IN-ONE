@@ -89,6 +89,7 @@ mod tests {
             functions: vec![FunctionCov {
                 name: "crate::A::f".into(), file: "src/a.rs".into(), line: 1, count: 1,
                 lines_total: 1, lines_covered: 1, branches_total: 2, branches_covered: 0,
+                branches_untaken: 2,
             }],
             branches: vec![branch("/x/src/a.rs", 2, 0), branch("/x/src/a.rs", 3, 0)],
         };

@@ -4015,8 +4015,11 @@ impl RoundDispatcher {
             };
             match self.ctx.toolbox.runner.run(&spec).await {
                 Ok(o) if o.status == 0 => {
+                    // **无条件调用**（2026-11-21 评审 P2）：上一轮关过后端、这一轮
+                    // clean build 成功时也要清掉旧的 build_heals.json，否则能力报告
+                    // 永远报 backends_disabled。
+                    let _ = crate::build_heal::record_heals(&build_dir, &disabled);
                     if !disabled.is_empty() {
-                        let _ = crate::build_heal::record_heals(&build_dir, &disabled);
                         tracing::warn!(
                             disabled = ?disabled,
                             "构建通过，但已自动关闭可选后端：本轮攻击面减少，能力报告会体现"
@@ -7126,9 +7129,12 @@ impl RoundDispatcher {
             };
             let prof = d.join("coverage/profile.json");
             let Ok(text) = std::fs::read_to_string(&prof) else { continue };
-            let Ok(profile) = serde_json::from_str::<ff_cov::profile::CoverageProfile>(&text) else {
+            let Ok(mut profile) = serde_json::from_str::<ff_cov::profile::CoverageProfile>(&text)
+            else {
                 continue;
             };
+            // 旧 profile.json 没有方向字段：不回填的话每条分支都会变成"两方向都没走"
+            ff_cov::profile::normalize_legacy_profile(&mut profile);
             // 这一路拿到的是哪份 guidance（`harness_xxxx_sN_guidance.md#sha`）
             let Some(tag) = slot_guid.get(&id) else { continue };
             let name = tag.split('#').next().unwrap_or("");

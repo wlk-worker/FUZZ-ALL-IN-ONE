@@ -103,7 +103,8 @@ pub fn try_facts_from_dir(
 
 /// 组装一条 clang 编译命令。
 ///
-/// 顺序：编译期参数 → `-o 输出` → 源文件 → 链接期参数（库在最后，链接顺序敏感）。
+/// 顺序：编译期参数 → `-o 输出` → 源文件 → **静态库** → `-lXXX` 与 rpath。
+/// （静态库必须在 `-lXXX` 之前，否则库里引用外部库的符号解不开。）
 pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &Path) -> String {
     // **harness TU 永远是 C**：body 由 `c_lang::wrap_body` 包成 C，
     // 公开头（libheif/heif*.h）也是 C API。
