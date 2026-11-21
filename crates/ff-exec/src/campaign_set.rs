@@ -875,6 +875,29 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 // 1685 个 artifact 全被丢掉）。
                 let n_crash = crash_artifacts_in(&spec.artifact_root);
                 if n_crash > 0 {
+                    // **artifact 上限**（2026-11-21 实测）：允许"崩一次继续跑"之后，
+                    // 一个槽位会反复撞同一个崩溃（r4 实测每片新增 ~35 个 artifact，
+                    // 全是同一处 aom UB 的不同输入）。三个切片就能堆到 260 个，
+                    // 轮末 triage 会被这类重复证据淹没。
+                    //
+                    // 上限之内继续跑（有机会发现**别的**崩溃），超过就停这个槽位，
+                    // 把剩余预算留给其它槽位/下一轮。`FF_MAX_ARTIFACTS_PER_SLOT` 可调。
+                    let cap: u64 = std::env::var("FF_MAX_ARTIFACTS_PER_SLOT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(64);
+                    if n_crash > cap {
+                        tracing::warn!(
+                            code,
+                            artifacts = n_crash,
+                            cap,
+                            "本槽位 artifact 已超上限（大概率在反复撞同一个崩溃）→ 停止该槽位"
+                        );
+                        if let Some(last) = slice_stats.last_mut() {
+                            last.valid = last.execs > 0;
+                        }
+                        break;
+                    }
                     tracing::warn!(
                         code,
                         artifacts = n_crash,
