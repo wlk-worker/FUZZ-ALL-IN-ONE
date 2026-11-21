@@ -873,7 +873,7 @@ pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Pa
          rm -rf '{pd}' && mkdir -p '{pd}'\n\
          for f in '{corpus}'/*; do\n\
            [ -f \"$f\" ] || continue\n\
-           LLVM_PROFILE_FILE='{pd}/%m.profraw' '{bin}' -runs=1 \"$f\" >/dev/null 2>&1 || true\n\
+           LLVM_PROFILE_FILE='{pd}/%m.profraw' {aslr}'{bin}' -runs=1 \"$f\" >/dev/null 2>&1 || true\n\
          done\n\
          ls '{pd}'/*.profraw >/dev/null 2>&1 || {{ echo 'coverage: 一个 profraw 都没有' >&2; exit 1; }}\n\
          llvm-profdata merge -sparse '{pd}'/*.profraw -o '{out}'\n\
@@ -882,6 +882,9 @@ pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Pa
         corpus = corpus.display(),
         bin = bin.display(),
         out = profdata.display(),
+        // **必须关 ASLR**：ASan 启动期随机 SIGSEGV 会让那一份语料的覆盖丢失，
+        // 于是同一产物的 covered 在 1547~1567 之间抖（2026-11-21 评审 P2 的根因）。
+        aslr = ff_agents::gate::aslr_off_prefix(),
     )
 }
 
@@ -1072,6 +1075,31 @@ mod tests {
 
     /// 回归：profraw 用 `test -s`（0 字节必须在 merge 前就失败）。
     #[test]
+    /// 回归（2026-11-21）：回放每个语料都必须关 ASLR。
+    ///
+    /// ASan 在高熵 ASLR 下启动期随机 SIGSEGV（本机实测 10~30%）：那一份语料
+    /// 的 profraw 直接缺失，于是同一产物的 covered 在 3608~3679 之间抖，
+    /// 棘轮把噪声判成回退。关掉 ASLR 后同一产物连跑三次都是 3699/8663。
+    #[test]
+    fn run_script_disables_aslr() {
+        let s = run_script(
+            Path::new("/src"),
+            "0001",
+            Path::new("/corpus"),
+            Path::new("/cov/0001.profdata"),
+            Path::new("/bin/fuzz_0001"),
+        );
+        let prefix = ff_agents::gate::aslr_off_prefix();
+        if prefix.trim().is_empty() {
+            // 没有 setarch 的机器上只能跳过（不能因此判失败）
+            return;
+        }
+        assert!(
+            s.contains(prefix.trim()),
+            "回放脚本必须用 setarch -R 关 ASLR（否则语料被随机丢掉）：{s}"
+        );
+    }
+
     fn run_script_asserts_nonempty_profraw() {
         let s = run_script(
             Path::new("/src"),

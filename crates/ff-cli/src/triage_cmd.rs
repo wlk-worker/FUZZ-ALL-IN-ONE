@@ -53,8 +53,12 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         let out = runner
             .run(&ShellSpec {
                 // D10：开 backtrace，便于从 core 传播的 panic 回溯到 crate 帧
+                // **必须关 ASLR**（2026-11-21 实测）：ASan 在高熵 ASLR 的内核上
+                // 启动期就以 10~30% 概率 SIGSEGV，于是同一输入三次重放得到
+                // 1/139/1 → 确定性崩溃被判成 flaky。裸跑 3/30，setarch -R 后 0/30。
                 command: format!(
-                    "RUST_BACKTRACE=1 '{}' '{}' 2>&1",
+                    "RUST_BACKTRACE=1 {}'{}' '{}' 2>&1",
+                    ff_agents::gate::aslr_off_prefix(),
                     args.binary.display(),
                     args.artifact.display()
                 ),
