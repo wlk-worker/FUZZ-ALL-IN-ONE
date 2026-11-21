@@ -80,32 +80,9 @@ fn normalize_stem(stem: &str) -> &str {
     stem
 }
 
-/// `build/*.o` → 源文件名（不含扩展名），排序稳定。
+/// `build/*.o` → 源文件名（不含扩展名），排序稳定（实现见 `ff_agents::build_heal`）。
 pub fn object_stems(build_dir: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(build_dir) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("o") {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                // **必须再剥一层源扩展名**（2026-11-20 实测）：
-                // CMake 产出的是 `box.cc.o`，`file_stem()` 只去掉 `.o` 得到
-                // `box.cc` —— 而 `find_source(src, "box.cc")` 找的是
-                // `box.cc.c/.cc/.cpp`，永远找不到。
-                // 同一个根因导致三处连锁失败：
-                //   ① plan_from_compile_db 里 stem 匹配不上（db 的 stem 是 "box"）
-                //      → units 为空 → 退回 fallback
-                //   ② fallback 的 find_source 全未命中 → 0 条编译行
-                //   ③ `ar rcs cov/*.o` → No such file or directory
-                out.push(normalize_stem(stem).to_string());
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+    ff_agents::build_heal::object_stems(build_dir)
 }
 
 /// 从 `build/*.a` 的**归档成员名**反推 TU 清单（`object_stems` 的回退）。
@@ -120,37 +97,7 @@ pub fn object_stems(build_dir: &Path) -> Vec<String> {
 /// 归档成员名是**链接进静态库的那批对象**，与"真实构建产出"完全等价，
 /// 且不需要知道目标布局：`ar t libheif.a` → `box.cc.o` → `box`。
 pub fn archive_source_stems(build_dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(build_dir) else {
-        return out;
-    };
-    let mut archives: Vec<std::path::PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("a"))
-        .collect();
-    archives.sort();
-    for a in archives {
-        let Ok(o) = std::process::Command::new("ar").arg("t").arg(&a).output() else {
-            continue;
-        };
-        if !o.status.success() {
-            continue;
-        }
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let line = line.trim();
-            let Some(stem) = line.strip_suffix(".o") else {
-                continue;
-            };
-            let base = stem.rsplit('/').next().unwrap_or(stem);
-            if !base.is_empty() {
-                out.push(normalize_stem(base).to_string());
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+    ff_agents::build_heal::archive_source_stems(build_dir)
 }
 
 /// 读 `build/facts.json`。缺失或解析失败返回 `None`（调用方要显式告警）。

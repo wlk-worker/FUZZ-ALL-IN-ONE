@@ -388,6 +388,101 @@ pub fn disable_backends(build_sh: &Path, flags: &[String]) -> Vec<String> {
     changed
 }
 
+/// "这轮到底编了哪些 TU"的唯一口径。**所有消费方必须用它**（2026-11-21 v14 教训：
+/// 覆盖率用了 `build/*.o`、能力报告又自己写了一遍同样的扫描 —— 散点接线）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StemSource {
+    /// 来自 build.sh 导出的 `build/<stem>.o`
+    Objects,
+    /// 来自静态库成员名（`ar t`）—— build.sh 没导出 .o 时的回退
+    Archive,
+    None,
+}
+
+/// `box.cc` → `box`。CMake 产出 `box.cc.o`，只剥 `.o` 会得到 `box.cc`。
+pub fn normalize_obj_stem(stem: &str) -> &str {
+    for ext in [".cc", ".cpp", ".cxx", ".c"] {
+        if let Some(s) = stem.strip_suffix(ext) {
+            return s;
+        }
+    }
+    stem
+}
+
+/// `build/*.o` → TU stem 集合（排序去重）。
+pub fn object_stems(build_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(build_dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("o") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                out.push(normalize_obj_stem(stem).to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 从 `build/*.a` 的归档成员名反推 TU 清单。
+///
+/// 为什么必须：`build/<stem>.o` 是 build.sh 自己从 CMake 对象目录拷出来的，
+/// 而那个目录布局是**目标专有的**（harfbuzz/jq 是 `<build>/CMakeFiles/<t>.dir/`，
+/// libheif 是 `<build>/libheif/CMakeFiles/<t>.dir/`）。Builder 写死第一种时，
+/// 第二种会 `exported 0 object files` → 覆盖率整槽跳过、能力报告报"158 个源
+/// 文件全部没编进去"（两个假信号）。归档成员名是**链接进静态库的那批对象**，
+/// 与"真实构建产出"等价，且与目录布局无关。
+pub fn archive_source_stems(build_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(build_dir) else {
+        return out;
+    };
+    let mut archives: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("a"))
+        .collect();
+    archives.sort();
+    for a in archives {
+        let Ok(o) = std::process::Command::new("ar").arg("t").arg(&a).output() else {
+            continue;
+        };
+        if !o.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let line = line.trim();
+            let Some(stem) = line.strip_suffix(".o") else {
+                continue;
+            };
+            let base = stem.rsplit('/').next().unwrap_or(stem);
+            if !base.is_empty() {
+                out.push(normalize_obj_stem(base).to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `.o` 优先，空则回退到静态库成员名。能力报告和覆盖率**都**必须走这里。
+pub fn built_object_stems(build_dir: &Path) -> (Vec<String>, StemSource) {
+    let stems = object_stems(build_dir);
+    if !stems.is_empty() {
+        return (stems, StemSource::Objects);
+    }
+    let alt = archive_source_stems(build_dir);
+    if !alt.is_empty() {
+        return (alt, StemSource::Archive);
+    }
+    (Vec::new(), StemSource::None)
+}
+
 /// 把本轮自愈动作落到 `<build>/build_heals.json`：能力报告和人工排查都要看得见。
 pub fn record_heals(build_dir: &Path, disabled: &[String]) -> std::io::Result<()> {
     if disabled.is_empty() {
@@ -538,6 +633,44 @@ mod tests {
         assert!(after.contains("-DWITH_B=OFF"), "{after}");
         assert!(after.contains("-DWITH_C=ON"), "{after}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 回归：build/*.o 为空时，必须能从静态库成员名推出 TU 清单。
+    ///
+    /// 2026-11-21 v14：build.sh 按 `CMakeFiles/heif.dir` 找对象，而 libheif 的
+    /// 目标在子目录 → 导出 0 个 .o → 覆盖率整槽跳过、能力报告报 158/158 未编。
+    #[test]
+    fn built_object_stems_falls_back_to_archive() {
+        let dir = tmpdir("ar");
+        for n in ["box.cc.o", "alpha.c.o"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let ok = std::process::Command::new("ar")
+            .current_dir(&dir)
+            .args(["rcs", "libx.a", "box.cc.o", "alpha.c.o"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        // 移除散落的 .o，只剩归档
+        std::fs::remove_file(dir.join("box.cc.o")).unwrap();
+        std::fs::remove_file(dir.join("alpha.c.o")).unwrap();
+        let (stems, src) = built_object_stems(&dir);
+        assert_eq!(src, StemSource::Archive);
+        assert_eq!(stems, vec!["alpha".to_string(), "box".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn built_object_stems_prefers_objects() {
+        let dir = tmpdir("obj");
+        std::fs::write(dir.join("widget.cpp.o"), b"x").unwrap();
+        let (stems, src) = built_object_stems(&dir);
+        assert_eq!(src, StemSource::Objects);
+        assert_eq!(stems, vec!["widget".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

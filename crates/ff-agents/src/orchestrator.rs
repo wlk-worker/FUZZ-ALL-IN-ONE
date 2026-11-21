@@ -2157,17 +2157,21 @@ pub fn capability_report(
         }
         stem
     }
-    let mut compiled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if let Ok(rd) = std::fs::read_dir(&build) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("o") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    compiled.insert(strip_src_ext(stem).to_string());
-                }
-            }
-        }
+    // **必须用共享口径**（2026-11-21 v14 教训）：这里原来自己扫了一遍 `build/*.o`，
+    // 于是和覆盖率犯同一个错 —— build.sh 没导出 .o 时两者一起瞎：
+    // 覆盖率整槽跳过，能力报告报"158 个源文件全部没编进去"。归档回退在
+    // `build_heal::built_object_stems` 里，全项目只有那一份实现。
+    let (stems, stem_source) = crate::build_heal::built_object_stems(&build);
+    if stem_source == crate::build_heal::StemSource::Archive {
+        tracing::warn!(
+            stems = stems.len(),
+            "能力报告：build/ 下没有 .o，改用静态库成员名统计编译面"
+        );
     }
+    let compiled: std::collections::BTreeSet<String> = stems
+        .into_iter()
+        .map(|s| strip_src_ext(&s).to_string())
+        .collect();
 
     // ② 源码树里的源文件（排除 build/、test/、example/、fuzz/ 这类非库目录）
     let mut sources: Vec<String> = Vec::new();
