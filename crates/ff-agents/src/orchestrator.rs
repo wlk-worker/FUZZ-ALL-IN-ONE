@@ -2524,6 +2524,15 @@ pub fn capability_report(
     Some(report)
 }
 
+/// 精英 harness 路径是否落在**本轮**的 `harnesses/` 目录里。
+///
+/// 命中说明 `elite.json` 是上一轮失败留下的残留：新一轮把 harness 写到同一个
+/// 路径，于是 `unchanged_from_elite` 变成"文件跟自己比"，必然判"完全相同" →
+/// 整轮 gate 隔离 → no_campaign（2026-11-21 实测烧掉 63 万 token）。
+fn elite_points_at_current_round(elite: &std::path::Path, round_root: &std::path::Path) -> bool {
+    elite.starts_with(round_root.join("harnesses"))
+}
+
 /// 确保 build.sh 带上 UBSan：`-fsanitize=...address` → `...,undefined` + 不可恢复。
 ///
 /// 为什么需要确定性后处理：提示词里给了带 undefined 的示例，
@@ -9341,7 +9350,18 @@ impl RoundDispatcher {
             read_elite(&self.ctx.env.root()).map(|e| e.source_path)
         };
         if let Some(ep) = elite_src_path.as_ref() {
-            if let Ok(elite_text) = std::fs::read_to_string(ep) {
+            // **精英路径落在本轮 harnesses/ 里时不能比**（2026-11-21 实测）：
+            // 上一轮失败的 elite.json 会记着 `<base>/r1/harnesses/harness_0001.c`，
+            // 而重置 r1 后新一轮把 harness 写到**同一个路径** → 拿文件跟自己比，
+            // 永远"与精英完全相同" → 整轮被判 gate 隔离 → no_campaign → failed。
+            // 实测代价：63 万 token 白烧。真正的复用判断由 `FF_ELITE_HARNESS`
+            // （driver 只在精英文件存在时才设）负责，这里只做"内容没改动"检查。
+            if elite_points_at_current_round(ep, self.ctx.env.root()) {
+                tracing::warn!(
+                    elite = %ep.display(),
+                    "elite.json 指向本轮自己的 harness 目录（上一轮残留）→ 跳过 unchanged_from_elite 检查"
+                );
+            } else if let Ok(elite_text) = std::fs::read_to_string(ep) {
                 let want = normalize_c_src(&elite_text);
                 let before = admitted.len();
                 admitted.retain(|k| {
@@ -10733,6 +10753,22 @@ mod tests {
     /// 回归：autotools 的 `checking for X... no` 也要被读到。
     /// 回归（2026-11-21 实测）：libheif 的三条 NOTFOUND 都是次要变量，
     /// 不能报成"缺编解码依赖"（每轮都喊，属假告警）。
+    /// 回归（2026-11-21 实测 63 万 token）：残留 elite.json 指向本轮 harness 目录时，
+    /// 不能做"与精英相同"比较（那是文件跟自己比）。
+    #[test]
+    fn elite_inside_current_round_is_detected() {
+        let base = std::path::Path::new("/base/r7");
+        assert!(elite_points_at_current_round(
+            std::path::Path::new("/base/r7/harnesses/harness_0001.c"),
+            base
+        ));
+        // 真正的上一轮精英：路径不落在本轮目录里
+        assert!(!elite_points_at_current_round(
+            std::path::Path::new("/base/r6/harnesses/harness_0001.c"),
+            base
+        ));
+    }
+
     #[test]
     fn missing_dependencies_ignores_secondary_cache_vars() {
         use std::collections::BTreeMap;
