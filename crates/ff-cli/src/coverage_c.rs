@@ -731,6 +731,11 @@ pub fn build_script_from_plan(
     //   `error while loading shared libraries: libde265.so.0` → exit=127
     // → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
     // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
+    // 同一批 `-L` 目录里的悬空 dev 软链也要先修（`libdav1d.so -> libdav1d.so.5` 之类），
+    // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
+    for w in ff_core::build::repair_link_dirs(link_flags) {
+        tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
+    }
     let mut link_parts: Vec<String> = link_flags.to_vec();
     for rp in ff_core::build::rpath_args(link_flags) {
         if !link_parts.iter().any(|x| x == &rp) {
@@ -872,6 +877,11 @@ pub fn build_script(
     //   `error while loading shared libraries: libde265.so.0` → exit=127
     // → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
     // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
+    // 同一批 `-L` 目录里的悬空 dev 软链也要先修（`libdav1d.so -> libdav1d.so.5` 之类），
+    // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
+    for w in ff_core::build::repair_link_dirs(link_flags) {
+        tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
+    }
     let mut link_parts: Vec<String> = link_flags.to_vec();
     for rp in ff_core::build::rpath_args(link_flags) {
         if !link_parts.iter().any(|x| x == &rp) {
