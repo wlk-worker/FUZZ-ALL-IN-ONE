@@ -900,10 +900,15 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 只对"这一轮根本没跑起来"（reason 以 `build_failed:` 开头）给机会，
         // 且不吃轮次编号；业务失败（zero_measured / no_new_harness …）
         // 各有自己的 streak 预算，不在此列。
-        const BUILD_RETRIES: u32 = 2;
         let mut infra_attempt = 0u32;
         let ok = loop {
             infra_attempt += 1;
+            // **清掉上一 attempt 的 verdict**（2026-11-21 评审 P2）：重试保留现场，
+            // 若不清，上一次的 `build_failed:` 会被当成这一次的失败原因 ——
+            // 于是"构建成功但随后超时"会被误判成构建失败，再重试两次。
+            if infra_attempt > 1 {
+                let _ = std::fs::remove_file(out.join("round_verdict.json"));
+            }
             let attempt = run_ff_env(
             &[
                 "agent-round".to_string(),
@@ -939,7 +944,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     // 看门狗/启动失败也要落 report（缺测记 null），并且留下机器可读的 verdict。
                     let _ = write_report(&args);
                     let reason = round_failure_reason(&out);
-                    if reason.starts_with("build_failed") && infra_attempt <= BUILD_RETRIES {
+                    if should_retry_round(&reason, infra_attempt) {
                         // 构建脚本这一轮没跑通：保留现场（不删 out），先重试本轮。
                         // **不吃轮次编号**，因为这一轮根本没有任何测量结果。
                         println!(
@@ -2400,7 +2405,14 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     if let Some(old) = &old {
         // 棘轮比的是**有效覆盖**：剪枝轮卸掉的族已经在 banked 里补回来了。
         // 量纲不同时不许判"退化"（会把 edges 基线当成 branches 基线）
-        let regressed = !old_unit_is_edges && cand_metric(&cand) < old_covered;
+        let regressed = !old_unit_is_edges && regressed_beyond_noise(cand_metric(&cand), old_covered);
+        if !old_unit_is_edges && cand_metric(&cand) < old_covered && !regressed {
+            tracing::info!(
+                old = old_covered,
+                cand = cand_metric(&cand),
+                "覆盖回退在测量噪声内，不判退化"
+            );
+        }
         // 换血脉也要过棘轮 —— **只允许换到更好的**。
         //
         // 原逻辑在 lineage_switch 时整条跳过棘轮，理由是"池选出的另一个个体
@@ -2412,8 +2424,9 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         // 更差的只能留在池里当候选，不能顶掉现任。
         // 换血脉时，候选的有效覆盖仍必须 ≥ 现任。`cand` 就是池选出的那个个体
         // （parent 只是它的来源标记），所以直接比 cand.effective。
-        let lineage_regressed =
-            !old_unit_is_edges && lineage_switch && cand_metric(&cand) < old_covered;
+        let lineage_regressed = !old_unit_is_edges
+            && lineage_switch
+            && regressed_beyond_noise(cand_metric(&cand), old_covered);
         if lineage_regressed {
             tracing::warn!(
                 old = old_covered,
@@ -3037,6 +3050,33 @@ fn unplateaued_slots(out: &Path) -> Option<String> {
 /// 读本轮 `round_verdict.json` 的失败原因（拿不到就返回空串）。
 ///
 /// 用途：区分"这一轮没跑起来"（构建失败，可重试）和"这个目标没漏洞"（不可重试）。
+/// 构建失败时最多重试几次本轮（不吃轮次编号）。
+const BUILD_RETRIES: u32 = 2;
+
+/// 覆盖回退是否**超出测量噪声**。
+///
+/// 2026-11-21 评审 P2 实测：同一产物同一命令连跑三次，covered 在 1548/1564/1551
+/// 之间抖（约 0.2% of denominator）。棘轮原来是"任何下降都算 regression"，
+/// 这个量级足以把边缘进展判成退化（换掉精英、丢冻结站点）。
+///
+/// 容差 = 1% + 4 个计数（对 1550 的 covered 约 19 个，覆盖实测抖动）。
+/// 真实回退（比如 5%）仍然会被抓住；被容差放行的回退必须留下日志。
+fn regressed_beyond_noise(cand: u64, old: u64) -> bool {
+    if cand >= old {
+        return false;
+    }
+    let drop = old - cand;
+    drop > (old / 100).saturating_add(4)
+}
+
+/// 这一轮的失败值不值得重试（构建/基础设施类，且没超过重试预算）。
+///
+/// 单独抽出来是为了可测：原来的重试逻辑埋在 async 循环里，只能靠"跑一次 campaign"
+/// 验证，而每错一次就是 50 万 token（2026-11-21 评审要求补 driver 级测试）。
+fn should_retry_round(reason: &str, attempt: u32) -> bool {
+    reason.starts_with("build_failed") && attempt <= BUILD_RETRIES
+}
+
 fn round_failure_reason(out: &std::path::Path) -> String {
     std::fs::read_to_string(out.join("round_verdict.json"))
         .ok()
@@ -3427,12 +3467,29 @@ mod unique_tests {
 
 #[cfg(test)]
 mod tests {
-    /// 回归：所有已知 degraded reason 都必须被显式归类。
-    ///
-    /// 为什么必须表驱动：原来 5 个 reason（zero_measured / no_campaign /
-    /// k_overflow 等）全落进 `Other` → 命中硬停分支 → 基础设施抖动被当成
-    /// "没有进展"判死刑（2026-11-19 评审 P1-9）。
+    /// 回归（评审 P2）：覆盖率的测量噪声不能当成退化，但真实回退必须抓住。
     #[test]
+    fn ratchet_ignores_measurement_noise_only() {
+        // 实测抖动 1548/1564/1551 → 16 个计数，必须放过
+        assert!(!regressed_beyond_noise(1548, 1564));
+        assert!(!regressed_beyond_noise(1551, 1564));
+        // 真实回退（5%）必须抓住
+        assert!(regressed_beyond_noise(1400, 1564));
+        // 进步永远不算退化
+        assert!(!regressed_beyond_noise(1600, 1564));
+    }
+
+    /// 驱动级回归（评审 P0）：构建失败的前两次必须重试，第三次放弃；
+    /// 其它原因一次都不重试。
+    #[test]
+    fn build_failed_retries_twice_then_gives_up() {
+        assert!(should_retry_round("build_failed: build.sh 失败（exit=1）", 1));
+        assert!(should_retry_round("build_failed: x", 2));
+        assert!(!should_retry_round("build_failed: x", 3));
+        assert!(!should_retry_round("zero_measured", 1));
+        assert!(!should_retry_round("state error: build.sh 失败", 1), "前缀不对不得重试");
+    }
+
     /// 回归（评审 P0-1）：构建失败必须被判成基础设施故障（可重试），
     /// 而不是"未分级"→ 硬停 → 整轮作废。
     #[test]
@@ -3446,6 +3503,12 @@ mod tests {
         assert_ne!(classify_degraded("no_new_harness"), DegradedKind::Infra);
     }
 
+    /// 回归：所有已知 degraded reason 都必须被显式归类。
+    ///
+    /// 为什么必须表驱动：原来 5 个 reason（zero_measured / no_campaign /
+    /// k_overflow 等）全落进 `Other` → 命中硬停分支 → 基础设施抖动被当成
+    /// "没有进展"判死刑（2026-11-19 评审 P1-9）。
+    #[test]
     fn classify_degraded_covers_all_known_reasons() {
         // 基础设施没跑成 → 可重试
         for r in ["zero_measured", "no_campaign", "candidate_crash_without_measured"] {

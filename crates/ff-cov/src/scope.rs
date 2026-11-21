@@ -69,6 +69,8 @@ mod tests {
             line,
             col: 1,
             count,
+            true_count: count,
+            false_count: count,
         }
     }
 

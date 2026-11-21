@@ -876,12 +876,27 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
             let path = args.out.join("round_report.md");
             let _ = std::fs::write(&path, md.as_bytes());
             // 失败也必须给机器可读判定：driver 只认 marker_eligible，不靠 markdown 子串。
+            //
+            // **但绝不能覆盖 orchestrator 已经写好的 `build_failed:`**（2026-11-21 评审 P0）：
+            // driver 靠 `reason.starts_with("build_failed")` 决定要不要重试本轮，而
+            // `FuzzForgeError::State` 的 Display 是 `state error: {0}` —— 用它覆盖，
+            // 前缀永远丢失 → 构建失败仍然整轮作废（重试逻辑变成死代码）。
+            let vpath = args.out.join("round_verdict.json");
+            let existing = std::fs::read_to_string(&vpath)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("reason")
+                        .and_then(|r| r.as_str())
+                        .map(|s| s.to_string())
+                });
+            let preserved = preserved_failure_reason(existing.as_deref(), text);
             let _ = std::fs::write(
-                args.out.join("round_verdict.json"),
+                &vpath,
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "status": label,
                     "marker_eligible": false,
-                    "reason": text,
+                    "reason": preserved,
                 }))
                 .unwrap_or_default(),
             );
@@ -1547,8 +1562,37 @@ fn status_text(status: StageStatus) -> &'static str {
     }
 }
 
+/// 失败判定写进 `round_verdict.json` 之前，要保留 orchestrator 已经写好的
+/// `build_failed:` 前缀。
+///
+/// 为什么（2026-11-21 评审 P0）：driver 靠 `reason.starts_with("build_failed")`
+/// 决定要不要重试本轮，而 `FuzzForgeError::State` 的 Display 是 `state error: …`。
+/// 原来这里无条件用错误文本覆盖，前缀必然丢失 → 新增的重试逻辑变成死代码。
+fn preserved_failure_reason(existing: Option<&str>, fallback: String) -> String {
+    match existing {
+        Some(r) if r.starts_with("build_failed") => r.to_string(),
+        _ => fallback,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// 回归（评审 P0）：agent-round 的错误文本不能覆盖 orchestrator 写的 build_failed。
+    #[test]
+    fn build_failure_reason_survives_error_text() {
+        assert_eq!(
+            preserved_failure_reason(Some("build_failed: build.sh 失败"), "state error: x".into()),
+            "build_failed: build.sh 失败"
+        );
+        // 普通错误照旧用错误文本
+        assert_eq!(
+            preserved_failure_reason(Some("no_new_harness"), "state error: x".into()),
+            "state error: x"
+        );
+        assert_eq!(preserved_failure_reason(None, "boom".into()), "boom");
+    }
+
     use super::*;
     use ff_core::{CrateId, RoundId, TargetId};
 

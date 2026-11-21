@@ -198,14 +198,16 @@ pub fn env_assignments(build_dir: &Path) -> Vec<String> {
         // 追加而不是覆盖：交叉工具链/上游脚本可能已经设了 CPATH。
         // **`${...}` 必须放在引号外**（2026-11-21 评审 S2）：`sh_quote` 用单引号
         // 会把 `${CPATH:+...}` 变成字面量，于是"追加"从未生效、原值被整体丢掉。
+        // `env` 是命令参数位置，展开会做 word splitting —— 必须加双引号，
+        // 否则 CPATH 里一旦有空格（路径含空格的源码树）就断成两段（评审 P3）。
         env.push(format!(
-            "CPATH={}${{CPATH:+:$CPATH}}",
+            "CPATH={}\"${{CPATH:+:$CPATH}}\"",
             sh_quote(&join_path_list(&inc))
         ));
     }
     if !pc.is_empty() {
         env.push(format!(
-            "PKG_CONFIG_PATH={}${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}",
+            "PKG_CONFIG_PATH={}\"${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}\"",
             sh_quote(&join_path_list(&pc))
         ));
     }
@@ -714,7 +716,12 @@ fn repair_dangling_dev_symlinks(
 
 /// 把本轮自愈动作落到 `<build>/build_heals.json`：能力报告和人工排查都要看得见。
 pub fn record_heals(build_dir: &Path, disabled: &[String]) -> std::io::Result<()> {
+    let path = build_dir.join("build_heals.json");
     if disabled.is_empty() {
+        // **必须清掉旧记录**（2026-11-21 评审 P2）：上一轮关过后端、这一轮 Builder
+        // 重写脚本把后端打开并构建成功，旧的 build_heals.json 会让能力报告继续
+        // 报 `backends_disabled`，能力门每轮误告警。
+        let _ = std::fs::remove_file(&path);
         return Ok(());
     }
     let at = std::time::SystemTime::now()
@@ -726,7 +733,6 @@ pub fn record_heals(build_dir: &Path, disabled: &[String]) -> std::io::Result<()
         "reason": "可选后端编译失败（版本不兼容或头文件缺失）→ 自动关闭后重建；解码面因此减少，详见 capability_report",
         "at_unix": at,
     });
-    let path = build_dir.join("build_heals.json");
     std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default())
 }
 

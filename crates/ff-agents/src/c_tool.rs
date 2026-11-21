@@ -414,23 +414,46 @@ impl Tool for BuildScriptTool {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.sb.src_root().to_path_buf());
-        let out = self
-            .runner
-            .run(&ShellSpec {
-                command: crate::build_heal::build_command(&script, &build_dir),
-                cwd: self.sb.src_root().to_path_buf(),
-                timeout: BUILD_SCRIPT_TIMEOUT,
-            })
-            .await
-            .map_err(|e| ToolError::new(format!("构建脚本无法执行：{e}")))?;
-
-        if !out.success() {
-            return Err(ToolError::new(format!(
-                "构建脚本失败（exit={}）。\n{}",
-                out.status,
-                out.render()
-            )));
-        }
+        // **和编排层共用同一套自愈**（2026-11-21 评审 P2）：只注入 CPATH 是不够的 ——
+        // 版本不兼容的可选后端（SVT-AV1 0.9 没有 `SvtAv1PredStructure`）仍会让
+        // Builder 自己的验证直接失败，回到"LLM 烧 60 万 token 自己修"的老路。
+        let mut disabled: Vec<String> = Vec::new();
+        let out = loop {
+            let started = std::time::SystemTime::now();
+            let attempt = self
+                .runner
+                .run(&ShellSpec {
+                    command: crate::build_heal::build_command(&script, &build_dir),
+                    cwd: self.sb.src_root().to_path_buf(),
+                    timeout: BUILD_SCRIPT_TIMEOUT,
+                })
+                .await
+                .map_err(|e| ToolError::new(format!("构建脚本无法执行：{e}")))?;
+            if attempt.success() {
+                break attempt;
+            }
+            let script_text = std::fs::read_to_string(&script).unwrap_or_default();
+            let log =
+                crate::build_heal::diagnostic_log(&attempt.render(), &build_dir, started);
+            let flags = crate::build_heal::failing_backends(&log, &script_text);
+            let changed = if flags.is_empty() {
+                Vec::new()
+            } else {
+                crate::build_heal::disable_backends(&script, &flags).unwrap_or_default()
+            };
+            // 关不掉 / 已经关到上限 → 如实失败（错误里带输出，LLM 才修得动）
+            if changed.is_empty() || disabled.len() + changed.len() > crate::build_heal::MAX_DISABLED_BACKENDS
+            {
+                return Err(ToolError::new(format!(
+                    "构建脚本失败（exit={}）。\n{}",
+                    attempt.status,
+                    attempt.render()
+                )));
+            }
+            disabled.extend(changed);
+        };
+        // 记录自愈动作：能力报告/能力门要能看见"这一轮关掉了什么"
+        let _ = crate::build_heal::record_heals(&build_dir, &disabled);
 
         // 插桩证明：命令成功但零插桩，是本系统最贵的静默失败。
         let libs = collect_libs(&self.sb.src_root().join(BUILD_DIR));
@@ -946,11 +969,16 @@ mod tests {
         assert!(cmd.contains("-I/inc"), "{cmd}");
         assert!(cmd.contains("-DX=1"), "{cmd}");
         assert!(cmd.contains("-std=c11"), "{cmd}");
+        // 静态库必须在 `-lXXX` **之前**（2026-11-21 评审 P3）：
+        // 链接器按顺序解析未定义符号，库放在 `-lz` 之后会漏符号。
         assert!(
-            cmd.ends_with("/b/libfoo.a"),
-            "静态库必须最后，链接顺序敏感：{cmd}"
+            cmd.find("/b/libfoo.a").unwrap() < cmd.find("-lm").unwrap(),
+            "静态库必须在 -lXXX 之前：{cmd}"
         );
-        assert!(cmd.find("-lm").unwrap() < cmd.find("/b/libfoo.a").unwrap());
+        assert!(
+            cmd.find("/b/libfoo.a").unwrap() < cmd.find("-lz").unwrap(),
+            "静态库必须在 -lz 之前：{cmd}"
+        );
     }
 
     #[test]
@@ -1069,6 +1097,45 @@ mod tests {
         let tool = BuildScriptTool::new(f.sb.clone(), runner, None);
         let err = tool.invoke(&json!({})).await.unwrap_err();
         assert!(err.0.contains("构建脚本失败"), "{:?}", err.0);
+    }
+
+    /// 回归（评审 P2）：Builder 自己的验证也必须享受"可选后端降级"自愈。
+    ///
+    /// 以前 `run_and_check_build_script` 只注入 CPATH：版本不兼容的后端
+    /// （SVT-AV1 0.9 没有 `SvtAv1PredStructure`）照样让工具直接失败，
+    /// Builder 只能再烧几十万 token 自己修。
+    #[tokio::test]
+    async fn build_script_tool_disables_incompatible_backend_and_retries() {
+        let f = Fixture::new("healsvt");
+        let script = f.sb.src_root().join("build/build.sh");
+        std::fs::write(&script, "cmake -DWITH_SvtEnc=ON -DWITH_Foo=ON\n").unwrap();
+        std::fs::write(f.sb.src_root().join("build/libfoo.a"), b"x").unwrap();
+        std::fs::write(
+            f.sb.src_root().join("build/facts.json"),
+            r#"{"libs":[],"include_dirs":[],"defines":[],"c_std":null,"link_flags":[],"manifest_sha256":"t"}"#,
+        )
+        .unwrap();
+        let bad = ShellOutput {
+            status: 1,
+            stderr: "/x/libheif/plugins/encoder_svt.cc:943:37: error: use of undeclared identifier 'SvtAv1PredStructure'".into(),
+            ..Default::default()
+        };
+        let runner = Arc::new(ScriptedRunner::new(vec![bad, ok()]));
+        let dyn_runner: Arc<dyn CommandRunner> = runner.clone();
+        let tool = BuildScriptTool::new(f.sb.clone(), dyn_runner, None);
+        let msg = tool.invoke(&json!({})).await.expect("自愈后应当成功");
+        assert!(msg.contains("构建成功"), "{msg}");
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(
+            text.contains("-DWITH_SvtEnc=OFF"),
+            "必须把不兼容的后端关掉：{text}"
+        );
+        assert!(
+            text.contains("-DWITH_Foo=ON"),
+            "没有失败的开关不能动：{text}"
+        );
+        // 第二次调用才能成功（第一次失败 → 关后端 → 重试）
+        assert!(runner.seen().len() >= 2, "{:?}", runner.seen());
     }
 
     #[tokio::test]

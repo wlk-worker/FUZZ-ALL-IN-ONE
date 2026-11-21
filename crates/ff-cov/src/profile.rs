@@ -33,14 +33,35 @@ pub struct FunctionCov {
     pub branches_covered: u32,
 }
 
-/// 一个分支的覆盖情况。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// 一个分支区域的覆盖情况。
+///
+/// **口径**（2026-11-21 评审 P1，必须写清否则报告会误导）：
+/// - `count` = 两个方向里较大的执行次数 = 这个**区域**有没有被执行到（region 触达）。
+/// - `true_count` / `false_count` = 两个方向各自的执行次数，**方向信息不能丢**：
+///   `true=0,false=5` 的区域是"走到了但 true 分支从未执行"，那正是最可能藏 bug 的方向。
+/// - 因此"gap"的判定用 `has_untaken_direction()`（任一方向为 0 = 有洞），
+///   比只看 `count == 0` 更保守 —— 本项目硬约束是宁可多报 gap，也不能漏。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BranchCov {
     pub function: String,
     pub file: String,
     pub line: u32,
     pub col: u32,
+    /// 区域执行次数（两个方向取最大）
     pub count: u64,
+    /// true 方向的执行次数（旧 profile.json 没有这个字段，serde 默认 0）
+    #[serde(default)]
+    pub true_count: u64,
+    /// false 方向的执行次数
+    #[serde(default)]
+    pub false_count: u64,
+}
+
+impl BranchCov {
+    /// 任一方向没走到，就算"有未覆盖的方向"（gap 判定用它，比 count==0 保守）。
+    pub fn has_untaken_direction(&self) -> bool {
+        self.true_count == 0 || self.false_count == 0
+    }
 }
 
 /// 一个聚合层级的一行。
@@ -169,7 +190,8 @@ impl CoverageProfile {
     /// branch 级：按"函数内未覆盖分支"聚合，未覆盖多的在前。
     pub fn blockers(&self, limit: usize) -> Vec<BranchBlocker> {
         let mut map: BTreeMap<(String, String), BranchBlocker> = BTreeMap::new();
-        for b in self.branches.iter().filter(|b| b.count == 0) {
+        // gap = 任一方向没走到（比 `count == 0` 保守：只走 false 的区域也算有洞）
+        for b in self.branches.iter().filter(|b| b.has_untaken_direction()) {
             let key = (b.function.clone(), b.file.clone());
             let e = map.entry(key).or_insert(BranchBlocker {
                 function: b.function.clone(),
@@ -580,10 +602,9 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                     // 了，把它当 gap 会让 guidance 去追不存在的洞，白烧 token。
                     // 取 max 而不是加：`count` 的语义是"该区域被执行过多少次"，
                     // 不是两个方向之和。
-                    let bcount = arr[4]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .max(arr[5].as_u64().unwrap_or(0));
+                    let true_count = arr[4].as_u64().unwrap_or(0);
+                    let false_count = arr[5].as_u64().unwrap_or(0);
+                    let bcount = true_count.max(false_count);
                     let file_idx = arr[6].as_u64().unwrap_or(0) as usize;
                     // 关键：分支的文件下标索引的是函数自己的 filenames，
                     // 只有函数没带 filenames 时才回退到顶层 files（两套下标空间）。
@@ -611,6 +632,8 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                         line,
                         col,
                         count: bcount,
+                        true_count,
+                        false_count,
                     });
                 }
             }
@@ -827,6 +850,8 @@ pub fn count_direction_hits(text: &str, branches: &[BranchCov]) -> (usize, usize
                 line: 152,
                 col: 6,
                 count: 3,
+                true_count: 3,
+                false_count: 3,
             },
             BranchCov {
                 function: "json_object_put".into(),
@@ -834,6 +859,8 @@ pub fn count_direction_hits(text: &str, branches: &[BranchCov]) -> (usize, usize
                 line: 1147,
                 col: 7,
                 count: 0, // 未覆盖
+                true_count: 0,
+                false_count: 0,
             },
         ];
         let (total, hit) = count_direction_hits(guidance, &branches);
@@ -865,7 +892,7 @@ mod tests {
                 "filenames": ["/w/targets/demo/src/lib.rs"],
                 "count": 10,
                 "regions": [[5,1,5,20,10,0,0,0],[6,1,6,10,0,0,0,0]],
-                "branches": [[5,5,5,20,10,0,0,0,4],[6,3,6,10,0,0,0,0,4]]
+                "branches": [[5,5,5,20,10,10,0,0,4],[6,3,6,10,0,0,0,0,4]]
               },
               {
                 "name": "demo::Vec::pop",
@@ -916,6 +943,33 @@ mod tests {
         assert_eq!(blockers.len(), 2);
         // cancel: push 1 uncovered, pop 1 uncovered，顺序按函数名
         assert_eq!(blockers.iter().map(|b| b.uncovered).sum::<u32>(), 2);
+    }
+
+    /// 回归（评审 P1）：**只走了 false 方向的区域仍然是一个 gap**。
+    ///
+    /// 这类区域已经"被执行到"（count>0），但 true 分支从未执行 —— 那正是最可能
+    /// 藏 bug 的方向；把它算成"已覆盖"等于主动漏掉它。
+    #[test]
+    fn false_only_region_is_still_a_gap() {
+        let json = r#"{"data":[{
+            "files":[{"filename":"/x/src/a.cc"}],
+            "functions":[{"name":"f","count":1,
+                "filenames":["/x/src/a.cc"],
+                "branches":[[10,2,10,3,0,5,0,0,2],[11,2,11,3,5,0,0,0,2],[12,2,12,3,5,5,0,0,2]]}]
+        }]}"#;
+        let p = parse_export(json, "/x/src/").expect("parse");
+        assert_eq!(p.branches.len(), 3);
+        // 区域触达：三条都被执行到（count>0）
+        assert_eq!(p.branch_totals(), (3, 3));
+        // 方向口径：只有第三条两个方向都走过 → 前两条是 gap
+        let gaps: Vec<&BranchCov> = p
+            .branches
+            .iter()
+            .filter(|b| b.has_untaken_direction())
+            .collect();
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        // blockers 必须把这两条都算成未覆盖方向
+        assert_eq!(p.blockers(10).iter().map(|b| b.uncovered).sum::<u32>(), 2);
     }
 
     #[test]

@@ -114,10 +114,13 @@ impl BuildFacts {
     }
 
     pub fn link_args(&self) -> Vec<String> {
+        // **静态库必须排在 `-lXXX` 之前**（2026-11-21 评审 P3）：链接器按出现顺序
+        // 解析未定义符号，`-lz libheif.a` 里 libheif.a 引用 zlib 的符号永远解不开
+        // （harness 恰好没拉到那些对象时不暴露，属潜在故障）。
+        let mut v: Vec<String> = self.libs.iter().map(|p| p.display().to_string()).collect();
         // **唯一渲染路径**：rpath 与系统库补齐都在 `complete_link_flags` 里，
-        // harness 与覆盖率共用（2026-11-21 评审：覆盖率自己拼 link_flags 时
-        // 只加了 rpath、没补系统库 → `undefined reference to deflate` 这个隐患一直存在）。
-        let v = complete_link_flags(&self.link_flags);
+        // harness 与覆盖率共用（覆盖率自己拼 link_flags 时只加了 rpath、没补系统库）。
+        v.extend(complete_link_flags(&self.link_flags));
         // **补齐常见系统库**（2026-11-20 实测）：
         // `facts.json` 由 build.sh（LLM 写的）产出，`link_flags` 常常只列
         // `-ldl -lpthread -lm -lstdc++`，而库里的 TU 可能引用 zlib：
@@ -130,8 +133,6 @@ impl BuildFacts {
         // 悬空 `.so` 软链的修复**不在**这里做（2026-11-21 评审：`link_args()` 是
         // 纯渲染 getter，塞文件系统副作用会让测试/报告/dry-run 都去改磁盘）。
         // 由调用方在链接前显式调用 `ff_agents::build_heal::repair_link_dirs`。
-        let mut v = v;
-        v.extend(self.libs.iter().map(|p| p.display().to_string()));
         v
     }
 
@@ -362,14 +363,18 @@ mod tests {
     }
 
     #[test]
-    fn link_args_put_libs_last() {
+    fn link_args_put_libs_before_library_flags() {
         let args = facts().link_args();
-        // 不变量：**归档必须最后**（链接器按顺序解析，库放在前面会漏符号）
-        assert_eq!(
-            args.last().map(|s| s.as_str()),
-            Some("/b/libfoo.a"),
-            "归档必须是最后一个参数：{args:?}"
-        );
+        // 不变量：**归档必须在 `-lXXX` 之前**（2026-11-21 评审 P3）。
+        // 链接器按出现顺序解析未定义符号：`-lz libheif.a` 里 libheif.a 引用 zlib 的
+        // 符号永远解不开。原来断言"归档最后"是错的，只是因为 harness 恰好没拉到
+        // 那些对象才没暴露。
+        let lib_pos = args.iter().position(|a| a == "/b/libfoo.a").expect("归档必须在");
+        let l_pos = args
+            .iter()
+            .position(|a| a.starts_with("-l"))
+            .expect("必须有 -lXXX");
+        assert!(lib_pos < l_pos, "归档必须在 -lXXX 之前：{args:?}");
         // facts 自带的 flag 必须在
         assert!(args.contains(&"-lz".to_string()), "{args:?}");
         assert!(args.contains(&"-lm".to_string()), "{args:?}");
