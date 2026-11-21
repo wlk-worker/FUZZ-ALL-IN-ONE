@@ -424,6 +424,27 @@ async fn run_ff_env(
     // 对同步死锁/执行器卡死不可靠；用父进程轮询心跳做真正的兜底。
     let stale_after = heartbeat_stale_secs();
     let started = tokio::time::Instant::now();
+    // **输出静默看门狗**（2026-11-21 实测）：心跳看门狗看不到"卡在派活前"的死锁 ——
+    // 轮级心跳由 ticker 每 30s 照写，而 agent-round 自己一行日志都不出（实测卡了
+    // 20+ 分钟：CPU 0、无 socket、无 session）。这里额外盯**父进程 stdout 指向的文件**
+    // （campaign 日志）有没有长大：超过 FF_SILENCE_SECS（默认 900s）没长一个字节就 kill。
+    // 只要 stdout 不是文件（终端/管道），这项自动跳过，不影响交互式使用。
+    let silence_after = std::time::Duration::from_secs(
+        std::env::var("FF_SILENCE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(900),
+    );
+    let log_path: Option<PathBuf> = std::fs::read_link("/proc/self/fd/1")
+        .ok()
+        .filter(|p| p.starts_with("/"));
+    let mut seen_len: u64 = log_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut last_growth = tokio::time::Instant::now();
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
             Ok(Ok(status)) => return Ok(status.success()),
@@ -435,6 +456,20 @@ async fn run_ff_env(
                         "子命令超时（{}s）：已 kill 子进程及其后代，本轮判失败",
                         timeout.as_secs()
                     )));
+                }
+                // 输出静默检查：日志文件一个字都没长大 → 判定卡死
+                if let Some(lp) = &log_path {
+                    let len = std::fs::metadata(lp).map(|m| m.len()).unwrap_or(seen_len);
+                    if len != seen_len {
+                        seen_len = len;
+                        last_growth = tokio::time::Instant::now();
+                    } else if last_growth.elapsed() >= silence_after {
+                        kill_child_tree(&mut child).await;
+                        return Err(FuzzForgeError::State(format!(
+                            "子命令 {}s 没有任何输出增长（疑似死锁）：已 kill 子进程及其后代",
+                            silence_after.as_secs()
+                        )));
+                    }
                 }
                 if let Some(hb) = &heartbeat {
                     if heartbeat_stale(hb, stale_after, started) {
