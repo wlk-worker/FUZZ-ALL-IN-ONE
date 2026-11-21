@@ -436,6 +436,28 @@ fn env_u64(name: &str, default: u64) -> u64 {
 ///
 /// 默认取片长的 1/4，下限 30s、上限 1200s：zune-jpeg 单条解码 ~71ms，
 /// 30s 足够宽松；真挂住的输入能在片内被单独识别而不是拖死整片。
+/// 复制一份命令，把 `-max_total_time=` 换成指定时长（其余参数原样）。
+///
+/// 用于"同一片内续跑"：argv 由 `fuzz_argv()` 一次生成，续跑只改时长，
+/// 不重新拼参数，避免两种拼法漂移。
+fn cmd_with_duration(base: &CommandSpec, spec: &CampaignSpec, duration: Duration) -> CommandSpec {
+    let mut c = base.clone();
+    let want = format!("-max_total_time={}", duration.as_secs().max(1));
+    if let Some(pos) = c.args.iter().position(|a| a.starts_with("-max_total_time=")) {
+        c.args[pos] = want;
+    } else {
+        c.args.push(want);
+    }
+    // 单输入超时也要跟着本片时长走（否则续跑时 timeout 还是老值）
+    let to = format!("-timeout={}", input_timeout_secs(duration.as_secs().max(1)));
+    if let Some(pos) = c.args.iter().position(|a| a.starts_with("-timeout=")) {
+        c.args[pos] = to;
+    }
+    // 规格里没用到 spec 的其他字段，占位保持签名清晰
+    let _ = spec;
+    c
+}
+
 fn input_timeout_secs(duration_secs: u64) -> u64 {
     // 默认片长的一半，夹在 [30, 1200]：短片（30~60s）里 timeout≈片长，等价于
     // "不单独判超时"（本来也没有检测价值）；长片里给真正的挂住输入留出识别窗口。
@@ -722,7 +744,12 @@ pub fn confirm_crash_artifacts(
 }
 
 pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
-    let secs = spec.duration.as_secs().max(1);
+    fuzz_argv_for(spec, spec.duration)
+}
+
+/// 同 [`fuzz_argv`]，但可以指定本片的实际时长（用于"崩溃早退后把剩余时间补回来"）。
+pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
+    let secs = duration.as_secs().max(1);
     let mut args = vec![
         format!("-max_total_time={secs}"),
         "-print_final_stats=1".to_string(),
@@ -811,11 +838,38 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             CommandSpec::new(bin, &spec.cwd)
                 .timeout(spec.duration + Duration::from_secs(120))
         };
+        // libFuzzer 参数（含 corpus 位置参数、artifact 前缀、-max_total_time…）
+        // 必须在这里拼好；续跑只改时长（见下面的 cmd_with_duration）。
         for arg in fuzz_argv(&spec) {
             cmd = cmd.arg(arg);
         }
-
-        let out = run_command(&cmd, Some(&stdout_log), Some(&stderr_log)).await?;
+        // **崩溃早退要把时间还给这一片**（2026-11-21 实测）：libFuzzer 非 fork 模式
+        // 遇到第一个 crash 就退出，而一片预算是 148s —— 实测 20~40s 就退出，
+        // 24 片下来真正 fuzz 的时间不足预算的三分之一。
+        // 这里在同一片内重跑，把"没花完的时间"继续用掉（上限 3 次续跑，防同一确定性
+        // crash 无限重放）；语料/归因口径完全不变（还是这一片、这一份 corpus）。
+        let mut remaining = spec.duration;
+        let mut out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
+        let mut restarts = 0u32;
+        loop {
+            let crashed_early = !matches!(out.kind, ProcessKind::Exited(0))
+                && crash_artifacts_in(&spec.artifact_root) > 0;
+            let spent = out.duration;
+            // 剩余时间不足本片的 1/4（或不足 5s）就不再续跑：续跑一次要付进程启动成本。
+            let floor = std::cmp::max(spec.duration / 4, Duration::from_secs(5));
+            if !crashed_early || restarts >= 3 || remaining <= spent + floor {
+                break;
+            }
+            remaining -= spent;
+            restarts += 1;
+            tracing::warn!(
+                slice,
+                restarts,
+                remaining_secs = remaining.as_secs(),
+                "本片崩溃早退：把剩余时间还给同一片（不换片、不换 corpus）"
+            );
+            out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
+        }
         slices_run += 1;
 
         let stdout = read_tail(&stdout_log, 128 * 1024).unwrap_or_default();
@@ -1312,6 +1366,43 @@ exit 77
             "panic 位置要能拿到: {:?}",
             b.panic_at
         );
+    }
+
+    /// 回归（2026-11-21 实测）：libFuzzer 非 fork 模式遇 crash 立刻退出，
+    /// 一片 148s 只用了 20~40s。必须**在同一片内续跑**，把剩余时间用完。
+    #[tokio::test]
+    async fn crash_early_restarts_same_slice() {
+        let dir = base("restart");
+        // 脚本：每次运行写一个 artifact、打一行统计、以 1 退出（模拟 crash 早退）
+        // 计数文件用绝对路径写死：脚本运行时的 cwd/env 不可控。
+        let counter = dir.join("count");
+        let body = format!(
+            r##"#!/bin/bash
+prefix=""
+for a in "$@"; do case "$a" in -artifact_prefix=*) prefix="${{a#-artifact_prefix=}}";; esac; done
+[ -n "$prefix" ] && mkdir -p "$prefix" && touch "$prefix/crash-$$"
+echo run >> "{}"
+echo "stat::number_of_executed_units: 10"
+exit 1
+"##,
+            counter.display()
+        );
+        let path = script(&dir, "crashy.sh", &body);
+        let mut s = spec(path, &dir, "0007", 1);
+        s.duration = Duration::from_secs(5);
+        s.slices = 1;
+        let out = run_campaign_set(vec![s]).await.expect("set");
+        let o = &out[0];
+        let runs = std::fs::read_to_string(dir.join("count"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(
+            runs >= 2,
+            "崩溃早退必须续跑同一片（实际只跑了 {runs} 次）: {o:?}"
+        );
+        assert_eq!(o.slices_run, 1, "续跑不增加切片数: {o:?}");
+
     }
 
     #[tokio::test]
