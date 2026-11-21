@@ -44,6 +44,91 @@ pub fn extract(src_root: &Path) -> String {
 ///
 /// "公共"的判定：路径里含 `include` / `api` / `public` 目录段（大小写不敏感）。
 /// 只扫头文件，不扫 `.c/.cc`（实现文件里的 static 函数不是 API）。
+/// 公共头文件里声明过的 struct 名（`typedef struct X {…} X;` / `struct X;`）。
+///
+/// 用途：`fabricated_struct_violation` 的门不能把**公开类型**当成"伪造库内部状态"。
+/// 2026-11-21 实测：`struct heif_image_tiling t;` 被误判 → 整轮 harness 被 gate 隔离
+/// → no_campaign → failed（还烧掉一次 harness 生成）。而 `heif_image_tiling` 就声明在
+/// `libheif/api/libheif/heif_tiling.h` 里，是 `heif_image_handle_get_image_tiling`
+/// 的 out 参数类型 —— 完全合法。
+pub fn extract_c_structs(src_root: &Path) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for text in public_header_texts(src_root) {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while let Some(pos) = text[i..].find("struct ") {
+            let at = i + pos + "struct ".len();
+            let mut j = at;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &text[at..j];
+            if name.is_empty() {
+                i = at;
+                continue;
+            }
+            // 必须真的是声明/定义：后面跟 `{` 或 `;`（跳过 `struct X* p` 这种用法）
+            let mut k = j;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t' || bytes[k] == b'\n') {
+                k += 1;
+            }
+            if k < bytes.len() && (bytes[k] == b'{' || bytes[k] == b';') {
+                names.insert(name.to_string());
+            }
+            i = j.max(at);
+        }
+    }
+    names
+}
+
+/// 公共头文件的文本（`include` / `api` / `public` 目录段，大小写不敏感）。
+fn public_header_texts(src_root: &Path) -> Vec<String> {
+    const SKIP_DIRS: [&str; 10] = [
+        "build", "cmake-build", "target", ".git", "test", "tests", "example", "examples",
+        "fuzz", "fuzzing",
+    ];
+    let mut out = Vec::new();
+    let mut stack = vec![src_root.to_path_buf()];
+    let mut guard = 0usize;
+    while let Some(dir) = stack.pop() {
+        guard += 1;
+        if guard > 4000 {
+            break;
+        }
+        let Ok(it) = std::fs::read_dir(&dir) else { continue };
+        for e in it.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let skip = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| SKIP_DIRS.contains(&n))
+                    .unwrap_or(false);
+                if !skip {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+            if !matches!(ext, "h" | "hpp" | "hxx" | "hh") {
+                continue;
+            }
+            let pl = p.to_string_lossy().to_ascii_lowercase();
+            let public = pl.contains("/include/")
+                || pl.contains("/api/")
+                || pl.contains("/public/")
+                || pl.ends_with("/include");
+            if !public {
+                continue;
+            }
+            if let Ok(t) = std::fs::read_to_string(&p) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 pub fn extract_c(src_root: &Path) -> Vec<String> {
     const SKIP_DIRS: [&str; 10] = [
         "build", "cmake-build", "target", ".git", "test", "tests", "example", "examples",

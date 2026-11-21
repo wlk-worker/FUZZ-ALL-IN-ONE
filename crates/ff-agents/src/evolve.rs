@@ -1115,6 +1115,19 @@ pub fn variant_status(gain: u64, deepen_gain: u64, loss: u64, site_targets: u64,
 /// 只允许通过 API 拿到指针；`struct foo v;` 这种本地实例等于自己编造库状态，
 /// 会让 memmove/解引用基于假字段，产出全是假崩溃（2026-11-15 实测）。
 pub fn fabricated_struct_violation(src: &str) -> Option<String> {
+    fabricated_struct_violation_with_public(src, &std::collections::BTreeSet::new())
+}
+
+/// 带"公开类型白名单"的版本：只要该 struct 声明在**公共头文件**里，就不算伪造。
+///
+/// 2026-11-21 实测：`struct heif_image_tiling t;` 被判"手工伪造库内部 struct" →
+/// 整轮唯一 harness 被 gate 隔离 → no_campaign → 整轮 failed。而它声明在
+/// `libheif/api/libheif/heif_tiling.h`，是 `heif_image_handle_get_image_tiling`
+/// 的 out 参数类型。**误伤一个合法 harness，比放过一个可疑 harness 贵得多**。
+pub fn fabricated_struct_violation_with_public(
+    src: &str,
+    public: &std::collections::BTreeSet<String>,
+) -> Option<String> {
     // harness 自己定义过的 struct 不算（那是它自己的类型）。
     let mut own: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let bytes = src.as_bytes();
@@ -1154,7 +1167,7 @@ pub fn fabricated_struct_violation(src: &str) -> Option<String> {
         let at = i + pos;
         let (name, mut j) = read_ident(src, at + "struct ".len());
         i = at + 7;
-        if name.is_empty() || own.contains(&name) {
+        if name.is_empty() || own.contains(&name) || public.contains(&name) {
             continue;
         }
         // 跳过空白，看是否 '*'（指针 → 允许）
@@ -1185,7 +1198,7 @@ pub fn fabricated_struct_violation(src: &str) -> Option<String> {
     for pat in ["malloc(sizeof(struct ", "calloc(1, sizeof(struct ", "calloc(sizeof(struct "] {
         if let Some(p0) = src.find(pat) {
             let (name, _) = read_ident(src, p0 + pat.len());
-            if !name.is_empty() && !own.contains(&name) {
+            if !name.is_empty() && !own.contains(&name) && !public.contains(&name) {
                 return Some(format!("{name} (malloc)"));
             }
         }
@@ -2400,6 +2413,26 @@ void harness(const uint8_t *data, size_t size)
     }
 
     #[test]
+    /// 回归（2026-11-21 实测）：**公共头文件里声明过的 struct 不算伪造**。
+    ///
+    /// 场景：`struct heif_image_tiling t;` 是 `heif_image_handle_get_image_tiling`
+    /// 的合法 out 参数，却曾被 gate 判"手工伪造库内部 struct"→ 整轮唯一 harness
+    /// 被隔离 → no_campaign → failed。
+    #[test]
+    fn public_struct_from_header_is_not_fabricated() {
+        use std::collections::BTreeSet;
+        let src = "void f(void){ struct heif_image_tiling t; memset(&t, 0, sizeof(t)); }";
+        // 没有白名单时仍按旧逻辑判违规（防止把内部类型放进来）
+        assert!(fabricated_struct_violation(src).is_some());
+        // 声明在公共头里 → 放行
+        let mut public = BTreeSet::new();
+        public.insert("heif_image_tiling".to_string());
+        assert!(fabricated_struct_violation_with_public(src, &public).is_none());
+        // 真正内部的类型（不在公共头）依旧要拦
+        let src2 = "void g(void){ struct heif_internal_ctx c; }";
+        assert!(fabricated_struct_violation_with_public(src2, &public).is_some());
+    }
+
     fn fabricated_internal_struct_is_rejected_but_pointers_are_fine() {
         // 伪造值实例 → 必须检出
         let bad = "void harness(const uint8_t*d,size_t n){ struct array_list fake; memset(&fake,0,sizeof(fake)); array_list_del_idx(&fake,0,0); }";

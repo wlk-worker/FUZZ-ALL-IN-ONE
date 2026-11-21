@@ -9642,6 +9642,8 @@ impl RoundDispatcher {
         // 之前它在 `if let Some(ep) = elite_src_path` 内层 → fresh_entry 模式（elite=None）
         // 和首轮（无精英）都完全跳过（2026-11-15 webp r3 实测：整轮零拒绝记录）。
         if self.ctx.toolbox.lang.source_ext() == "c" {
+            // 公共头里声明过的类型不算"伪造库内部状态"（2026-11-21 实测误伤）
+            let public_structs = crate::api_surface::extract_c_structs(&self.cfg.src);
             let before_fab = admitted.len();
             admitted.retain(|k| {
                 let id0: &String = &k.0;
@@ -9654,7 +9656,9 @@ impl RoundDispatcher {
                 let Ok(text) = std::fs::read_to_string(&src) else {
                     return true;
                 };
-                if let Some(bad) = crate::evolve::fabricated_struct_violation(&text) {
+                if let Some(bad) =
+                    crate::evolve::fabricated_struct_violation_with_public(&text, &public_structs)
+                {
                     tracing::warn!(
                         step = "gate:fabricated_struct",
                         id = %id0,
