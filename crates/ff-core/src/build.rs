@@ -278,10 +278,16 @@ mod tests {
             "coverage_c.rs 里有裸的 `link_flags.join(\" \")`：\
              必须改成先过 rpath_args（否则 fuzz_cov 会 exit=127，覆盖率永远 null）"
         );
-        // 必须真的调用 rpath_args
+        // 必须真的走共享渲染（`complete_link_flags` 内部含 rpath + 系统库补齐）。
+        // 2026-11-21 评审之后覆盖率改走 `complete_link_flags`，比单用 rpath_args 更严：
+        // 它连 "-lz 之类系统库" 也补上（覆盖率链接行以前缺这些 → undefined reference to deflate）。
         assert!(
-            src.contains("rpath_args"),
-            "coverage_c.rs 的链接行没有用 rpath_args"
+            src.contains("complete_link_flags("),
+            "coverage_c.rs 的链接行没有走 complete_link_flags（rpath/系统库都会丢）"
+        );
+        assert!(
+            !src.contains("rpath_args("),
+            "coverage_c.rs 不该再自己拼 rpath —— 统一走 complete_link_flags"
         );
     }
 

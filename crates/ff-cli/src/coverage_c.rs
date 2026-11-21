@@ -622,19 +622,8 @@ pub fn paths(src: &Path, cov_root: &Path, id: &str) -> CovPaths {
 /// 与 `build_script()` 的区别只在参数来源：这里每个 TU 都带它自己那套
 /// `-D/-I/-std/-fPIC/-fvisibility`，所以 `#if ENABLE_PLUGIN_LOADING` 这类
 /// 私有宏不会丢（那正是 `undefined reference to error_dlopen` 的根因）。
-pub fn build_script_from_plan(
-    src: &Path,
-    id: &str,
-    compiler: &Path,
-    _include_args: &[String],
-    units: &[CovUnit],
-    link_flags: &[String],
-) -> Option<String> {
-    if units.is_empty() {
-        return None;
-    }
-    let p = paths(src, &src.join("build"), id);
-    let cov_dir = src.join("build").join("cov");
+/// 覆盖率编译参数的公共部分（`FF_COV_CFLAGS` 是给调用方的逃逸开关）。
+fn cov_flags() -> String {
     let mut flags = COV_CFLAGS.join(" ");
     if let Ok(extra) = std::env::var("FF_COV_CFLAGS") {
         let extra = extra.trim();
@@ -643,21 +632,35 @@ pub fn build_script_from_plan(
             flags.push_str(extra);
         }
     }
+    flags
+}
+
+/// **覆盖率脚本的唯一渲染器**（2026-11-21 评审 R-1）。
+///
+/// 原来 `build_script_from_plan` 与 `build_script` 各写一份约 100 行的骨架，
+/// 本次修的每个点都要在两处各贴一遍（"散点接线"的温床），而且两份已经开始漂移
+/// （一份有 TU 守恒告警、一份有零编译行硬失败）。现在骨架只有一份：
+/// `set -eu` → deps 的 CPATH → 库级缓存/串行锁 → 编译行 → `ar` → 链接行。
+/// 调用方只负责"给出编译行 + 指纹 + sanitizer 集合"。
+fn render_cov_script(
+    src: &Path,
+    id: &str,
+    compiler: &Path,
+    include_args: &[String],
+    link_flags: &[String],
+    fingerprint: &str,
+    compile_lines: Vec<String>,
+    san_flags: &str,
+) -> Option<String> {
+    if compile_lines.is_empty() {
+        return None;
+    }
+    let p = paths(src, &src.join("build"), id);
+    let cov_dir = src.join("build").join("cov");
     let marker = cov_dir.join("lib_done_marker");
     let lock = cov_dir.join("lib_lock");
     let lk = lock.display();
-    // **计划指纹**：marker 里存它，参数一变就强制重建（评审 P0-2）
-    let fp = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        for u in units {
-            u.stem.hash(&mut h);
-            u.workdir.hash(&mut h);
-            u.argv.hash(&mut h);
-        }
-        format!("{:x}", h.finish())
-    };
+    let fp = fingerprint;
 
     let mut s = String::from("set -eu\n");
     // 私有依赖前缀的头文件搜索路径（多架构/版本化子目录）必须带进覆盖率构建，
@@ -667,15 +670,18 @@ pub fn build_script_from_plan(
         s.push('\n');
     }
     s.push_str(&format!("mkdir -p '{}'\n", cov_dir.display()));
+    // **库级缓存 + 串行锁**（2026-11-18 实测 k=4 卡死）：k 路 harness 会重编同一批
+    // TU 并写同一个 libcov.a，并发写既慢又有覆盖风险。第一个进程持锁建库，
+    // 其余等 libcov.a 出现（最多 20 分钟）后只链接。
     s.push_str(&format!(
         "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; else LIB_OK=0; rm -f '{mk}'; fi\n",
         lib = p.lib.display(),
         mk = marker.display(),
         fp = fp,
     ));
-    s.push_str(&format!(
-        "if [ \"$LIB_OK\" = 0 ]; then WAIT_SECS=0; while ! mkdir '{lk}' 2>/dev/null; do\n"
-    ));
+    s.push_str("if [ \"$LIB_OK\" = 0 ]; then WAIT_SECS=0; while ! mkdir '");
+    s.push_str(&lk.to_string());
+    s.push_str("' 2>/dev/null; do\n");
     s.push_str(&format!(
         "    if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; break; fi\n",
         lib = p.lib.display(),
@@ -685,6 +691,7 @@ pub fn build_script_from_plan(
     s.push_str("    WAIT_SECS=$((WAIT_SECS + 5))\n");
     s.push_str("    if [ \"$WAIT_SECS\" -ge 1200 ]; then echo 'coverage: 等插桩库超时(1200s)' >&2; exit 1; fi\n");
     s.push_str("    sleep 5\n  done\nfi\n");
+    // **拿锁后必须复查 marker**：别人可能已经建好库，本进程不该再全量重编。
     s.push_str(&format!(
         "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; fi\n",
         lib = p.lib.display(),
@@ -694,172 +701,8 @@ pub fn build_script_from_plan(
     s.push_str(&format!(
         "if [ \"$LIB_OK\" = 0 ]; then\n  trap 'rmdir \"{lk}\" 2>/dev/null || true' EXIT\n"
     ));
-    // 每个 TU：cd 到它的真实 workdir，用它自己的 argv
-    // 重建前清空 cov/*.o（评审 P1）：ar 用 glob，陈旧对象会以"错的宏"
-    // 形式混进档案，把根因藏回去。
-    s.push_str(&format!("  rm -f '{}'/*.o\n", cov_dir.display()));
-    for u in units {
-        // 逐参数引用（残留 1）：路径/宏值含空格时不会被 shell 再切一次
-        let args = u.argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ");
-        s.push_str(&format!(
-            "( cd '{}' && '{}' {args} {flags} -o '{}/{}.o' )\n",
-            u.workdir.display(),
-            compiler.display(),
-            cov_dir.display(),
-            u.stem,
-        ));
-    }
-    s.push_str(&format!(
-        "  rm -f '{lib}' && ar rcs '{lib}' '{}'/*.o\n",
-        cov_dir.display(),
-        lib = p.lib.display(),
-    ));
-    s.push_str(&format!(
-        "  printf '%s' '{fp}' > '{mk}'\n  rmdir '{lk}' 2>/dev/null || true\nfi\n",
-        mk = marker.display(),
-        fp = fp,
-    ));
-    // 链接行：sanitizer 集合从 argv 收集（fuzzer-no-link → fuzzer）
-    let mut san: Vec<String> = collect_sanitizers(units).into_iter().collect();
-    san.retain(|s| s != "fuzzer-no-link");
-    if !san.iter().any(|s| s == "fuzzer") {
-        san.push("fuzzer".to_string());
-    }
-    san.sort();
-    let san_flags = format!("-fsanitize={}", san.join(","));
-    // **覆盖率链接行也必须带 rpath**（2026-11-21 实测）：
-    // 之前只给 `BuildFacts::link_args()` 加了 rpath（harness 链接走那条），
-    // 而这里自己拼 `link_flags` → `fuzz_cov_XXXX` 仍然：
-    //   `error while loading shared libraries: libde265.so.0` → exit=127
-    // → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
-    // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
-    // 同一批 `-L` 目录里的悬空 dev 软链也要先修（`libdav1d.so -> libdav1d.so.5` 之类），
-    // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
-    for w in ff_agents::build_heal::repair_link_dirs(link_flags) {
-        tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
-    }
-    // 与 harness 共用同一套渲染（含系统库补齐），见 `complete_link_flags`
-    let link_parts = ff_core::build::complete_link_flags(link_flags);
-    let links = link_parts.join(" ");
-    s.push_str(&format!(
-        "'{}' {flags} {san_flags} {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
-         -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
-        compiler.display(),
-        p.bin.display(),
-        src.join("build").display(),
-        p.lib.display(),
-        inc = _include_args.join(" "),
-    ));
-    Some(s)
-}
-
-pub fn build_script(
-    src: &Path,
-    id: &str,
-    compiler: &Path,
-    include_args: &[String],
-    stems: &[String],
-    link_flags: &[String],
-) -> Option<String> {
-    if stems.is_empty() {
-        return None;
-    }
-    let p = paths(src, &src.join("build"), id);
-    let cov_dir = src.join("build").join("cov");
-    // 逃逸开关：调用方补编译参数（例：`-DHB_INTERNAL=` 去掉 C++ 库的 hidden visibility）。
-    let mut flags = COV_CFLAGS.join(" ");
-    if let Ok(extra) = std::env::var("FF_COV_CFLAGS") {
-        let extra = extra.trim();
-        if !extra.is_empty() {
-            flags.push(' ');
-            flags.push_str(extra);
-        }
-    }
-    let inc = include_args.join(" ");
-
-    let mut s = String::from("set -eu\n");
-    // 私有依赖前缀的头文件搜索路径（多架构/版本化子目录）必须带进覆盖率构建，
-    // 否则逐 TU 重建会 `jconfig.h / openjpeg.h not found`（见 build_heal 注释）。
-    for line in ff_agents::build_heal::env_export_lines(&src.join("build")) {
+    for line in compile_lines {
         s.push_str(&line);
-        s.push('\n');
-    }
-    s.push_str(&format!("mkdir -p '{}'\n", cov_dir.display()));
-    // **库级缓存 + 串行锁**（2026-11-18 实测 k=4 卡死）：
-    // 原来每个 harness 的 coverage 都重编全部 74 个 TU 并写同一个 libcov.a。
-    // k=4 时就是 4 进程 × 74 次 clang，并发写同一批 .o —— 既慢又有覆盖风险，
-    // 最终把 coverage agent 的派活超时打爆，看门狗报 stall。
-    //
-    // 现在：第一个进程持 O_EXCL 锁建库；其余等 libcov.a 出现（最多 20 分钟）后只链接。
-    let marker = cov_dir.join("lib_done_marker");
-    let lock = cov_dir.join("lib_lock");
-    // **fallback 路径也给 marker 写指纹**（2026-11-20 评审残留 2）：
-    // 否则非 CMake 目标上一次失败留下的坏 libcov.a 会被后续轮次无条件复用。
-    let fp = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        stems.hash(&mut h);
-        compiler.hash(&mut h);
-        include_args.hash(&mut h);
-        format!("{:x}", h.finish())
-    };
-    s.push_str(&format!(
-        "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; else LIB_OK=0; rm -f '{mk}'; fi\n",
-        lib = p.lib.display(),
-        mk = marker.display(),
-        fp = fp,
-    ));
-    let lk = lock.display();
-    s.push_str(&format!(
-        "if [ \"$LIB_OK\" = 0 ]; then WAIT_SECS=0; while ! mkdir '{lk}' 2>/dev/null; do\n"
-    ));
-    s.push_str(&format!(
-        "    if [ -f '{lib}' ] && [ -f '{mk}' ]; then LIB_OK=1; break; fi\n",
-        lib = p.lib.display(),
-        mk = marker.display(),
-    ));
-    // deadline：持锁进程若被 SIGKILL，锁会残留；没有上限就会静默卡到外层 1200s 超时
-    s.push_str("    WAIT_SECS=$((WAIT_SECS + 5))\n");
-    s.push_str("    if [ \"$WAIT_SECS\" -ge 1200 ]; then echo 'coverage: 等插桩库超时(1200s)' >&2; exit 1; fi\n");
-    s.push_str("    sleep 5\n  done\nfi\n");
-    // **拿锁后必须复查 marker**：若别人已经建好库，本进程不该再全量重编
-    // （否则缓存命中率取决于"等待者醒来的时机"，最坏情况仍 96×N 次编译）
-    s.push_str(&format!(
-        "if [ -f '{lib}' ] && [ -f '{mk}' ]; then LIB_OK=1; fi\n",
-        lib = p.lib.display(),
-        mk = marker.display(),
-    ));
-    s.push_str(&format!(
-        "if [ \"$LIB_OK\" = 0 ]; then\n  trap 'rmdir \"{lk}\" 2>/dev/null || true' EXIT\n"
-    ));
-    let mut compiled_lines = 0usize;
-    for stem in stems {
-        // 源码不一定在 `<src>/<stem>.c`（expat 在 lib/）。找不到就跳过该 TU，
-        // 让其余 TU 仍然能产出覆盖率，而不是整条 coverage 直接失败。
-        let Some(srcfile) = find_source(src, stem) else {
-            continue;
-        };
-        s.push_str(&format!(
-            "'{}' {flags} {inc} {} -c '{}' -o '{}/{stem}.o'\n",
-            compiler.display(),
-            std_for_extension(&srcfile),
-            srcfile.display(),
-            cov_dir.display(),
-        ));
-        compiled_lines += 1;
-    }
-    // **零编译行就是硬失败**（2026-11-20 实测）：find_source 全未命中时，
-    // 脚本里没有任何编译行却照样 `ar rcs cov/*.o` → 报
-    //   `ar: /…/cov/*.o: No such file or directory`
-    // → 4 个槽位全 skip → 覆盖率永远 null。
-    // 必须在生成阶段拦住，并说清"为什么一条都没有"。
-    if compiled_lines == 0 {
-        tracing::warn!(
-            stems = stems.len(),
-            "覆盖率跳过：没有任何 stem 能找到源文件（find_source 全未命中），拒绝生成空脚本"
-        );
-        return None;
     }
     s.push_str(&format!(
         "  rm -f '{lib}' && ar rcs '{lib}' '{}'/*.o\n",
@@ -873,43 +716,147 @@ pub fn build_script(
         fp = fp,
         lk = lock.display(),
     ));
-    // harness 已由 compile_and_check_harness 包好入口，直接用。
-    // 外部库必须跟在静态库**后面**（链接顺序敏感）。
-    // **覆盖率链接行也必须带 rpath**（2026-11-21 实测）：
-    // 之前只给 `BuildFacts::link_args()` 加了 rpath（harness 链接走那条），
-    // 而这里自己拼 `link_flags` → `fuzz_cov_XXXX` 仍然：
-    //   `error while loading shared libraries: libde265.so.0` → exit=127
-    // → profraw 0 个 → "跑 corpus 或合并 profdata 失败" → 覆盖率永远 null。
-    // 现在统一走 `ff_core::build::rpath_args`，两处链接行不会再分叉。
-    // 同一批 `-L` 目录里的悬空 dev 软链也要先修（`libdav1d.so -> libdav1d.so.5` 之类），
+    // 链接前修悬空 dev 软链（`libdav1d.so -> libdav1d.so.5` 之类），
     // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
     for w in ff_agents::build_heal::repair_link_dirs(link_flags) {
         tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
     }
-    // 与 harness 共用同一套渲染（含系统库补齐），见 `complete_link_flags`
-    let link_parts = ff_core::build::complete_link_flags(link_flags);
-    let links = link_parts.join(" ");
-    // --whole-archive：把**全部**对象拉进二进制。
-    //
-    // 不这么做的话，静态库只拉取 harness 引用到的对象，profile 里的分支站点只是
-    // "被引用的子集"，分母随之变成子集并集 —— 新 harness 打到新代码时，那些分支
-    // 会被算成"分母外"而不是"新覆盖"，覆盖看起来永远不进步
-    // （2026-11-15 json-c 实测：R2 raw=403 但只有 203 落在 R1 冻结的分母里）。
+    // 与 harness 共用同一套渲染（rpath + 系统库补齐），见 `complete_link_flags`
+    let links = ff_core::build::complete_link_flags(link_flags).join(" ");
+    // `--whole-archive`：把**全部**对象拉进二进制，否则静态库只拉取被引用的对象，
+    // 分母会变成"被引用子集"，新 harness 打到新代码时那些分支会被算成"分母外"。
+    // `-x c` … `-x none` 是必须的：compiler 可能是 clang++，而 harness 是 C 文件，
+    // clang++ 会 mangle `LLVMFuzzerTestOneInput` → libFuzzer 的 main 找不到它。
     s.push_str(&format!(
-        // **`-x c` … `-x none` 是必须的**：链接行用的是 facts.json 的 compiler
-        // （libheif 上是 /usr/bin/clang++），而 harness 是 C 文件。
-        // clang++ 会把 LLVMFuzzerTestOneInput mangle 成 _Z22LLVMFuzzerTestOneInputPKhm，
-        // libFuzzer 的 main 找未修饰符号 → `undefined reference to LLVMFuzzerTestOneInput`
-        // → 链接必然失败（2026-11-18 libheif 实测：四路全 skip，fuzz_cov_* 一个都不存在）。
-        // `-x none` 必须紧跟 harness，否则会把后面的 libcov.a 当 C 源码读。
-        "'{}' {flags} -fsanitize=fuzzer {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
+        "'{}' {flags} {san_flags} {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
          -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
         compiler.display(),
         p.bin.display(),
         src.join("build").display(),
         p.lib.display(),
+        flags = cov_flags(),
+        inc = include_args.join(" "),
     ));
     Some(s)
+}
+
+/// 用 `compile_commands.json` 的**逐 TU 真实命令行**生成覆盖率构建脚本。
+///
+/// 与 `build_script()` 的区别只在参数来源：这里每个 TU 都带它自己那套
+/// `-D/-I/-std/-fPIC/-fvisibility`，所以 `#if ENABLE_PLUGIN_LOADING` 这类
+/// 私有宏不会丢（那正是 `undefined reference to error_dlopen` 的根因）。
+pub fn build_script_from_plan(
+    src: &Path,
+    id: &str,
+    compiler: &Path,
+    include_args: &[String],
+    units: &[CovUnit],
+    link_flags: &[String],
+) -> Option<String> {
+    if units.is_empty() {
+        return None;
+    }
+    let cov_dir = src.join("build").join("cov");
+    let flags = cov_flags();
+    // **计划指纹**：marker 里存它，参数一变就强制重建
+    let fp = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for u in units {
+            u.stem.hash(&mut h);
+            u.workdir.hash(&mut h);
+            u.argv.hash(&mut h);
+        }
+        format!("{:x}", h.finish())
+    };
+    let mut lines: Vec<String> = Vec::new();
+    // 重建前清空 cov/*.o：ar 用 glob，陈旧对象会以"错的宏"混进档案，把根因藏回去。
+    lines.push(format!("  rm -f '{}'/*.o\n", cov_dir.display()));
+    for u in units {
+        // 逐参数引用：路径/宏值含空格时不会被 shell 再切一次
+        let args = u.argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ");
+        lines.push(format!(
+            "( cd '{}' && '{}' {args} {flags} -o '{}/{}.o' )\n",
+            u.workdir.display(),
+            compiler.display(),
+            cov_dir.display(),
+            u.stem,
+        ));
+    }
+    // 链接行的 sanitizer 集合从 argv 收集（fuzzer-no-link → fuzzer）
+    let mut san: Vec<String> = collect_sanitizers(units).into_iter().collect();
+    san.retain(|s| s != "fuzzer-no-link");
+    if !san.iter().any(|s| s == "fuzzer") {
+        san.push("fuzzer".to_string());
+    }
+    san.sort();
+    let san_flags = format!("-fsanitize={}", san.join(","));
+    render_cov_script(src, id, compiler, include_args, link_flags, &fp, lines, &san_flags)
+}
+
+/// 退回 `facts.json` 口径（没有 compile_commands.json 时）。
+///
+/// 缺 per-TU 私有宏是已知代价；能跑比跑不动好，但日志必须说清走了这条路。
+pub fn build_script(
+    src: &Path,
+    id: &str,
+    compiler: &Path,
+    include_args: &[String],
+    stems: &[String],
+    link_flags: &[String],
+) -> Option<String> {
+    if stems.is_empty() {
+        return None;
+    }
+    let cov_dir = src.join("build").join("cov");
+    let flags = cov_flags();
+    let inc = include_args.join(" ");
+    let fp = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        stems.hash(&mut h);
+        compiler.hash(&mut h);
+        include_args.hash(&mut h);
+        format!("{:x}", h.finish())
+    };
+    let mut lines: Vec<String> = vec![format!("  rm -f '{}'/*.o\n", cov_dir.display())];
+    let mut compiled_lines = 0usize;
+    for stem in stems {
+        // 源码不一定在 `<src>/<stem>.c`。找不到就跳过该 TU，
+        // 让其余 TU 仍然能产出覆盖率，而不是整条 coverage 直接失败。
+        let Some(srcfile) = find_source(src, stem) else {
+            continue;
+        };
+        lines.push(format!(
+            "'{}' {flags} {inc} {} -c '{}' -o '{}/{stem}.o'\n",
+            compiler.display(),
+            std_for_extension(&srcfile),
+            srcfile.display(),
+            cov_dir.display(),
+        ));
+        compiled_lines += 1;
+    }
+    // **零编译行就是硬失败**：否则脚本照样 `ar rcs cov/*.o` →
+    // `ar: …/cov/*.o: No such file or directory` → 覆盖率永远 null。
+    if compiled_lines == 0 {
+        tracing::warn!(
+            stems = stems.len(),
+            "覆盖率跳过：没有任何 stem 能找到源文件（find_source 全未命中），拒绝生成空脚本"
+        );
+        return None;
+    }
+    render_cov_script(
+        src,
+        id,
+        compiler,
+        include_args,
+        link_flags,
+        &fp,
+        lines,
+        "-fsanitize=fuzzer",
+    )
 }
 
 /// 跑 corpus 并合并 profdata 的 shell 片段。
