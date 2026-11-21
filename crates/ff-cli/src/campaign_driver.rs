@@ -169,7 +169,28 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| FuzzForgeError::io(&dir, e))?;
     let dst = dir.join("ff-cli");
-    std::fs::copy(&src, &dst).map_err(|e| FuzzForgeError::io(&dst, e))?;
+    // **不能原地 copy**（2026-11-21 实测）：`std::fs::copy` 是"截断 + 写入"
+    // 同一个 inode，如果上一轮的 `.run/ff-cli` 还在被执行（campaign 重启很快时
+    // 常见），就会拿到
+    //   `io error at .run/ff-cli: Text file busy (os error 26)` (ETXTBSY)
+    // → 整个 campaign 以 `status=timeout` 退出，一轮都没跑。
+    //
+    // 修法：写到临时名，再 rename。rename 换的是目录项（inode 不变的那份
+    // 继续被已启动的进程用着），永远不会 ETXTBSY。
+    let tmp = dir.join(format!("ff-cli.tmp.{}", std::process::id()));
+    std::fs::copy(&src, &tmp).map_err(|e| FuzzForgeError::io(&tmp, e))?;
+    // 先设权限再 rename（rename 后旧进程可能立刻被启动）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    // rename 在同一目录内是原子操作；目标文件若正被执行也没关系
+    //（POSIX：rename 不影响已打开该 inode 的进程）
+    std::fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        FuzzForgeError::io(&dst, e)
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
