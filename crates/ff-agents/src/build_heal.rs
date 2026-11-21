@@ -162,6 +162,17 @@ fn join_path_list(v: &[PathBuf]) -> String {
 /// 用 `env` 前缀而不是改 build.sh：脚本是 Builder 产出的、每轮都会被改写，
 /// 改脚本会顶高 mtime 触发"库必须新于脚本"的重建判定，而且会污染 LLM 的产物。
 pub fn build_command(script: &Path, build_dir: &Path) -> String {
+    let env = env_assignments(build_dir);
+    let base = format!("bash {}", sh_quote(&script.display().to_string()));
+    if env.is_empty() {
+        base
+    } else {
+        format!("env {} {}", env.join(" "), base)
+    }
+}
+
+/// `KEY=VALUE` 形式的环境赋值（`build_command` 与 `env_export_lines` 共用一份推导）。
+pub fn env_assignments(build_dir: &Path) -> Vec<String> {
     let inc = deps_include_dirs(build_dir);
     let pc = deps_pkgconfig_dirs(build_dir);
     let mut env = Vec::new();
@@ -175,12 +186,20 @@ pub fn build_command(script: &Path, build_dir: &Path) -> String {
             sh_quote(&format!("{}${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}", join_path_list(&pc)))
         ));
     }
-    let base = format!("bash {}", sh_quote(&script.display().to_string()));
-    if env.is_empty() {
-        base
-    } else {
-        format!("env {} {}", env.join(" "), base)
-    }
+    env
+}
+
+/// 脚本体内的 `export` 行（覆盖率脚本自己拼 clang 命令行，没有地方塞 `env` 前缀）。
+///
+/// 为什么必须（2026-11-21 v14 实测）：harness 链接成功、覆盖率也开始跑，
+/// 但逐 TU 重建时 `jpeglib.h:29: fatal error: 'jconfig.h' file not found`
+/// —— 因为 db 里的 argv 只带 `-I<prefix>/usr/include`，多架构子目录要靠 `CPATH`。
+/// 覆盖率构建失败 → 覆盖率永远 null → guidance 无确定性分组 → 每轮 degraded。
+pub fn env_export_lines(build_dir: &Path) -> Vec<String> {
+    env_assignments(build_dir)
+        .into_iter()
+        .map(|a| format!("export {a}"))
+        .collect()
 }
 
 /// 把 `-DWITH_Xxx=ON` 里的名字归一成一个"后端键"，用于跟失败 TU 的文件名对齐。

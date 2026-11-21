@@ -664,6 +664,12 @@ pub fn build_script_from_plan(
     };
 
     let mut s = String::from("set -eu\n");
+    // 私有依赖前缀的头文件搜索路径（多架构/版本化子目录）必须带进覆盖率构建，
+    // 否则逐 TU 重建会 `jconfig.h / openjpeg.h not found`（见 build_heal 注释）。
+    for line in ff_agents::build_heal::env_export_lines(&src.join("build")) {
+        s.push_str(&line);
+        s.push('\n');
+    }
     s.push_str(&format!("mkdir -p '{}'\n", cov_dir.display()));
     s.push_str(&format!(
         "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; else LIB_OK=0; rm -f '{mk}'; fi\n",
@@ -780,6 +786,12 @@ pub fn build_script(
     let inc = include_args.join(" ");
 
     let mut s = String::from("set -eu\n");
+    // 私有依赖前缀的头文件搜索路径（多架构/版本化子目录）必须带进覆盖率构建，
+    // 否则逐 TU 重建会 `jconfig.h / openjpeg.h not found`（见 build_heal 注释）。
+    for line in ff_agents::build_heal::env_export_lines(&src.join("build")) {
+        s.push_str(&line);
+        s.push('\n');
+    }
     s.push_str(&format!("mkdir -p '{}'\n", cov_dir.display()));
     // **库级缓存 + 串行锁**（2026-11-18 实测 k=4 卡死）：
     // 原来每个 harness 的 coverage 都重编全部 74 个 TU 并写同一个 libcov.a。
