@@ -79,8 +79,43 @@ impl BuildFacts {
     }
 
     /// 链接参数：额外的 `-l`/`-m`/`-pthread` 在前，静态库在后（链接顺序敏感）。
+    /// 从 `-L<dir>` 派生 `-Wl,-rpath,<dir>`。
+    ///
+    /// **这是 v12 白跑的直接原因**（2026-11-21 实测）：
+    /// Builder 用 `apt-get download` + `dpkg-deb -x` 把依赖装到本地前缀
+    /// `<build>/deps/usr`（无 root 的正确做法），`facts.json` 里也确实有
+    ///   `-L<build>/deps/usr/lib/x86_64-linux-gnu`
+    /// → **链接期找得到**（`-L` 生效）→ 链接成功。
+    /// 但运行时动态链接器**不看 `-L`**，只看 rpath / LD_LIBRARY_PATH：
+    ///   `libde265.so.0 => not found` → 每个 harness `exit=127`
+    /// → 4 个槽位 smoke 全灭 → `round_verdict = no_campaign`
+    /// → 5 次 R1 重试、5.53M token、0 产出。
+    ///
+    /// 加上 rpath 后实测：`not found` 数 0，试跑 exit=0。
+    ///
+    /// 与目标无关：任何把依赖装到本地前缀的项目都有这个问题。
+    fn rpath_from_link_flags(link_flags: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in link_flags {
+            if let Some(dir) = f.strip_prefix("-L") {
+                if dir.is_empty() || dir.starts_with('/') == false {
+                    continue;
+                }
+                // $ORIGIN 无关，这里统一用绝对路径（deps 目录在同一 base 下）
+                out.push(format!("-Wl,-rpath,{dir}"));
+            }
+        }
+        out
+    }
+
     pub fn link_args(&self) -> Vec<String> {
         let mut v = self.link_flags.clone();
+        // 运行期库搜索路径：从 -L 派生（见 rpath_from_link_flags 的说明）
+        for rp in Self::rpath_from_link_flags(&self.link_flags) {
+            if !v.iter().any(|x| x == &rp) {
+                v.push(rp);
+            }
+        }
         // **补齐常见系统库**（2026-11-20 实测）：
         // `facts.json` 由 build.sh（LLM 写的）产出，`link_flags` 常常只列
         // `-ldl -lpthread -lm -lstdc++`，而库里的 TU 可能引用 zlib：
@@ -166,6 +201,44 @@ impl InstrumentationProof {
 
 #[cfg(test)]
 mod tests {
+    /// 回归：**必须从 `-L<dir>` 派生 `-Wl,-rpath,<dir>`**。
+    ///
+    /// 2026-11-21 v12 白跑的直接原因：
+    /// Builder 用 `apt-get download` + `dpkg-deb -x` 把依赖装到本地前缀，
+    /// `facts.json` 里有 `-L<build>/deps/usr/lib/x86_64-linux-gnu`
+    /// → **链接期找得到**（链接成功）
+    /// → 但运行时动态链接器**不看 `-L`**，只看 rpath / LD_LIBRARY_PATH
+    /// → `libde265.so.0 => not found` → 每个 harness `exit=127`
+    /// → 4 个槽 smoke 全灭 → no_campaign → 5 次 R1 重试、5.53M token、0 产出。
+    #[test]
+    fn rpath_derived_from_link_dir() {
+        let mut f = BuildFacts::default();
+        f.link_flags = vec![
+            "-L/home/x/build/deps/usr/lib/x86_64-linux-gnu".to_string(),
+            "-lde265".to_string(),
+            "-lm".to_string(),
+            "-Lrelative/ignored".to_string(), // 相对路径不派生（不可靠）
+        ];
+        let args = f.link_args();
+        let rpath = "-Wl,-rpath,/home/x/build/deps/usr/lib/x86_64-linux-gnu";
+        assert!(
+            args.iter().any(|a| a == rpath),
+            "必须派生 rpath（否则 harness exit=127）：{args:?}"
+        );
+        // 相对 -L 仍保留在 link_flags 里（那是原样的），只是**不派生 rpath**
+        assert!(
+            !args.iter().any(|a| a.contains("rpath") && a.contains("relative")),
+            "相对 -L 不派生 rpath：{args:?}"
+        );
+        // 没 -L 时不应凭空造 rpath
+        let mut f2 = BuildFacts::default();
+        f2.link_flags = vec!["-lm".to_string()];
+        assert!(
+            !f2.link_args().iter().any(|a| a.contains("rpath")),
+            "无 -L 时不该有 rpath"
+        );
+    }
+
     use super::*;
 
     fn facts() -> BuildFacts {

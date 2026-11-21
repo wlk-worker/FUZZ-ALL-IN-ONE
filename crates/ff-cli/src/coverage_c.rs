@@ -229,15 +229,28 @@ pub fn discover_compile_db(src: &std::path::Path) -> Option<std::path::PathBuf> 
             return Some(p);
         }
     }
+    // **空 db 不算数**（2026-11-21 实测）：Builder 的 build.sh 会把 cmake 的
+    // compile_commands.json 过滤后写到 `build/compile_commands.json`，
+    // 但过滤逻辑有 bug（对象名 `<stem>.cc.o` 与期望的 `<stem>.o` 不匹配）
+    // → 写出 `[]`（2 字节）。而这里"找到文件就返回" → 拿到空 db
+    // → `plan_from_compile_db` 返回 None → 退回 fallback → 缺私有宏 → 覆盖率挂。
+    // 现在：解析后为空就继续找下一个候选。
+    let is_nonempty_db = |p: &std::path::Path| -> bool {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    };
     let direct = src.join("build").join("compile_commands.json");
-    if direct.is_file() {
+    if direct.is_file() && is_nonempty_db(&direct) {
         return Some(direct);
     }
     if let Ok(rd) = std::fs::read_dir(src.join("build")) {
         let mut cands: Vec<std::path::PathBuf> = rd
             .flatten()
             .map(|e| e.path().join("compile_commands.json"))
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file() && is_nonempty_db(p))
             .collect();
         cands.sort();
         if let Some(p) = cands.into_iter().next() {

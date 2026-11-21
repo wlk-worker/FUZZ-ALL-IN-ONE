@@ -148,7 +148,14 @@ impl CampaignResult {
         //   is_zero_mutation：execs 太少（连初始化都没跑完）
         //   is_dead_slot    ：execs 很多但一条新边都没学到（早退在某个 return）
         // 后者正是本次吃掉 39.7% 预算的那种。
-        const DEAD_EXECS: u64 = 100_000;
+        // **阈值从 10 万提到 30 万**（2026-11-21 评审）：
+        // 这个判据的唯一防线是 `corpus < 20`。v11 里有 5 个槽已经踩到
+        // `insufficient(边际已很低)`（execs 12.4万–18.3万，刚过 10 万门），
+        // 只因语料上千才没被判死。换到一个**输入空间本来就小**的目标
+        // （格式只接受极少数结构，语料天然停在个位数），它会在 10 万 execs
+        // 就被判死 —— 很可能是真的没进展，但也可能是"慢而有效"。
+        // v11 两个真阳分别是 98 万和 205 万，30 万仍有足够余量。
+        const DEAD_EXECS: u64 = 300_000;
         const DEAD_CORPUS: u64 = 20;
         // **只有"明确判死"的状态才算死**（2026-11-21 评审 A）：
         // `campaign_set.rs` 自己写着「三态，不许压成一个布尔：
@@ -482,10 +489,14 @@ mod tests {
             !mk(2_052_276, 6, "未收敛").is_dead_slot(),
             "未知 plateau 形态不能判死"
         );
-        // execs 太少（刚启动）→ 不判死
+        // execs 太少（< 30 万）→ 不判死
         assert!(
-            !mk(5_000, 6, "insufficient(切片不足2片)").is_dead_slot(),
+            !mk(5_000, 6, "saturated(窗口2片, μ下一片=1.50)").is_dead_slot(),
             "启动阶段不能判死"
+        );
+        assert!(
+            !mk(200_000, 6, "saturated(窗口2片, μ下一片=1.50)").is_dead_slot(),
+            "20 万 execs 仍低于 30 万门，不能判死"
         );
         // 崩掉/超时的槽不是"早退死槽"
         let mut aborted = mk(2_052_276, 6, "saturated(窗口2片, μ下一片=1.50)");

@@ -842,6 +842,38 @@ impl Gate {
 /// 所有"起 fuzz 二进制"的地方都必须用它。ASan 在高熵 ASLR 下会随机启动即 SIGSEGV
 /// （本机实测 15%：20 次里 3 次 139）。漏一处就把健康 harness 误判成崩溃——
 /// 2026-11-14 空输入探针正是漏了这一处，global 层整层被拒。
+/// 这条 stderr 是不是"缺共享库"导致的启动失败。
+///
+/// 为什么必须单独识别（2026-11-21 v12 实测）：Builder 把依赖装到本地前缀
+/// （`apt-get download` + `dpkg-deb -x`，无 root 的正确做法），`-L` 让**链接**
+/// 成功，但运行时动态链接器不看 `-L`：
+///   `error while loading shared libraries: libde265.so.0: cannot open ...`
+/// → `exit=127`。而 gate 把它当成"ASLR 噪声"重试 2 次后隔离，
+/// 4 个槽全灭 → `no_campaign` → 5 次 R1 重试、5.53M token、0 产出。
+///
+/// 这类失败**重试一万次也一样**，必须硬失败并把缺失的库名打出来。
+pub fn is_missing_shared_library(stderr: &str) -> bool {
+    stderr.contains("error while loading shared libraries")
+}
+
+/// 从 stderr 里取出缺失的 .so 名字（用于报错文案）。
+pub fn missing_shared_libraries(stderr: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        if !line.contains("error while loading shared libraries") {
+            continue;
+        }
+        // `... shared libraries: libde265.so.0: cannot open shared object file`
+        if let Some(rest) = line.split("shared libraries:").nth(1) {
+            let name = rest.trim().split(':').next().unwrap_or("").trim();
+            if !name.is_empty() && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub fn aslr_off_prefix() -> &'static str {
     for p in ["/usr/bin/setarch", "/bin/setarch"] {
         if std::path::Path::new(p).is_file() {
@@ -892,12 +924,44 @@ pub async fn smoke_admit(
         .await;
         // ASLR 会让同一二进制约 12-15% 的启动直接 SIGSEGV 且零输出（本文件旧注释自己写过）。
         // "非零退出 + 没有 crash/oom 产物 + 没有任何 sanitizer 输出" = 环境噪声，重试最多 2 次。
+        // **缺共享库不是噪声，重试一万次也一样**（2026-11-21 v12 实测）：
+        // Builder 把依赖装到本地前缀（`apt-get download` + `dpkg-deb -x`），
+        // `-L` 让链接成功，但运行时动态链接器不看 `-L`：
+        //   `error while loading shared libraries: libde265.so.0: cannot open ...`
+        // → exit=127。旧逻辑把它当"ASLR 噪声"重试 2 次后隔离，
+        // 4 个槽全灭 → no_campaign → 5 次 R1 重试、5.53M token、0 产出。
+        // exit=127 + "error while loading shared libraries" = 缺 .so，
+        // 不是 ASLR 噪声。把原因写进 report.reason 并**跳过重试**
+        // （下面的 while 条件会因 `missing_so` 为 true 而直接不进入）。
+        let missing_so = !report.passed
+            && report.exit == 127
+            && is_missing_shared_library(&report.reason);
+        if missing_so {
+            let libs = missing_shared_libraries(&report.reason);
+            let reason = format!(
+                "missing_shared_library: {}（链接期 -L 生效但运行期无 rpath；\
+                 需要在链接行加 -Wl,-rpath 或设置 LD_LIBRARY_PATH）",
+                if libs.is_empty() {
+                    "未知 .so".to_string()
+                } else {
+                    libs.join(", ")
+                }
+            );
+            tracing::error!(
+                harness = %id,
+                missing = ?libs,
+                "smoke 因缺共享库失败（exit=127）：这不是 ASLR 噪声，不重试"
+            );
+            report.reason = reason;
+            report.passed = false;
+        }
         let mut attempt = 0;
         while attempt < 2
             && !report.passed
             && !report.timed_out
             && report.exit != 0
             && report.crashes == 0
+            && !missing_so
         {
             attempt += 1;
             tracing::warn!(

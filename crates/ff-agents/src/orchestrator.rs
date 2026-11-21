@@ -2260,13 +2260,16 @@ pub fn capability_report(
     // `encoder_` → `plugin_compiled` 还是 true。但**编码器是应用侧调用**
     // （输入是可信的像素数据），**解码器才是解析不可信比特流的那一层** ——
     // 而 libheif 的 CVE 全在解码器里。所以 fuzzing 价值看解码器。
+    // 拆分时**别把通用关键词弄丢**（2026-11-21 评审）：`codec` 与 `webp`
+    // 原本在合并表里，拆成两张时两表都没有了 → `plugins/webp_*.cc` 从此
+    // 不被算作编解码面。
     const DECODER_HINTS: &[&str] = &[
-        "decoder_", "libde265", "dav1d", "aom", "openjpeg", "vpx",
-        "ffmpeg", "jpeg", "png", "tiff", "uncompressed", "vvdec",
+        "decoder_", "codec", "libde265", "dav1d", "aom", "openjpeg", "vpx",
+        "webp", "ffmpeg", "jpeg", "png", "tiff", "uncompressed", "vvdec",
     ];
     const ENCODER_HINTS: &[&str] = &[
-        "encoder_", "x265", "x264", "openh264", "kvazaar", "rav1e",
-        "svt", "uvg266", "vvence", "vv_enc",
+        "encoder_", "codec", "webp", "x265", "x264", "openh264", "kvazaar",
+        "rav1e", "svt", "uvg266", "vvence", "vv_enc",
     ];
     let matches_any = |rel: &str, hints: &[&str]| {
         let u = rel.to_ascii_lowercase();
@@ -2276,8 +2279,26 @@ pub fn capability_report(
     let is_codec_plugin = |rel: &str| {
         matches_any(rel, DECODER_HINTS) || matches_any(rel, ENCODER_HINTS)
     };
+    // **前缀优先**（评审 A）：`encoder_aom.cc` 命中 DECODER 的 "aom" 会被
+    // 算成解码器（v11 实测 14 个"解码器"里 4 个其实是编码器）。
+    // 反向危害更大：若只编了 `encoder_aom.cc`，`decoder_plugin_compiled`
+    // 非空 → `plugin_compiled = true` → 正好复现本提交要消灭的假信号。
+    let is_decoder = |rel: &str| {
+        let base = std::path::Path::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel)
+            .to_ascii_lowercase();
+        if base.starts_with("encoder_") {
+            return false;
+        }
+        if base.starts_with("decoder_") {
+            return true;
+        }
+        matches_any(rel, DECODER_HINTS)
+    };
     let decoder_plugin_sources: Vec<&String> =
-        plugin_sources.iter().copied().filter(|r| matches_any(r, DECODER_HINTS)).collect();
+        plugin_sources.iter().copied().filter(|r| is_decoder(r)).collect();
     let decoder_plugin_compiled: Vec<&String> = decoder_plugin_sources
         .iter()
         .copied()
@@ -4013,8 +4034,14 @@ impl RoundDispatcher {
             // 构建后置校验：插桩必须真的落地（2026-11-20 评审 P0-2）。
             // 失败只 WARN 不阻断——但**必须显式可见**，否则会像 v4 那样
             // 用 ASan-only 的旧库跑完 4 轮、整类 UB 漏洞不可见。
-            if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
-                tracing::warn!(error = %e, "构建后置校验失败：本轮插桩可能不完整");
+            //
+            // **必须保留 lang 守卫**（2026-11-21 评审）：重构时把它删掉了，
+            // 于是 Rust 目标（没有 src/build/*.a）每轮都会打一条假 WARN
+            // "构建产物里没有 .a/.so"。这类假信号正是本项目一直想消灭的东西。
+            if matches!(lang, "c" | "cc" | "cpp") {
+                if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                    tracing::warn!(error = %e, "构建后置校验失败：本轮插桩可能不完整");
+                }
             }
             return Ok(());
         }
