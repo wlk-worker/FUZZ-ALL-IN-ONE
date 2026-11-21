@@ -2082,6 +2082,47 @@ pub fn capability_gate_warnings(src: &std::path::Path) -> Vec<String> {
 /// → **系统认为插件面正常，继续跑 6 轮**，全部 execs 打在容器解析上。
 ///
 /// 这里只做一件事：把配置缓存里所有 `*-NOTFOUND` 的键名读出来。
+/// 这条 `*-NOTFOUND` 是不是**次要变量**（真正的依赖其实找到了）。
+///
+/// 三类，都是 CMake 缓存里"找不到但无关紧要"的形态：
+/// 1. `X_DEBUG` / `X_RELEASE`：多配置构建的两套变量，单配置只填一套；
+/// 2. `X_DIR`：只是搜索**提示**变量，真正的结果是 `X_LIBRARY` / `X_INCLUDE_DIR`；
+/// 3. `X_LIBRARY`：include 目录都找到了，说明包在（通常走 pkg-config，
+///    缓存里这条是过期残留）。
+///
+/// 判据一律要求"同族里确实有另一个变量被填上了真实路径"，不猜。
+fn is_secondary_cache_var(key: &str, vals: &std::collections::BTreeMap<String, String>) -> bool {
+    let found = |k: &str| {
+        vals.get(k)
+            .map(|v| !v.trim().is_empty() && !v.contains("NOTFOUND"))
+            .unwrap_or(false)
+    };
+    // 1) 多配置对：JPEG_LIBRARY_DEBUG ↔ JPEG_LIBRARY_RELEASE
+    if let Some(stem) = key.strip_suffix("_DEBUG") {
+        if found(&format!("{stem}_RELEASE")) {
+            return true;
+        }
+    }
+    if let Some(stem) = key.strip_suffix("_RELEASE") {
+        if found(&format!("{stem}_DEBUG")) {
+            return true;
+        }
+    }
+    // 2) 搜索提示变量 `*_DIR`
+    if let Some(stem) = key.strip_suffix("_DIR") {
+        if found(&format!("{stem}_LIBRARY")) || found(&format!("{stem}_INCLUDE_DIR")) {
+            return true;
+        }
+    }
+    // 3) 库变量缺失但头文件找到了
+    if let Some(stem) = key.strip_suffix("_LIBRARY") {
+        if found(&format!("{stem}_INCLUDE_DIR")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 与目标无关 —— CMake / autotools（config.log 的 `checking for ... no`）
 /// 都留下机器可读的痕迹。
 pub fn missing_dependencies(src: &std::path::Path) -> Vec<String> {
@@ -2105,16 +2146,36 @@ pub fn missing_dependencies(src: &std::path::Path) -> Vec<String> {
                 walk_cache(&p, depth - 1, out);
             } else if p.file_name().and_then(|s| s.to_str()) == Some("CMakeCache.txt") {
                 if let Ok(text) = std::fs::read_to_string(&p) {
+                    // **先把整个 cache 读成 key→value**（2026-11-21 实测的假告警）：
+                    // libheif 的缓存里有三条"NOTFOUND"其实都是次要变量 ——
+                    //   AOM_DIR-NOTFOUND          但 AOM_LIBRARY 找到了
+                    //   DAV1D_LIBRARY-NOTFOUND    但 DAV1D_INCLUDE_DIR 找到了（走 pkg-config）
+                    //   JPEG_LIBRARY_DEBUG-NOTFOUND 但 JPEG_LIBRARY_RELEASE 找到了
+                    // 原来一看到 NOTFOUND 就报警，于是每轮都喊"缺 3 个编解码依赖，
+                    // 攻击面缩水"——**假告警比没告警更贵**，它会让人去查不存在的问题。
+                    let mut vals: std::collections::BTreeMap<String, String> =
+                        std::collections::BTreeMap::new();
                     for line in text.lines() {
-                        if !line.contains("NOTFOUND") || line.starts_with("//") {
+                        if line.starts_with("//") {
+                            continue;
+                        }
+                        if let Some((key, rest)) = line.split_once(':') {
+                            if key.is_empty() || key.starts_with('#') {
+                                continue;
+                            }
+                            let val = rest.split_once('=').map(|(_, v)| v).unwrap_or("");
+                            vals.insert(key.to_string(), val.to_string());
+                        }
+                    }
+                    for (key, val) in &vals {
+                        if !val.contains("NOTFOUND") {
                             continue;
                         }
                         // `LIBDE265_INCLUDE_DIR:PATH=LIBDE265_INCLUDE_DIR-NOTFOUND`
-                        if let Some(key) = line.split(':').next() {
-                            if !key.is_empty() && !key.starts_with('#') {
-                                out.insert(key.to_string());
-                            }
+                        if is_secondary_cache_var(key, &vals) {
+                            continue;
                         }
+                        out.insert(key.clone());
                     }
                 }
             }
@@ -10670,6 +10731,34 @@ mod tests {
     }
 
     /// 回归：autotools 的 `checking for X... no` 也要被读到。
+    /// 回归（2026-11-21 实测）：libheif 的三条 NOTFOUND 都是次要变量，
+    /// 不能报成"缺编解码依赖"（每轮都喊，属假告警）。
+    #[test]
+    fn missing_dependencies_ignores_secondary_cache_vars() {
+        use std::collections::BTreeMap;
+        let mut vals: BTreeMap<String, String> = BTreeMap::new();
+        vals.insert("AOM_DIR".into(), "AOM_DIR-NOTFOUND".into());
+        vals.insert(
+            "AOM_LIBRARY".into(),
+            "/p/usr/lib/x86_64-linux-gnu/libaom.a".into(),
+        );
+        vals.insert("AOM_INCLUDE_DIR".into(), "/p/usr/include".into());
+        vals.insert("DAV1D_LIBRARY".into(), "DAV1D_LIBRARY-NOTFOUND".into());
+        vals.insert("DAV1D_INCLUDE_DIR".into(), "/p/usr/include".into());
+        vals.insert("JPEG_LIBRARY_DEBUG".into(), "JPEG_LIBRARY_DEBUG-NOTFOUND".into());
+        vals.insert(
+            "JPEG_LIBRARY_RELEASE".into(),
+            "/p/usr/lib/libjpeg.a".into(),
+        );
+        vals.insert("LIBDE265_LIBRARY".into(), "LIBDE265_LIBRARY-NOTFOUND".into());
+        vals.insert("LIBDE265_INCLUDE_DIR".into(), "LIBDE265_INCLUDE_DIR-NOTFOUND".into());
+        assert!(is_secondary_cache_var("AOM_DIR", &vals));
+        assert!(is_secondary_cache_var("DAV1D_LIBRARY", &vals));
+        assert!(is_secondary_cache_var("JPEG_LIBRARY_DEBUG", &vals));
+        // 这个是真的缺（同族里没有任何一个变量被填上）
+        assert!(!is_secondary_cache_var("LIBDE265_LIBRARY", &vals));
+    }
+
     #[test]
     fn missing_dependencies_reads_autotools_config_log() {
         let dir = std::env::temp_dir().join(format!("ffdeps2{}", std::process::id()));
