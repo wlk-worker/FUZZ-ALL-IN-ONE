@@ -41,8 +41,8 @@ pub fn sh_quote(s: &str) -> String {
 /// 会让 `#include <decode.h>` 之类的短名意外命中别的库，制造更难查的问题。
 pub fn deps_include_dirs(build_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for usr in dep_usr_roots(build_dir) {
-        let inc = usr.join("include");
+    for prefix in dep_prefix_roots(build_dir) {
+        let inc = prefix.join("include");
         if inc.is_dir() {
             out.push(inc.clone());
             if let Ok(rd) = std::fs::read_dir(&inc) {
@@ -95,14 +95,14 @@ pub fn is_versioned_dir(name: &str) -> bool {
 /// `CPATH` 兜底（见 `deps_include_dirs`）。
 pub fn deps_pkgconfig_dirs(build_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for usr in dep_usr_roots(build_dir) {
+    for prefix in dep_prefix_roots(build_dir) {
         for rel in ["lib/pkgconfig", "share/pkgconfig"] {
-            let p = usr.join(rel);
+            let p = prefix.join(rel);
             if p.is_dir() {
                 out.push(p);
             }
         }
-        let multiarch = usr.join("lib");
+        let multiarch = prefix.join("lib");
         if let Ok(rd) = std::fs::read_dir(&multiarch) {
             let mut subs: Vec<PathBuf> = rd
                 .flatten()
@@ -128,31 +128,46 @@ fn version_key(name: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-fn dep_usr_roots(build_dir: &Path) -> Vec<PathBuf> {
-    let deps = build_dir.join("deps");
-    let mut out = Vec::new();
-    if !deps.is_dir() {
-        return out;
-    }
-    // deps/*/usr 与 deps/*/*/usr（`deps/deps_root/usr` 是两层）
-    for entry in std::fs::read_dir(&deps).into_iter().flatten().flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
+/// 找出 build 目录下所有"依赖前缀根"（判定只有一条：目录里**有 `include/`**）。
+///
+/// **不再假定 `deps/*/usr` 这一种布局**（2026-11-21 通用化）。Builder 装依赖的位置
+/// 五花八门：`deps/usr`、`deps/deps_root/usr`、`vendor/prefix`、`_deps/<pkg>-install`、
+/// 甚至 `staging/`。之前写死两层 `deps/*/usr`，换个布局自愈就静默失效 —— 失效比报错贵。
+///
+/// 跳过 `cmake-build` / `CMakeFiles` / `cov`：它们的 `include/` 是构建中间产物或测试
+/// fixture，塞进 CPATH 会让 `#include <...>` 命中错误版本。
+fn dep_prefix_roots(build_dir: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 5] = ["CMakeFiles", "cmake-build", "cov", ".git", "CMakeTmp"];
+    fn walk(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
         }
-        let direct = p.join("usr");
-        if direct.is_dir() {
-            out.push(direct);
-        }
-        for sub in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-            let q = sub.path();
-            if q.is_dir() {
-                let u = q.join("usr");
-                if u.is_dir() {
-                    out.push(u);
-                }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
             }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if SKIP.contains(&name) {
+                continue;
+            }
+            // `X/include/` 存在 → X 是前缀根
+            if p.join("include").is_dir() {
+                out.push(p.clone());
+            }
+            // `X/usr/include/` 存在 → X/usr 是前缀根（Debian deb 解包形态）
+            if p.join("usr/include").is_dir() {
+                out.push(p.join("usr"));
+            }
+            walk(&p, depth - 1, out);
         }
+    }
+    let mut out = Vec::new();
+    walk(build_dir, 5, &mut out);
+    // `<build>/include` 本身也要能命中（Builder 有时把公共头拷到这里）
+    if build_dir.join("include").is_dir() {
+        out.push(build_dir.to_path_buf());
     }
     dedup_paths(out)
 }
@@ -278,7 +293,7 @@ pub fn failing_backends(log: &str, script_text: &str) -> Vec<String> {
     if tu_keys.is_empty() {
         return Vec::new();
     }
-    let flags = with_flags_on(script_text);
+    let flags = backend_flags_on(script_text);
     let mut out: Vec<String> = Vec::new();
     for tu in &tu_keys {
         let mut best = 0usize;
@@ -398,8 +413,29 @@ fn source_stem(tok: &str) -> Option<&str> {
     }
 }
 
-fn with_flags_on(script_text: &str) -> Vec<(String, String)> {
+/// 扫出脚本里**处于开启状态**的可选后端开关，返回 `(canonical, backend_key)`。
+///
+/// `canonical` 形如 `cmake:WITH_SvtEnc` / `enable:svt` / `with:jpeg` / `meson:use_svt`，
+/// 三种构建系统的语法全都认（2026-11-21 通用化）：
+///
+/// | 构建系统 | 开启形式 | 关闭形式 |
+/// |---|---|---|
+/// | CMake | `-DWITH_Foo=ON` / `=1` / `=TRUE` | `=OFF` |
+/// | autotools | `--enable-foo[=yes]` | `--disable-foo` |
+/// | autotools | `--with-bar[=path]` | `--without-bar` |
+/// | meson | `-Dfoo=enabled` | `-Dfoo=disabled` |
+///
+/// 之前只认 CMake 的 `-DWITH_*`：换成 autotools/meson 目标时自愈**静默失效**
+/// （返回空 → "没有可关闭的后端" → 和没做自愈一样）。
+fn backend_flags_on(script_text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |canonical: String, key: String| {
+        if !key.is_empty() && !out.iter().any(|(c, _)| c == &canonical) {
+            out.push((canonical, key));
+        }
+    };
+
+    // ① CMake：`-DWITH_Foo=ON|1|TRUE`（大小写/引号不敏感，`=on` 也认）
     let bytes = script_text.as_bytes();
     let needle = b"-DWITH_";
     let mut i = 0usize;
@@ -410,8 +446,6 @@ fn with_flags_on(script_text: &str) -> Vec<(String, String)> {
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                 j += 1;
             }
-            // `get` 而不是切片：脚本里可能有中文注释，`&text[j..]` 会切在多字节
-            // 字符中间直接 panic（2026-11-21 评审小问题）。
             let name = script_text.get(name_start..j).unwrap_or("");
             let value = script_text.get(j..).unwrap_or("");
             let v = value.trim_start_matches('=');
@@ -421,47 +455,155 @@ fn with_flags_on(script_text: &str) -> Vec<(String, String)> {
                 .collect();
             let v_up = v_head.trim_matches('"').to_ascii_uppercase();
             if v_up == "ON" || v_up == "1" || v_up == "TRUE" {
-                let flag = format!("WITH_{name}");
-                if !name.is_empty() && !out.iter().any(|(f, _)| f == &flag) {
-                    out.push((flag, backend_key(name)));
-                }
+                push(format!("cmake:WITH_{name}"), backend_key(name));
             }
             i = j.max(i + 1);
         } else {
             i += 1;
         }
     }
+
+    // ② autotools：`--enable-foo` / `--enable-foo=yes`
+    for (pat, kind) in [("--enable-", "enable"), ("--with-", "with")] {
+        let mut from = 0usize;
+        while let Some(pos) = script_text[from..].find(pat) {
+            let at = from + pos + pat.len();
+            let name: String = script_text
+                .get(at..)
+                .unwrap_or("")
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let after = script_text.get(at + name.len()..).unwrap_or("");
+            let on = after.starts_with(' ') || after.starts_with('\n') || after.starts_with('\\')
+                || after.starts_with('\t') || after.starts_with('=')
+                || after.starts_with('"') || after.starts_with('\'');
+            let off_value = after.starts_with("=no") || after.starts_with("=false");
+            if !name.is_empty() && on && !off_value && !name.starts_with("disable") {
+                push(format!("{kind}:{name}"), backend_key(&name));
+            }
+            from = at.max(from + 1);
+        }
+    }
+
+    // ③ meson：`-Dfoo=enabled` / `-Dfoo=true`
+    let mut from = 0usize;
+    while let Some(pos) = script_text[from..].find("-D") {
+        let at = from + pos + 2;
+        let name: String = script_text
+            .get(at..)
+            .unwrap_or("")
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let after = script_text.get(at + name.len()..).unwrap_or("");
+        let low = after.to_ascii_lowercase();
+        if !name.is_empty() && (low.starts_with("=enabled") || low.starts_with("=true")) {
+            push(format!("meson:{name}"), backend_key(&name));
+        }
+        from = at.max(from + 1);
+    }
+
     out
 }
 
-/// 把脚本里的 `-DWITH_<flag>=ON|=1|=TRUE` 改成 `=OFF`，返回**真正被改**的开关名。
+/// 按 canonical 开关名把脚本里的"开启"改成"关闭"，返回**真正被改**的开关名。
+///
+/// 支持四种 canonical（见 `backend_flags_on`）：
+/// `cmake:WITH_x` → `-DWITH_x=OFF`；`enable:x` → `--disable-x`；
+/// `with:x` → `--without-x`；`meson:x` → `-Dx=disabled`。
 pub fn disable_backends(build_sh: &Path, flags: &[String]) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(build_sh)?;
     let mut out_text = text.clone();
     let mut changed = Vec::new();
     for flag in flags {
-        // 大小写/引号都要认：`=on`、`="ON"` 在 autotools 风格脚本里很常见，
-        // 不认就会"改了等于没改"，然后白跑满重试（2026-11-21 评审小问题）。
-        for value in ["ON", "on", "On", "1", "TRUE", "True", "true"] {
-            for from in [
-                format!("-D{flag}={value}"),
-                format!("-D{flag}=\"{value}\"", ),
-            ] {
-                if out_text.contains(&from) {
-                    out_text = out_text.replace(&from, &format!("-D{flag}=OFF"));
-                    if !changed.contains(flag) {
-                        changed.push(flag.clone());
+        let (kind, name) = flag.split_once(':').unwrap_or(("cmake", flag.as_str()));
+        let mut hit = false;
+        match kind {
+            "enable" => {
+                // `--enable-x` / `--enable-x=yes|true|1` → `--disable-x`
+                let from = format!("--enable-{name}");
+                for val in ["", "=yes", "=true", "=1"] {
+                    let pat = format!("{from}{val}");
+                    if out_text.contains(&pat) {
+                        out_text = out_text.replace(&pat, &format!("--disable-{name}"));
+                        hit = true;
+                    }
+                }
+            }
+            "with" => {
+                let from = format!("--with-{name}");
+                // `--with-x=path` 也整体改成 `--without-x`
+                let re = regex_lite_replace(&out_text, &from, &format!("--without-{name}"));
+                if re.0 {
+                    out_text = re.1;
+                    hit = true;
+                }
+            }
+            "meson" => {
+                let from = format!("-D{name}=");
+                for val in ["enabled", "true"] {
+                    let pat = format!("{from}{val}");
+                    if out_text.contains(&pat) {
+                        out_text = out_text.replace(&pat, &format!("-D{name}=disabled"));
+                        hit = true;
+                    }
+                }
+            }
+            _ => {
+                // CMake：`-DWITH_x=ON|1|TRUE|on|"ON"` → `-DWITH_x=OFF`
+                let bare = name.trim_start_matches("WITH_");
+                for value in ["ON", "on", "On", "1", "TRUE", "True", "true"] {
+                    for pat in [
+                        format!("-DWITH_{bare}={value}"),
+                        format!("-DWITH_{bare}=\"{value}\""),
+                        format!("-D{name}={value}"),
+                    ] {
+                        if out_text.contains(&pat) {
+                            out_text = out_text.replace(&pat, &format!("-DWITH_{bare}=OFF"));
+                            hit = true;
+                        }
                     }
                 }
             }
         }
+        if hit && !changed.contains(flag) {
+            changed.push(flag.clone());
+        }
     }
     if !changed.is_empty() && out_text != text {
-        // **写失败必须上报**（2026-11-21 评审 S3）：吞掉 IO 错误会让上层以为
-        // "已关闭后端"，实际脚本没变 → 同样失败 → 白跑满 3 次重试（最长 1.5 小时）。
+        // **写失败必须上报**：吞掉 IO 错误会让上层以为"已关闭后端"，实际脚本没变。
         std::fs::write(build_sh, out_text)?;
     }
     Ok(changed)
+}
+
+/// `--with-x` 可能带 `=path`，需要按"到空白为止"整体替换（一个极简的扫描器，
+/// 不引入正则依赖）。
+fn regex_lite_replace(text: &str, from: &str, to: &str) -> (bool, String) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut hit = false;
+    while let Some(pos) = rest.find(from) {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let end = tail
+            .char_indices()
+            .find(|(i, c)| *i > 0 && (*c == ' ' || *c == '\n' || *c == '\t' || *c == '\\'))
+            .map(|(i, _)| i)
+            .unwrap_or(tail.len());
+        // 只吃形如 `--with-x` 或 `--with-x=...` 的前缀
+        let tok = &tail[..end];
+        if tok.starts_with(from) {
+            out.push_str(to);
+            hit = true;
+        } else {
+            out.push_str(tok);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    (hit, out)
 }
 
 /// "这轮到底编了哪些 TU"的唯一口径。**所有消费方必须用它**（2026-11-21 v14 教训：
@@ -562,13 +704,57 @@ pub fn built_object_stems(build_dir: &Path) -> (Vec<String>, StemSource) {
     (Vec::new(), StemSource::None)
 }
 
-/// 系统运行库目录（按优先级）。
-const SYSTEM_LIB_DIRS: [&str; 4] = [
-    "/usr/lib/x86_64-linux-gnu",
-    "/lib/x86_64-linux-gnu",
-    "/usr/lib",
-    "/lib",
-];
+/// 系统运行库目录（**动态发现**，不写死某一种发行版/架构）。
+///
+/// 2026-11-21 通用化：原来硬编码 4 条 Debian x86_64 路径，换到 aarch64 / Fedora
+/// （`/usr/lib64`）就**静默失效** —— 软链修不了，`cannot find -lXXX` 原样出现，
+/// 而日志里只看到"找不到目标"。来源按优先级：
+///
+/// 1. `ldconfig -p` 里出现的库**父目录**（最权威：动态链接器真实的搜索路径）
+/// 2. `/usr/lib`、`/lib` 下形如 `*-linux-gnu*` / `*-linux-musl*` 的多架构子目录
+/// 3. `/usr/lib64`、`/lib64`（RHEL/Fedora 系）
+/// 4. `/usr/lib`、`/lib` 兜底
+fn system_lib_dirs() -> &'static [PathBuf] {
+    use std::sync::OnceLock;
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push = |p: PathBuf| {
+            if p.is_dir() && !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        // ① ldconfig -p：`libfoo.so.5 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libfoo.so.5`
+        if let Ok(o) = std::process::Command::new("ldconfig").arg("-p").output() {
+            if o.status.success() {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    if let Some((_, path)) = line.split_once("=> ") {
+                        if let Some(parent) = std::path::Path::new(path.trim()).parent() {
+                            push(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        // ② 多架构子目录
+        for base in ["/usr/lib", "/lib"] {
+            if let Ok(rd) = std::fs::read_dir(base) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if p.is_dir() && (n.contains("linux-gnu") || n.contains("linux-musl")) {
+                        push(p);
+                    }
+                }
+            }
+        }
+        // ③ /usr/lib64 系 + ④ 兜底
+        for base in ["/usr/lib64", "/lib64", "/usr/lib", "/lib"] {
+            push(PathBuf::from(base));
+        }
+        out
+    })
+}
 
 /// 修 `-L` 目录里**悬空的 `-dev` 软链**，返回做过的事（供调用方告警）。
 ///
@@ -587,8 +773,7 @@ const SYSTEM_LIB_DIRS: [&str; 4] = [
 ///
 /// 只动**悬空的 `lib*.so` 软链**，不碰普通文件、不碰能解析的软链。
 pub fn repair_link_dirs(link_flags: &[String]) -> Vec<String> {
-    let dirs: Vec<PathBuf> = SYSTEM_LIB_DIRS.iter().map(PathBuf::from).collect();
-    repair_link_dirs_in(link_flags, &dirs)
+    repair_link_dirs_in(link_flags, system_lib_dirs())
 }
 
 /// `repair_link_dirs` 的可注入版本（测试用：不能依赖系统里恰好有某个库）。
@@ -872,10 +1057,10 @@ mod tests {
         let got = failing_backends(log, script);
         assert_eq!(
             got,
-            vec!["WITH_SvtEnc".to_string()],
+            vec!["cmake:WITH_SvtEnc".to_string()],
             "只应关版本不兼容的那个后端，缺头文件的两个解码器必须留下"
         );
-        assert!(!got.contains(&"WITH_LIBDE265".to_string()));
+        assert!(!got.iter().any(|g| g.contains("LIBDE265")));
     }
 
     /// 回归：`-L` 目录里悬空的 `lib*.so` 软链必须被指到系统运行库。
@@ -974,7 +1159,7 @@ mod tests {
         let log2 = "\n/plugins/encoder_svt.cc:943:37: error: use of undeclared identifier 'SvtAv1PredStructure'\n";
         assert_eq!(
             failing_backends(log2, "  -DWITH_SvtEnc=ON\n"),
-            vec!["WITH_SvtEnc".to_string()]
+            vec!["cmake:WITH_SvtEnc".to_string()]
         );
     }
 
@@ -1019,6 +1204,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// 通用化回归（2026-11-21）：autotools / meson 的开关也要能识别并关闭。
+    ///
+    /// 原来只认 CMake 的 `-DWITH_*`，换成 autotools/meson 目标时自愈静默失效
+    /// （"没有可关闭的后端"）—— 失效比报错贵，因为没人知道自己没被保护。
+    #[test]
+    fn autotools_and_meson_flags_are_recognized_and_disabled() {
+        let d = tmpdir("flags2");
+        let script = d.join("build.sh");
+        std::fs::write(
+            &script,
+            "./configure --enable-svt --with-jpeg=yes --enable-aom=no\n\
+             meson setup -Ddav1d=enabled -Dx264=false\n",
+        )
+        .unwrap();
+        // 只能靠失败 TU 的名字对上后端键
+        let log = "\n/plugins/encoder_svt.c:9:1: error: use of undeclared identifier 'X'\n";
+        let flags = failing_backends(log, &std::fs::read_to_string(&script).unwrap());
+        assert_eq!(flags, vec!["enable:svt".to_string()], "{flags:?}");
+        let changed = disable_backends(&script, &flags).unwrap();
+        assert_eq!(changed, vec!["enable:svt".to_string()]);
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(text.contains("--disable-svt"), "{text}");
+        assert!(text.contains("--enable-aom=no"), "本来就是关的，不能动：{text}");
+
+        // meson
+        let log2 = "\n/plugins/decoder_dav1d.c:9:1: error: use of undeclared identifier 'Y'\n";
+        let flags2 = failing_backends(log2, &text);
+        assert_eq!(flags2, vec!["meson:dav1d".to_string()], "{flags2:?}");
+        disable_backends(&script, &flags2).unwrap();
+        let text2 = std::fs::read_to_string(&script).unwrap();
+        assert!(text2.contains("-Ddav1d=disabled"), "{text2}");
+
+        // autotools --with-*
+        let log3 = "\n/plugins/decoder_jpeg.c:9:1: error: use of undeclared identifier 'Z'\n";
+        let flags3 = failing_backends(log3, &text2);
+        assert_eq!(flags3, vec!["with:jpeg".to_string()], "{flags3:?}");
+        disable_backends(&script, &flags3).unwrap();
+        let text3 = std::fs::read_to_string(&script).unwrap();
+        assert!(text3.contains("--without-jpeg"), "{text3}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 通用化回归：依赖前缀发现不再假定 `deps/*/usr`。
+    #[test]
+    fn dep_prefix_roots_finds_any_layout() {
+        let d = tmpdir("prefix");
+        // 三种布局：deps/deps_root/usr、vendor/prefix、staging
+        for p in ["deps/deps_root/usr", "vendor/prefix", "staging"] {
+            std::fs::create_dir_all(d.join(p).join("include")).unwrap();
+        }
+        let incs = deps_include_dirs(&d);
+        for p in [
+            "deps/deps_root/usr/include",
+            "vendor/prefix/include",
+            "staging/include",
+        ] {
+            assert!(
+                incs.iter().any(|x| x.ends_with(p)),
+                "没找到 {p}：{incs:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn failing_backends_ignores_non_source_errors() {
         let log = "CMake Error at CMakeLists.txt:12 (message): boom\n";
@@ -1030,8 +1279,9 @@ mod tests {
         let d = tmpdir("dis");
         let s = d.join("build.sh");
         std::fs::write(&s, "cmake -DWITH_A=ON -DWITH_B=OFF -DWITH_C=ON\n").unwrap();
-        let changed = disable_backends(&s, &["WITH_A".into(), "WITH_B".into()]).unwrap();
-        assert_eq!(changed, vec!["WITH_A".to_string()]);
+        let changed =
+            disable_backends(&s, &["cmake:WITH_A".into(), "cmake:WITH_B".into()]).unwrap();
+        assert_eq!(changed, vec!["cmake:WITH_A".to_string()]);
         let after = std::fs::read_to_string(&s).unwrap();
         assert!(after.contains("-DWITH_A=OFF"), "{after}");
         assert!(after.contains("-DWITH_B=OFF"), "{after}");
