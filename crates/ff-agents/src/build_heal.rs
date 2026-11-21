@@ -1,0 +1,548 @@
+//! 构建脚本的**确定性自愈**：私有依赖前缀的头文件搜索路径 + 可选后端编译失败后的自动降级。
+//!
+//! 为什么需要（2026-11-21 libheif v14 实测）：
+//!
+//! Builder 用 `apt-get download` + `dpkg-deb -x` 把 15 个 `-dev` 包解到
+//! `build/deps/deps_root/usr`，但 build.sh 只把 `usr/include` 塞进
+//! `CMAKE_INCLUDE_PATH`。结果 3 个 TU 编不过：
+//!
+//! | TU | 报错 | 真实原因 |
+//! |---|---|---|
+//! | `decoder_jpeg.cc` / `encoder_jpeg.cc` | `fatal error: 'jconfig.h' file not found` | 头在多架构子目录 `usr/include/x86_64-linux-gnu/` |
+//! | `decoder_openjpeg.cc` / `encoder_openjpeg.cc` | `fatal error: 'openjpeg.h' file not found` | 头在版本化子目录 `usr/include/openjpeg-2.4/`（`.pc`/`Config.cmake` 里的 `prefix=/usr` 指向系统，系统没装） |
+//! | `encoder_svt.cc` | `use of undeclared identifier 'SvtAv1PredStructure'` | 系统 SVT-AV1 0.9 头里没有这个枚举，**版本太旧** |
+//!
+//! 两类问题都不该让整轮失败，更不该再花 60 万 token 让 Builder 重写一遍脚本：
+//!
+//! 1. **路径类**：`deps` 前缀的 include 子目录是**可枚举**的，用 `CPATH` 补上即可（通用，不认识 jpeg/openjpeg）。
+//! 2. **版本类**：唯一正确做法是关掉这个可选后端。匹配规则基于**失败 TU 的文件名**与
+//!    `-DWITH_*=ON` 的**词元**，不写任何目标专有的映射表。
+//!
+//! 历史教训（"散点接线"）：这套自愈必须被**所有**跑 build.sh 的调用点共用
+//! （`ensure_library_build_inner` 的 4 条路径），不能只修其中一条。
+
+use std::path::{Path, PathBuf};
+
+/// 一次自愈重试最多关闭几个后端（防止把整个攻击面关光还不报警）。
+pub const MAX_DISABLED_BACKENDS: usize = 4;
+
+/// shell 单引号转义：`a'b` → `'a'\''b'`。
+pub fn sh_quote(s: &str) -> String {
+    if !s.contains('\'') {
+        return format!("'{s}'");
+    }
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// 找到私有依赖前缀（`<build>/deps/**/usr`）里的所有可用 include 目录。
+///
+/// 只收三类：`usr/include` 本体、多架构目录（名字含 `linux-gnu` / `linux-musl`）、
+/// 版本化目录（形如 `openjpeg-2.4`）。**不收其余普通子目录**：把它们塞进 `CPATH`
+/// 会让 `#include <decode.h>` 之类的短名意外命中别的库，制造更难查的问题。
+pub fn deps_include_dirs(build_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for usr in dep_usr_roots(build_dir) {
+        let inc = usr.join("include");
+        if inc.is_dir() {
+            out.push(inc.clone());
+            if let Ok(rd) = std::fs::read_dir(&inc) {
+                let mut subs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .filter(|p| {
+                        let n = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        n.contains("linux-gnu") || n.contains("linux-musl") || is_versioned_dir(&n)
+                    })
+                    .collect();
+                subs.sort();
+                out.extend(subs);
+            }
+        }
+    }
+    dedup_paths(out)
+}
+
+/// `openjpeg-2.4` / `foo-1.2.3` 这种“末段是版本号”的目录名。
+pub fn is_versioned_dir(name: &str) -> bool {
+    match name.rsplit_once('-') {
+        Some((head, ver)) => {
+            !head.is_empty()
+                && !ver.is_empty()
+                && ver.starts_with(|c: char| c.is_ascii_digit())
+                && ver
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == '+' || c == '-')
+        }
+        None => false,
+    }
+}
+
+/// 私有依赖前缀里的 pkg-config 目录（`lib/pkgconfig`、`lib/<triplet>/pkgconfig`、`share/pkgconfig`）。
+///
+/// 注意：这只在系统装了 `pkg-config` 时才有意义；**没装时 CMake 会走 Find 模块，
+/// 而 deb 里的 `.pc` / `Config.cmake` 常把 `prefix` 写死成 `/usr`** —— 那种情况靠
+/// `CPATH` 兜底（见 `deps_include_dirs`）。
+pub fn deps_pkgconfig_dirs(build_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for usr in dep_usr_roots(build_dir) {
+        for rel in ["lib/pkgconfig", "share/pkgconfig"] {
+            let p = usr.join(rel);
+            if p.is_dir() {
+                out.push(p);
+            }
+        }
+        let multiarch = usr.join("lib");
+        if let Ok(rd) = std::fs::read_dir(&multiarch) {
+            let mut subs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("pkgconfig"))
+                .filter(|p| p.is_dir())
+                .collect();
+            subs.sort();
+            out.extend(subs);
+        }
+    }
+    dedup_paths(out)
+}
+
+fn dep_usr_roots(build_dir: &Path) -> Vec<PathBuf> {
+    let deps = build_dir.join("deps");
+    let mut out = Vec::new();
+    if !deps.is_dir() {
+        return out;
+    }
+    // deps/*/usr 与 deps/*/*/usr（`deps/deps_root/usr` 是两层）
+    for entry in std::fs::read_dir(&deps).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let direct = p.join("usr");
+        if direct.is_dir() {
+            out.push(direct);
+        }
+        for sub in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+            let q = sub.path();
+            if q.is_dir() {
+                let u = q.join("usr");
+                if u.is_dir() {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    dedup_paths(out)
+}
+
+fn dedup_paths(v: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for p in v {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn join_path_list(v: &[PathBuf]) -> String {
+    v.iter()
+        .filter_map(|p| p.to_str())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// 跑 build.sh 的命令行：带上 `deps` 前缀推导出来的 `CPATH` / `PKG_CONFIG_PATH`。
+///
+/// 用 `env` 前缀而不是改 build.sh：脚本是 Builder 产出的、每轮都会被改写，
+/// 改脚本会顶高 mtime 触发"库必须新于脚本"的重建判定，而且会污染 LLM 的产物。
+pub fn build_command(script: &Path, build_dir: &Path) -> String {
+    let inc = deps_include_dirs(build_dir);
+    let pc = deps_pkgconfig_dirs(build_dir);
+    let mut env = Vec::new();
+    if !inc.is_empty() {
+        env.push(format!("CPATH={}", sh_quote(&join_path_list(&inc))));
+    }
+    if !pc.is_empty() {
+        // 保留脚本自己设置的路径：追加在后面，让脚本的优先
+        env.push(format!(
+            "PKG_CONFIG_PATH={}",
+            sh_quote(&format!("{}${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}", join_path_list(&pc)))
+        ));
+    }
+    let base = format!("bash {}", sh_quote(&script.display().to_string()));
+    if env.is_empty() {
+        base
+    } else {
+        format!("env {} {}", env.join(" "), base)
+    }
+}
+
+/// 把 `-DWITH_Xxx=ON` 里的名字归一成一个"后端键"，用于跟失败 TU 的文件名对齐。
+///
+/// 归一 = 转小写 → 拆 camelCase/snake_case 词元 → 去掉角色词（with/plugin/decoder/encoder/enc/dec/lib）。
+/// 例：`WITH_OpenJPEG_DECODER` → `openjpeg`；`WITH_SvtEnc` → `svt`；`WITH_JPEG_DECODER` → `jpeg`。
+pub fn backend_key(name: &str) -> String {
+    let mut toks = Vec::new();
+    for seg in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let chars: Vec<char> = seg.chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            if c.is_ascii_uppercase() && i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).map(|n| n.is_ascii_lowercase()).unwrap_or(false);
+                if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_lower) {
+                    toks.push(std::mem::take(&mut cur));
+                }
+            }
+            cur.push(c);
+        }
+        if !cur.is_empty() {
+            toks.push(cur);
+        }
+    }
+    let generic = ["with", "plugin", "decoder", "encoder", "enc", "dec", "lib"];
+    toks.iter()
+        .filter_map(|t| {
+            let l = t.to_ascii_lowercase();
+            if generic.contains(&l.as_str()) {
+                None
+            } else {
+                Some(l)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// 从构建日志里找出"需要关掉的后端开关"，返回开关名（如 `WITH_SvtEnc`）。
+///
+/// 只看**编译失败的 TU 文件名**，不解析错误语义：
+/// - 收集形如 `.../plugins/<stem>.<ext>:<line>:` 且所在行含 `error` 的行 → 取 stem；
+/// - 用 `backend_key(stem)` 跟脚本里所有 `-DWITH_<name>=ON` 的 `backend_key(name)` 对齐；
+/// - 精确相等优先，否则允许包含（长度 ≥ 3），且必须**唯一命中**才关。
+pub fn failing_backends(log: &str, script_text: &str) -> Vec<String> {
+    let tu_keys = failing_tu_keys(log);
+    if tu_keys.is_empty() {
+        return Vec::new();
+    }
+    let flags = with_flags_on(script_text);
+    let mut out: Vec<String> = Vec::new();
+    for tu in &tu_keys {
+        let mut best = 0usize;
+        let mut best_keys: Vec<String> = Vec::new();
+        let mut best_flags: Vec<String> = Vec::new();
+        for (flag, key) in &flags {
+            let score = match_score(tu, key);
+            if score > best {
+                best = score;
+                best_keys.clear();
+                best_flags.clear();
+            }
+            if score > 0 && score == best {
+                if !best_keys.contains(key) {
+                    best_keys.push(key.clone());
+                }
+                if !best_flags.contains(flag) {
+                    best_flags.push(flag.clone());
+                }
+            }
+        }
+        // 同分的开关若归一到**同一个后端键**（JPEG_DECODER / JPEG_ENCODER），说明是
+        // 同一后端的编解码两半，一起关是对的；键不同说明文件名没有区分度，这时猜
+        // 会关掉错的解码器 —— 不猜，让上层按原样报错。
+        if best > 0 && best_keys.len() == 1 {
+            for f in best_flags {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    if out.len() > MAX_DISABLED_BACKENDS {
+        out.truncate(MAX_DISABLED_BACKENDS);
+    }
+    out
+}
+
+/// 失败 TU 的键与该开关的键有多匹配：精确相等最高，其次互相包含（长度 >= 3）。
+fn match_score(tu: &str, key: &str) -> usize {
+    if tu == key {
+        return 1000 + key.len();
+    }
+    if key.len() >= 3 && tu.contains(key) {
+        return key.len();
+    }
+    if tu.len() >= 3 && key.contains(tu) {
+        return tu.len();
+    }
+    0
+}
+
+fn failing_tu_keys(log: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for line in log.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !(lower.contains("error") || lower.contains("fatal")) {
+            continue;
+        }
+        // 取行首出现的第一个带源码扩展名的路径
+        let bytes = line.as_bytes();
+        let mut start = 0usize;
+        let mut found: Option<&str> = None;
+        for (i, b) in bytes.iter().enumerate() {
+            let is_sep = matches!(*b, b' ' | b'\t' | b'~' | b'`' | b'(' | b')' | b'"' | b'\'');
+            if is_sep || i == bytes.len() - 1 {
+                let end = if is_sep { i } else { i + 1 };
+                if end > start {
+                    let tok = &line[start..end];
+                    if let Some(stem) = source_stem(tok) {
+                        found = Some(stem);
+                        break;
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        if let Some(stem) = found {
+            let key = backend_key(stem);
+            if key.len() >= 3 && !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// `libheif/plugins/decoder_svt.cc` → `decoder_svt`；不是源码文件名就返回 None。
+fn source_stem(tok: &str) -> Option<&str> {
+    let base = tok.rsplit('/').next().unwrap_or(tok);
+    // 行号列号粘在文件名后面：`decoder_jpeg.cc:33:10:` -> `decoder_jpeg.cc`
+    let base = base.split(':').next().unwrap_or(base);
+    let (stem, ext) = base.rsplit_once('.')?;
+    if matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp") && !stem.is_empty() {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
+fn with_flags_on(script_text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let bytes = script_text.as_bytes();
+    let needle = b"-DWITH_";
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let name_start = i + needle.len();
+            let mut j = name_start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &script_text[name_start..j];
+            let value = &script_text[j..(j + 6).min(script_text.len())];
+            if value.starts_with("=ON") || value.starts_with("=1") || value.starts_with("=TRUE") {
+                let flag = format!("WITH_{name}");
+                if !name.is_empty() && !out.iter().any(|(f, _)| f == &flag) {
+                    out.push((flag, backend_key(name)));
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 把脚本里的 `-DWITH_<flag>=ON|=1|=TRUE` 改成 `=OFF`，返回**真正被改**的开关名。
+pub fn disable_backends(build_sh: &Path, flags: &[String]) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(build_sh) else {
+        return Vec::new();
+    };
+    let mut out_text = text.clone();
+    let mut changed = Vec::new();
+    for flag in flags {
+        for value in ["ON", "1", "TRUE"] {
+            let from = format!("-D{flag}={value}");
+            if out_text.contains(&from) {
+                let to = format!("-D{flag}=OFF");
+                out_text = out_text.replace(&from, &to);
+                if !changed.contains(flag) {
+                    changed.push(flag.clone());
+                }
+            }
+        }
+    }
+    if !changed.is_empty() && out_text != text {
+        let _ = std::fs::write(build_sh, out_text);
+    }
+    changed
+}
+
+/// 把本轮自愈动作落到 `<build>/build_heals.json`：能力报告和人工排查都要看得见。
+pub fn record_heals(build_dir: &Path, disabled: &[String]) -> std::io::Result<()> {
+    if disabled.is_empty() {
+        return Ok(());
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let body = serde_json::json!({
+        "disabled_backends": disabled,
+        "reason": "可选后端编译失败（版本不兼容或头文件缺失）→ 自动关闭后重建；解码面因此减少，详见 capability_report",
+        "at_unix": at,
+    });
+    let path = build_dir.join("build_heals.json");
+    std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default())
+}
+
+/// 拼一份诊断日志：命令输出（build.sh 失败时会 tail 关键日志）+ `<build>/*.log` 的尾部。
+pub fn diagnostic_log(output: &str, build_dir: &Path) -> String {
+    let mut s = String::from(output);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(build_dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("log"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    for f in files {
+        if let Ok(meta) = std::fs::metadata(&f) {
+            // 只取尾部 64KB：cmake 构建日志可能几十 MB
+            let keep = meta.len().min(64 * 1024) as usize;
+            let Ok(bytes) = std::fs::read(&f) else { continue };
+            let tail = &bytes[bytes.len().saturating_sub(keep)..];
+            s.push('\n');
+            s.push_str(&String::from_utf8_lossy(tail));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ff-build-heal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn backend_key_normalizes_camel_and_roles() {
+        assert_eq!(backend_key("JPEG_DECODER"), "jpeg");
+        assert_eq!(backend_key("OpenJPEG_DECODER"), "openjpeg");
+        assert_eq!(backend_key("SvtEnc"), "svt");
+        assert_eq!(backend_key("OpenH264_DECODER"), "openh264");
+        assert_eq!(backend_key("LIBDE265"), "libde265");
+        assert_eq!(backend_key("decoder_jpeg"), "jpeg");
+        assert_eq!(backend_key("encoder_svt"), "svt");
+    }
+
+    #[test]
+    fn versioned_dir_detection() {
+        assert!(is_versioned_dir("openjpeg-2.4"));
+        assert!(is_versioned_dir("foo-1.2.3"));
+        assert!(!is_versioned_dir("x86_64-linux-gnu"));
+        assert!(!is_versioned_dir("libde265"));
+        assert!(!is_versioned_dir("foo-"));
+    }
+
+    #[test]
+    fn deps_include_dirs_picks_multiarch_and_versioned_only() {
+        let d = tmpdir("inc");
+        let inc = d.join("deps/deps_root/usr/include");
+        std::fs::create_dir_all(inc.join("x86_64-linux-gnu")).unwrap();
+        std::fs::create_dir_all(inc.join("openjpeg-2.4")).unwrap();
+        std::fs::create_dir_all(inc.join("svg")).unwrap();
+        let got = deps_include_dirs(&d);
+        assert!(got.contains(&inc), "include 本体必须在");
+        assert!(got.contains(&inc.join("x86_64-linux-gnu")), "多架构子目录必须在");
+        assert!(got.contains(&inc.join("openjpeg-2.4")), "版本化子目录必须在");
+        assert!(!got.contains(&inc.join("svg")), "普通子目录不能进 CPATH：{got:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn build_command_carries_cpath_and_bypasses_missing_deps() {
+        let d = tmpdir("cmd");
+        let b = d.join("build");
+        std::fs::create_dir_all(b.join("deps/deps_root/usr/include/x86_64-linux-gnu")).unwrap();
+        let script = b.join("build.sh");
+        std::fs::write(&script, "echo hi\n").unwrap();
+        let cmd = build_command(&script, &b);
+        assert!(cmd.contains("CPATH="), "{cmd}");
+        assert!(cmd.contains("x86_64-linux-gnu"), "{cmd}");
+        assert!(cmd.ends_with("bash '") || cmd.contains("build.sh'"), "{cmd}");
+        // 没有 deps 前缀时不要画蛇添足
+        let bare = tmpdir("cmd2");
+        let cmd2 = build_command(&bare.join("build.sh"), &bare);
+        assert_eq!(cmd2, format!("bash '{}'", bare.join("build.sh").display()));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn failing_backends_maps_real_libheif_log() {
+        // 摘自媒体真实的 cmake_build.log（2026-11-21 libheif v14）
+        let log = "\
+/home/x/src/libheif/plugins/encoder_svt.cc:943:37: error: use of undeclared identifier 'SvtAv1PredStructure'
+/home/x/src/libheif/plugins/decoder_jpeg.cc:33:10: fatal error: 'jconfig.h' file not found
+/home/x/src/libheif/plugins/decoder_openjpeg.cc:26:10: fatal error: 'openjpeg.h' file not found
+";
+        let script = "\
+  -DWITH_LIBDE265=ON \\
+  -DWITH_SvtEnc=ON \\
+  -DWITH_JPEG_DECODER=ON -DWITH_JPEG_ENCODER=ON \\
+  -DWITH_OpenJPEG_DECODER=ON -DWITH_OpenJPEG_ENCODER=ON \\
+";
+        let got = failing_backends(log, script);
+        assert!(got.contains(&"WITH_SvtEnc".to_string()), "{got:?}");
+        assert!(got.contains(&"WITH_JPEG_DECODER".to_string()), "{got:?}");
+        assert!(got.contains(&"WITH_OpenJPEG_DECODER".to_string()), "{got:?}");
+        assert!(
+            !got.contains(&"WITH_LIBDE265".to_string()),
+            "没失败的开关不能动：{got:?}"
+        );
+    }
+
+    #[test]
+    fn failing_backends_ignores_non_source_errors() {
+        let log = "CMake Error at CMakeLists.txt:12 (message): boom\n";
+        assert!(failing_backends(log, "-DWITH_Foo=ON\n").is_empty());
+    }
+
+    #[test]
+    fn disable_backends_only_touches_on_flags() {
+        let d = tmpdir("dis");
+        let s = d.join("build.sh");
+        std::fs::write(&s, "cmake -DWITH_A=ON -DWITH_B=OFF -DWITH_C=ON\n").unwrap();
+        let changed = disable_backends(&s, &["WITH_A".into(), "WITH_B".into()]);
+        assert_eq!(changed, vec!["WITH_A".to_string()]);
+        let after = std::fs::read_to_string(&s).unwrap();
+        assert!(after.contains("-DWITH_A=OFF"), "{after}");
+        assert!(after.contains("-DWITH_B=OFF"), "{after}");
+        assert!(after.contains("-DWITH_C=ON"), "{after}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sh_quote_escapes_single_quote() {
+        assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
+        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
+    }
+}

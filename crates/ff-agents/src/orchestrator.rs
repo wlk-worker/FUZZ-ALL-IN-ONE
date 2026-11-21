@@ -3940,6 +3940,82 @@ impl RoundDispatcher {
         r
     }
 
+    /// 跑一次 build.sh，失败时做**确定性自愈**（2026-11-21 libheif v14 教训）。
+    ///
+    /// 为什么必须有：v14 里 Builder 花了 62 万 token 写出 build.sh，但它把 15 个
+    /// `-dev` deb 解到 `build/deps/deps_root/usr` 后只加了 `usr/include`，
+    /// 于是 jconfig.h（多架构子目录）、openjpeg.h（版本化子目录）找不到，
+    /// 而 SVT-AV1 0.9 的头里根本没有 `SvtAv1PredStructure`。三类错误一起把
+    /// 整轮打成 `state error`，62 万 token 白烧，覆盖率数字一个都没拿到。
+    ///
+    /// 自愈只做两件确定的事，不猜语义：
+    /// 1. 命令行注入 `CPATH`/`PKG_CONFIG_PATH`（`deps` 前缀里可枚举的 include 目录）；
+    /// 2. 编译失败且能**唯一定位**到某个 `-DWITH_*=ON` 时，把它改成 `OFF` 再重跑。
+    ///
+    /// **所有跑 build.sh 的路径都必须走这里**——散点接线是本项目最高频的错误。
+    async fn run_build_script_healing(
+        &self,
+        script: &std::path::Path,
+        timeout_secs: u64,
+    ) -> Result<(), String> {
+        let build_dir = script
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.ctx.src.clone());
+        let mut disabled: Vec<String> = Vec::new();
+        for attempt in 1..=3u32 {
+            let cmd = crate::build_heal::build_command(script, &build_dir);
+            let spec = crate::tool::ShellSpec {
+                command: cmd,
+                cwd: self.ctx.src.clone(),
+                timeout: std::time::Duration::from_secs(timeout_secs),
+            };
+            match self.ctx.toolbox.runner.run(&spec).await {
+                Ok(o) if o.status == 0 => {
+                    if !disabled.is_empty() {
+                        let _ = crate::build_heal::record_heals(&build_dir, &disabled);
+                        tracing::warn!(
+                            disabled = ?disabled,
+                            "构建通过，但已自动关闭可选后端：本轮攻击面减少，能力报告会体现"
+                        );
+                    }
+                    return Ok(());
+                }
+                Ok(o) => {
+                    let out = format!("{}\n{}", o.stdout, o.stderr);
+                    let log = crate::build_heal::diagnostic_log(&out, &build_dir);
+                    let script_text = std::fs::read_to_string(script).unwrap_or_default();
+                    let flags = crate::build_heal::failing_backends(&log, &script_text);
+                    let changed = if flags.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::build_heal::disable_backends(script, &flags)
+                    };
+                    if changed.is_empty() {
+                        return Err(format!(
+                            "build.sh 失败（exit={}，第 {attempt} 次尝试，无可关闭的可选后端）",
+                            o.status
+                        ));
+                    }
+                    tracing::warn!(
+                        exit = o.status,
+                        disabled = ?changed,
+                        "可选后端编译失败 → 关闭该后端后重试 build.sh"
+                    );
+                    for c in changed {
+                        if !disabled.contains(&c) {
+                            disabled.push(c);
+                        }
+                    }
+                }
+                Err(e) => return Err(format!("build.sh 执行失败: {e}")),
+            }
+        }
+        Err(format!(
+            "build.sh 自愈 3 次后仍失败（已关闭后端 {disabled:?}）"
+        ))
+    }
+
     async fn ensure_library_build_inner(&self) -> Result<(), String> {
         let lang = self.ctx.toolbox.lang.id();
         let script = self.ctx.src.join("build").join("build.sh");
@@ -3996,30 +4072,15 @@ impl RoundDispatcher {
                         error = %e1,
                         "库校验未通过：先重建一次 build.sh 再判（可自愈路径）"
                     );
-                    let spec = crate::tool::ShellSpec {
-                        command: format!("bash '{}'", script.display()),
-                        cwd: self.ctx.src.clone(),
-                        timeout: std::time::Duration::from_secs(1800),
-                    };
-                    match self.ctx.toolbox.runner.run(&spec).await {
-                        Ok(o) if o.status == 0 => {
-                            if let Err(e2) = verify_build_artifacts(&self.ctx.src, true, true) {
-                                return Err(format!(
-                                    "库构建校验失败（重建后仍不达标，不能拿它 fuzz）：{e2}"
-                                ));
-                            }
-                            tracing::info!("重建后校验通过");
-                        }
-                        Ok(o) => {
-                            return Err(format!(
-                                "库构建校验失败且重建失败（exit={}）：{e1}",
-                                o.status
-                            ));
-                        }
-                        Err(e) => {
-                            return Err(format!("库构建校验失败且重建执行失败（{e}）：{e1}"));
-                        }
+                    self.run_build_script_healing(&script, 1800)
+                        .await
+                        .map_err(|e| format!("库构建校验失败且重建失败（{e}）：{e1}"))?;
+                    if let Err(e2) = verify_build_artifacts(&self.ctx.src, true, true) {
+                        return Err(format!(
+                            "库构建校验失败（重建后仍不达标，不能拿它 fuzz）：{e2}"
+                        ));
                     }
+                    tracing::info!("重建后校验通过");
                 }
             }
         }
@@ -4061,32 +4122,22 @@ impl RoundDispatcher {
         // 脚本在、facts.json 缺 → 先自己跑一遍脚本补齐（确定性，不花 token）。
         // LLM 在这步反复失败过两次（readline / webp-bench），再派一次大概率还是失败。
         if script.is_file() && !facts.is_file() {
-            let spec = crate::tool::ShellSpec {
-                command: format!("bash '{}'", script.display()),
-                cwd: self.ctx.src.clone(),
-                timeout: std::time::Duration::from_secs(900),
-            };
             tracing::warn!(
                 lang,
                 script = %script.display(),
                 "build.sh 在但 facts.json 缺：自动重跑脚本补齐（不派 LLM）"
             );
-            match self.ctx.toolbox.runner.run(&spec).await {
-                Ok(o) if facts.is_file() => {
-                    tracing::info!(
-                        lang,
-                        exit = o.status,
-                        "自动重跑 build.sh 成功：facts.json 已生成"
-                    );
+            match self.run_build_script_healing(&script, 900).await {
+                Ok(()) if facts.is_file() => {
+                    tracing::info!(lang, "自动重跑 build.sh 成功：facts.json 已生成");
                     if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
                         tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
                     }
                     return Ok(());
                 }
-                Ok(o) => {
+                Ok(()) => {
                     tracing::warn!(
                         lang,
-                        exit = o.status,
                         "自动重跑 build.sh 后仍无 facts.json（交给 Builder 修）"
                     );
                 }
@@ -4154,20 +4205,12 @@ impl RoundDispatcher {
                 dirty_collision = dirty_collision,
                 "build.sh 被改写（flock/collision/ubsan），必须重跑才能让产物新于脚本"
             );
-            let spec = crate::tool::ShellSpec {
-                command: format!("bash '{}'", script.display()),
-                cwd: self.ctx.src.clone(),
-                timeout: std::time::Duration::from_secs(1800),
-            };
-            match self.ctx.toolbox.runner.run(&spec).await {
-                Ok(o) if o.status == 0 => {
+            match self.run_build_script_healing(&script, 1800).await {
+                Ok(()) => {
                     tracing::info!("UBSan 版重编成功");
                 }
-                Ok(o) => {
-                    tracing::warn!(exit = o.status, "UBSan 版重编失败（库可能仍是旧版）");
-                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "UBSan 版重编执行失败");
+                    tracing::warn!(error = %e, "UBSan 版重编失败（库可能仍是旧版）");
                 }
             }
             // 重编后强制校验：插桩必须真的落地
@@ -4178,17 +4221,12 @@ impl RoundDispatcher {
         if !facts.is_file() {
             // Builder 之后自动重跑：脚本里本来就有写 facts.json 的那一步，
             // LLM 只是没跑到最后（2026-11-16 readline / webp-bench / 本次 D1 都这样）。
-            let spec = crate::tool::ShellSpec {
-                command: format!("bash '{}'", script.display()),
-                cwd: self.ctx.src.clone(),
-                timeout: std::time::Duration::from_secs(900),
-            };
             // 先确保脚本带 UBSan（确定性校正，不依赖模型照抄）
             ensure_ubsan_flags(&script);
             tracing::warn!(step = "builder:facts_retry", "Builder 之后自动重跑 build.sh 补 facts.json");
-            if let Ok(o) = self.ctx.toolbox.runner.run(&spec).await {
+            if self.run_build_script_healing(&script, 900).await.is_ok() {
                 if facts.is_file() {
-                    tracing::info!(exit = o.status, "补跑成功：facts.json 已生成");
+                    tracing::info!("补跑成功：facts.json 已生成");
                     if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
                         tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
                     }

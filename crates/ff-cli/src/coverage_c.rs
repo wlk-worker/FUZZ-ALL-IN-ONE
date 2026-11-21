@@ -108,6 +108,51 @@ pub fn object_stems(build_dir: &Path) -> Vec<String> {
     out
 }
 
+/// 从 `build/*.a` 的**归档成员名**反推 TU 清单（`object_stems` 的回退）。
+///
+/// 为什么必须（2026-11-21 libheif v14 实测）：`build/<stem>.o` 是 build.sh 自己
+/// 从 CMake 对象目录拷出来的，而那个目录布局**是目标专有的**：
+///   - harfbuzz/jq：`<build>/CMakeFiles/<target>.dir/`
+///   - libheif：`<build>/libheif/CMakeFiles/<target>.dir/`（目标在子目录）
+/// Builder 按第一种写死，第二种就 `exported 0 object files` →
+/// `object_stems` 空 → 覆盖率整槽跳过（v14 三轮都这样，一个数都没拿到）。
+///
+/// 归档成员名是**链接进静态库的那批对象**，与"真实构建产出"完全等价，
+/// 且不需要知道目标布局：`ar t libheif.a` → `box.cc.o` → `box`。
+pub fn archive_source_stems(build_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(build_dir) else {
+        return out;
+    };
+    let mut archives: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("a"))
+        .collect();
+    archives.sort();
+    for a in archives {
+        let Ok(o) = std::process::Command::new("ar").arg("t").arg(&a).output() else {
+            continue;
+        };
+        if !o.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let line = line.trim();
+            let Some(stem) = line.strip_suffix(".o") else {
+                continue;
+            };
+            let base = stem.rsplit('/').next().unwrap_or(stem);
+            if !base.is_empty() {
+                out.push(normalize_stem(base).to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// 读 `build/facts.json`。缺失或解析失败返回 `None`（调用方要显式告警）。
 pub fn load_facts(src: &Path) -> Option<ff_core::BuildFacts> {
     let p = src.join("build").join("facts.json");
@@ -451,9 +496,24 @@ pub async fn prepare(
 ) -> Option<(PathBuf, PathBuf)> {
     use ff_agents::tool::ShellSpec;
 
-    let stems = object_stems(&src.join("build"));
+    let build_dir = src.join("build");
+    let mut stems = object_stems(&build_dir);
     if stems.is_empty() {
-        tracing::warn!(harness = %id, "覆盖率跳过：build/ 下没有 .o，推导不出源文件清单");
+        // 回退到静态库成员名：见 `archive_source_stems` 的注释（v14 实测）。
+        stems = archive_source_stems(&build_dir);
+        if !stems.is_empty() {
+            tracing::warn!(
+                harness = %id,
+                stems = stems.len(),
+                "覆盖率：build/ 下没有 .o，改用静态库成员名推导 TU 清单"
+            );
+        }
+    }
+    if stems.is_empty() {
+        tracing::warn!(
+            harness = %id,
+            "覆盖率跳过：build/ 下既没有 .o 也没有 .a，推导不出源文件清单"
+        );
         return None;
     }
     let inc = facts_include_args(src);
@@ -1121,6 +1181,33 @@ mod tests {
     }
 
     use super::*;
+
+    /// 回归：build/*.o 为空时，必须能从静态库成员名推出 TU 清单。
+    ///
+    /// 2026-11-21 v14：build.sh 按 `CMakeFiles/heif.dir` 找对象，而 libheif 的
+    /// 目标在子目录 → 导出 0 个 .o → 覆盖率整槽跳过。归档成员才是真相。
+    #[test]
+    fn archive_source_stems_reads_member_names() {
+        let dir = std::env::temp_dir().join(format!("ffar{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["box.cc.o", "alpha.c.o"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let ok = std::process::Command::new("ar")
+            .current_dir(&dir)
+            .args(["rcs", "libx.a", "box.cc.o", "alpha.c.o"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            // 没有 ar 的环境不判失败（CI 里通常有）
+            return;
+        }
+        let got = archive_source_stems(&dir);
+        assert_eq!(got, vec!["alpha".to_string(), "box".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn object_stems_are_sorted_and_unique() {
