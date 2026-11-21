@@ -325,6 +325,19 @@ pub fn triage_with(
             let in_harness = d.in_harness(&anchor);
             if in_lib && !in_harness {
                 mechanical.verdict = Verdict::Candidate;
+                // **attribution 必须跟着改**（2026-11-21 评审 C）：
+                // 否则同一个 Triage 里出现
+                //   verdict = Candidate
+                //   attribution.kind = HarnessViolation
+                // 自相矛盾 —— `classify_attribution` 的第 3 条
+                // 「没有 panic 原文 → harness 侧」先命中，它不看 UBSan 文本。
+                mechanical.attribution = Attribution {
+                    kind: AttributionKind::LibraryContract,
+                    oracle: None,
+                    reason: format!(
+                        "UBSan 报告位置 {anchor} 落在被测库内，且不是 harness 文件"
+                    ),
+                };
                 mechanical.rationale = format!(
                     "UndefinedBehaviorSanitizer 报告，位置 {anchor}（被测库内）：\
                      确定性 UB，需核查是否由文件输入驱动；已晋升 candidate 以免证据丢失"

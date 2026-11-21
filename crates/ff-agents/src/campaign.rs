@@ -150,22 +150,30 @@ impl CampaignResult {
         // 后者正是本次吃掉 39.7% 预算的那种。
         const DEAD_EXECS: u64 = 100_000;
         const DEAD_CORPUS: u64 = 20;
-        self.execs > DEAD_EXECS
-            && self.corpus_files > 0
-            && self.corpus_files < DEAD_CORPUS
-            // **不能要求 `saturated`**（2026-11-21 实测踩到的坑）：
-            // r5/0004 的 plateau 实际是 `insufficient(边际已很低但 execs 不足)`
-            // —— 因为 `judge_plateau` 里 `need_execs` 有 **1,000,000 的硬下限**，
-            // 而该槽总 execs 只有 980,375，**在数学上永远不可能被判 saturated**。
-            // 只认 saturated 就会漏掉它（98 万 execs / 4 条语料，零学习）。
-            //
-            // 改为：只要**不是 improving**（即不是在持续学新东西）就算死。
-            // `improving` 是唯一"还在进步"的信号，必须放过。
-            && !self
-                .plateau
-                .as_deref()
-                .map(|p| p.starts_with("improving"))
-                .unwrap_or(false)
+        // **只有"明确判死"的状态才算死**（2026-11-21 评审 A）：
+        // `campaign_set.rs` 自己写着「三态，不许压成一个布尔：
+        // **「不知道」必须和「没进展」分开**」。所以：
+        //
+        //   saturated(...)                      → 明确"没进展" → 判死
+        //   insufficient(边际已很低...)         → 明确"没进展但 execs 不够" → 判死
+        //   insufficient(切片不足N片)           → **不知道**（片太少）→ 不判
+        //   improving(...)                      → 还在学 → 不判
+        //   plateau = None                      → **没测** → 不判
+        //   state = Aborted/TimedOut/...        → 崩了/超时，不是"早退死槽" → 不判
+        if self.execs <= DEAD_EXECS || self.corpus_files == 0 || self.corpus_files >= DEAD_CORPUS
+        {
+            return false;
+        }
+        // 崩掉/超时的槽不是"早退死槽"，它们有自己的降级通道
+        if !matches!(self.state, CampaignState::Measured) {
+            return false;
+        }
+        let Some(p) = self.plateau.as_deref() else {
+            return false; // 没测 = 不知道，不能判死
+        };
+        let clear_no_progress = p.starts_with("saturated")
+            || (p.starts_with("insufficient") && p.contains("边际已很低"));
+        clear_no_progress
     }
 }
 
@@ -308,22 +316,37 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
     // Z1：先把"到底有没有在 fuzz"机械地量出来。没有这一节，覆盖涨了也说不清
     // 是搜索能力还是 harness 接线面变大。
     let mut zero_mutation = 0usize;
+    let mut dead = 0usize;
+    let mut dead_execs = 0u64;
     let mut rows = String::new();
     let mut total_execs = 0u64;
     for r in &measured {
         total_execs = total_execs.saturating_add(r.execs);
         let amp = r.amplification();
         let zero = r.is_zero_mutation();
+        let is_dead = r.is_dead_slot();
         if zero {
             zero_mutation += 1;
         }
+        if is_dead {
+            dead += 1;
+            dead_execs = dead_execs.saturating_add(r.execs);
+        }
+        // **一列不够**（2026-11-21 评审 B/A）：`execs/corpus` 与语料大小
+        // 单调负相关 —— 语料越空得分越高，方向反了。
+        // 实测 r3/0004 = 342,046× 被判"有效"，实际零新边。
+        // 所以这一列必须同时给出「零变异」与「结构性死槽」两个独立判定，
+        // 并且死槽的 execs 要单独汇总（它是**纯浪费**）。
+        let tag = if is_dead {
+            "**死槽**"
+        } else if zero {
+            "**零变异**"
+        } else {
+            "有效"
+        };
         rows.push_str(&format!(
             "| {} | {} | {} | {:.2}× | {} |\n",
-            r.id,
-            r.execs,
-            r.corpus_files,
-            amp,
-            if zero { "**零变异**" } else { "有效" }
+            r.id, r.execs, r.corpus_files, amp, tag
         ));
     }
     s.push_str(&format!(
@@ -331,12 +354,21 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
          - 判据：放大倍数 = `execs / corpus`。libFuzzer 初始化会把每条语料跑一遍，\
          所以 ≈1.00 意味着整个 campaign 都在初始化、一次变异都没发生。\n\
          - 阈值：< {MIN_MUTATION_AMPLIFICATION:.1}× 记「零变异」。\n\
-         - **有效槽位 {}/{}**；成功槽位合计 execs={}\n\n\
+         - **有效槽位 {}/{}**；成功槽位合计 execs={}\n\
+         - **结构性死槽 {}/{}**，吃掉 execs={}（占总量 {:.1}%）——这些 execs 应视为纯浪费\n\n\
          | harness | execs | corpus | 放大倍数 | 判定 |\n\
          |---|---|---|---|---|\n",
-        measured.len().saturating_sub(zero_mutation),
+        measured.len().saturating_sub(zero_mutation.max(dead)),
         measured.len(),
-        total_execs
+        total_execs,
+        dead,
+        measured.len(),
+        dead_execs,
+        if total_execs > 0 {
+            dead_execs as f64 * 100.0 / total_execs as f64
+        } else {
+            0.0
+        }
     ));
     s.push_str(&rows);
     if zero_mutation > 0 {
@@ -345,6 +377,33 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
              接线面，不是搜索能力——这类槽位的覆盖增量不能归因给「进化」。\n",
             zero_mutation
         ));
+    }
+    // **死槽必须写进归因表**（2026-11-21 评审 B）：
+    // 原来只打一条 `tracing::warn!`，`gate_reason` 既不进 `render_row`
+    // 也不进本表，于是"39.7% 的 execs 是浪费"这个事实在报表上完全不可见。
+    if dead > 0 {
+        s.push_str(&format!(
+            "\n> ⚠️ **{} 个结构性死槽吃掉 {} execs（{:.1}%）**：它们跑了大量 exec、\
+             语料却几乎没长、且不是在 improving —— 大概率早退在某个 `return`\
+             （典型：取 encoder/decoder 失败、依赖没编进去）。\n>\
+             \n> 这些 execs **不能算作搜索投入**，也不能用来支撑「覆盖在涨」的叙事。\n",
+            dead,
+            dead_execs,
+            if total_execs > 0 {
+                dead_execs as f64 * 100.0 / total_execs as f64
+            } else {
+                0.0
+            }
+        ));
+        for r in measured.iter().filter(|r| r.is_dead_slot()) {
+            s.push_str(&format!(
+                ">\n> - `{}`: execs={} corpus={} plateau={}\n",
+                r.id,
+                r.execs,
+                r.corpus_files,
+                r.plateau.as_deref().unwrap_or("无")
+            ));
+        }
     }
     if !aborted.is_empty() {
         s.push_str("\n## 失败槽位（不参与归因）\n\n");
@@ -414,11 +473,24 @@ mod tests {
             !mk(500_253, 6, "improving(第6片仍有新边)").is_dead_slot(),
             "improving 的槽必须放过"
         );
+        // **"不知道"不能判死**（评审 A：三态不许压成一个布尔）
+        assert!(
+            !mk(2_052_276, 6, "insufficient(切片不足2片)").is_dead_slot(),
+            "切片不足 = 不知道，不能判死"
+        );
+        assert!(
+            !mk(2_052_276, 6, "未收敛").is_dead_slot(),
+            "未知 plateau 形态不能判死"
+        );
         // execs 太少（刚启动）→ 不判死
         assert!(
             !mk(5_000, 6, "insufficient(切片不足2片)").is_dead_slot(),
             "启动阶段不能判死"
         );
+        // 崩掉/超时的槽不是"早退死槽"
+        let mut aborted = mk(2_052_276, 6, "saturated(窗口2片, μ下一片=1.50)");
+        aborted.state = CampaignState::Aborted;
+        assert!(!aborted.is_dead_slot(), "Aborted 不该走死槽通道");
         // 旧的 amplification 指标仍然会把 r3/0004 判成"有效"（证明方向反了）
         assert!(
             mk(2_052_276, 6, "saturated").amplification() > 100_000.0,

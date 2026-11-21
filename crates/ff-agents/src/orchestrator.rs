@@ -2144,13 +2144,26 @@ pub fn capability_report(
     let text = std::fs::read_to_string(&script).ok()?;
 
     // ① 实际编译出的 .o（stem 集合）
+    // **必须剥两层扩展名**（2026-11-21 评审 E）：CMake 产出 `alpha.cc.o`，
+    // `file_stem()` 只去掉 `.o` 得到 `alpha.cc`，而源文件的 stem 是 `alpha`
+    // → 永远匹配不上 → `skipped_sources` 恒等于 `source_files`（实测 158/158）
+    // → `verdict` 的第一条分支 `skipped.is_empty()` 永远为假。
+    // 这与 `coverage_c::normalize_stem` 是同一个坑。
+    fn strip_src_ext(stem: &str) -> &str {
+        for ext in [".cc", ".cpp", ".cxx", ".c"] {
+            if let Some(s) = stem.strip_suffix(ext) {
+                return s;
+            }
+        }
+        stem
+    }
     let mut compiled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Ok(rd) = std::fs::read_dir(&build) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) == Some("o") {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    compiled.insert(stem.to_string());
+                    compiled.insert(strip_src_ext(stem).to_string());
                 }
             }
         }
@@ -2242,15 +2255,45 @@ pub fn capability_report(
     //
     // 改成：只有**编解码器插件**（文件名含 decoder_/encoder_ 或 codec 关键词）
     // 真编进去了才算 true。
-    const CODEC_PLUGIN_HINTS: &[&str] = &[
-        "decoder_", "encoder_", "codec", "libde265", "dav1d", "aom", "x265",
-        "x264", "openjpeg", "openh264", "kvazaar", "rav1e", "svt", "uvg266",
-        "ffmpeg", "webp", "jpeg", "png", "tiff", "uncompressed",
+    // **解码器与编码器必须分开数**（2026-11-21 评审 D）：
+    // libheif 实测 24 个插件源只编了 2 个，其中 `encoder_mask.cc` 命中
+    // `encoder_` → `plugin_compiled` 还是 true。但**编码器是应用侧调用**
+    // （输入是可信的像素数据），**解码器才是解析不可信比特流的那一层** ——
+    // 而 libheif 的 CVE 全在解码器里。所以 fuzzing 价值看解码器。
+    const DECODER_HINTS: &[&str] = &[
+        "decoder_", "libde265", "dav1d", "aom", "openjpeg", "vpx",
+        "ffmpeg", "jpeg", "png", "tiff", "uncompressed", "vvdec",
     ];
-    let is_codec_plugin = |rel: &str| {
+    const ENCODER_HINTS: &[&str] = &[
+        "encoder_", "x265", "x264", "openh264", "kvazaar", "rav1e",
+        "svt", "uvg266", "vvence", "vv_enc",
+    ];
+    let matches_any = |rel: &str, hints: &[&str]| {
         let u = rel.to_ascii_lowercase();
-        CODEC_PLUGIN_HINTS.iter().any(|k| u.contains(k))
+        hints.iter().any(|k| u.contains(k))
     };
+    // 通用"编解码"判定（解码 ∪ 编码），用于整块缺失的结论
+    let is_codec_plugin = |rel: &str| {
+        matches_any(rel, DECODER_HINTS) || matches_any(rel, ENCODER_HINTS)
+    };
+    let decoder_plugin_sources: Vec<&String> =
+        plugin_sources.iter().copied().filter(|r| matches_any(r, DECODER_HINTS)).collect();
+    let decoder_plugin_compiled: Vec<&String> = decoder_plugin_sources
+        .iter()
+        .copied()
+        .filter(|rel| {
+            if db_files.is_empty() {
+                let stem = std::path::Path::new(rel.as_str())
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                compiled.contains(stem)
+            } else {
+                let norm = rel.trim_start_matches("./");
+                db_files.iter().any(|f| f.ends_with(norm))
+            }
+        })
+        .collect();
     let codec_plugin_sources: Vec<&String> =
         plugin_sources.iter().copied().filter(|r| is_codec_plugin(r)).collect();
     let codec_plugin_compiled: Vec<&String> = if db_files.is_empty() {
@@ -2275,7 +2318,10 @@ pub fn capability_report(
             })
             .collect()
     };
-    let plugin_compiled = !codec_plugin_compiled.is_empty();
+    // **`plugin_compiled` 看解码器**（评审 D）：编码器存在不代表攻击面存在。
+    // 实测 libheif：`encoder_mask.cc` 编进去了，但装饰意义上的"能 fuzz"
+    // 完全取决于解码器有没有 —— 解码器 0 个就是 fuzz 不到比特流解析。
+    let plugin_compiled = !decoder_plugin_compiled.is_empty();
 
     // **缺依赖是机器可读的事实**（2026-11-21 评审）：CMake 把
     // `LIBDE265_INCLUDE_DIR-NOTFOUND` 写在缓存里，autotools 写
@@ -2301,6 +2347,9 @@ pub fn capability_report(
         "plugin_compiled_count": plugin_compiled_count,
         "codec_plugin_sources": codec_plugin_sources.len(),
         "codec_plugin_compiled": codec_plugin_compiled.len(),
+        "decoder_plugin_sources": decoder_plugin_sources.len(),
+        "decoder_plugin_compiled": decoder_plugin_compiled.len(),
+        "decoders": decoder_plugin_compiled.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "codec_plugins": codec_plugin_compiled.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "skipped_sample": skipped.iter().take(20).collect::<Vec<_>>(),
         "defines": defines,
@@ -10323,6 +10372,35 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// 回归（评审 E）：`alpha.cc.o` 的 stem 必须归一成 `alpha`，否则
+    /// `skipped_sources` 恒等于 `source_files`（实测 158/158），
+    /// 让 `verdict` 的第一条分支 `skipped.is_empty()` 永远为假。
+    #[test]
+    fn compiled_stems_strip_source_extensions() {
+        // 复刻 capability_report 里的归一逻辑
+        fn strip_src_ext(stem: &str) -> &str {
+            for ext in [".cc", ".cpp", ".cxx", ".c"] {
+                if let Some(s) = stem.strip_suffix(ext) {
+                    return s;
+                }
+            }
+            stem
+        }
+        assert_eq!(strip_src_ext("alpha.cc"), "alpha");
+        assert_eq!(strip_src_ext("box.cpp"), "box");
+        assert_eq!(strip_src_ext("z.cxx"), "z");
+        assert_eq!(strip_src_ext("mini.c"), "mini");
+        assert_eq!(strip_src_ext("plain"), "plain");
+        // 源文件侧：`libheif/alpha.cc` 的 file_stem 是 `alpha`
+        let src_stem = std::path::Path::new("libheif/alpha.cc")
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap();
+        assert_eq!(src_stem, "alpha");
+        // 两边能对上
+        assert_eq!(strip_src_ext("alpha.cc"), src_stem);
+    }
+
     /// 回归：**有编解码器插件源、但编进去的不足一半 → verdict 必须报出来**。
     ///
     /// 2026-11-21 评审实测：libheif v11 的 `plugin_sources=24`、
