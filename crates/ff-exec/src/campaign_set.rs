@@ -1149,13 +1149,17 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         let bin = spec.binary.to_string_lossy().to_string();
         let mut cmd = if let Some(sa) = setarch_path() {
             // `setarch -R <bin> <libFuzzer 参数...>`
+            // **必须用实际片长**（2026-11-22 实测）：切片自适应把片长从 148s 拉到
+            // 710s 之后，命令超时仍按配置的 spec.duration+120s = 268s 走 →
+            // 进程在 268s 被抓掉（`libFuzzer: run interrupted`）→ 槽位判 TimedOut
+            // （实测 2/3 槽位作废、execs 只有 1216/1761）。
             let mut c = CommandSpec::new(sa.to_string(), &spec.cwd)
-                .timeout(spec.duration + Duration::from_secs(120));
+                .timeout(slice_duration + Duration::from_secs(120));
             c = c.arg("-R".to_string());
             c.arg(bin)
         } else {
             CommandSpec::new(bin, &spec.cwd)
-                .timeout(spec.duration + Duration::from_secs(120))
+                .timeout(slice_duration + Duration::from_secs(120))
         };
         // libFuzzer 参数（含 corpus 位置参数、artifact 前缀、-max_total_time…）
         // 必须在这里拼好；续跑只改时长（见下面的 cmd_with_duration）。
