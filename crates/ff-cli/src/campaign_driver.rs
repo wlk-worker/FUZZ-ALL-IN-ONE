@@ -476,15 +476,30 @@ async fn run_ff_env(
                     seen_progress = progress_now;
                     last_growth = tokio::time::Instant::now();
                 }
+                // **有活跃子进程就说明在干活**（2026-11-22 实测）：
+                // fuzz 层一个切片 148s、连续几十分钟可能一行日志都不打（没崩溃就没 warn），
+                // 而 900s 静默看门狗会把它当死锁杀掉 —— 刚跑的全新 base 第一轮就是这样
+                // 被砍在 SP 层（44 分钟静默 → kill）。
+                // 判据：campaign 还有后代进程 → 视为"正在跑"，重置静默计时。
+                let has_children = child
+                    .id()
+                    .map(|pid| !descendants_of(pid).is_empty())
+                    .unwrap_or(false);
+                if has_children {
+                    last_growth = tokio::time::Instant::now();
+                }
                 if let Some(lp) = &log_path {
                     let len = std::fs::metadata(lp).map(|m| m.len()).unwrap_or(seen_len);
                     if len != seen_len {
                         seen_len = len;
                         last_growth = tokio::time::Instant::now();
-                    } else if !progress_moved && last_growth.elapsed() >= silence_after {
+                    } else if !progress_moved
+                        && !has_children
+                        && last_growth.elapsed() >= silence_after
+                    {
                         kill_child_tree(&mut child).await;
                         return Err(FuzzForgeError::State(format!(
-                            "子命令 {}s 没有任何输出增长（疑似死锁）：已 kill 子进程及其后代",
+                            "子命令 {}s 没有任何输出增长、也没有任何子进程（疑似死锁）：已 kill 子进程及其后代",
                             silence_after.as_secs()
                         )));
                     }
