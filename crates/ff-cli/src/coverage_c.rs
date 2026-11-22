@@ -470,7 +470,25 @@ pub async fn prepare(
             "覆盖率：读不到 facts.json，链接参数只能用空值（大概率会链接失败）"
         );
     }
-    let link_flags = facts.map(|f| f.link_flags).unwrap_or_default();
+    // **覆盖率链接行必须带上静态库**（2026-11-22 v16 实测，通用缺陷）：
+    // 依赖被改成"从源码编出的 .a"之后，`facts.link_flags` 里只有 `-lz -lm …`，
+    // 静态库只存在于 `facts.libs`。只拼 link_flags → 链接行缺 libde265.a 等 →
+    // `undefined reference to de265_get_bits_per_pixel` → **4 个槽位覆盖率全失败**
+    // → 本轮 coverage null/degraded、无 guidance、下一轮回到盲飞。
+    //
+    // 顺序要求：静态库必须在 `-lXXX` 之前（链接器按出现顺序解析未定义符号）。
+    let link_flags: Vec<String> = match facts {
+        Some(f) => {
+            // 悬空 dev 软链修复（与 harness 链接同一套；纯 I/O，放在调用点）
+            for w in ff_agents::build_heal::repair_link_dirs(&f.link_flags) {
+                eprintln!("[ff] 依赖目录软链: {w}");
+            }
+            let mut v: Vec<String> = f.libs.iter().map(|p| p.display().to_string()).collect();
+            v.extend(f.link_flags.clone());
+            v
+        }
+        None => Vec::new(),
+    };
     // **优先用 compile_commands.json 的逐 TU 真实命令行**（2026-11-20）。
     // 退回 build_script（facts.json 口径）时会缺 per-TU 私有宏 → 链接失败。
     // **两种 None 必须分开报**（2026-11-20 评审 P-a）：
