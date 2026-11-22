@@ -1,10 +1,10 @@
 #!/bin/bash
 # 继续跑：收敛驱动。fuzz 时长只是上限，真正停下靠片间 plateau 判据。
 #
-# 2026-11-21 调整：
-#   fuzz-secs=14400（4h 上限）/ slices=24 → 每片 ~135-148s（原来 34s）
-#   budget 12M（跨轮累计；8M 已在 r1~r4 用完）
-#   崩溃早退会把剩余时间还给同一片（1fd191e），所以同样的预算能拿到更多有效 fuzz 时间
+# 2026-11-22 调整：
+#   - **不设 token 上限**（用户要求）：去掉 --total-budget
+#   - fuzz-secs=14400（4h 上限）/ slices=24 → 每片 ~148s
+#   - 崩溃早退会把剩余时间还给同一片（1fd191e）
 cd /home/wlk/rustfuzz || exit 1
 NOTE=/tmp/heif.log
 B=/home/wlk/runs/libheif-v14
@@ -20,10 +20,10 @@ export FF_SEED_DIR=/home/wlk/targets/libheif/fuzzing/data/corpus
 export FF_SEED_EXTRA_MAX=300
 export FF_ROUND_TIMEOUT_SECS=43200
 export FF_AGENT_MAX_TOKENS=16384
-echo "[heif] v14 继续跑 $(date +%H:%M:%S) k=4 slices=24 fuzz=14400s budget=12M（收敛自停+崩溃续跑）" >> "$NOTE"
+echo "[heif] v14 继续跑 $(date +%H:%M:%S) k=4 slices=24 fuzz=14400s 无 token 上限（收敛自停）" >> "$NOTE"
 ./target/release/ff-cli campaign \
   --crate libheif --src /home/wlk/targets/libheif --base "$B" --lang c \
-  --k 4 --fuzz-secs 14400 --slices 24 --total-budget 12000000 \
+  --k 4 --fuzz-secs 14400 --slices 24 \
   --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
   >> "$B.log" 2>&1
 rc=$?
