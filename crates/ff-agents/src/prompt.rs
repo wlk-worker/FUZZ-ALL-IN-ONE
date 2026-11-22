@@ -488,6 +488,18 @@ pub fn seed_prompt_c(crate_name: &str, src_root: &str, out_root: &str) -> String
 - **完全不知道格式时**：写边界族（空、单字节、全 0、全 FF、交替、递增、常见魔数前缀），
   并在报告里说明你依据的是源码哪一段。
 
+## 计数/列表类 API 的调用形状（通用 C 惯例，不是某个库的特例）
+
+- \"数量 + 输出数组\"的接口（`xxx_get_list_of_yyy(handle, out, n)` 这类），
+  **必须先调对应的 `xxx_get_number_of_yyy(handle)` 拿真实数量**，
+  再把 `n` 传成 `min(数量, 容量)`；直接传 `0` 或未校验的 `n` 会稳定踩到
+  `memcpy(dst, src, 0)` 的空指针 UB（实测：一轮 67 个 crash artifact 全是这一处，
+  该槽预算利用率被啃到 0.18）。
+- 任何 `count <= 0` **直接 return**，不要继续调下游。
+- 不要拿未校验的索引去调\"库内靠 assert 把关\"的 getter
+  （形如 `get_xxx_by_index(i)`）：那些 assert 是**调用方契约**，踩了只会产出
+  `contract-assert` 假发现，把真实探索预算烧光。
+
 ## 硬约束
 1. **每个种子必须是该 harness 能消费的字节串**，不是文本描述。用 `write_bin_to_file`，
    `hex` 参数是原始字节的十六进制（如 `1f8b0800`）；`write_file` 写不了二进制。

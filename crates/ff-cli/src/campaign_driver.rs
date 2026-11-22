@@ -1432,7 +1432,79 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     write_report(&args)
 }
 
+/// 把各槽的 `ub_sightings.json` 汇总成轮级文件，并附到 round_report.md。
+///
+/// 2026-11-22：UBSan 改成 recover 后不再产生 crash artifact，
+/// `artifact → triage → findings` 那条链看不到它；每槽已经写了文件，
+/// 但如果没人读，就又是一份 `suspected_crashes.json`（只写不读的死文件）。
+fn aggregate_ub_sightings(base: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return;
+    };
+    let mut rounds: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix('r'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some()
+        })
+        .collect();
+    rounds.sort();
+    for out in rounds {
+        let Ok(fz) = std::fs::read_dir(out.join("fuzzers")) else {
+            continue;
+        };
+        let mut merged: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        let mut slots = 0u32;
+        for e in fz.flatten() {
+            let p = e.path().join("ub_sightings.json");
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if let Some(m) = v.get("ub_sites").and_then(|x| x.as_object()) {
+                slots += 1;
+                for (k, n) in m {
+                    let c = n.as_u64().unwrap_or(0);
+                    *merged.entry(k.clone()).or_insert(0) += c;
+                }
+            }
+        }
+        if merged.is_empty() {
+            continue;
+        }
+        let state = out.join("state");
+        let _ = std::fs::create_dir_all(&state);
+        let payload = serde_json::json!({
+            "slots": slots,
+            "sites": merged,
+        });
+        let dst = state.join("ub_sightings.json");
+        let _ = ff_store::atomic_write_json(&dst, &payload);
+
+        // 附到 round_report.md（存在才追加；独立小节，避免污染既有 key=value 段）
+        let rp = out.join("round_report.md");
+        if let Ok(mut text) = std::fs::read_to_string(&rp) {
+            if !text.contains("## UB 观测") {
+                text.push_str("\n## UB 观测（recover 模式无 crash artifact，未确认复现）\n\n");
+                let mut items: Vec<(&String, &u64)> = merged.iter().collect();
+                items.sort_by(|a, b| b.1.cmp(a.1));
+                for (site, n) in items.iter().take(20) {
+                    text.push_str(&format!("- `{site}`：{n} 次\n"));
+                }
+                let _ = std::fs::write(&rp, text);
+            }
+        }
+    }
+}
+
 fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
+    aggregate_ub_sightings(&args.base);
     let mut rows = Vec::new();
     let mut total_tokens: u64 = 0;
     let mut total_budget_used: u64 = 0;

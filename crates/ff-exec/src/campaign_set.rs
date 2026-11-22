@@ -314,6 +314,16 @@ pub struct CampaignOutcome {
     /// 2026-11-22：UBSan 从 hard-fail 改成 recover 之后，**它不再产生 crash artifact**，
     /// 于是 `artifact → triage → findings` 那条链对它完全瞎。这里把它从 stderr 捞回来。
     pub ub_sites: std::collections::BTreeMap<String, u64>,
+    /// **ETR**（预算利用率）= 实际花在 fuzz 上的墙钟 / 计划预算（片数 × 片长）。
+    ///
+    /// 2026-11-22 评审：这是唯一能戳破"跑满 65 分钟"假象的指标 ——
+    /// 实测某槽 0.18（一片 148s 被同一处良性 UB 啃成 37s）、另一槽 0.006。
+    pub budget_utilization: f64,
+    /// **SFI**（站点淤积度）= 最高频 UBSan 站点次数 / 该槽 UBSan 总次数。
+    /// =1.0 说明整槽都在撞同一处（tripwire，不是探索）。
+    pub site_share: f64,
+    /// 种子语料自己就崩（首片 0 execs 且已产出 artifact）→ 24 片空转没有意义。
+    pub seed_self_crash: bool,
     pub id: String,
     pub status: CampaignStatus,
     pub slices_run: u32,
@@ -919,6 +929,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     let mut peak_rss_kb = 0u64;
     let mut plateau = Plateau::default();
     let mut status = CampaignStatus::Measured;
+    let mut seed_self_crash = false;
     let mut exit_code: Option<i32> = None;
     let mut panic_at: Option<String> = None;
     let mut slices_run = 0u32;
@@ -933,6 +944,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(16);
+    // 实际花在 fuzz 上的墙钟（含片内续跑），用于 ETR
+    let mut spent_total = Duration::ZERO;
     // UBSan 站点计数（stderr 里 `runtime error:` 行的 file:line）
     let mut ub_sites: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let mut slice_stats: Vec<SliceStat> = Vec::new();
@@ -1033,6 +1046,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
         }
         slices_run += 1;
+        spent_total += out.duration;
 
         let stdout = read_tail(&stdout_log, 128 * 1024).unwrap_or_default();
         let stderr = read_tail(&stderr_log, 128 * 1024).unwrap_or_default();
@@ -1173,6 +1187,19 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 panic_at = Some(out.stderr_tail.lines().next().unwrap_or("spawn failed").to_string());
                 break;
             }
+        }
+
+        // **种子自崩冒烟**（2026-11-22 评审）：首片 0 execs 且已产出 artifact，
+        // 说明崩在"种子语料自带的输入"上（实测 0004：每片第 1 次执行就崩、
+        // 24 片 × 1 exec、预算利用率 0.006）。这不是 fuzz 失败，是**语料/入口问题**，
+        // 继续空转 23 片没有任何价值。
+        if slices_run == 1 && execs == 0 && crash_artifacts_in(&spec.artifact_root) > 0 {
+            seed_self_crash = true;
+            tracing::warn!(
+                harness = %spec.id,
+                "首片 0 execs 且已产 artifact：判定『种子语料自崩』，提前结束该槽（避免空转剩余切片）"
+            );
+            break;
         }
 
         // plateau：边际发现率（新增语料 / 新增 execs）连续两片低于峰值的 1%。
@@ -1322,6 +1349,20 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         slices_run,
         execs,
         last_exec_per_sec: last_eps,
+        budget_utilization: {
+            let planned = spec.duration.as_secs_f64() * spec.slices as f64;
+            if planned > 0.0 {
+                (spent_total.as_secs_f64() / planned).min(1.0)
+            } else {
+                0.0
+            }
+        },
+        site_share: {
+            let total: u64 = ub_sites.values().sum();
+            let top = ub_sites.values().copied().max().unwrap_or(0);
+            if total > 0 { top as f64 / total as f64 } else { 0.0 }
+        },
+        seed_self_crash,
         ub_sites: ub_sites.clone(),
         corpus_files: count_files(&spec.corpus).unwrap_or_else(|| {
             tracing::warn!(dir = %spec.corpus.display(), "语料目录读失败：corpus_files 记为 0（仅展示用）");
