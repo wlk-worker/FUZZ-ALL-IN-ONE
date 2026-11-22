@@ -406,8 +406,30 @@ impl Finding {
         missing
     }
 
+    /// 账本主键。
+    ///
+    /// **必须带证据种类与锚点**（2026-11-22 评审）：原来是 `{round}-{harness}`，
+    /// 同一个 harness 在同一轮里的**第二条发现会覆盖第一条**（落盘是 `<id>.json`）。
+    /// 只要 UBSan 不再 abort，一个 harness 同轮出现多个点位就是常态，
+    /// 覆盖式丢发现会立刻变成规模问题。
+    ///
+    /// 锚点里含 `/` `:`，压平成文件名安全字符；保留 `.` `-` 以便肉眼可读。
     pub fn id(&self) -> String {
-        format!("{}-{}", self.round_id, self.harness_id)
+        let site: String = self
+            .api_impl
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!(
+            "{}-{}-{}-{}",
+            self.round_id, self.harness_id, self.evidence_kind, site
+        )
     }
 }
 
@@ -684,6 +706,32 @@ mod from_triage_tests {
     }
 
     #[test]
+    /// 回归（2026-11-22 评审）：同一 harness 同一轮的两条发现不能共用 id，
+    /// 否则后写的会覆盖先写的（落盘是 `<id>.json`）。
+    #[test]
+    fn finding_id_distinguishes_sites_on_same_harness() {
+        let dir = std::env::temp_dir().join(format!("ff_fid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ev = fixture(&dir);
+        let mut triage = triage(Verdict::Candidate);
+        triage.anchor = "src/a.cc:48:20".to_string();
+        let f1 = Finding::from_triage(
+            &dir, "crate", "1.0", "deadbeef", &triage, &ev,
+        )
+        .expect("第一条");
+        let mut t2 = triage.clone();
+        t2.anchor = "src/b.cc:9:1".to_string();
+        let f2 = Finding::from_triage(&dir, "crate", "1.0", "deadbeef", &t2, &ev)
+            .expect("第二条");
+        assert_ne!(f1.id(), f2.id(), "不同锚点必须不同 id：{} vs {}", f1.id(), f2.id());
+        assert!(f1.id().contains("src_a.cc_48_20"), "{}", f1.id());
+        // 同锚点 + 同 kind → 同 id（重复命中应该合并，不是无限增长）
+        let f3 = Finding::from_triage(&dir, "crate", "1.0", "deadbeef", &triage, &ev)
+            .expect("重复");
+        assert_eq!(f1.id(), f3.id());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn from_triage_builds_record_for_library_candidate() {
         let dir = std::env::temp_dir().join(format!("ff_ft_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

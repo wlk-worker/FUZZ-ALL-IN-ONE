@@ -322,3 +322,79 @@ mod tests {
         assert!(a.contains("<addr>"), "{a}");
     }
 }
+
+
+/// 从一段 sanitizer 输出里取第一个站点（`file:line`），用于"同一点位反复撞"的刹车。
+///
+/// 为什么需要：libFuzzer 在 `-fno-sanitize-recover=all` 下遇 UB 就 abort，
+/// 一片预算里同一个点位可以反复撞几十次（实测 67 个 artifact 全是同一处）。
+/// 只看 artifact 数量无法区分"在探索"和"在同一堵墙上撞"，所以必须拿到点位。
+///
+/// 通用实现：先找 `runtime error:` / `ERROR: AddressSanitizer` 行，
+/// 再从中抽出最后一个 `路径:行` 形状的 token（路径可含 `/` `-` `_` `.`）。
+/// 抽不到返回 `None`（调用方按"未知"处理，不要因此停掉任何东西）。
+pub fn first_site(text: &str) -> Option<String> {
+    // 抽 token 里的第一个 `路径:数字` 片段（`file:line`），
+    // 支持 `file:line:col:` 与 `#0 ... in fn file:line:col` 两种形态。
+    fn site_in_line(line: &str) -> Option<String> {
+        for tok in line.split_whitespace() {
+            let t = tok.trim_end_matches(|c: char| c == ':' || c == ',' || c == ')');
+            let parts: Vec<&str> = t.split(':').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            for i in 1..parts.len() {
+                let d = parts[i];
+                if d.is_empty() || !d.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let path = parts[..i].join(":");
+                if path.contains('/') || path.contains('.') {
+                    return Some(format!("{path}:{d}"));
+                }
+                break;
+            }
+        }
+        None
+    }
+    for line in text.lines() {
+        let marker = line.contains("runtime error:")
+            || line.contains("ERROR: AddressSanitizer")
+            || line.trim_start().starts_with("#0 ");
+        if !marker {
+            continue;
+        }
+        if let Some(site) = site_in_line(line) {
+            return Some(site);
+        }
+    }
+    None
+}
+
+
+#[cfg(test)]
+mod first_site_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_ubsan_and_asan_sites() {
+        // UBSan（libheif 实测形态）
+        let u = "/src/libheif/api/libheif/heif_regions.cc:48:20: runtime error: null pointer passed as argument 2\n SUMMARY: UndefinedBehaviorSanitizer";
+        assert_eq!(
+            first_site(u).as_deref(),
+            Some("/src/libheif/api/libheif/heif_regions.cc:48")
+        );
+        // ASan
+        let a = "==123==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60 at pc 0x1 bp 0x2 sp 0x3\n    #0 0x4 in foo /src/libheif/box.cc:88:7";
+        assert_eq!(
+            first_site(a).as_deref(),
+            Some("/src/libheif/box.cc:88"),
+            "ASan 的站点在栈顶行（#0 ... in fn file:line:col）"
+        );
+        // 没有 sanitizer 行
+        assert_eq!(first_site("stat::number_of_executed_units: 100"), None);
+        // 同一段里取第一个点位
+        let two = "a.c:1:1: runtime error: x\nb.c:2:2: runtime error: y";
+        assert_eq!(first_site(two).as_deref(), Some("a.c:1"));
+    }
+}

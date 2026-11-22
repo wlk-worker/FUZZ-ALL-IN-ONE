@@ -921,12 +921,20 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     let mut prev_files: Option<u64> = count_files(&spec.corpus);
     let mut new_units = 0u64;
 
+    // 单片 artifact 上限：一个切片就产出几十个 artifact = 卡在同一个输入类上，
+    // 继续在同一片续跑只是烧时间（2026-11-22 评审：按片限流）。
+    let max_artifacts_per_slice: u64 = std::env::var("FF_MAX_ARTIFACTS_PER_SLICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(16);
     let mut slice_stats: Vec<SliceStat> = Vec::new();
     // 连续零新边的片数：慢 harness 的兜底早停（不依赖 execs 充分性）
     let mut zero_edge_streak: u32 = 0;
     let mut crashed_slices: u32 = 0;
     for slice in 0..spec.slices {
         let execs_before_slice = execs;
+        let artifacts_before_slice = crash_artifacts_in(&spec.artifact_root);
         // 本片起点：`coverage`/`features` 此时还是上一片的末值。
         let cov_before = coverage;
         let ft_before = features;
@@ -956,13 +964,55 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         let mut remaining = spec.duration;
         let mut out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
         let mut restarts = 0u32;
+        // 续跑策略（2026-11-22 评审）：固定 3 次会把 148s 的片啃成 ~37s（ETR 0.18），
+        // "每片第 1 次执行就崩"的形态更是只用掉 0.6%。改成：
+        //   硬上限 `FF_SLICE_RESTARTS`（默认 8）
+        //   但**同一点位连续重复** `FF_SAME_ANCHOR_RESTARTS`（默认 3）就停本片 ——
+        //   继续撞同一个点位不叫探索，预算应该让给下一片/下一槽。
+        let restart_cap: u32 = std::env::var("FF_SLICE_RESTARTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(8);
+        let same_anchor_cap: u32 = std::env::var("FF_SAME_ANCHOR_RESTARTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(3);
+        let mut last_site: Option<String> = None;
+        let mut same_site_streak = 0u32;
         loop {
             let crashed_early = !matches!(out.kind, ProcessKind::Exited(0))
                 && crash_artifacts_in(&spec.artifact_root) > 0;
             let spent = out.duration;
             // 剩余时间不足本片的 1/4（或不足 5s）就不再续跑：续跑一次要付进程启动成本。
             let floor = std::cmp::max(spec.duration / 4, Duration::from_secs(5));
-            if !crashed_early || restarts >= 3 || remaining <= spent + floor {
+            let site = ff_core::fuzzlog::first_site(
+                &read_tail(&stderr_log, 64 * 1024).unwrap_or_default(),
+            );
+            if let (Some(now), Some(prev)) = (site.as_deref(), last_site.as_deref()) {
+                if now == prev {
+                    same_site_streak += 1;
+                } else {
+                    same_site_streak = 0;
+                }
+            }
+            if site.is_some() {
+                last_site = site;
+            }
+            if !crashed_early
+                || restarts >= restart_cap
+                || same_site_streak >= same_anchor_cap
+                || remaining <= spent + floor
+            {
+                if same_site_streak >= same_anchor_cap {
+                    tracing::warn!(
+                        slice,
+                        same_site_streak,
+                        site = last_site.as_deref().unwrap_or("-"),
+                        "同一点位反复撞：停止本片续跑（预算留给下一片/下一槽）"
+                    );
+                }
                 break;
             }
             remaining -= spent;
@@ -1034,6 +1084,21 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 // 1685 个 artifact 全被丢掉）。
                 let n_crash = crash_artifacts_in(&spec.artifact_root);
                 if n_crash > 0 {
+                    // 单片限流：本片新增 artifact 超过上限 → 本片到此为止（不停整个槽位）
+                    let slice_new = n_crash.saturating_sub(artifacts_before_slice);
+                    if slice_new > max_artifacts_per_slice {
+                        tracing::warn!(
+                            code,
+                            slice,
+                            slice_new,
+                            cap = max_artifacts_per_slice,
+                            "单片 artifact 超上限 → 停止本片（继续下一片，不停整个槽位）"
+                        );
+                        if let Some(last) = slice_stats.last_mut() {
+                            last.valid = last.execs > 0;
+                        }
+                        continue;
+                    }
                     // **artifact 上限**（2026-11-21 实测）：允许"崩一次继续跑"之后，
                     // 一个槽位会反复撞同一个崩溃（r4 实测每片新增 ~35 个 artifact，
                     // 全是同一处 aom UB 的不同输入）。三个切片就能堆到 260 个，
