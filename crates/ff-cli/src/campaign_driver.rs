@@ -1319,6 +1319,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 DegradedKind::Infra => infra_next < 3,
                 // 契约没满足：不消耗任何 streak，允许继续
                 DegradedKind::Contract => true,
+                // 方向不可达：也不是"没进展"，不消耗 streak（2026-11-22 架构审计）
+                DegradedKind::Infeasible => true,
                 DegradedKind::Other => false,
             };
         let marker_body = serde_json::json!({
@@ -1356,6 +1358,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     DegradedKind::Infra => infra_streak = infra_next,
                     // 契约没满足不算"没进展"：不动任何 streak
                     DegradedKind::Contract => {}
+                    // 方向不可达也不算"没进展"（第三态）：不动任何 streak
+                    DegradedKind::Infeasible => {}
                     DegradedKind::Other => {}
                 }
                 let tag = if kind == DegradedKind::Progressing {
@@ -3194,6 +3198,12 @@ enum DegradedKind {
     Progressing,
     NoProgress,
     Unmeasured,
+    /// **方向不可达 / 修复后仍无产出**：harness 到不了目标函数，或修完还是测不出东西。
+    ///
+    /// 它既不是"测到了但没进展"（NoProgress），也不是基础设施坏了（Infra）：
+    /// 产物完好、测量成功，坏的是"这个方向本身够不着"。
+    /// 与 `Contract` 一样**不消耗 streak**（2026-11-22 架构审计：第三态）。
+    Infeasible,
     /// 测量能力整体不可用（coverage 自调用失败 / 超时 / 缺工具）。
     ///
     /// 它既不是「测到了但没进展」，也不是「不知道有没有进展」——产物可能
@@ -3276,9 +3286,12 @@ fn round_failure_reason(out: &std::path::Path) -> String {
 
 fn classify_degraded(reason: &str) -> DegradedKind {
     match reason {
-        "zero_guidance_gain" | "no_measured_variant_after_repair" | "elite_only_no_variant" => {
-            DegradedKind::NoProgress
-        }
+        "zero_guidance_gain" | "elite_only_no_variant" => DegradedKind::NoProgress,
+        // **第三态**（2026-11-22 架构审计）：
+        // - direction_unreachable：方向一个站点都没打中（harness 到不了目标函数）
+        // - no_measured_variant_after_repair：修完仍无产出（构建/入口问题，不是"没漏洞"）
+        // 这两者原来都落进 NoProgress，消耗 stop-chain —— 等于把"到不了"记成"没进展"。
+        "direction_unreachable" | "no_measured_variant_after_repair" => DegradedKind::Infeasible,
         "guidance_gain_unmeasured" => DegradedKind::Unmeasured,
         // 覆盖没收敛 = **还在长**，是进展，不是停摆（2026-11-15 修正）。
         "plateau_unreached" => DegradedKind::Progressing,
@@ -3337,6 +3350,7 @@ fn initial_streaks(base: &Path) -> (u32, u32, u32) {
                     // 基础设施/契约都不算"没进展"，历史恢复时不动 degraded 计数
                     DegradedKind::Infra => {}
                     DegradedKind::Contract => {}
+                    DegradedKind::Infeasible => {}
                     DegradedKind::Other => {}
                 }
             }
@@ -3699,6 +3713,15 @@ mod tests {
     /// "没有进展"判死刑（2026-11-19 评审 P1-9）。
     #[test]
     fn classify_degraded_covers_all_known_reasons() {
+        // 第三态（2026-11-22）：不可达 ≠ 没进展
+        assert!(matches!(
+            classify_degraded("direction_unreachable"),
+            DegradedKind::Infeasible
+        ));
+        assert!(matches!(
+            classify_degraded("no_measured_variant_after_repair"),
+            DegradedKind::Infeasible
+        ));
         // 基础设施没跑成 → 可重试
         for r in ["zero_measured", "no_campaign", "candidate_crash_without_measured"] {
             assert_eq!(classify_degraded(r), DegradedKind::Infra, "{r}");
@@ -3712,9 +3735,13 @@ mod tests {
         ] {
             assert_eq!(classify_degraded(r), DegradedKind::Contract, "{r}");
         }
-        // 真的没进展
-        for r in ["zero_guidance_gain", "no_measured_variant_after_repair"] {
+        // 真的没进展（测到了、方向也打中了，但没带来新分支）
+        for r in ["zero_guidance_gain", "elite_only_no_variant"] {
             assert_eq!(classify_degraded(r), DegradedKind::NoProgress, "{r}");
+        }
+        // 第三态：不可达 / 修完仍无产出 —— 不算"没进展"，不消耗 streak
+        for r in ["direction_unreachable", "no_measured_variant_after_repair"] {
+            assert_eq!(classify_degraded(r), DegradedKind::Infeasible, "{r}");
         }
         // 传感器故障
         assert_eq!(
@@ -3937,9 +3964,14 @@ mod streak_tests {
     #[test]
     fn classify_separates_unmeasured_from_no_progress() {
         assert_eq!(classify_degraded("zero_guidance_gain"), DegradedKind::NoProgress);
+        // 第三态（2026-11-22 架构审计）：不可达不算"没进展"
         assert_eq!(
             classify_degraded("no_measured_variant_after_repair"),
-            DegradedKind::NoProgress
+            DegradedKind::Infeasible
+        );
+        assert_eq!(
+            classify_degraded("direction_unreachable"),
+            DegradedKind::Infeasible
         );
         assert_eq!(classify_degraded("elite_only_no_variant"), DegradedKind::NoProgress);
         assert_eq!(

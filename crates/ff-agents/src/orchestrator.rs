@@ -129,6 +129,11 @@ pub struct RoundInputs {
     pub k_actual: u32,
     /// 本轮已经派过几次 campaign-set（0 = 初次，>=1 = 修复后重跑）。
     pub repair_attempts: u32,
+    /// 本轮的 guidance 方向**一个站点都没打中**（`state/direction_gain.json` 里
+    /// 所有槽位 `hit == 0`，且至少有 1 个目标）。
+    ///
+    /// 用来把"harness 到不了那个函数"与"测到了但没进展"分开（第三态 infeasible）。
+    pub direction_hits_zero: bool,
 }
 
 /// 一轮的最终判定：stage / status / 是否允许写完成标记。
@@ -363,6 +368,19 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
         match i.guidance_branch_gain {
             Some(g) if g > 0 => {}
             Some(_) => {
+                // **第三态**（2026-11-22 架构审计）：零增益有两种完全不同的原因 ——
+                // ① 测到了、但方向没带来新分支（真实的"没进展"）
+                // ② harness 根本到不了目标函数（infeasible，不该算"没进展"）
+                // ② 的机械证据：direction_gain 里所有槽位 hit == 0。
+                // 混为一谈会让一个"到不了"的目标消耗掉整条 stop-chain。
+                if i.direction_hits_zero {
+                    return verdict(
+                        Stage::CoverageDegraded,
+                        "degraded",
+                        true,
+                        "direction_unreachable",
+                    );
+                }
                 return verdict(
                     Stage::CoverageDegraded,
                     "degraded",
@@ -3193,6 +3211,36 @@ pub fn direction_still_cooling(entry_round: Option<&str>, cur_round: u64, cooldo
         Some(er) => cur_round.saturating_sub(er) <= cooldown,
         None => true,
     }
+}
+
+/// 本轮 guidance 方向是否**一个站点都没打中**（纯读盘，不做判断）。
+///
+/// 判据：`<out>/state/direction_gain.json` 的 `round_slots` 里，每个槽位
+/// `targets > 0 && hit == 0`，且至少有一个这样的槽位。
+/// 文件缺失/格式不对 → `false`（宁可判"没进展"，也不要凭空造 infeasible）。
+fn direction_hits_are_zero(root: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join("state/direction_gain.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(slots) = v.get("round_slots").and_then(|x| x.as_object()) else {
+        return false;
+    };
+    let mut any = false;
+    for (_, s) in slots {
+        let targets = s.get("targets").and_then(|x| x.as_u64()).unwrap_or(0);
+        let hit = s.get("hit").and_then(|x| x.as_u64()).unwrap_or(0);
+        if targets == 0 {
+            continue;
+        }
+        if hit > 0 {
+            return false; // 有槽位打中了 → 方向是可用的
+        }
+        any = true;
+    }
+    any
 }
 
 pub fn plan_direction_specs(
@@ -8899,6 +8947,8 @@ impl RoundDispatcher {
                 .campaign_attempts
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .saturating_sub(1),
+            // "方向一个都没打中"：读 direction_gain.json（覆盖阶段落的账）
+            direction_hits_zero: direction_hits_are_zero(&root),
             guidances_new: count_valid_guidance(
                 &root.join("coverage_guidance"),
                 self.ctx.toolbox.lang.id(),
@@ -10809,6 +10859,41 @@ mod tests {
     /// 否则测试自己也会挂死。
     /// 回归（2026-11-22 审计）：失败方向只冷却 N 轮，之后允许重试。
     /// 原来 `skip_attempted` 是**永久删除** → 方向池单调缩水（实测 4→2→…）。
+    /// 回归（2026-11-22）：`direction_gain` 里所有槽位都没打中 → 判"方向不可达"，
+    /// 从而走第三态 infeasible，而不是"没进展"。
+    #[test]
+    fn direction_hits_zero_reads_gain_ledger() {
+        let dir = std::env::temp_dir().join(format!("ffdghz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        let p = dir.join("state/direction_gain.json");
+
+        // ① 两个槽位都没打中
+        std::fs::write(
+            &p,
+            r#"{"round_slots":{"0001":{"targets":3,"hit":0},"0002":{"targets":2,"hit":0}}}"#,
+        )
+        .unwrap();
+        assert!(direction_hits_are_zero(&dir));
+
+        // ② 有一个打中了 → 方向可用
+        std::fs::write(
+            &p,
+            r#"{"round_slots":{"0001":{"targets":3,"hit":1},"0002":{"targets":2,"hit":0}}}"#,
+        )
+        .unwrap();
+        assert!(!direction_hits_are_zero(&dir));
+
+        // ③ 没有 target 的槽位不参与判断（空目标 = fallback 方向）
+        std::fs::write(&p, r#"{"round_slots":{"0001":{"targets":0,"hit":0}}}"#).unwrap();
+        assert!(!direction_hits_are_zero(&dir));
+
+        // ④ 账本缺失 → false（宁可判"没进展"，也不要凭空造 infeasible）
+        let _ = std::fs::remove_file(&p);
+        assert!(!direction_hits_are_zero(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn direction_cooldown_expires() {
         // 第 5 轮失败，冷却 3 轮：r6/r7/r8 跳过，r9 起可以重试
