@@ -270,29 +270,49 @@ impl CoverageProfile {
             ));
         }
 
-        s.push_str("\n## function（未覆盖分支最多；`未走方向` 是方向口径的 gap）\n");
+        s.push_str("\n## function（未覆盖分支最多；`未走方向` 是方向口径的 gap；附可见性/杠杆）\n");
         for e in self.by_function().iter().take(max_rows) {
             if e.uncovered == 0 && e.untaken == 0 {
                 continue;
             }
             // **必须两个数都给**（2026-11-21 评审 P2）：只给区域口径会把"区域走到了
             // 但某个方向从未执行"藏起来，而那正是最可能藏 bug 的方向。
+            //
+            // 2026-11-22 架构审计：再加两个标签，让"该用什么动作打"直接可读 ——
+            //   visibility=公开 → 可以从 harness 里直接调用（杠杆 ApiCall）
+            //   visibility=内部 → 只能靠数据文法把它逼出来（杠杆 FuzzInput）
+            // 之前这两个信息完全没有，Coverage agent 把内部函数当 API 派给 Harness，
+            // 每一路都必然 site_hits=0。
+            let short = short_name(&e.key);
+            let public = pub_apis.iter().any(|p| p == &short || p == &e.key);
+            let (vis, lever) = if public {
+                ("公开", "ApiCall")
+            } else {
+                ("内部", "FuzzInput")
+            };
             s.push_str(&format!(
-                "- `{}`: 未覆盖分支 {}，未走方向 {}\n",
-                short_name(&e.key),
-                e.uncovered,
-                e.untaken
+                "- `{}`: 未覆盖分支 {}，未走方向 {}，visibility={}，lever={}\n",
+                short, e.uncovered, e.untaken, vis, lever
             ));
         }
 
-        s.push_str("\n## branch blockers（未覆盖分支按函数聚合，前 N）\n");
+        s.push_str("\n## branch blockers（未覆盖分支按函数聚合，前 N；附可见性/杠杆）\n");
         for b in self.blockers(max_rows) {
+            let short = short_name(&b.function);
+            let public = pub_apis.iter().any(|p| p == &short || p == &b.function);
+            let (vis, lever) = if public {
+                ("公开", "ApiCall")
+            } else {
+                ("内部", "FuzzInput")
+            };
             s.push_str(&format!(
-                "- `{}` @ {}:{} 未覆盖 {} 个分支\n",
-                short_name(&b.function),
+                "- `{}` @ {}:{} 未覆盖 {} 个分支，visibility={}，lever={}\n",
+                short,
                 file_label(&b.file),
                 b.first_line,
-                b.uncovered
+                b.uncovered,
+                vis,
+                lever
             ));
         }
         s
@@ -1081,6 +1101,13 @@ mod tests {
     fn digest_contains_all_six_levels() {
         let p = parse_export(&export(), CRATE).expect("parse");
         let d = p.digest_md(&["push".to_string()], 5);
+        // 2026-11-22：function/blockers 段必须带"可见性/杠杆"，否则 Coverage
+        // 会把内部函数当 API 派给 Harness（实测每轮 site_hits=0、方向被退役）。
+        assert!(
+            d.contains("lever=FuzzInput") || d.contains("lever=ApiCall"),
+            "digest 缺少可见性/杠杆标记：\n{d}"
+        );
+
         for level in ["## project", "## module", "## file", "## api", "## function", "## branch blockers"] {
             assert!(d.contains(level), "缺 {level}:\n{d}");
         }

@@ -387,8 +387,10 @@ pub fn coverage_prompt(
 ) -> String {
     format!(
         "\
-你是 **CoverageAnalyzerAgent**（Rust 版）。任务：读 campaign 实测统计与源码，
+你是 **CoverageAnalyzerAgent**。任务：读 campaign 实测统计与源码，
 产出**下一轮可执行**的覆盖引导报告。
+
+（本提示词对 C/C++ 与 Rust 目标通用：摘要格式一致，区别只在源码语言与入口形态。）
 
 ## 路径
 - 源码树：`{src_root}`（用 `SRC/` 访问）
@@ -399,13 +401,32 @@ pub fn coverage_prompt(
 你没有 bash（不能执行命令）、不能写源码、不能写 harness、不能编译。
 你的输入是任务里给的六级覆盖摘要；你的动作只有「写 guidance」和「exit」。
 
-## 报告必须包含三样（缺一项即视为失败）
+## 摘要里的 visibility / lever 是什么意思（**先读这一节再动手**）
+
+digest 的 `## function` / `## branch blockers` 段每条都带两个标签：
+
+```
+visibility=公开  lever=ApiCall      → 这个函数能从 harness 里**直接调用**
+visibility=内部  lever=FuzzInput    → 它只能被**数据文法**逼出来（调不到！）
+```
+
+**内部函数永远不能写成\"目标 API\"**：harness 里写不出对它的调用，写了也只会
+`site_hits=0` → 下一轮这个方向被退役 → 方向池一轮比一轮小（实测 4→2→0）。
+对内部函数，你要写的是**\"用什么样的输入才能让上游走到它\"**。
+
+## 报告必须包含四样（缺一项即视为失败）
 1. **目标 API 组**：下一轮 harness 应该打哪几个函数/方法（用 `SRC/` 里的真实签名）。
-2. **必需 helper**：为了调到这些 API，需要先构造什么状态/类型/序列。
-3. **期望参数值或序列**：具体的长度、边界值、重复次数、调用顺序
+   **只允许 `visibility=公开` 的函数出现在这里。**
+2. **入口（entry）**：如果这一节想推进的是 `visibility=内部` 的缺口，
+   必须写明\"经由哪个公开入口 + 什么输入形状\"才能到达，例如
+   `entry=heif_context_read_from_memory`、`形状=HEVC 解码路径的 hvcC box`。
+   写不出 entry 的内部目标**不要写进报告**。
+3. **必需 helper**：为了调到这些 API，需要先构造什么状态/类型/序列。
+4. **期望参数值或序列**：具体的长度、边界值、重复次数、调用顺序
    （例如「先 push 直到 len==CAP，再 drain 一半，再 retain 偶数」）。
 
 只写「提高 file X 的覆盖率」是无效报告——那是现象，不是指导。
+只写「内部函数，调用方不可直达」也是无效报告——那是免责声明，不是方案。
 
 ## 流程
 1. `open` 产物目录里的 `coverage/digest.md` 与该槽 `fuzzers/fuzzer_{harness_id}/binary.json`；
