@@ -71,16 +71,18 @@ fn is_protocol_retry(body: &str) -> bool {
     body.contains("function.arguments") || body.contains("must be in JSON format")
 }
 
-/// LLM 请求最多尝试几次（默认 3，`FF_LLM_RETRIES` 可调，夹在 1..=8）。
+/// LLM 请求最多尝试几次（默认 **6**，`FF_LLM_RETRIES` 可调，夹在 1..=10）。
 ///
-/// 旧实现只有 **1 次重试**：2026-11-14 实测 api.deepseek.com 连挂两次就把整轮
-/// 打死，已花的 65 万 token 产物全废。网络抖动是常态，单次重试不够。
+/// 演进：1 次 → 3 次 → 6 次。2026-11-22 实测 api.deepseek.com 短暂不可达
+/// （3 次尝试 + 2s/4s 退避 ≈ 6 秒）把一整轮打死 —— 那一轮 fuzz 已经跑了 65 分钟、
+/// 4 路都 measured、7 个 crash artifact，全废。网络抖动是常态，
+/// 默认策略必须能扛住"十几秒的断连"。
 fn llm_max_attempts() -> u32 {
     std::env::var("FF_LLM_RETRIES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .filter(|n| *n >= 1 && *n <= 8)
-        .unwrap_or(3)
+        .filter(|n| *n >= 1 && *n <= 10)
+        .unwrap_or(6)
 }
 
 /// 结构性 400：盲重发同一个 body 必然再 400，必须直接放弃。
@@ -298,7 +300,7 @@ impl OpenAiLlmClient {
                     last = text;
                     if attempt < attempts {
                         let backoff =
-                            self.retry_delay.saturating_mul(1u32 << (attempt - 1).min(4));
+                            self.retry_delay.saturating_mul(1u32 << (attempt - 1).min(5));
                         tracing::warn!(
                             error = %last,
                             attempt,

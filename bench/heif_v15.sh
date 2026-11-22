@@ -1,11 +1,10 @@
 #!/bin/bash
-# 全新一轮（fresh base）：用改完的契约从头跑，不继承旧 base 的精英/账本/判据。
+# 全新一轮（fresh base）：用改完的契约从头跑。
 #
-# 2026-11-22 改动后首跑：
-#   - 方向契约：visibility/lever + entry 必填 + 可调用/曾进入过过滤
-#   - 判据：complete 必须有确认过的站点命中；第三态 infeasible
-#   - 崩溃早退把时间还给同一片；覆盖率并行回放；依赖未插桩可见
-#   - **不设 token 上限**（用户要求）；fuzz 时长只是上限，收敛自停
+# 2026-11-22 晚：加**基础设施失败自动重试**。实测 api.deepseek.com 短暂不可达
+# （3 次尝试 ≈6 秒）把一整轮打死，那轮 fuzz 已跑 65 分钟、7 个 artifact 全废。
+# 现在：LLM 重试默认 6 次（约 60 秒窗口），且整轮 llm/infra 失败会自动续跑
+# （最多 3 次，每轮之间等 60 秒）。真·数据错误（配置/编译）不会重试。
 cd /home/wlk/rustfuzz || exit 1
 NOTE=/tmp/heif.log
 B=/home/wlk/runs/libheif-v15
@@ -22,11 +21,31 @@ export FF_SEED_DIR=/home/wlk/targets/libheif/fuzzing/data/corpus
 export FF_SEED_EXTRA_MAX=300
 export FF_ROUND_TIMEOUT_SECS=43200
 export FF_AGENT_MAX_TOKENS=16384
-echo "[heif15] 全新 base 启动 $(date +%H:%M:%S) k=4 slices=24 fuzz=14400s 无 token 上限" >> "$NOTE"
-./target/release/ff-cli campaign \
-  --crate libheif --src /home/wlk/targets/libheif --base "$B" --lang c \
-  --k 4 --fuzz-secs 14400 --slices 24 \
-  --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
-  >> "$B.log" 2>&1
-rc=$?
-echo "[heif15] 退出 rc=$rc $(date +%H:%M:%S)" >> "$NOTE"
+export FF_LLM_RETRIES=6
+
+for try in 1 2 3; do
+  echo "[heif15] 第 ${try} 次尝试 $(date +%H:%M:%S) k=4 slices=24 fuzz=14400s 无 token 上限" >> "$NOTE"
+  ./target/release/ff-cli campaign \
+    --crate libheif --src /home/wlk/targets/libheif --base "$B" --lang c \
+    --k 4 --fuzz-secs 14400 --slices 24 \
+    --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
+    >> "$B.log" 2>&1
+  rc=$?
+  echo "[heif15] 第 ${try} 次退出 rc=$rc $(date +%H:%M:%S)" >> "$NOTE"
+  [ "$rc" -eq 0 ] && exit 0
+  # 只对"基础设施类"失败重试（LLM 网络 / 超时）；其它错误（配置/编译/状态）直接退出
+  last=$(tail -40 "$B.log" | grep -oE 'state error: [^\n]*|llm error: [^\n]*' | tail -1)
+  echo "[heif15] 失败原因: ${last:-unknown}" >> "$NOTE"
+  case "$last" in
+    *"LLM 失败"*|*"llm error"*|*"没有任何输出增长"*|*"子命令超时"*)
+      echo "[heif15] 基础设施类失败 → 60 秒后重试" >> "$NOTE"
+      sleep 60
+      ;;
+    *)
+      echo "[heif15] 非基础设施类失败 → 不再重试" >> "$NOTE"
+      exit "$rc"
+      ;;
+  esac
+done
+echo "[heif15] 三次都失败，放弃 $(date +%H:%M:%S)" >> "$NOTE"
+exit 1
