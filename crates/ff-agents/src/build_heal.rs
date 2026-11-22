@@ -722,23 +722,20 @@ pub fn uninstrumented_libs(
     link_flags: &[String],
 ) -> Vec<String> {
     fn has_sanitizer_symbols(path: &std::path::Path) -> bool {
-        let Ok(out) = std::process::Command::new("nm")
-            .arg("-D")
-            .arg("--undefined-only")
-            .arg(path)
-            .output()
-        else {
-            // nm 不可用 / 不是动态库：退回静态库口径再试一次
-            let Ok(out2) = std::process::Command::new("nm")
-                .arg("--undefined-only")
-                .arg(path)
-                .output()
-            else {
-                return true; // 判断不了就不误报
-            };
-            let t = String::from_utf8_lossy(&out2.stdout);
-            return t.contains("__asan_") || t.contains("__ubsan_");
+        // **静态库必须用不带 -D 的 nm**（2026-11-22 实测）：
+        // `nm -D` 只列动态符号表，对 `.a` 会"成功但没符号" →
+        // 于是自己编的 libheif.a 被误报成"未插桩"，整条信号被噪声淹没。
+        let is_archive = path.extension().map(|e| e == "a").unwrap_or(false);
+        let mut cmd = std::process::Command::new("nm");
+        if !is_archive {
+            cmd.arg("-D");
+        }
+        let Ok(out) = cmd.arg("--undefined-only").arg(path).output() else {
+            return true; // 判断不了就不误报
         };
+        if !out.status.success() {
+            return true; // nm 不认识的格式：不在报告里制造噪声
+        }
         let t = String::from_utf8_lossy(&out.stdout);
         t.contains("__asan_") || t.contains("__ubsan_")
     }
@@ -1050,6 +1047,62 @@ pub fn diagnostic_log(output: &str, build_dir: &Path, since: std::time::SystemTi
         }
     }
     s
+}
+
+#[cfg(test)]
+mod instrumented_detect_tests {
+    use super::*;
+
+    fn have(cmd: &str) -> bool {
+        std::process::Command::new(cmd)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// 回归（2026-11-22 实测）：自己编的 `lib*.a` 带 `__asan_*` 时必须判"已插桩"，
+    /// 不能因为用了 `nm -D`（对静态库恒空）就误报成未插桩。
+    #[test]
+    fn archive_instrumentation_is_detected() {
+        if !have("clang") || !have("ar") || !have("nm") {
+            return; // 环境没工具链就跳过（CI 里通常有）
+        }
+        let dir = std::env::temp_dir().join(format!("ffinstr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.c");
+        std::fs::write(&src, "int f(const unsigned char*p, unsigned long n){return (int)(p[n-1]);}\n").unwrap();
+
+        let build = |asan: bool, out: &str| {
+            let mut c = std::process::Command::new("clang");
+            c.arg("-c").arg(&src).arg("-o").arg(dir.join(out));
+            if asan {
+                c.arg("-fsanitize=fuzzer-no-link,address");
+            }
+            assert!(c.status().unwrap().success());
+        };
+        build(true, "yes.o");
+        build(false, "no.o");
+        for (obj, lib) in [("yes.o", "libyes.a"), ("no.o", "libno.a")] {
+            let mut a = std::process::Command::new("ar");
+            a.arg("rcs").arg(dir.join(lib)).arg(dir.join(obj));
+            assert!(a.status().unwrap().success());
+        }
+        let got = uninstrumented_libs(
+            &[dir.join("libyes.a"), dir.join("libno.a")],
+            &[],
+        );
+        assert!(
+            !got.iter().any(|x| x.contains("libyes.a")),
+            "带 ASan 的静态库不能被误报：{got:?}"
+        );
+        assert!(
+            got.iter().any(|x| x.contains("libno.a")),
+            "不带 ASan 的静态库必须被报出来：{got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
