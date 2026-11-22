@@ -432,7 +432,8 @@ visibility=内部  lever=FuzzInput    → 它只能被**数据文法**逼出来�
    **只允许 `visibility=公开` 的函数出现在这里。**
 2. **入口（entry）**：如果这一节想推进的是 `visibility=内部` 的缺口，
    必须写明\"经由哪个公开入口 + 什么输入形状\"才能到达，例如
-   `entry=heif_context_read_from_memory`、`形状=HEVC 解码路径的 hvcC box`。
+   `entry=<该库的公开入口函数>`、`形状=<要构造的文件结构/字段>`。
+   **具体入口和字段由你自己读源码确定**，提示词不会替你指定某个库的 API。
    写不出 entry 的内部目标**不要写进报告**。
 3. **必需 helper**：为了调到这些 API，需要先构造什么状态/类型/序列。
 4. **期望参数值或序列**：具体的长度、边界值、重复次数、调用顺序
@@ -671,8 +672,8 @@ CMakeCache.txt:
 ```
 
 结果：库编出来了、能链、能跑，但**最核心的攻击面一行没编**。
-（2026-11-21 实测：libheif 因此漏掉 22 个解码器插件，6 轮 760 万次执行
-全部打在容器解析上，零漏洞产出。）
+（实测：某个把"解码器/格式支持"做成可选依赖的库，因此静默漏编了十余个
+解码插件，连续数轮数百万次执行全部打在容器解析层，零漏洞产出。）
 
 所以在写 build.sh 之前，你必须：
 
@@ -693,8 +694,8 @@ CMakeCache.txt:
    `uninstrumented: <name>`，不要假装成功。
 4. 构建后用 `nm` 验证并**把结果写进 `facts.json`**：
    ```json
-   "instrumented_libs": ["libde265.a", "libheif.a"],
-   "uninstrumented_libs": ["libaom.so.3"]
+   "instrumented_libs": ["lib<自己编的依赖>.a", "lib<目标>.a"],
+   "uninstrumented_libs": ["lib<系统里只有 .so 的依赖>.so"]
    ```
    这两个字段是能力报告的硬输入：有 `uninstrumented_libs` 就说明
    "这一轮只测了容器/API 层"。
@@ -704,9 +705,9 @@ CMakeCache.txt:
    数值 > 0 就说明有特性被静默关掉了。
 5. **在 `facts.json` 里写清楚**：
    ```json
-   "enabled_features": ["libde265", "aom"],
-   "missing_dependencies": ["LIBDE265_INCLUDE_DIR", "..."],
-   "feature_notes": "装了 libde265-dev；aom 装不上（无网络）"
+   "enabled_features": ["<特性名>", "..."],
+   "missing_dependencies": ["<构建系统的变量名>", "..."],
+   "feature_notes": "装了 <依赖>-dev；<依赖> 装不上（无网络）"
    ```
 
 **判据**：如果这个库有解码器而你一个都没启用，你必须在 `feature_notes`
