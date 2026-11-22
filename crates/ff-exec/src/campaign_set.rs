@@ -539,9 +539,13 @@ fn cmd_with_duration(base: &CommandSpec, spec: &CampaignSpec, duration: Duration
 fn input_timeout_secs(duration_secs: u64) -> u64 {
     // 默认片长的一半，夹在 [30, 1200]：短片（30~60s）里 timeout≈片长，等价于
     // "不单独判超时"（本来也没有检测价值）；长片里给真正的挂住输入留出识别窗口。
+    // **不随片长放大**（2026-11-23 评审）：片长拉到 710s 后，`duration/2` 会让单输入
+    // timeout 变成 355s —— 一个病理输入就能吃掉半片预算，而且它同时把
+    // "全片 TimedOut" 的假故障重新引回来。定值上限 180s（足够覆盖慢样本，
+    // 又不会让单个输入吃掉整片）。
     env_u64(
         "FF_FUZZ_INPUT_TIMEOUT_SECS",
-        (duration_secs / 2).clamp(30, 1200),
+        (duration_secs / 2).clamp(30, 180),
     )
 }
 
@@ -631,6 +635,70 @@ pub fn is_crash_evidence(name: &str) -> bool {
             | ArtifactKind::Oom
             | ArtifactKind::SeedCrash
     )
+}
+
+/// 把语料收敛到 `cap` 份（保留体积最小的），其余移入 `<corpus>.cold/`。
+///
+/// 不删除任何文件；写 `manifest.json`（原文件名 + 字节数）方便回取与审计。
+/// 体积只是"单条回放代价"的弱代理 —— 真正的排序需要实测 t_i（后续 P1），
+/// 但作为**廉价门**它已经能砍掉尾部（大样本是 u 的主要来源）。
+pub fn condense_hot_corpus(corpus: &std::path::Path, cap: usize) -> usize {
+    let Ok(rd) = std::fs::read_dir(corpus) else {
+        return 0;
+    };
+    let mut files: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(m) = std::fs::metadata(&p) {
+            files.push((m.len(), p));
+        }
+    }
+    if files.len() <= cap {
+        return 0;
+    }
+    // 体积升序：小文件回放便宜且更容易被变异
+    files.sort_by_key(|(len, _)| *len);
+    let cold = corpus.with_extension("cold");
+    if std::fs::create_dir_all(&cold).is_err() {
+        return 0;
+    }
+    let mut moved = 0usize;
+    let mut manifest: Vec<serde_json::Value> = Vec::new();
+    for (len, p) in files.iter().skip(cap) {
+        let name = match p.file_name() {
+            Some(n) => n.to_owned(),
+            None => continue,
+        };
+        if std::fs::rename(p, cold.join(&name)).is_ok() {
+            moved += 1;
+            manifest.push(serde_json::json!({"file": name.to_string_lossy(), "bytes": len}));
+        }
+    }
+    if moved > 0 {
+        let doc = serde_json::json!({
+            "kept_in_hot": files.len() - moved,
+            "moved_to_cold": moved,
+            "cap": cap,
+            "files": manifest,
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
+            let dst = cold.join("manifest.json");
+            let tmp = dst.with_extension("json.tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+        }
+        tracing::warn!(
+            hot = files.len() - moved,
+            cold = moved,
+            cap,
+            "热语料收敛：大样本移入 corpus_cold（可回取，带 manifest）"
+        );
+    }
+    moved
 }
 
 /// 把"单条执行极慢"的输入从热语料里挪走（不删除，移到 `<corpus>_slow/`）。
@@ -1116,7 +1184,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|n| *n >= 60)
-        .unwrap_or(600);
+        .unwrap_or(1200);
     // 用 Duration 运算，避免"亚秒片长"被整秒截断（测试里就是亚秒）
     let budget = spec.duration.saturating_mul(spec.slices as u32);
     let min_slice_d = Duration::from_secs(min_slice).min(budget / 2);
@@ -1137,6 +1205,24 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             "切片数自适应：片长不足下限，合并切片以减少语料回放税"
         );
     }
+
+    // **热语料收敛**（2026-11-23 专家评审）：语料是"并集"结构（精英 ∪ 共享池），
+    // 每轮只增不减 —— 实测一轮内从 900 涨到 1771 份，而每片都要把整份语料回放一遍，
+    // 回放税 = N·u（u≈0.4s 时 900 份就要 360s，占满 710s 片长的一半）。
+    //
+    // 学理依据（两条约束取小）：回放税上限 f≈0.2 → N ≤ f·S/u；
+    // 学习账要求每个种子每片至少被变异 k_min≈20 次 → N ≤ (1-f)·S/(u·k_min)。
+    // u=0.4s、S=710s 时后者给 71 份，所以 900 份是超配一个数量级。
+    //
+    // 这里的剪法是**廉价门**：按体积升序保留 N 份（体积只是 t_i 的弱代理），
+    // 其余移入 `<corpus>.cold/`（带 manifest，可回取、不删除）。
+    // 真正的"按独有边/回放秒"排序是后续 P1，需要离线测 t_i。
+    let hot_cap: usize = std::env::var("FF_HOT_CORPUS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n >= 16)
+        .unwrap_or(200);
+    condense_hot_corpus(&spec.corpus, hot_cap);
 
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
@@ -1894,6 +1980,37 @@ exit 77
         let missing = dir.join("不存在");
         assert_eq!(count_files(&missing), None, "读不到必须是 None，不是 0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（2026-11-23 专家评审）：热语料必须收敛到 cap，其余进 corpus_cold
+    /// （不删除、带 manifest、保留的是小文件）。
+    #[test]
+    fn hot_corpus_condenses_to_cap_without_losing_files() {
+        let d = std::env::temp_dir().join(format!("ff_hot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let corpus = d.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        for i in 0..40u32 {
+            std::fs::write(corpus.join(format!("f{i:02}")), vec![0u8; (i as usize + 1) * 10]).unwrap();
+        }
+        let moved = condense_hot_corpus(&corpus, 10);
+        assert_eq!(moved, 30, "40 份留 10 份，应挪走 30");
+        let hot = std::fs::read_dir(&corpus).unwrap().count();
+        assert_eq!(hot, 10, "热语料必须正好 cap 份");
+        let cold = corpus.with_extension("cold");
+        let cold_files = std::fs::read_dir(&cold)
+            .unwrap()
+            .filter(|e| e.as_ref().map(|x| x.path().is_file()).unwrap_or(false))
+            .count();
+        assert_eq!(cold_files, 31, "冷存 30 份 + manifest.json");
+        assert!(cold.join("manifest.json").is_file(), "必须有 manifest");
+        // 保留的必须是最小的 10 份
+        for i in 0..10u32 {
+            assert!(corpus.join(format!("f{i:02}")).exists(), "f{i:02} 应留在热语料");
+        }
+        // 幂等：已经 ≤ cap 时不再动
+        assert_eq!(condense_hot_corpus(&corpus, 10), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// 回归（2026-11-22 吞吐修复）：慢输入必须被**移出**热语料（不是删除）。

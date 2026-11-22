@@ -17,6 +17,7 @@ export FF_SEED_EXTRA_MAX=300
 export FF_ROUND_TIMEOUT_SECS=43200
 export FF_AGENT_MAX_TOKENS=16384
 export FF_LLM_RETRIES=6
+export FF_GLOBAL_FORK=1
 
 for try in 1 2 3; do
   echo "[heif16] 第 ${try} 次尝试 $(date +%H:%M:%S) k=4 slices=24 fuzz=14400s" >> "$NOTE"
