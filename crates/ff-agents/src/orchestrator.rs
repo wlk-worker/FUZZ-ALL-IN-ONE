@@ -3339,6 +3339,10 @@ fn agent_abs_ceiling() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// 每个 agent 阶段的"总预算"（超过即判派活超时并重试）。
+///
+/// 约束：覆盖率阶段的预算由 `FF_COVERAGE_TIMEOUT_SECS` 推导，**不能**写死比它小 ——
+/// 否则覆盖命令还在正常回放语料，派活侧已经超时（2026-11-22 r5 实测两次）。
 pub fn stage_budget(kind: AgentKind) -> Duration {
     let specific = match kind {
         AgentKind::Harness => "FF_STAGE_HARNESS_SECS",
@@ -3349,7 +3353,19 @@ pub fn stage_budget(kind: AgentKind) -> Duration {
     let default = match kind {
         AgentKind::Harness => 900,
         AgentKind::Seed => 300,
-        AgentKind::Coverage => 480,
+        // **覆盖率派活预算必须大于覆盖命令自己的超时**（2026-11-22 实测）：
+        // 命令侧是 `FF_COVERAGE_TIMEOUT_SECS`（本轮设成 1800s），而派活侧默认
+        // 只有 480/780s —— 结果 r5 连续两次"子 agent 派活超时 agent=coverage"，
+        // 命令还在正常回放语料，派活已经被判死。这里按命令超时 + 3 分钟推导，
+        // 且不低于原来的 480s 兜底。
+        AgentKind::Coverage => {
+            let cmd = std::env::var("FF_COVERAGE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(300);
+            (cmd + 180).max(480)
+        }
         _ => 600,
     };
     for key in [specific, "FF_STAGE_AGENT_SECS"] {
