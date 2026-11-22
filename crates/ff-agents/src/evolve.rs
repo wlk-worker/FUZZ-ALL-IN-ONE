@@ -627,6 +627,79 @@ fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T) {
     }
 }
 
+/// 一次"方向没打中"的**归因**（2026-11-22 架构审计：五态，替掉单一 `gain=false`）。
+///
+/// 为什么必须分开：现在五种完全不同的死因全部塌缩成 `gain == false`，
+/// 然后 `skip_attempted` 把方向永久删掉 —— 结果是"验证器/生成器/参数"的病，
+/// 让"方向"背锅，方向池一轮比一轮小。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// 探针证明不可达（方向本身选错了）→ **唯一允许退役方向**的死因。
+    DirectionDead,
+    /// 探针说可达、实测 site_hits=0 → 是**验证器**错了，方向保留、记精度。
+    ProofWrong,
+    /// harness 里压根没有入口调用（entry 调用点 count=0）→ 重派同一方向。
+    HarnessIgnored,
+    /// 入口被调用了、中间层也走到了，但目标行仍 0 → 只重写参数。
+    ParamsWrong,
+    /// 入口被调用了、中间层 count=0 → 缺初始化状态，补 helper/前置调用。
+    StateMissing,
+}
+
+impl FailureCause {
+    /// 只有这一种允许把方向退役（其余都记在对应环节头上）。
+    pub fn may_retire_direction(self) -> bool {
+        matches!(self, FailureCause::DirectionDead)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            FailureCause::DirectionDead => "direction_dead",
+            FailureCause::ProofWrong => "proof_wrong",
+            FailureCause::HarnessIgnored => "harness_ignored",
+            FailureCause::ParamsWrong => "params_wrong",
+            FailureCause::StateMissing => "state_missing",
+        }
+    }
+}
+
+/// 纯判定：给定"探针结论 + 调用链实测 + 站点命中"，归因到五态之一。
+///
+/// 参数：
+/// - `proof`：可达性探针结论（`Some(true)` 可达 / `Some(false)` 不可达 / `None` 没验）
+/// - `entry_called`：入口函数在 profile 里是否被调用过（`None` = 没测到）
+/// - `mid_called`：中间层（入口到目标之间）是否被调用过
+/// - `site_hits`：目标站点的命中数
+///
+/// 返回 `None` = 打中了（不是失败）。
+pub fn attribute_failure(
+    proof: Option<bool>,
+    entry_called: Option<bool>,
+    mid_called: Option<bool>,
+    site_hits: u64,
+) -> Option<FailureCause> {
+    if site_hits > 0 {
+        return None;
+    }
+    match proof {
+        // 探针明确说不可达：方向本身选错了
+        Some(false) => return Some(FailureCause::DirectionDead),
+        // 探针说可达（或没验），但 harness 根本没调入口 → 生成器的问题
+        _ => {}
+    }
+    if entry_called == Some(false) {
+        return Some(FailureCause::HarnessIgnored);
+    }
+    if entry_called == Some(true) && mid_called == Some(false) {
+        return Some(FailureCause::StateMissing);
+    }
+    if proof == Some(true) {
+        // 探针说通、入口也进了 → 参数/数据形状不对
+        return Some(FailureCause::ParamsWrong);
+    }
+    // 什么都没测到：不要武断退役方向，按"参数"处理（可重试）
+    Some(FailureCause::ParamsWrong)
+}
+
 pub fn retire_dead_directions(
     state_dir: &std::path::Path,
     attempts: &[(String, u64)], // (direction key, site_hits)
@@ -2528,6 +2601,44 @@ void harness(const uint8_t *data, size_t size)
             "前列应是解析型：{top2:?}"
         );
     }
+
+#[cfg(test)]
+mod failure_cause_tests {
+    use super::*;
+
+    #[test]
+    fn five_state_attribution() {
+        // 打中了 → 不是失败
+        assert_eq!(attribute_failure(Some(true), Some(true), Some(true), 3), None);
+        // 探针说不可达 → 方向死（唯一允许退役的）
+        assert_eq!(
+            attribute_failure(Some(false), None, None, 0),
+            Some(FailureCause::DirectionDead)
+        );
+        assert!(FailureCause::DirectionDead.may_retire_direction());
+        // harness 没调入口 → 生成器的问题，方向保留
+        assert_eq!(
+            attribute_failure(Some(true), Some(false), Some(false), 0),
+            Some(FailureCause::HarnessIgnored)
+        );
+        assert!(!FailureCause::HarnessIgnored.may_retire_direction());
+        // 入口进了、中间层没进 → 缺状态
+        assert_eq!(
+            attribute_failure(Some(true), Some(true), Some(false), 0),
+            Some(FailureCause::StateMissing)
+        );
+        // 入口进了、中间层也进了、目标还是 0 → 参数问题
+        assert_eq!(
+            attribute_failure(Some(true), Some(true), Some(true), 0),
+            Some(FailureCause::ParamsWrong)
+        );
+        // 没验过也不能退役方向
+        assert_eq!(
+            attribute_failure(None, Some(true), Some(true), 0),
+            Some(FailureCause::ParamsWrong)
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -655,11 +655,24 @@ CMakeCache.txt:
    `option(...)` / `AC_ARG_WITH(...)`）。
 2. **判断哪些特性对"解析不可信输入"有价值**——解码器、格式解析器、
    压缩/解压后端、图像/音视频编解码。**这些优先。**
-3. **尝试安装它们的开发包**（你有 bash 和 sudo）：
+3. **优先从源码把依赖编成带插桩的静态库**（你有 bash 和 sudo）：
    ```
-   apt-get install -y <lib>-dev      # 或 apt-get install -y lib<x>1-dev
+   # 目标：lib<name>.a 且带 ASan —— nm lib<name>.a | grep -c __asan_  > 0
+   ./configure --disable-shared --enable-static CC=clang \
+       CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address"
+   make -j
    ```
-   如果装不上（无网络/无权限），**在 facts.json 里明确记下来**，不要假装成功。
+   拿不到源码时，退回到 `apt-get install -y <lib>-dev`，但**必须知道代价**：
+   发行版的 `.so` 没有插桩，**ASan 看不到它们内部的越界/UAF**，
+   等于这段攻击面只能靠段错误碰运气。这种情况在 `feature_notes` 里写清
+   `uninstrumented: <name>`，不要假装成功。
+4. 构建后用 `nm` 验证并**把结果写进 `facts.json`**：
+   ```json
+   "instrumented_libs": ["libde265.a", "libheif.a"],
+   "uninstrumented_libs": ["libaom.so.3"]
+   ```
+   这两个字段是能力报告的硬输入：有 `uninstrumented_libs` 就说明
+   "这一轮只测了容器/API 层"。
 4. **构建后用机器可读的方式验证**：
    - CMake：`grep -c NOTFOUND <build>/CMakeCache.txt`
    - autotools：`grep -c 'checking for .* no$' config.log`

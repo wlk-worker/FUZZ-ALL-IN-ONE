@@ -3251,6 +3251,37 @@ pub fn plan_direction_specs(
     uncovered: &[ApiId],
     callable: Option<&std::collections::BTreeSet<String>>,
 ) -> Vec<DirectionSpec> {
+    plan_direction_specs_with_reach(guidances, k, has_elite, blockers, uncovered, callable, None)
+}
+
+/// 同 [`plan_direction_specs`]，额外带上"**已经被动态到过**的函数集合"。
+///
+/// 2026-11-22 架构审计：一个函数如果在本项目所有 profile 里 `count == 0`，
+/// 说明 **harness 从来没有进入过它** —— 它剩下的分支不是"没走到"，而是"进不去"。
+/// 拿它当方向，只会让 harness 白写一段调用、让这一轮白烧。这种目标只能靠
+/// "换入口/换语料"解决，不该占用 K 路的槽位。
+///
+/// `reached == None` 表示"没有 profile 可查"（首轮/覆盖失败）→ 不做这层过滤。
+pub fn plan_direction_specs_with_reach(
+    guidances: &[(String, String)],
+    k: u32,
+    has_elite: bool,
+    blockers: &[Blocker],
+    uncovered: &[ApiId],
+    callable: Option<&std::collections::BTreeSet<String>>,
+    reached: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<DirectionSpec> {
+    // 只保留"至少被进去过一次"的目标（`reached` 为空集说明全覆盖都为空 → 不过滤）
+    let reachable_fn = |a: &ApiId| -> bool {
+        match reached {
+            None => true,
+            Some(set) if set.is_empty() => true,
+            Some(set) => {
+                let bare = a.method.rsplit(':').next().unwrap_or(a.method.as_str());
+                set.contains(bare) || set.contains(&a.method) || set.contains(&a.key())
+            }
+        }
+    };
     // 只保留 harness 真能调到的 API（C 的公开头文件里有原型）。
     // 内部函数留在 guidance 正文里做线索可以，但**不能当方向目标**：
     // 打不到，方向就永远不成立。
@@ -3289,13 +3320,18 @@ pub fn plan_direction_specs(
         // 方向被 skip_attempted 永久删除 → 方向池 4→2 → K 被迫从 4 降到 3。
         // "免责声明"不是契约：调不到的函数不能当方向（它只能留在正文里当线索）。
         let all: Vec<ApiId> = names.iter().filter_map(|n| api_id_from_label(n, "")).collect();
-        let targets: Vec<ApiId> = all.iter().filter(|a| keep(a)).cloned().collect();
+        // 两层过滤：① 可调用（公开 API）② **曾经被走到过**（reached）
+        let targets: Vec<ApiId> = all
+            .iter()
+            .filter(|a| keep(a) && reachable_fn(a))
+            .cloned()
+            .collect();
         if targets.len() != all.len() {
             tracing::info!(
                 step = "fanout:guidance:reachable_filter",
                 total = all.len(),
                 kept = targets.len(),
-                "guidance 里有调不到的目标：已从方向里剔除（正文仍留作线索）"
+                "guidance 里有调不到/从未走到过的目标：已从方向里剔除（正文仍留作线索）"
             );
         }
         if targets.len() < 3 {
@@ -5233,13 +5269,17 @@ impl RoundDispatcher {
             })
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
-        let mut dir_specs = plan_direction_specs(
+        // "曾经被走到过"的函数集合：给方向加上第三层过滤
+        // （不可调用 → 剔除；从未被进入 → 也剔除，它需要换入口而不是换调用）。
+        let reached = self.reached_functions();
+        let mut dir_specs = plan_direction_specs_with_reach(
             &guidances,
             k,
             has_elite,
             &blockers,
             &uncovered,
             callable.as_ref(),
+            reached.as_ref(),
         );
         // 跨轮防重（用户 2026-11-15）：同一目标集合、上次一条目标分支都没打中
         // → 这次不再派同一个方向（换目标，而不是原地重做）。
@@ -9146,6 +9186,67 @@ impl RoundDispatcher {
     }
 
     /// 为本轮 guidance 构造 live evidence 并抽取 blocker。
+    /// 本项目所有 profile 里 `count > 0` 的函数名集合（短名 + 全名都收）。
+    ///
+    /// 用途：判断一个目标"是不是被进过"。从未被进入过的函数，其未覆盖分支不是
+    /// "没走到"而是"进不去" —— 拿它当方向只会白烧一轮（2026-11-22 架构审计）。
+    /// 读不到任何 profile → 返回 `None`（不做过滤，保持原行为）。
+    fn reached_functions(&self) -> Option<std::collections::BTreeSet<String>> {
+        let root = self.ctx.env.root();
+        let base = root.parent()?;
+        let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut found_any = false;
+        let Ok(rd) = std::fs::read_dir(base) else {
+            return None;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with('r') {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path().join("coverage/profile.json")) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) else {
+                continue;
+            };
+            found_any = true;
+            for f in funcs {
+                let Some(fname) = f.get("name").and_then(|n| n.as_str()) else {
+                    continue;
+                };
+                let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                if count == 0 {
+                    continue;
+                }
+                out.insert(fname.to_string());
+                if let Some(short) = fname.rsplit("::").next() {
+                    out.insert(short.to_string());
+                }
+                // Itanium mangled：`_Z10do_inflate...` → 也放一个去掉前缀的键
+                if let Some(rest) = fname.strip_prefix("_Z") {
+                    out.insert(rest.to_string());
+                }
+            }
+        }
+        if !found_any {
+            tracing::info!(
+                step = "fanout:reached",
+                "没有任何 profile 可读：本轮不做『从未进入过』过滤"
+            );
+            return None;
+        }
+        tracing::info!(
+            step = "fanout:reached",
+            functions = out.len(),
+            "本轮可用『曾被进入』函数集合"
+        );
+        Some(out)
+    }
+
     fn round_blockers(&self, uncovered: &[ApiId]) -> Vec<Blocker> {
         let failures = self
             .blocked_variants
@@ -12748,6 +12849,55 @@ mod tests {
         assert!(
             guidance_matches_spec(&text, &specs2[0]),
             "guidance 与 spec 必须匹配，否则整份文本会被丢"
+        );
+    }
+
+    /// 回归（2026-11-22 架构审计）：**从未被进入过**的函数不能当方向。
+    ///
+    /// 判据不是"源码里有没有这个名字"，而是"本项目所有 profile 里它 count>0 吗"。
+    /// 从没进去过的函数，剩下的分支不是"没走到"而是"进不去" —— 拿它当方向
+    /// 只会白烧一轮（libheif 五轮的 6/6 个 mangled 目标全是这种）。
+    #[test]
+    fn never_reached_targets_are_dropped_from_guidance() {
+        let text = guidance_md(&["push", "pop", "retain"]);
+        let g = vec![("g.md".to_string(), text)];
+        let callable: std::collections::BTreeSet<String> =
+            ["push".to_string(), "pop".to_string(), "retain".to_string()]
+                .into_iter()
+                .collect();
+        // 只有 push 曾被进入过 → 一份 guidance 里只剩 1 个可用目标 → 不构成方向
+        let reached: std::collections::BTreeSet<String> =
+            ["push".to_string()].into_iter().collect();
+        let specs = plan_direction_specs_with_reach(
+            &g, 2, true, &[], &[], Some(&callable), Some(&reached),
+        );
+        assert!(
+            specs.iter().all(|s| s.targets.len() < 3),
+            "只剩 1 个可达目标时不该凑出 3 个方向目标：{:?}",
+            specs
+                .iter()
+                .map(|s| s.targets.iter().map(|x| x.key()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        // 三个都可调用且都曾被进入 → 原样保留
+        let reached_all: std::collections::BTreeSet<String> =
+            ["push".to_string(), "pop".to_string(), "retain".to_string()]
+                .into_iter()
+                .collect();
+        let specs2 = plan_direction_specs_with_reach(
+            &g,
+            2,
+            true,
+            &[],
+            &[],
+            Some(&callable),
+            Some(&reached_all),
+        );
+        assert_eq!(
+            specs2[0].targets.len(),
+            3,
+            "全部可达时必须原样保留：{:?}",
+            specs2[0].targets.iter().map(|t| t.key()).collect::<Vec<_>>()
         );
     }
 
