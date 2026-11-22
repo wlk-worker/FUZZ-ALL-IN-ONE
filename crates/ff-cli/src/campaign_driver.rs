@@ -3286,7 +3286,10 @@ fn round_failure_reason(out: &std::path::Path) -> String {
 
 fn classify_degraded(reason: &str) -> DegradedKind {
     match reason {
-        "zero_guidance_gain" | "elite_only_no_variant" => DegradedKind::NoProgress,
+        // 只产出 guidance、一个站点都没打中 = 零进展（2026-11-22 架构审计）
+        "zero_guidance_gain" | "elite_only_no_variant" | "guidance_no_site_hit" => {
+            DegradedKind::NoProgress
+        }
         // **第三态**（2026-11-22 架构审计）：
         // - direction_unreachable：方向一个站点都没打中（harness 到不了目标函数）
         // - no_measured_variant_after_repair：修完仍无产出（构建/入口问题，不是"没漏洞"）
@@ -3736,7 +3739,7 @@ mod tests {
             assert_eq!(classify_degraded(r), DegradedKind::Contract, "{r}");
         }
         // 真的没进展（测到了、方向也打中了，但没带来新分支）
-        for r in ["zero_guidance_gain", "elite_only_no_variant"] {
+        for r in ["zero_guidance_gain", "elite_only_no_variant", "guidance_no_site_hit"] {
             assert_eq!(classify_degraded(r), DegradedKind::NoProgress, "{r}");
         }
         // 第三态：不可达 / 修完仍无产出 —— 不算"没进展"，不消耗 streak

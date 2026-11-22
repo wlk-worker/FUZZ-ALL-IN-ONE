@@ -129,6 +129,11 @@ pub struct RoundInputs {
     pub k_actual: u32,
     /// 本轮已经派过几次 campaign-set（0 = 初次，>=1 = 修复后重跑）。
     pub repair_attempts: u32,
+    /// 本轮 guidance 方向**总共打中多少个站点**（`direction_gain.json` 里各槽 hit 之和）。
+    ///
+    /// 用途：轮次"complete"的判据不再是"产出 ≥3 份 guidance"，而是"有没有打中东西"。
+    /// 只产出文档、一个站点都没打中的轮次，本质是零进展（2026-11-22 架构审计）。
+    pub new_site_hits: u64,
     /// 本轮的 guidance 方向**一个站点都没打中**（`state/direction_gain.json` 里
     /// 所有槽位 `hit == 0`，且至少有 1 个目标）。
     ///
@@ -399,6 +404,20 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
         }
     }
     if i.guidances_new >= 3 {
+        // **产出 ≠ 进展**（2026-11-22 架构审计）：三份 guidance 如果一个站点都没打中，
+        // 那这一轮对"挖到洞"毫无贡献，只是产出了文档。
+        // 需要旧行为：`FF_ALLOW_DOC_ONLY_ROUNDS=1`。
+        let doc_only_ok = std::env::var("FF_ALLOW_DOC_ONLY_ROUNDS")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if i.new_site_hits == 0 && !doc_only_ok {
+            return verdict(
+                Stage::CoverageDegraded,
+                "degraded",
+                true,
+                "guidance_no_site_hit",
+            );
+        }
         return verdict(
             Stage::RoundComplete,
             "complete",
@@ -3218,6 +3237,24 @@ pub fn direction_still_cooling(entry_round: Option<&str>, cur_round: u64, cooldo
 /// 判据：`<out>/state/direction_gain.json` 的 `round_slots` 里，每个槽位
 /// `targets > 0 && hit == 0`，且至少有一个这样的槽位。
 /// 文件缺失/格式不对 → `false`（宁可判"没进展"，也不要凭空造 infeasible）。
+/// 本轮 guidance 方向打中的站点总数（读 `state/direction_gain.json`）。
+fn direction_hit_total(root: &std::path::Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(root.join("state/direction_gain.json")) else {
+        return 0;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return 0;
+    };
+    v.get("round_slots")
+        .and_then(|x| x.as_object())
+        .map(|m| {
+            m.values()
+                .map(|s| s.get("hit").and_then(|x| x.as_u64()).unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 fn direction_hits_are_zero(root: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read_to_string(root.join("state/direction_gain.json")) else {
         return false;
@@ -5025,10 +5062,20 @@ impl RoundDispatcher {
         // 也就是说：**任何 repair 轮都必挂**。历史上 libheif-v2 的 47 分钟 stall、
         // harfbuzz-v2 的 stall 都是它。
         let stage_now = self.stage();
-        // 规则 2：RepairPending 阶段只走补丁路径（单槽），不再 K 路全量重生成。
-        // 实测（M5.5 R2）：3 个 harness 会话烧掉 135 万 tokens 仍 0 measured。
-        if matches!(stage_now, Stage::RepairPending) && k > 1 {
-            tracing::warn!(from = k, to = 1, "RepairPending：收敛到单槽补丁路径");
+        // **修复轮不再全局把 K 夹到 1**（2026-11-22 架构审计）。
+        //
+        // 原来的夹子来自一次事故（3 个 harness 会话烧 135 万 token 仍 0 measured），
+        // 但根因是"修复也走全量重生成"，不是"K 太大"。全局降 K 的副作用是：
+        //   - 轮报告里 `k_actual=1`，decide_round 于是按"只有 1 路"判轮次；
+        //   - 方向池健康度被 K 的数字掩盖，方向死一个就少一路，越跑越窄。
+        // 现在：K 保持不变，修复由 harness 任务文本里的 triage 证据驱动
+        // （`repair_failures` / `triaged` 已经把它们带进 prompt）。
+        // 需要旧行为时：`FF_REPAIR_CLAMP_K=1`。
+        if matches!(stage_now, Stage::RepairPending)
+            && k > 1
+            && std::env::var("FF_REPAIR_CLAMP_K").ok().as_deref() == Some("1")
+        {
+            tracing::warn!(from = k, to = 1, "RepairPending：收敛到单槽补丁路径（FF_REPAIR_CLAMP_K=1）");
             k = 1;
         }
         // K 钳制必须显式：请求 K / 实际 K / 原因 进轮报告（此前注释承诺不降、代码静默降）。
@@ -8989,6 +9036,7 @@ impl RoundDispatcher {
                 .saturating_sub(1),
             // "方向一个都没打中"：读 direction_gain.json（覆盖阶段落的账）
             direction_hits_zero: direction_hits_are_zero(&root),
+            new_site_hits: direction_hit_total(&root),
             guidances_new: count_valid_guidance(
                 &root.join("coverage_guidance"),
                 self.ctx.toolbox.lang.id(),
@@ -13243,6 +13291,9 @@ mod tests {
             k_admitted: 2,
             k_actual: 1,
             measured_variants: 1,
+            // 2026-11-22：三份 guidance **且** 打中了站点才算 complete
+            // （只产出文档、零命中 = 零进展）
+            new_site_hits: 2,
             ..Default::default()
         });
         assert_eq!(three.status, "complete");
@@ -13373,6 +13424,27 @@ mod tests {
         assert_eq!(v.reason, "guidance_gain_unmeasured", "{:?}", v);
     }
 
+    /// 回归（2026-11-22 架构审计）：**产出 ≠ 进展**。
+    /// 三份 guidance 一个站点都没打中 → 不能判 complete（那只是产出了文档）。
+    #[test]
+    fn doc_only_round_is_not_complete() {
+        let v = decide_round(RoundInputs {
+            harnesses_new: true,
+            measured: 2,
+            ran_campaign: true,
+            guidances_new: 3,
+            coverage_attempted: true,
+            k_target: 2,
+            k_admitted: 2,
+            k_actual: 1,
+            measured_variants: 2,
+            new_site_hits: 0,
+            ..Default::default()
+        });
+        assert_eq!(v.status, "degraded", "{:?}", v);
+        assert_eq!(v.reason, "guidance_no_site_hit");
+    }
+
     #[test]
     fn explicit_zero_gain_round_can_complete() {
         let v = decide_round(RoundInputs {
@@ -13388,6 +13460,9 @@ mod tests {
             prev_guidance_present: true,
             guidance_branch_gain: Some(0),
             zero_gain_allowed: true,
+            // 2026-11-22：显式接受"零分支增量"仍然要求**有站点命中**，
+            // 否则只是产出文档（`new_site_hits == 0` → guidance_no_site_hit）
+            new_site_hits: 1,
             ..Default::default()
         });
         assert_eq!(v.status, "complete", "{:?}", v);
