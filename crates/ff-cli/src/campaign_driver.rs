@@ -1328,10 +1328,23 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "status": marker_status,
             "continued": can_continue,
             "reason": verdict_reason,
-            "degraded_streak": degraded_streak,
+            // **写"这一轮结束后的计数"**，不是进入本轮时的旧值（2026-11-22 验收 B4）：
+            // 原来 complete 轮把上一轮的旧 infra_streak 写进 marker，
+            // 重启后从陈旧基数继续算，一次抖动就可能停链。
+            "degraded_streak": if marker_status == "complete" {
+                0
+            } else if kind == DegradedKind::NoProgress {
+                degraded_streak + 1
+            } else {
+                degraded_streak
+            },
             "unmeasured_streak": unmeasured_next,
             "blind_streak": blind_next,
-            "infra_streak": infra_next,
+            "infra_streak": if marker_status == "complete" {
+                0
+            } else {
+                infra_next
+            },
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
             "completed_at": chrono_now(),
@@ -3290,11 +3303,12 @@ fn classify_degraded(reason: &str) -> DegradedKind {
         "zero_guidance_gain" | "elite_only_no_variant" | "guidance_no_site_hit" => {
             DegradedKind::NoProgress
         }
-        // **第三态**（2026-11-22 架构审计）：
-        // - direction_unreachable：方向一个站点都没打中（harness 到不了目标函数）
-        // - no_measured_variant_after_repair：修完仍无产出（构建/入口问题，不是"没漏洞"）
-        // 这两者原来都落进 NoProgress，消耗 stop-chain —— 等于把"到不了"记成"没进展"。
-        "direction_unreachable" | "no_measured_variant_after_repair" => DegradedKind::Infeasible,
+        // **第三态**（2026-11-22 架构审计）：方向一个站点都没打中 = harness 到不了目标。
+        //
+        // 注意（2026-11-22 验收 R-01）：`no_measured_variant_after_repair` **不**放这里。
+        // 它是"修完仍无产出"，最贵的故障，必须仍然消耗 NoProgress streak 才有上限；
+        // 放进 Infeasible 会让它永不停止重试（K 路 harness 每轮重烧）。
+        "direction_unreachable" => DegradedKind::Infeasible,
         "guidance_gain_unmeasured" => DegradedKind::Unmeasured,
         // 覆盖没收敛 = **还在长**，是进展，不是停摆（2026-11-15 修正）。
         "plateau_unreached" => DegradedKind::Progressing,
@@ -3742,10 +3756,16 @@ mod tests {
         for r in ["zero_guidance_gain", "elite_only_no_variant", "guidance_no_site_hit"] {
             assert_eq!(classify_degraded(r), DegradedKind::NoProgress, "{r}");
         }
-        // 第三态：不可达 / 修完仍无产出 —— 不算"没进展"，不消耗 streak
-        for r in ["direction_unreachable", "no_measured_variant_after_repair"] {
-            assert_eq!(classify_degraded(r), DegradedKind::Infeasible, "{r}");
-        }
+        // 第三态：**只有**"方向不可达"算 infeasible（不消耗 streak）
+        assert_eq!(
+            classify_degraded("direction_unreachable"),
+            DegradedKind::Infeasible
+        );
+        // "修完仍无产出"是最贵的故障，必须留在 NoProgress 才有重试上限
+        assert_eq!(
+            classify_degraded("no_measured_variant_after_repair"),
+            DegradedKind::NoProgress
+        );
         // 传感器故障
         assert_eq!(
             classify_degraded("coverage_digest_failed: x"),
@@ -3967,10 +3987,10 @@ mod streak_tests {
     #[test]
     fn classify_separates_unmeasured_from_no_progress() {
         assert_eq!(classify_degraded("zero_guidance_gain"), DegradedKind::NoProgress);
-        // 第三态（2026-11-22 架构审计）：不可达不算"没进展"
+        // 第三态：不可达不算"没进展"；但"修完仍无产出"仍计入 NoProgress（有上限）
         assert_eq!(
             classify_degraded("no_measured_variant_after_repair"),
-            DegradedKind::Infeasible
+            DegradedKind::NoProgress
         );
         assert_eq!(
             classify_degraded("direction_unreachable"),

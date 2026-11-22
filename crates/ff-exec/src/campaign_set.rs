@@ -815,11 +815,13 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     ];
     // 下面两个默认不传（沿用 libFuzzer 默认 4096 / 2048MB），只提供通道：
     // 长格式目标需要更大的 max_len，慢/大内存目标需要不同的 rss 上限。
-    // **默认 64KiB**（2026-11-22 架构审计）：libFuzzer 默认 max_len 只有 4096，
-    // 而真实容器/图片样本动辄 100KB+（heic 718KB、avif 113KB）——
-    // 上限卡在 4KB 时，语料里的长样本会被截断，解码路径根本走不到。
-    // 想要旧行为：`FF_FUZZ_MAX_LEN=4096`。
-    let max_len = env_u64("FF_FUZZ_MAX_LEN", 65536);
+    // **不设上限**（默认 0 = 交给 libFuzzer）：libFuzzer 不给 `-max_len` 时
+    // 用"语料里最大的文件"当上限 —— 这正是我们要的（有 718KB 的 HEIC 就能变异到 718KB）。
+    //
+    // 2026-11-22 验收：我先把它写成 65536 是错的 —— 那会把 718KB 真样本的
+    // 解码负载**切在变异范围之外**，等于主动缩小攻击面。
+    // 需要硬顶时用 `FF_FUZZ_MAX_LEN`。
+    let max_len = env_u64("FF_FUZZ_MAX_LEN", 0);
     if max_len > 0 {
         args.push(format!("-max_len={max_len}"));
     }
@@ -1677,8 +1679,6 @@ exit 0
                 "-print_final_stats=1".to_string(),
                 "-artifact_prefix=/work/fuzzer/crashes/".to_string(),
                 "-timeout=30".to_string(),
-                // 2026-11-22：默认 max_len 抬到 64KiB（真实样本 100KB+，4KB 会截断长样本）
-                "-max_len=65536".to_string(),
                 "-dict=/work/tokens.dict".to_string(),
                 // 2026-11-16 起：超时/OOM 不再中断整片（一个病态输入不该作废几十万次执行）
                 // 说明：detect_stack_use_after_return 通过 ASAN_OPTIONS 下发（见 executor）

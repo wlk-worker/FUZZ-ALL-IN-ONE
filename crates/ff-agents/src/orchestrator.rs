@@ -131,9 +131,9 @@ pub struct RoundInputs {
     pub repair_attempts: u32,
     /// 本轮 guidance 方向**总共打中多少个站点**（`direction_gain.json` 里各槽 hit 之和）。
     ///
-    /// 用途：轮次"complete"的判据不再是"产出 ≥3 份 guidance"，而是"有没有打中东西"。
-    /// 只产出文档、一个站点都没打中的轮次，本质是零进展（2026-11-22 架构审计）。
-    pub new_site_hits: u64,
+    /// `None` = 没有账本（LLM fallback / 全 fallback / 首轮）→ **不参与判据**。
+    /// `Some(0)` 才是"确实有引导、但一个都没中"。
+    pub new_site_hits: Option<u64>,
     /// 本轮的 guidance 方向**一个站点都没打中**（`state/direction_gain.json` 里
     /// 所有槽位 `hit == 0`，且至少有 1 个目标）。
     ///
@@ -404,13 +404,19 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
         }
     }
     if i.guidances_new >= 3 {
-        // **产出 ≠ 进展**（2026-11-22 架构审计）：三份 guidance 如果一个站点都没打中，
-        // 那这一轮对"挖到洞"毫无贡献，只是产出了文档。
+        // **产出 ≠ 进展**（2026-11-22 架构审计），但判据必须用"确认过的零"：
+        //   - `new_site_hits == None`：这一轮没有账本（LLM fallback / 全 fallback / 首轮）
+        //     → 不知道，不判零进展（"没测到不是 0"，本仓的硬约束）；
+        //   - `Some(0)` 且**分支增益也是 0**：两口径都说没进展 → guidance_no_site_hit；
+        //   - `Some(0)` 但分支增益 > 0：口径分歧（站点级要求两个方向都走，
+        //     函数级只要走过就算），以"有进展"为准（2026-11-22 验收 B1）。
         // 需要旧行为：`FF_ALLOW_DOC_ONLY_ROUNDS=1`。
         let doc_only_ok = std::env::var("FF_ALLOW_DOC_ONLY_ROUNDS")
             .map(|v| v != "0")
             .unwrap_or(false);
-        if i.new_site_hits == 0 && !doc_only_ok {
+        let confirmed_zero = i.new_site_hits == Some(0)
+            && !matches!(i.guidance_branch_gain, Some(g) if g > 0);
+        if confirmed_zero && !doc_only_ok {
             return verdict(
                 Stage::CoverageDegraded,
                 "degraded",
@@ -3238,24 +3244,34 @@ pub fn direction_still_cooling(entry_round: Option<&str>, cur_round: u64, cooldo
 /// `targets > 0 && hit == 0`，且至少有一个这样的槽位。
 /// 文件缺失/格式不对 → `false`（宁可判"没进展"，也不要凭空造 infeasible）。
 /// 本轮 guidance 方向打中的站点总数（读 `state/direction_gain.json`）。
-fn direction_hit_total(root: &std::path::Path) -> u64 {
+///
+/// **`None` = 没有账本/账本坏了**（不是"打中了 0 个"）。2026-11-22 验收：
+/// LLM fallback 路径、全 fallback 方向、首轮都不会写这份账本，
+/// 把它当 0 会把正常轮判成零进展。
+fn direction_hit_total(root: &std::path::Path) -> Option<u64> {
     let Ok(text) = std::fs::read_to_string(root.join("state/direction_gain.json")) else {
-        return 0;
+        return None;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return 0;
+        return None;
     };
-    v.get("round_slots")
-        .and_then(|x| x.as_object())
-        .map(|m| {
-            m.values()
-                .map(|s| s.get("hit").and_then(|x| x.as_u64()).unwrap_or(0))
-                .sum()
-        })
-        .unwrap_or(0)
+    let slots = v.get("round_slots").and_then(|x| x.as_object())?;
+    if slots.is_empty() {
+        // 这一轮没有任何槽位吃到 guidance：是"没引导"，不是"零命中"
+        return None;
+    }
+    Some(
+        slots
+            .values()
+            .map(|s| s.get("hit").and_then(|x| x.as_u64()).unwrap_or(0))
+            .sum(),
+    )
 }
 
 fn direction_hits_are_zero(root: &std::path::Path) -> bool {
+    // 语义收紧（2026-11-22 验收 B2）：必须有**吃到 guidance 且带目标**的槽位，
+    // 且它们一个站点都没中，才算"不可达"。全 fallback / 空账本一律 false
+    //（那是"没引导"，走 unknown，而不是给一个假的 infeasible 结论）。
     let Ok(text) = std::fs::read_to_string(root.join("state/direction_gain.json")) else {
         return false;
     };
@@ -3309,15 +3325,17 @@ pub fn plan_direction_specs_with_reach(
     reached: Option<&std::collections::BTreeSet<String>>,
 ) -> Vec<DirectionSpec> {
     // 只保留"至少被进去过一次"的目标（`reached` 为空集说明全覆盖都为空 → 不过滤）
+    // **内部目标只认"正面证据"**：没有 reached 集合、或集合为空，一律不放行
+    //（"没测到"不等于"可达"，这是本仓硬约束；2026-11-22 验收 B3）。
     let reachable_fn = |a: &ApiId| -> bool {
-        match reached {
-            None => true,
-            Some(set) if set.is_empty() => true,
-            Some(set) => {
-                let bare = a.method.rsplit(':').next().unwrap_or(a.method.as_str());
-                set.contains(bare) || set.contains(&a.method) || set.contains(&a.key())
-            }
+        let Some(set) = reached else {
+            return false;
+        };
+        if set.is_empty() {
+            return false;
         }
+        let bare = a.method.rsplit(':').next().unwrap_or(a.method.as_str());
+        set.contains(bare) || set.contains(&a.method) || set.contains(&a.key())
     };
     // 只保留 harness 真能调到的 API（C 的公开头文件里有原型）。
     // 内部函数留在 guidance 正文里做线索可以，但**不能当方向目标**：
@@ -3357,10 +3375,20 @@ pub fn plan_direction_specs_with_reach(
         // 方向被 skip_attempted 永久删除 → 方向池 4→2 → K 被迫从 4 降到 3。
         // "免责声明"不是契约：调不到的函数不能当方向（它只能留在正文里当线索）。
         let all: Vec<ApiId> = names.iter().filter_map(|n| api_id_from_label(n, "")).collect();
-        // 两层过滤：① 可调用（公开 API）② **曾经被走到过**（reached）
+        // 两层过滤，**语义不同**（2026-11-22 验收 B3）：
+        //   ① 公开可调（keep）→ 直接放行。它 count==0 的含义是"harness 还没调过"，
+        //      恰恰是下一轮最该打的面，不能因为"没进过"就剔掉；
+        //   ② 内部函数 → 才要求"曾经被进入过"（reachable_fn）。从没进去过的内部函数
+        //      不是"没走到"而是"进不去"，当方向只会白烧一轮。
         let targets: Vec<ApiId> = all
             .iter()
-            .filter(|a| keep(a) && reachable_fn(a))
+            .filter(|a| {
+                if keep(a) {
+                    true
+                } else {
+                    reachable_fn(a)
+                }
+            })
             .cloned()
             .collect();
         if targets.len() != all.len() {
@@ -7457,7 +7485,24 @@ impl RoundDispatcher {
             return;
         };
         let path = base.join("state/attempted.json");
-        let mut entries: Vec<serde_json::Value> = self.load_attempts().unwrap_or_default();
+        // **读不清就不要写**（2026-11-22 验收 R-04）：原来 `unwrap_or_default()`
+        // 会把"文件坏了/读不到"当成空表，然后用新的一条覆盖掉历史 →
+        // 所有 cooldown 全部失效（skip_attempted 变回"每轮撞同一个"）。
+        // 文件不存在才是正常的"首次"，那时从空表开始。
+        let mut entries: Vec<serde_json::Value> = if path.is_file() {
+            match self.load_attempts() {
+                Some(v) => v,
+                None => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "跨轮账本读不出来：本轮不追加（宁可不写，也不覆盖历史）"
+                    );
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         entries.push(entry);
         // 只留最近 200 条，避免无限增长
         if entries.len() > 200 {
@@ -7468,7 +7513,7 @@ impl RoundDispatcher {
             let _ = std::fs::create_dir_all(dir);
         }
         let payload = serde_json::json!({ "entries": entries });
-        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap_or_default());
+        crate::evolve::write_json_atomic(&path, &payload);
     }
 
     fn write_direction_gain(&self) {
@@ -7551,7 +7596,7 @@ impl RoundDispatcher {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap_or_default());
+        crate::evolve::write_json_atomic(&path, &payload);
         tracing::info!(
             step = "coverage:direction_gain",
             slots = payload["round_slots"].as_object().map(|o| o.len()).unwrap_or(0),
@@ -9249,34 +9294,47 @@ impl RoundDispatcher {
         };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with('r') {
+            // 只认 `r<N>`，别把 `report.md` 之类的条目当轮次目录
+            if name.strip_prefix('r').and_then(|n| n.parse::<u64>().ok()).is_none() {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(e.path().join("coverage/profile.json")) else {
+            // **路径必须是 per-fuzzer 的**（2026-11-22 验收 R-03）：
+            // 覆盖率只写 `<out>/fuzzers/fuzzer_<id>/coverage/profile.json`，
+            // 轮级 `<out>/coverage/` 只有 denominator/union。原来读轮级路径，
+            // 文件永远不存在 → 这个过滤器在生产上完全没生效（死代码）。
+            let Ok(fz) = std::fs::read_dir(e.path().join("fuzzers")) else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) else {
-                continue;
-            };
-            found_any = true;
-            for f in funcs {
-                let Some(fname) = f.get("name").and_then(|n| n.as_str()) else {
+            for fz_e in fz.flatten() {
+                let Ok(text) =
+                    std::fs::read_to_string(fz_e.path().join("coverage/profile.json"))
+                else {
                     continue;
                 };
-                let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
-                if count == 0 {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
                     continue;
-                }
-                out.insert(fname.to_string());
-                if let Some(short) = fname.rsplit("::").next() {
-                    out.insert(short.to_string());
-                }
-                // Itanium mangled：`_Z10do_inflate...` → 也放一个去掉前缀的键
-                if let Some(rest) = fname.strip_prefix("_Z") {
-                    out.insert(rest.to_string());
+                };
+                let Some(funcs) = v.get("functions").and_then(|f| f.as_array()) else {
+                    continue;
+                };
+                found_any = true;
+                for f in funcs {
+                    let Some(fname) = f.get("name").and_then(|n| n.as_str()) else {
+                        continue;
+                    };
+                    let count = f.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                    if count == 0 {
+                        continue;
+                    }
+                    out.insert(fname.to_string());
+                    // 短名只在"全名也被收录"时才有意义：C++ mangled 没有 `::`，
+                    // Rust 的 `a::b::parse` 短名 `parse` 会误伤任何叫 parse 的目标
+                    //（2026-11-22 验收 B3），所以短名也一并存，但匹配时优先全名。
+                    if let Some(short) = fname.rsplit("::").next() {
+                        if short != fname {
+                            out.insert(short.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -11008,6 +11066,42 @@ mod tests {
     /// 否则测试自己也会挂死。
     /// 回归（2026-11-22 审计）：失败方向只冷却 N 轮，之后允许重试。
     /// 原来 `skip_attempted` 是**永久删除** → 方向池单调缩水（实测 4→2→…）。
+    /// 回归（2026-11-22 验收 R-02）：**"没有账本" ≠ "打中了 0 个"**。
+    ///
+    /// LLM fallback / 全 fallback 方向 / 首轮都不写 `direction_gain.json`，
+    /// 如果把这三种情况当成 0，正常轮会被判零进展、两轮就停链。
+    #[test]
+    fn direction_hit_total_distinguishes_missing_ledger() {
+        let dir = std::env::temp_dir().join(format!("ffdht_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        let p = dir.join("state/direction_gain.json");
+
+        // ① 没有账本 → None（不知道，不是 0）
+        assert_eq!(direction_hit_total(&dir), None);
+        // ② 账本存在但没有槽位（全 fallback）→ None
+        std::fs::write(&p, r#"{"round_slots":{}}"#).unwrap();
+        assert_eq!(direction_hit_total(&dir), None);
+        // ③ 有槽位、有目标、零命中 → Some(0)（这才是"确认过的零"）
+        std::fs::write(
+            &p,
+            r#"{"round_slots":{"0001":{"targets":3,"hit":0}}}"#,
+        )
+        .unwrap();
+        assert_eq!(direction_hit_total(&dir), Some(0));
+        // ④ 命中求和
+        std::fs::write(
+            &p,
+            r#"{"round_slots":{"0001":{"targets":3,"hit":2},"0002":{"targets":2,"hit":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(direction_hit_total(&dir), Some(3));
+        // ⑤ 损坏的 JSON → None
+        std::fs::write(&p, "{").unwrap();
+        assert_eq!(direction_hit_total(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归（2026-11-22）：`direction_gain` 里所有槽位都没打中 → 判"方向不可达"，
     /// 从而走第三态 infeasible，而不是"没进展"。
     #[test]
@@ -12909,15 +13003,16 @@ mod tests {
     fn never_reached_targets_are_dropped_from_guidance() {
         let text = guidance_md(&["push", "pop", "retain"]);
         let g = vec![("g.md".to_string(), text)];
-        let callable: std::collections::BTreeSet<String> =
-            ["push".to_string(), "pop".to_string(), "retain".to_string()]
-                .into_iter()
-                .collect();
+        // 这里测的是**内部目标**（不在 callable 名单里）的 reach 过滤：
+        // 公开可调的目标不受 reached 限制（2026-11-22 验收 B3），
+        // 所以 callable 传空集，让三个目标都走"内部"分支。
+        let none_callable: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         // 只有 push 曾被进入过 → 一份 guidance 里只剩 1 个可用目标 → 不构成方向
         let reached: std::collections::BTreeSet<String> =
             ["push".to_string()].into_iter().collect();
         let specs = plan_direction_specs_with_reach(
-            &g, 2, true, &[], &[], Some(&callable), Some(&reached),
+            &g, 2, true, &[], &[], Some(&none_callable), Some(&reached),
         );
         assert!(
             specs.iter().all(|s| s.targets.len() < 3),
@@ -12938,7 +13033,7 @@ mod tests {
             true,
             &[],
             &[],
-            Some(&callable),
+            Some(&none_callable),
             Some(&reached_all),
         );
         assert_eq!(
@@ -13293,7 +13388,7 @@ mod tests {
             measured_variants: 1,
             // 2026-11-22：三份 guidance **且** 打中了站点才算 complete
             // （只产出文档、零命中 = 零进展）
-            new_site_hits: 2,
+            new_site_hits: Some(2),
             ..Default::default()
         });
         assert_eq!(three.status, "complete");
@@ -13438,7 +13533,7 @@ mod tests {
             k_admitted: 2,
             k_actual: 1,
             measured_variants: 2,
-            new_site_hits: 0,
+            new_site_hits: Some(0),
             ..Default::default()
         });
         assert_eq!(v.status, "degraded", "{:?}", v);
@@ -13462,7 +13557,7 @@ mod tests {
             zero_gain_allowed: true,
             // 2026-11-22：显式接受"零分支增量"仍然要求**有站点命中**，
             // 否则只是产出文档（`new_site_hits == 0` → guidance_no_site_hit）
-            new_site_hits: 1,
+            new_site_hits: Some(1),
             ..Default::default()
         });
         assert_eq!(v.status, "complete", "{:?}", v);

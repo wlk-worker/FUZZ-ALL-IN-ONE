@@ -617,7 +617,7 @@ pub struct VariantSpec {
 ///
 /// 为什么不能直接 `fs::write`：写到一半崩掉会留下半截 JSON，读回时被当成
 /// "空表" → 冷却/退役状态**永久清零**（2026-11-22 审计 P0-4）。
-fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T) {
+pub(crate) fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T) {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let Ok(bytes) = serde_json::to_vec_pretty(value) else {
         return;
