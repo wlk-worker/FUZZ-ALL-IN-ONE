@@ -278,58 +278,133 @@ fn first_harness_with_coverage(out: &Path) -> Option<String> {
 /// 只是让一个数字从 0 变成 1。这是覆盖率剧场，不是找 gap。
 pub fn gap_candidates(digest: &str) -> Vec<(String, u32)> {
     let mut out: Vec<(String, u32)> = Vec::new();
-    let mut in_section = false;
+    let mut section = "";
+
+    fn leading_u32(s: &str) -> u32 {
+        let t = s.trim_start();
+        let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().unwrap_or(0)
+    }
+
+    fn add(out: &mut Vec<(String, u32)>, name: String, score: u32) {
+        if score == 0 || name.is_empty() {
+            return;
+        }
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, s)) => *s = (*s).max(score),
+            None => out.push((name, score)),
+        }
+    }
+
     for line in digest.lines() {
         let t = line.trim();
         if t.starts_with("## ") {
-            in_section = t.contains("api");
+            // 2026-11-22：**不再只看 `## api`**。C/C++ 目标里最值得打的往往是
+            // 内部解析函数（`Box_mini::write`、`decode_image` 这种），它们永远不会
+            // 出现在 pub 名单里，于是 guidance 永远只在 API 表面转圈。
+            // 现在三个段都收：api（覆盖率口径最全）、function（未覆盖/未走方向）、
+            // branch blockers（按函数聚合的未覆盖分支数）。
+            section = if t.contains("api") {
+                "api"
+            } else if t.contains("function") {
+                "function"
+            } else if t.contains("branch blockers") {
+                "blockers"
+            } else {
+                ""
+            };
             continue;
         }
-        if !in_section {
+        if section.is_empty() {
             continue;
         }
         let Some(rest) = t.strip_prefix("- `") else {
             continue;
         };
-        let Some(end) = rest.find('`') else {
+        let Some(endq) = rest.find('`') else {
             continue;
         };
-        let name = rest[..end].trim().to_string();
-        let tail = &rest[end + 1..];
-        let Some(bpos) = tail.find("branch ") else {
-            continue;
-        };
-        let frac = &tail[bpos + 7..];
-        // **只取数字部分**（2026-11-21 实测回归）：digest 的 api 行现在会带
-        // "，未走方向 N" 后缀，`"24，未走方向 24".parse::<u32>()` 直接失败 →
-        // total=0 → 所有 gap 被静默丢掉 → `guidance_llm_empty` 又回来了。
-        fn leading_u32(s: &str) -> u32 {
-            let t = s.trim_start();
-            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse().unwrap_or(0)
-        }
-        let mut it = frac.split('/');
-        let covered: u32 = it.next().map(leading_u32).unwrap_or(0);
-        let total: u32 = it.next().map(leading_u32).unwrap_or(0);
-        let uncovered = total.saturating_sub(covered);
-        if uncovered == 0 {
-            continue; // 0/0 或全covered：不是 gap
-        }
-        if !out.iter().any(|(n, _)| *n == name) {
-            out.push((name, uncovered));
+        let name = rest[..endq].trim().to_string();
+        let tail = &rest[endq + 1..];
+
+        match section {
+            // `- \`f\`: branch 3/9，未走方向 6`
+            "api" => {
+                let Some(bpos) = tail.find("branch ") else {
+                    continue;
+                };
+                let frac = &tail[bpos + 7..];
+                let mut it = frac.split('/');
+                let covered = it.next().map(leading_u32).unwrap_or(0);
+                let total = it.next().map(leading_u32).unwrap_or(0);
+                let uncovered = total.saturating_sub(covered);
+                // 方向口径的 gap 往往比区域口径大（区域走到了但方向没走），取大者
+                let untaken = tail
+                    .split("未走方向")
+                    .nth(1)
+                    .map(|x| leading_u32(x.trim_start_matches(|c: char| !c.is_ascii_digit())))
+                    .unwrap_or(0);
+                add(&mut out, name, uncovered.max(untaken));
+            }
+            // `- \`f\`: 未覆盖分支 7，未走方向 5`
+            "function" => {
+                let uncovered = tail
+                    .split("未覆盖分支")
+                    .nth(1)
+                    .map(|x| leading_u32(x.trim_start_matches(|c: char| !c.is_ascii_digit())))
+                    .unwrap_or(0);
+                let untaken = tail
+                    .split("未走方向")
+                    .nth(1)
+                    .map(|x| leading_u32(x.trim_start_matches(|c: char| !c.is_ascii_digit())))
+                    .unwrap_or(0);
+                add(&mut out, name, uncovered.max(untaken));
+            }
+            // `- \`f\` @ file:line 未覆盖 4 个分支`
+            "blockers" => {
+                let n = tail
+                    .split("未覆盖")
+                    .nth(1)
+                    .map(|x| leading_u32(x.trim_start_matches(|c: char| !c.is_ascii_digit())))
+                    .unwrap_or(0);
+                add(&mut out, name, n);
+            }
+            _ => {}
         }
     }
     out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     out
 }
 
-
-
 #[cfg(test)]
 mod gap_parse_tests {
     use super::*;
 
     /// 回归（2026-11-21）：api 行带"未走方向"后缀时，gap 不能被丢掉。
+    #[test]
+    /// 2026-11-22：内部函数（非 pub）必须能进 gap 候选。
+    /// 之前只解析 `## api`，C/C++ 目标上等于只有"接口表面"能作为方向。
+    #[test]
+    fn gap_candidates_reads_function_and_blocker_sections() {
+        let digest = "
+## api（只列源码里确认是 pub 的函数）
+- `heif_x`: branch 1/4，未走方向 3
+## function（未覆盖分支最多；`未走方向` 是方向口径的 gap）
+- `Box_mini::write`: 未覆盖分支 12，未走方向 9
+- `decode_image`: 未覆盖分支 5，未走方向 2
+## branch blockers（未覆盖分支按函数聚合，前 N）
+- `parse_meta` @ libheif/box.cc:88 未覆盖 7 个分支
+";
+        let gaps = gap_candidates(digest);
+        let has = |n: &str, v: u32| gaps.iter().any(|(a, b)| a == n && *b == v);
+        assert!(has("Box_mini::write", 12), "{gaps:?}");
+        assert!(has("decode_image", 5), "{gaps:?}");
+        assert!(has("parse_meta", 7), "{gaps:?}");
+        assert!(has("heif_x", 3), "{gaps:?}");
+        // 排序：分数高的在前
+        assert_eq!(gaps[0].0, "Box_mini::write", "{gaps:?}");
+    }
+
     #[test]
     fn gap_candidates_tolerates_direction_suffix() {
         let digest = "
