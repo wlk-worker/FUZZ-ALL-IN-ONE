@@ -485,6 +485,35 @@ async fn run_ff_env(
     }
 }
 
+/// 从最近一个有完成标记的轮次里读回 `infra_streak`（读不到就是 0）。
+///
+/// 为什么要读回：基础设施止损（同一轮反复因为环境问题失败）必须跨进程累计，
+/// 否则每次重启清零，止损形同虚设。
+fn previous_infra_streak(base: &std::path::Path) -> u32 {
+    let mut best: Option<(u64, u32)> = None;
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(num) = name.strip_prefix('r').and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        let p = e.path().join("campaign_round_complete.json");
+        let Ok(t) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
+            continue;
+        };
+        let streak = v.get("infra_streak").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        if best.map(|(n, _)| num > n).unwrap_or(true) {
+            best = Some((num, streak));
+        }
+    }
+    best.map(|(_, s)| s).unwrap_or(0)
+}
+
 fn heartbeat_stale_secs() -> std::time::Duration {
     let secs = std::env::var("FF_HEARTBEAT_STALE_SECS")
         .ok()
@@ -807,7 +836,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     // 断点续跑时 streak 必须从已完成轮次恢复，否则重启即清零（实测 4 连 degraded 才停）。
     // infra 单独一条 streak：`zero_measured`/`no_campaign` 这类"没跑成"
     // 不能算进"没进展"（2026-11-19 评审 P1-9）
-    let mut infra_streak: u32 = 0;
+    // **infra_streak 必须跨进程持久化**（2026-11-22 审计 P0-6）：
+    // 原来每次启动都从 0 开始 → 基础设施止损在重启后清零，
+    // 一个每轮都挂基础设施的目标可以无限重试。
+    let mut infra_streak: u32 = previous_infra_streak(&args.base);
     let (mut degraded_streak, mut unmeasured_streak, mut blind_streak) =
         initial_streaks(&args.base);
     // 轮数上限：必须和 `planned_rounds()` 同源。
@@ -1104,9 +1136,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     "reason": "budget_exhausted",
                     "completed_at": chrono_now(),
                 });
-                let _ = std::fs::write(
+                let _ = ff_store::atomic_write_json(
                     &out.join("campaign_round_complete.json"),
-                    serde_json::to_vec_pretty(&body).unwrap_or_default(),
+                    &body,
                 );
                 let _ = write_report(&args);
                 return Err(FuzzForgeError::State(format!(
@@ -1195,15 +1227,16 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             "degraded_streak": degraded_streak,
             "unmeasured_streak": unmeasured_next,
             "blind_streak": blind_next,
+            "infra_streak": infra_next,
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
             "completed_at": chrono_now(),
         });
-        std::fs::write(
-            &marker,
-            serde_json::to_vec_pretty(&marker_body).unwrap_or_default(),
-        )
-        .map_err(|e| FuzzForgeError::io(&marker, e))?;
+        // **必须原子写**（2026-11-22 审计 P0-4）：半截 JSON 会让下次读成"空标记"，
+        // 于是整轮重做、台账被清零。仓库里 `ff_store::atomic_write_json` 就是干这个的。
+        ff_store::atomic_write_json(&marker, &marker_body).map_err(|e| {
+            FuzzForgeError::State(format!("写完成标记失败（{}）: {e}", marker.display()))
+        })?;
         write_manifest(&args, completed_rounds(&args.base));
         if marker_status != "complete" {
             if can_continue {

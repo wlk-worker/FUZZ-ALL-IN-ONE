@@ -3167,13 +3167,23 @@ pub fn plan_direction_specs(
         if names.len() < 3 {
             continue;
         }
-        // guidance 派生的目标**不过滤**：它是覆盖证据（"这行确实没走到"）。
-        // 内部函数并不意味着不可达——它由公开入口间接带出来，guidance 里已经标了
-        // 「内部函数，调用方不可直达」并给出 enter 条件。
-        let targets: Vec<ApiId> = names
-            .iter()
-            .filter_map(|n| api_id_from_label(n, ""))
-            .collect();
+        // **guidance 派生的目标同样要过可达性过滤**（2026-11-22 审计）。
+        //
+        // 原来的注释是"内部函数并不意味着不可达，guidance 里已给出 enter 条件"，
+        // 但实测（libheif r1~r5）：guidance 的 6/6 个目标都是 mangled C++ 内部符号
+        // （`_Z10do_inflate…`），harness 层根本调不到 → 每轮 site_hits=0 →
+        // 方向被 skip_attempted 永久删除 → 方向池 4→2 → K 被迫从 4 降到 3。
+        // "免责声明"不是契约：调不到的函数不能当方向（它只能留在正文里当线索）。
+        let all: Vec<ApiId> = names.iter().filter_map(|n| api_id_from_label(n, "")).collect();
+        let targets: Vec<ApiId> = all.iter().filter(|a| keep(a)).cloned().collect();
+        if targets.len() != all.len() {
+            tracing::info!(
+                step = "fanout:guidance:reachable_filter",
+                total = all.len(),
+                kept = targets.len(),
+                "guidance 里有调不到的目标：已从方向里剔除（正文仍留作线索）"
+            );
+        }
         if targets.len() < 3 {
             continue;
         }
@@ -3343,6 +3353,13 @@ fn agent_abs_ceiling() -> Duration {
 ///
 /// 约束：覆盖率阶段的预算由 `FF_COVERAGE_TIMEOUT_SECS` 推导，**不能**写死比它小 ——
 /// 否则覆盖命令还在正常回放语料，派活侧已经超时（2026-11-22 r5 实测两次）。
+/// 覆盖率派活预算 = 覆盖命令超时 + 3 分钟，且不低于 480s。
+///
+/// 纯函数（不读 env）便于无竞态测试：`stage_budget` 只负责取 env 再调它。
+fn coverage_budget_secs(cmd_timeout_secs: u64) -> u64 {
+    (cmd_timeout_secs + 180).max(480)
+}
+
 pub fn stage_budget(kind: AgentKind) -> Duration {
     let specific = match kind {
         AgentKind::Harness => "FF_STAGE_HARNESS_SECS",
@@ -3358,14 +3375,13 @@ pub fn stage_budget(kind: AgentKind) -> Duration {
         // 只有 480/780s —— 结果 r5 连续两次"子 agent 派活超时 agent=coverage"，
         // 命令还在正常回放语料，派活已经被判死。这里按命令超时 + 3 分钟推导，
         // 且不低于原来的 480s 兜底。
-        AgentKind::Coverage => {
-            let cmd = std::env::var("FF_COVERAGE_TIMEOUT_SECS")
+        AgentKind::Coverage => coverage_budget_secs(
+            std::env::var("FF_COVERAGE_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| *n > 0)
-                .unwrap_or(300);
-            (cmd + 180).max(480)
-        }
+                .unwrap_or(300),
+        ),
         _ => 600,
     };
     for key in [specific, "FF_STAGE_AGENT_SECS"] {
@@ -8299,7 +8315,10 @@ impl RoundDispatcher {
             let mut names: Vec<String> = Vec::new();
             for part in text.split('`').skip(1).step_by(2) {
                 let t = part.trim();
-                if t.len() < 2 || t.len() > 48 {
+                // **上限必须与 session::guidance_api_names 一致**（512）：
+                // Itanium mangled 名字轻易 90+ 字符，48 的上限会把最长的目标静默丢掉，
+                // 于是 ctx 里最想核算的那条永远记成"未测量"（2026-11-22 审计）。
+                if t.len() < 2 || t.len() > 512 {
                     continue;
                 }
                 if !t
@@ -12250,7 +12269,11 @@ mod tests {
     fn stage_budgets_are_bounded_by_kind() {
         assert_eq!(stage_budget(AgentKind::Harness).as_secs(), 900);
         assert_eq!(stage_budget(AgentKind::Seed).as_secs(), 300);
-        assert_eq!(stage_budget(AgentKind::Coverage).as_secs(), 480);
+        // 覆盖率预算由命令超时推导（不再写死）：cmd=300 → 480
+        assert_eq!(coverage_budget_secs(300), 480);
+        // 命令允许 1800s 时，派活必须给到 1980s（否则命令还在跑、派活已判死）
+        assert_eq!(coverage_budget_secs(1800), 1980);
+        assert_eq!(coverage_budget_secs(60), 480, "不得低于 480 兜底");
         assert_eq!(stage_budget(AgentKind::Builder).as_secs(), 600);
     }
 
@@ -12490,15 +12513,33 @@ mod tests {
             specs.iter().map(|s| s.targets.iter().map(|x| x.key()).collect::<Vec<_>>()).collect::<Vec<_>>()
         );
 
-        // ② guidance 派生的目标**保留**：它代表"这行确实没走到"的覆盖证据。
-        //    内部函数由公开入口间接带出来（guidance 里有可达性标注 + enter 条件）。
+        // ② guidance 派生的目标**也要过滤**（2026-11-22 审计）：
+        //    不可调用的内部函数当方向 → 永远 site_hits=0 → 方向被退役 → 方向池萎缩。
+        //    只有 3 个目标里 1 个可调用时，这份 guidance 不构成有效方向（<3 可调用目标）。
         let text = guidance_md(&["push", "pop", "retain"]);
         let g = vec![("g.md".to_string(), text.clone())];
         let specs = plan_direction_specs(&g, 2, true, &[], &[], Some(&callable));
-        let keys: Vec<String> = specs[0].targets.iter().map(|t| t.key()).collect();
-        assert_eq!(keys.len(), 3, "guidance 的 3 个目标必须原样保留：{keys:?}");
         assert!(
-            guidance_matches_spec(&text, &specs[0]),
+            specs.iter().all(|s| s
+                .targets
+                .iter()
+                .all(|t| t.key().contains("push"))),
+            "guidance 里调不到的目标必须被剔除：{:?}",
+            specs
+                .iter()
+                .map(|s| s.targets.iter().map(|x| x.key()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        // 全可调用时，guidance 的 3 个目标原样保留（并仍与正文匹配）
+        let callable_all: std::collections::BTreeSet<String> =
+            ["push".to_string(), "pop".to_string(), "retain".to_string()]
+                .into_iter()
+                .collect();
+        let specs2 = plan_direction_specs(&g, 2, true, &[], &[], Some(&callable_all));
+        let keys2: Vec<String> = specs2[0].targets.iter().map(|t| t.key()).collect();
+        assert_eq!(keys2.len(), 3, "全部可调用时应原样保留：{keys2:?}");
+        assert!(
+            guidance_matches_spec(&text, &specs2[0]),
             "guidance 与 spec 必须匹配，否则整份文本会被丢"
         );
     }

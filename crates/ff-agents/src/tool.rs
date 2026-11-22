@@ -250,13 +250,12 @@ pub fn whitelist(kind: AgentKind) -> &'static [&'static str] {
             "scroll_up",
             "scroll_down",
             "find_file",
-            "show_overview_code_coverage",
-            "show_module_code_coverage",
-            "show_file_code_coverage",
-            "show_api_code_coverage",
-            "show_func_code_coverage",
-            "show_branch_blocker_code_coverage",
-            "call_chain_analysis",
+            // 2026-11-22 审计：这里原来列了 7 个**从未实现**的工具
+            // （show_overview/module/file/api/func/branch_blocker_coverage、
+            //   call_chain_analysis）——全仓只有这一行提到它们。
+            // 白名单是给模型看的"能力清单"，列出不存在的能力等于让它去调空气：
+            // 唯一的可达性验证工具恰恰就在这批幻影里。
+            // 真要做可达性验证，先实现 `call_chain_analysis` 再加回来。
             "generate_coverage_guidance_report",
             // 【偏差 3】实测（M4 第一次跑）：Coverage 拿 bash 连打 13 次命令做"探查"，
             // 烧掉 132k tokens 却没写出一份 guidance。它的输入已经在任务里（六级摘要），
@@ -1089,8 +1088,15 @@ impl Toolbox {
         let nav: SharedNav = Arc::new(Mutex::new(Nav::default()));
         let mut reg = ToolRegistry::new();
         for name in whitelist(kind) {
-            if let Some(tool) = self.make(name, &sb, &nav) {
-                reg.insert(tool);
+            match self.make(name, &sb, &nav) {
+                Some(tool) => {
+                    reg.insert(tool);
+                }
+                None => tracing::warn!(
+                    agent = ?kind,
+                    tool = name,
+                    "白名单里的工具没有被实现：已跳过（检查 whitelist 是否列了不存在的名字）"
+                ),
             }
         }
         reg
@@ -1240,6 +1246,33 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
         };
         assert!(ok.render().starts_with("[exit=0]"), "{}", ok.render());
     }
+
+#[cfg(test)]
+mod whitelist_tests {
+    use super::*;
+
+    /// 回归（2026-11-22 审计）：白名单是给模型看的**能力清单**，
+    /// 列出未实现的工具等于让模型去调不存在的函数（实测 Coverage 的
+    /// `call_chain_analysis` 与 6 个 `show_*_coverage` 都是幻影）。
+    #[test]
+    fn whitelist_has_no_phantom_coverage_tools() {
+        for kind in [
+            AgentKind::Builder,
+            AgentKind::Dictionary,
+            AgentKind::Seed,
+            AgentKind::Harness,
+            AgentKind::Crash,
+            AgentKind::Coverage,
+        ] {
+            for name in whitelist(kind) {
+                assert!(
+                    !name.contains("show_") && *name != "call_chain_analysis",
+                    "{kind:?} 的白名单里还有未实现的幻影工具 {name}"
+                );
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

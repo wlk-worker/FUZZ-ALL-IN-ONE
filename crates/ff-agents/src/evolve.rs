@@ -613,6 +613,20 @@ pub struct VariantSpec {
 ///
 /// 规则：同一方向连续 2 轮 `site_hits == 0` → 冷却 N 轮（默认 3）不再选。
 /// 冷却而非永久：一个目标可能只是种子没到位，过几轮换批语料还有机会。
+/// 同目录 `tmp` + `rename` 的原子写（rename 在同一文件系统内是原子的）。
+///
+/// 为什么不能直接 `fs::write`：写到一半崩掉会留下半截 JSON，读回时被当成
+/// "空表" → 冷却/退役状态**永久清零**（2026-11-22 审计 P0-4）。
+fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T) {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let Ok(bytes) = serde_json::to_vec_pretty(value) else {
+        return;
+    };
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn retire_dead_directions(
     state_dir: &std::path::Path,
     attempts: &[(String, u64)], // (direction key, site_hits)
@@ -647,7 +661,9 @@ pub fn retire_dead_directions(
         *e = serde_json::json!({"attempts": attempts_now, "zero_streak": zs, "cool_until": cool});
     }
     let _ = std::fs::create_dir_all(state_dir);
-    let _ = std::fs::write(&p, serde_json::to_vec_pretty(&table).unwrap_or_default());
+    // 原子写：冷却表被截断会让"方向退役"永久失效（2026-11-22 审计 P0-4）。
+    // ff-agents 按设计不依赖 ff-store（见 Cargo.toml 注释），所以本地写同目录 tmp 再 rename。
+    write_json_atomic(&p, &table);
     table
         .iter()
         .filter(|(_, v)| v.get("cool_until").and_then(|x| x.as_u64()).unwrap_or(0) > 0)
