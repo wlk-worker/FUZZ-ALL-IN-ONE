@@ -863,18 +863,30 @@ pub fn build_script(
 pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Path) -> String {
     let profdir = profdata.with_extension("profraw.d");
     let _ = src;
-    // **逐输入回放**（2026-11-20 必配修复）：
-    // 原来 `-runs=0 <dir>` 会先跑一个**空单元**，而 libheif 的 harness 在空输入
-    // 必定崩（`crash-da39a3ee…` = SHA1("")）→ 进程被信号打死 → profraw 0 字节
-    // → `test -s` 失败 → 覆盖率永远 null。
-    // 改成每个文件独立进程 + `%m` 区分 profraw，崩溃的只是那一个输入。
+    let _ = id;
+    // **逐输入回放，但并行**（2026-11-22 实测）：
+    // 逐输入的原因见下（`-runs=0 <dir>` 会先跑空单元，空输入必崩的那类 harness
+    // 会得到 0 字节 profraw）。但串行回放 2700 份语料 × 2 个 harness 要 20+ 分钟，
+    // 覆盖率派活连着 3 次被判超时 → 整轮 `coverage_not_attempted`。
+    //
+    // 改法：`xargs -P` 并行，profraw 用 `%m_%p`（pid）分开写，最后由 llvm-profdata
+    // 一次性 merge —— 合并是幂等的，多进程各写各的文件没有竞争。
+    // 并行度：`FF_COV_PARALLEL` 可调，默认 CPU 数的 3/4（留出给编译/fuzz 的余量）。
+    let par = std::env::var("FF_COV_PARALLEL")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            let n = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4);
+            (n * 3 / 4).clamp(1, 32)
+        });
     format!(
         "set -eu\n\
          rm -rf '{pd}' && mkdir -p '{pd}'\n\
-         for f in '{corpus}'/*; do\n\
-           [ -f \"$f\" ] || continue\n\
-           LLVM_PROFILE_FILE='{pd}/%m.profraw' {aslr}'{bin}' -runs=1 \"$f\" >/dev/null 2>&1 || true\n\
-         done\n\
+         find '{corpus}' -maxdepth 1 -type f -print0 | xargs -0 -r -P {par} -I{{}} \\\n\
+           sh -c 'LLVM_PROFILE_FILE=\"{pd}/%m_%p.profraw\" {aslr}\"$1\" -runs=1 \"$2\" >/dev/null 2>&1 || true' _ '{bin}' {{}}\n\
          ls '{pd}'/*.profraw >/dev/null 2>&1 || {{ echo 'coverage: 一个 profraw 都没有' >&2; exit 1; }}\n\
          llvm-profdata merge -sparse '{pd}'/*.profraw -o '{out}'\n\
          test -s '{out}'\n",
@@ -882,10 +894,47 @@ pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Pa
         corpus = corpus.display(),
         bin = bin.display(),
         out = profdata.display(),
+        par = par,
         // **必须关 ASLR**：ASan 启动期随机 SIGSEGV 会让那一份语料的覆盖丢失，
         // 于是同一产物的 covered 在 1547~1567 之间抖（2026-11-21 评审 P2 的根因）。
         aslr = ff_agents::gate::aslr_off_prefix(),
     )
+}
+
+#[cfg(test)]
+mod replay_script_tests {
+    use super::*;
+
+    /// 2026-11-22：语料回放改并行后，脚本必须是合法 shell，且并行/profraw 隔离都在。
+    #[test]
+    fn replay_script_is_valid_shell_and_parallel() {
+        let dir = std::env::temp_dir().join(format!("ffcov_par_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = run_script(
+            &dir,
+            "0001",
+            &dir.join("corpus"),
+            &dir.join("out.profdata"),
+            &dir.join("harness_0001"),
+        );
+        // ① 并行 + per-pid profraw（否则并行写同一个文件会互相覆盖）
+        assert!(script.contains("xargs"), "{script}");
+        assert!(script.contains("-P "), "必须并行：{script}");
+        assert!(script.contains("%p"), "profraw 必须带 pid 区分：{script}");
+        assert!(!script.contains("for f in"), "旧的串行循环必须消失：{script}");
+
+        // ② 必须是合法 shell（语法错误会让整轮覆盖率瞬间失败）
+        let p = dir.join("replay.sh");
+        std::fs::write(&p, &script).unwrap();
+        let ok = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&p)
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        assert!(ok, "生成的脚本语法不合法：\n{script}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
