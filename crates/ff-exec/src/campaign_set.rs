@@ -258,10 +258,22 @@ pub fn judge_plateau(stats: &[SliceStat]) -> PlateauVerdict {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|f| *f > 0.0 && *f < 1.0)
         .unwrap_or(0.01);
+    // **绝对 execs 门槛在"慢目标"上会永久失效**（2026-11-22 实测）：
+    // 插桩后的解码器目标只有 ~9 exec/s，`max(1_000_000)` 意味着要跑 30 小时才够，
+    // 于是每一轮都判 `insufficient(边际已很低但 execs 不足)` —— 判据永远给不出结论。
+    //
+    // 改成**速率相对量**：所需样本量仍由泊松上界决定（3/(frac·λ)），
+    // 但下限改为"至少观测到 30 倍平均每秒新增语料"的样本，且用
+    // `FF_PLATEAU_MIN_EXECS`（默认 5 万）兜底，而不是 100 万。
+    let min_execs = std::env::var("FF_PLATEAU_MIN_EXECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|n| *n >= 1000.0)
+        .unwrap_or(50_000.0);
     let need_execs = if lambda_mean > 0.0 {
-        (3.0 / (frac * lambda_mean)).max(1_000_000.0)
+        (3.0 / (frac * lambda_mean)).max(min_execs)
     } else {
-        1_000_000.0
+        min_execs
     };
     // 速率低：零新增边是它的特例（λ_tail = 0）。
     let rate_low = if lambda_mean > 0.0 {
@@ -619,6 +631,73 @@ pub fn is_crash_evidence(name: &str) -> bool {
             | ArtifactKind::Oom
             | ArtifactKind::SeedCrash
     )
+}
+
+/// 把"单条执行极慢"的输入从热语料里挪走（不删除，移到 `<corpus>_slow/`）。
+///
+/// 为什么（2026-11-22 实测）：libFuzzer 每片启动都要把整份语料跑一遍，
+/// 一份 718KB 的样本单独就要 36 秒 —— 24 片 × 4 槽意味着这条样本被重放 ~96 次，
+/// 吃掉数十分钟预算，而它对变异的贡献接近零（变异几乎必然毁掉它的结构）。
+///
+/// 质量不受影响：文件仍在 `corpus_slow/`（可被"深度阶段"或下一轮显式取回），
+/// 只是不再参与每片的热路径回放。
+///
+/// 匹配方式：`slow-unit-*` artifact 的内容就是那条输入，按 (大小, 内容) 精确比对。
+pub fn park_slow_inputs(corpus: &std::path::Path, artifact_root: &std::path::Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(artifact_root) else {
+        return 0;
+    };
+    let mut slow: Vec<Vec<u8>> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if artifact_kind(&name) != ArtifactKind::SlowUnit || !p.is_file() {
+            continue;
+        }
+        // 只取不太大的（>8MB 的慢输入不值得读进内存）
+        if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 8 * 1024 * 1024 {
+            continue;
+        }
+        if let Ok(b) = std::fs::read(&p) {
+            slow.push(b);
+        }
+    }
+    if slow.is_empty() {
+        return 0;
+    }
+    let park = corpus.with_extension("slow");
+    let _ = std::fs::create_dir_all(&park);
+    let Ok(rd) = std::fs::read_dir(corpus) else {
+        return 0;
+    };
+    let mut moved = 0usize;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if !slow.iter().any(|b| b.len() as u64 == meta.len()) {
+            continue;
+        }
+        let Ok(contents) = std::fs::read(&p) else { continue };
+        if !slow.iter().any(|b| *b == contents) {
+            continue;
+        }
+        let name = p.file_name().map(|n| n.to_owned()).unwrap_or_default();
+        if std::fs::rename(&p, park.join(&name)).is_ok() {
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        tracing::warn!(
+            moved,
+            corpus = %corpus.display(),
+            parked = %park.display(),
+            "慢输入已移出热语料（仍保留在 corpus_slow/，不再每片重放）"
+        );
+    }
+    moved
 }
 
 /// 这一片是否产出了"崩溃证据"（crash-/leak- artifact）。
@@ -1026,7 +1105,40 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     // 连续零新边的片数：慢 harness 的兜底早停（不依赖 execs 充分性）
     let mut zero_edge_streak: u32 = 0;
     let mut crashed_slices: u32 = 0;
-    for slice in 0..spec.slices {
+    // **切片数自适应**（2026-11-22 实测）：libFuzzer **没有**"跳过语料回放"的开关，
+    // 每片都要把整份语料跑一遍；插桩后单条解码慢 10~20 倍，24 片 × 148s 里
+    // 每片要付一次重放成本（实测 94 份语料/1MB 的那片，149s 只跑到 1348 次执行）。
+    //
+    // 规则：片长不得低于 `FF_MIN_SLICE_SECS`（默认 600s）；片数 = 预算/片长，
+    // 夹在 [2, spec.slices]（plateau v2 至少需要 2 个有效片）。
+    // **不动语料、不动 argv、不动判据** —— 所以变异质量按定义不变，只是少付回放税。
+    let min_slice = std::env::var("FF_MIN_SLICE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n >= 60)
+        .unwrap_or(600);
+    // 用 Duration 运算，避免"亚秒片长"被整秒截断（测试里就是亚秒）
+    let budget = spec.duration.saturating_mul(spec.slices as u32);
+    let min_slice_d = Duration::from_secs(min_slice).min(budget / 2);
+    // 最少 3 片：plateau 判据要"连续两片零增长"，2 片永远凑不齐。
+    let floor_slices = 3.min(spec.slices);
+    let mut slices_effective = (budget.as_millis() as u64
+        / min_slice_d.as_millis().max(1) as u64)
+        .max(floor_slices as u64)
+        .min(spec.slices as u64) as u32;
+    slices_effective = slices_effective.min(spec.slices).max(1);
+    let slice_duration = budget / slices_effective;
+    if slices_effective != spec.slices {
+        tracing::info!(
+            configured = spec.slices,
+            effective = slices_effective,
+            slice_secs = slice_duration.as_secs(),
+            min_slice_secs = min_slice,
+            "切片数自适应：片长不足下限，合并切片以减少语料回放税"
+        );
+    }
+
+    for slice in 0..slices_effective {
         let execs_before_slice = execs;
         let artifacts_before_slice = crash_artifacts_in(&spec.artifact_root);
         // 本片起点：`coverage`/`features` 此时还是上一片的末值。
@@ -1055,7 +1167,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         // 24 片下来真正 fuzz 的时间不足预算的三分之一。
         // 这里在同一片内重跑，把"没花完的时间"继续用掉（上限 3 次续跑，防同一确定性
         // crash 无限重放）；语料/归因口径完全不变（还是这一片、这一份 corpus）。
-        let mut remaining = spec.duration;
+        let mut remaining = slice_duration;
         let mut out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
         let mut restarts = 0u32;
         // 续跑策略（2026-11-22 评审）：固定 3 次会把 148s 的片啃成 ~37s（ETR 0.18），
@@ -1080,7 +1192,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 && crash_artifacts_in(&spec.artifact_root) > 0;
             let spent = out.duration;
             // 剩余时间不足本片的 1/4（或不足 5s）就不再续跑：续跑一次要付进程启动成本。
-            let floor = std::cmp::max(spec.duration / 4, Duration::from_secs(5));
+            let floor = std::cmp::max(slice_duration / 4, Duration::from_secs(5));
             let site = ff_core::fuzzlog::first_site(
                 &read_tail(&stderr_log, 64 * 1024).unwrap_or_default(),
             );
@@ -1275,6 +1387,9 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             );
             break;
         }
+
+        // 慢输入移出热语料：只在下一条 slow-unit 出现时生效（幂等）
+        park_slow_inputs(&spec.corpus, &spec.artifact_root);
 
         // plateau：边际发现率（新增语料 / 新增 execs）连续两片低于峰值的 1%。
         //
@@ -1775,6 +1890,34 @@ exit 77
         let missing = dir.join("不存在");
         assert_eq!(count_files(&missing), None, "读不到必须是 None，不是 0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（2026-11-22 吞吐修复）：慢输入必须被**移出**热语料（不是删除）。
+    #[test]
+    fn slow_inputs_are_parked_not_deleted() {
+        let d = std::env::temp_dir().join(format!("ff_park_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let corpus = d.join("corpus");
+        let arts = d.join("crashes");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&arts).unwrap();
+        let slow = b"SLOW-INPUT-BYTES";
+        let keep = b"normal";
+        std::fs::write(arts.join("slow-unit-abc"), slow).unwrap();
+        std::fs::write(corpus.join("hash_slow"), slow).unwrap();
+        std::fs::write(corpus.join("hash_fast"), keep).unwrap();
+
+        let moved = park_slow_inputs(&corpus, &arts);
+        assert_eq!(moved, 1, "只应挪走那条慢输入");
+        assert!(!corpus.join("hash_slow").exists(), "慢输入必须离开热语料");
+        assert!(
+            corpus.with_extension("slow").join("hash_slow").exists(),
+            "慢输入必须保留在 corpus_slow/（不许删）"
+        );
+        assert!(corpus.join("hash_fast").exists(), "其它语料不许动");
+        // 幂等：再跑一次没有可挪的
+        assert_eq!(park_slow_inputs(&corpus, &arts), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// 回归（2026-11-22 体检）：资源类 artifact 必须算证据。

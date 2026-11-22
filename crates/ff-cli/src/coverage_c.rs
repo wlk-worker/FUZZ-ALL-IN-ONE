@@ -477,12 +477,10 @@ pub async fn prepare(
     // → 本轮 coverage null/degraded、无 guidance、下一轮回到盲飞。
     //
     // 顺序要求：静态库必须在 `-lXXX` 之前（链接器按出现顺序解析未定义符号）。
+    // 悬空软链的修复仍由 render_cov_script 里的那个链接点负责
+    // （链接点必须恰好一次，见 `every_link_site_repairs_dangling_symlinks`）。
     let link_flags: Vec<String> = match facts {
         Some(f) => {
-            // 悬空 dev 软链修复（与 harness 链接同一套；纯 I/O，放在调用点）
-            for w in ff_agents::build_heal::repair_link_dirs(&f.link_flags) {
-                eprintln!("[ff] 依赖目录软链: {w}");
-            }
             let mut v: Vec<String> = f.libs.iter().map(|p| p.display().to_string()).collect();
             v.extend(f.link_flags.clone());
             v
