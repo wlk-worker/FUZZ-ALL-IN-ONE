@@ -2903,18 +2903,54 @@ fn c_build_system_version(src: &Path) -> Option<String> {
         }
     }
     // ② cmake: project(name VERSION 1.3.1) 或 set(PROJECT_VERSION "1.3.1")
+    //
+    // **必须先看 project(... VERSION) / PROJECT_VERSION，再退回"任意含 version 的行"**
+    // （2026-11-22 实测）：libheif 的 CMakeLists 第一行是
+    //   `cmake_minimum_required (VERSION 3.16.3)`
+    // 旧实现按顺序扫"含 version 的行"，于是把 **CMake 最低版本 3.16.3**
+    // 当成 crate 版本写进了报告（真实版本是 `project(libheif ... VERSION 1.23.7)`）。
+    // 这会让 CVE 比对、上游报告、版本区间全部错位 —— 属于"看起来有值但是错的"。
     if let Ok(text) = std::fs::read_to_string(src.join("CMakeLists.txt")) {
+        fn first_version_token(s: &str) -> Option<String> {
+            for tok in s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
+                if tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                    && tok.chars().any(|c| c == '.')
+                    && tok.len() >= 3
+                {
+                    return Some(tok.to_string());
+                }
+            }
+            None
+        }
+        // ②a project(... VERSION x)
         for line in text.lines() {
             let t = line.trim();
             let lower = t.to_ascii_lowercase();
+            if lower.contains("project(") && lower.contains("version") {
+                if let Some(v) = first_version_token(t) {
+                    return Some(v);
+                }
+            }
+        }
+        // ②b set(PROJECT_VERSION "x")
+        for line in text.lines() {
+            let lower = line.trim().to_ascii_lowercase();
+            if lower.contains("project_version") {
+                if let Some(v) = first_version_token(line) {
+                    return Some(v);
+                }
+            }
+        }
+        // ②c 兜底：任意含 version 的行，但**跳过 cmake_minimum_required**
+        for line in text.lines() {
+            let t = line.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("cmake_minimum_required") {
+                continue;
+            }
             if lower.contains("version") {
-                for tok in t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
-                    if tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
-                        && tok.chars().any(|c| c == '.')
-                        && tok.len() >= 3
-                    {
-                        return Some(tok.to_string());
-                    }
+                if let Some(v) = first_version_token(t) {
+                    return Some(v);
                 }
             }
         }
