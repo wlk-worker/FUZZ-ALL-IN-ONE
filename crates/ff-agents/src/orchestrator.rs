@@ -2457,8 +2457,44 @@ pub fn capability_report(
             .count()
     };
 
+    // **外部依赖是否被插桩**（2026-11-22 架构审计的第一性问题）：
+    // 通过 `-lfoo` 链进来的 .so（libde265/libaom/libdav1d…）是黑盒，
+    // ASan 看不到它们内部的越界/UAF。这里机械地查一遍并写进报告，
+    // 让"覆盖率只度量了容器代码"这件事变成可读的事实，而不是散文。
+    let (dep_libs, dep_link_flags) = {
+        let facts_path = build.join("facts.json");
+        let parsed = std::fs::read_to_string(&facts_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let libs = parsed
+            .as_ref()
+            .and_then(|v| v.get("libs"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(std::path::PathBuf::from))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let flags = parsed
+            .as_ref()
+            .and_then(|v| v.get("link_flags"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        (libs, flags)
+    };
+    let uninstrumented = crate::build_heal::uninstrumented_libs(&dep_libs, &dep_link_flags);
+
     let report = serde_json::json!({
         "compiled_objects": compiled.len(),
+        // 这些库的内部代码 ASan 完全看不到（要么从源码带 ASan 重编，要么承认是黑盒）
+        "uninstrumented_libs": uninstrumented,
+        "uninstrumented_libs_count": uninstrumented.len(),
         "source_files": sources.len(),
         "skipped_sources": skipped.len(),
         "missing_dependencies": missing_deps,
@@ -2510,6 +2546,15 @@ pub fn capability_report(
         serde_json::to_vec_pretty(&report).unwrap_or_default(),
     );
 
+    // 依赖黑盒单独 WARN：它比"少编几个源文件"更严重 —— 漏编至少能被覆盖率看到，
+    // 未插桩的 .so 里出事只有段错误这一条线索。
+    if !uninstrumented.is_empty() {
+        tracing::warn!(
+            count = uninstrumented.len(),
+            libs = ?uninstrumented.iter().take(6).collect::<Vec<_>>(),
+            "能力报告：以下外部依赖没有被插桩 —— 它们内部的越界/UAF 本次 fuzz 完全看不到"
+        );
+    }
     // 有漏编就 WARN（这是"换了目标但没测全"的唯一可见信号）
     if !skipped.is_empty() {
         tracing::warn!(

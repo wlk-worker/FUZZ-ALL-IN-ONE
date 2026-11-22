@@ -7,6 +7,7 @@ license.workspace = true
 # 只依赖 ff-core 契约 + ff-agents 编排入口；store/exec/cov/llm 的具体实现
 # 由集成层通过 ff-agents 注入，CLI 不直接 import。
 [dependencies]
+
 ff-core.workspace = true
 ff-agents.workspace = true
 async-trait.workspace = true

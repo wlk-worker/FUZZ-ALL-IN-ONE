@@ -704,6 +704,98 @@ pub fn built_object_stems(build_dir: &Path) -> (Vec<String>, StemSource) {
     (Vec::new(), StemSource::None)
 }
 
+/// 找出**没有被插桩**的外部依赖库（2026-11-22 架构审计的第一性问题）。
+///
+/// 为什么必须查：`facts.json` 里的 `libs` 只有自己编的静态库带 ASan；
+/// 通过 `-lfoo` 链进来的 `.so`（libde265 / libaom / libdav1d …）是**闭包**：
+/// 它们内部的越界、UAF、栈破坏，ASan 完全看不到，只能靠段错误碰运气。
+/// libheif 五轮零内存安全缺陷就是这个原因 —— 45.8% 分支覆盖度量的是
+/// "最不容易出漏洞的那一半代码"。
+///
+/// 判据（机械、无需源码）：库文件里有没有 `__asan_*` / `__ubsan_*` 符号引用。
+/// 有 = 该库被插桩（无论静态还是动态）；没有 = 黑盒。
+///
+/// 返回人可读的库名列表；只做**报告**，不硬失败（硬失败会让所有依赖 .so 的目标直接跑不起来，
+/// 但让缺口可见是必须的）。
+pub fn uninstrumented_libs(
+    libs: &[std::path::PathBuf],
+    link_flags: &[String],
+) -> Vec<String> {
+    fn has_sanitizer_symbols(path: &std::path::Path) -> bool {
+        let Ok(out) = std::process::Command::new("nm")
+            .arg("-D")
+            .arg("--undefined-only")
+            .arg(path)
+            .output()
+        else {
+            // nm 不可用 / 不是动态库：退回静态库口径再试一次
+            let Ok(out2) = std::process::Command::new("nm")
+                .arg("--undefined-only")
+                .arg(path)
+                .output()
+            else {
+                return true; // 判断不了就不误报
+            };
+            let t = String::from_utf8_lossy(&out2.stdout);
+            return t.contains("__asan_") || t.contains("__ubsan_");
+        };
+        let t = String::from_utf8_lossy(&out.stdout);
+        t.contains("__asan_") || t.contains("__ubsan_")
+    }
+
+    fn resolve_so(name: &str) -> Option<std::path::PathBuf> {
+        // 1) 交给编译器解析（最准：它知道 sysroot / -L）
+        if let Ok(out) = std::process::Command::new("cc")
+            .arg(format!("-print-file-name=lib{name}.so"))
+            .output()
+        {
+            let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !t.is_empty() && std::path::Path::new(&t).is_file() {
+                return Some(std::path::PathBuf::from(t));
+            }
+        }
+        // 2) ldconfig -p
+        if let Ok(out) = std::process::Command::new("ldconfig").arg("-p").output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.contains(&format!("lib{name}.so")) {
+                    if let Some((_, path)) = line.split_once("=> ") {
+                        let p = std::path::PathBuf::from(path.trim());
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for lib in libs {
+        if lib.extension().map(|e| e == "a").unwrap_or(false) {
+            if !has_sanitizer_symbols(lib) {
+                out.push(lib.display().to_string());
+            }
+        }
+    }
+    for f in link_flags {
+        if let Some(name) = f.strip_prefix("-l") {
+            if matches!(name, "z" | "dl" | "pthread" | "m" | "stdc++" | "c" | "gcc") {
+                continue; // 系统必备库，没有插桩意义
+            }
+            let Some(path) = resolve_so(name) else {
+                continue; // 解析不到就先不报（路径问题由链接自愈负责）
+            };
+            if !has_sanitizer_symbols(&path) {
+                out.push(format!("{}（{}）", name, path.display()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// 系统运行库目录（**动态发现**，不写死某一种发行版/架构）。
 ///
 /// 2026-11-21 通用化：原来硬编码 4 条 Debian x86_64 路径，换到 aarch64 / Fedora

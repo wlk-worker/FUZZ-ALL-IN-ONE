@@ -536,19 +536,93 @@ fn heartbeat_stale(
 }
 
 async fn kill_child_tree(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        let kids = descendants_of(pid);
+    let Some(pid) = child.id() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return;
+    };
+    // **先拍完整棵树，再按深度倒序杀**（2026-11-22 审计）。
+    //
+    // 旧实现只快照一次、按快照顺序 kill：父进程一死，孩子立刻被 init 收养，
+    // PPid 链断开 → 后面那批再也找不到（实测留下过 4 小时孤儿 agent-round）。
+    // 先拍整棵树就绕开了重挂问题；深度倒序保证"先杀叶子再杀父"，
+    // 不会有新孤儿在中间产生。
+    //
+    // 注：本 crate 是 `#![forbid(unsafe_code)]`，所以不能用 `prctl(PR_SET_CHILD_SUBREAPER)`
+    // 或 `libc::kill`；用 `kill(1)` 但结果全部检查，失败会记日志（不再静默）。
+    let mut killed = 0usize;
+    for round in 0..3 {
+        let kids = descendants_of_deep(pid);
+        if kids.is_empty() {
+            break;
+        }
         for p in &kids {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", &p.to_string()])
-                .status();
+            kill_pid(*p, round);
         }
-        if !kids.is_empty() {
-            tracing::warn!(pid, descendants = kids.len(), "看门狗：已 kill 后代进程");
-        }
+        killed += kids.len();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+    // 收尾：child 死后可能又有遗留（子进程自己 fork 的），尽力再扫一次
+    let left = descendants_of_deep(pid);
+    for p in &left {
+        kill_pid(*p, 9);
+    }
+    killed += left.len();
+    if killed > 0 {
+        tracing::warn!(pid, killed, remaining = left.len(), "看门狗：进程树已清理");
+    }
+}
+
+/// 递归后代 + 按深度倒序（叶子在前），让"先杀叶子"成为默认。
+fn descendants_of_deep(root: u32) -> Vec<u32> {
+    let flat = descendants_of(root);
+    // 深度用 PPid 链重算：一次 /proc 扫描即可
+    let mut parent: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    if let Ok(it) = std::fs::read_dir("/proc") {
+        for e in it.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            if let Some(ppid) = status
+                .lines()
+                .find(|l| l.starts_with("PPid:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                parent.insert(pid, ppid);
+            }
+        }
+    }
+    fn depth(pid: u32, parent: &std::collections::HashMap<u32, u32>, root: u32) -> u32 {
+        let mut d = 0;
+        let mut cur = pid;
+        while let Some(&p) = parent.get(&cur) {
+            d += 1;
+            if p == root || d > 64 {
+                break;
+            }
+            cur = p;
+        }
+        d
+    }
+    let mut v: Vec<(u32, u32)> = flat.into_iter().map(|p| (depth(p, &parent, root), p)).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
+/// `kill -9 <pid>`，**检查退出码**（旧实现完全忽略，失败也没人知道）。
+fn kill_pid(pid: u32, round: u32) {
+    match std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        Ok(st) => tracing::warn!(pid, round, code = ?st.code(), "kill 未成功（进程可能已退出）"),
+        Err(e) => tracing::warn!(pid, round, error = %e, "kill 命令执行失败"),
+    }
 }
 
 /// 进程树里所有后代（按 /proc 的 PPid 链）。
