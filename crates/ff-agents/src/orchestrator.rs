@@ -3608,6 +3608,14 @@ fn coverage_budget_secs(cmd_timeout_secs: u64) -> u64 {
 }
 
 pub fn stage_budget(kind: AgentKind) -> Duration {
+    stage_budget_with(kind, |k| std::env::var(k).ok())
+}
+
+/// 同 [`stage_budget`]，env 读取可注入（便于无竞态测试接线）。
+pub fn stage_budget_with<F>(kind: AgentKind, get: F) -> Duration
+where
+    F: Fn(&str) -> Option<String>,
+{
     let specific = match kind {
         AgentKind::Harness => "FF_STAGE_HARNESS_SECS",
         AgentKind::Seed => "FF_STAGE_SEED_SECS",
@@ -3623,8 +3631,7 @@ pub fn stage_budget(kind: AgentKind) -> Duration {
         // 命令还在正常回放语料，派活已经被判死。这里按命令超时 + 3 分钟推导，
         // 且不低于原来的 480s 兜底。
         AgentKind::Coverage => coverage_budget_secs(
-            std::env::var("FF_COVERAGE_TIMEOUT_SECS")
-                .ok()
+            get("FF_COVERAGE_TIMEOUT_SECS")
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(300),
@@ -3632,7 +3639,7 @@ pub fn stage_budget(kind: AgentKind) -> Duration {
         _ => 600,
     };
     for key in [specific, "FF_STAGE_AGENT_SECS"] {
-        if let Ok(v) = std::env::var(key) {
+        if let Some(v) = get(key) {
             if let Ok(n) = v.parse::<u64>() {
                 if n > 0 {
                     return Duration::from_secs(n);
@@ -12786,6 +12793,24 @@ mod tests {
     fn stage_budgets_are_bounded_by_kind() {
         assert_eq!(stage_budget(AgentKind::Harness).as_secs(), 900);
         assert_eq!(stage_budget(AgentKind::Seed).as_secs(), 300);
+        // **接线**（不只是纯函数）：env→推导这一段也要能测
+        assert_eq!(
+            stage_budget_with(AgentKind::Coverage, |k| {
+                (k == "FF_COVERAGE_TIMEOUT_SECS").then(|| "1800".to_string())
+            })
+            .as_secs(),
+            1980,
+            "命令允许 1800s 时派活必须给到 1980s"
+        );
+        // 显式 FF_STAGE_COVERAGE_SECS 优先（人工覆盖仍可用）
+        assert_eq!(
+            stage_budget_with(AgentKind::Coverage, |k| match k {
+                "FF_STAGE_COVERAGE_SECS" => Some("1200".to_string()),
+                _ => None,
+            })
+            .as_secs(),
+            1200
+        );
         // 覆盖率预算由命令超时推导（不再写死）：cmd=300 → 480
         assert_eq!(coverage_budget_secs(300), 480);
         // 命令允许 1800s 时，派活必须给到 1980s（否则命令还在跑、派活已判死）
@@ -13080,6 +13105,16 @@ mod tests {
             ["push".to_string()].into_iter().collect();
         let specs = plan_direction_specs_with_reach(
             &g, 2, true, &[], &[], Some(&none_callable), Some(&reached),
+        );
+        // 断言要**非空真**：那份 guidance 里不可达的 pop/retain 绝不能出现在任何方向里，
+        // 且它自己不能凑出 3 个目标（fallback 方向可能补位，但补位不带这些名字）。
+        let all_keys: Vec<String> = specs
+            .iter()
+            .flat_map(|s| s.targets.iter().map(|t| t.key()))
+            .collect();
+        assert!(
+            !all_keys.iter().any(|k| k.contains("pop") || k.contains("retain")),
+            "从未进入过的目标不能进方向：{all_keys:?}"
         );
         assert!(
             specs.iter().all(|s| s.targets.len() < 3),
