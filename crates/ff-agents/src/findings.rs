@@ -869,9 +869,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let a = artifact(&d.join("raw"));
         let f = complete(&d, &a);
+        // 先取 id：`record` 会 move 掉 f
+        let id = f.id();
         let res = record(&d, f, Some(&a));
         assert_eq!(res.accepted.len(), 1, "{res:?}");
-        assert!(d.join("findings/r1-0001.json").is_file());
+        // 2026-11-22：主键改成 `{round}-{harness}-{kind}-{site}`，测试不再写死文件名
+        assert!(
+            d.join(format!("findings/{id}.json")).is_file(),
+            "落盘文件名必须等于 Finding::id()：{id}"
+        );
     }
 
     #[test]
@@ -880,13 +886,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let a = artifact(&d.join("raw"));
         let mut f = complete(&d, &a);
+        let id_before = f.id();
         f.binary_sha256 = String::new(); // 就是 r1 那次"二进制没快照"
         let res = record(&d, f, Some(&a));
         assert_eq!(res.accepted.len(), 0);
         assert_eq!(res.rejected.len(), 1);
         assert!(res.rejected[0].1.iter().any(|m| m == "binary_sha256"));
-        assert!(d.join("near_misses/r1-0001/draft.json").is_file());
-        assert!(d.join("near_misses/r1-0001/crash-0a").is_file(), "原始 artifact 必须保存");
+        let id = id_before;
+        assert!(d.join(format!("near_misses/{id}/draft.json")).is_file());
+        assert!(
+            d.join(format!("near_misses/{id}/crash-0a")).is_file(),
+            "原始 artifact 必须保存"
+        );
     }
 
     #[test]
@@ -895,6 +906,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let a = artifact(&d.join("raw"));
         let mut f = complete(&d, &a);
+        let id_before = f.id();
         f.replays[2].exit_code = 0;
         let res = record(&d, f, Some(&a));
         assert_eq!(res.accepted.len(), 0);
@@ -907,6 +919,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let a = artifact(&d.join("raw"));
         let mut f = complete(&d, &a);
+        let id_before = f.id();
         f.triage = FindingTriage::Candidate;
         let res = record(&d, f, Some(&a));
         assert_eq!(res.accepted.len(), 1, "可复现的 candidate 仍落盘");
@@ -947,7 +960,11 @@ mod tests {
         let res = record(&d, bad, None);
         assert!(res.accepted.is_empty());
         assert!(res.rejected.is_empty(), "已有合格记录时不应再记 near_miss: {res:?}");
-        assert!(!d.join("near_misses/r1-0001").exists());
-        assert!(d.join("findings/r1-0001.json").is_file(), "旧记录不许被降级");
+        let id = complete(&d, &a).id();
+        assert!(!d.join(format!("near_misses/{id}")).exists());
+        assert!(
+            d.join(format!("findings/{id}.json")).is_file(),
+            "旧记录不许被降级"
+        );
     }
 }
