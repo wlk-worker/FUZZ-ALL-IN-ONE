@@ -1864,10 +1864,13 @@ mod tests {
         let first = dedupe_confirmed(&d).map_err(|e| e.to_string())?;
         assert_eq!(first.examined, 2, "{first:?}");
         assert_eq!(first.kept, 1, "{first:?}");
-        assert_eq!(
-            first.removed,
-            vec!["r1-r1-0002".to_string()],
-            "确定性：保留更小 id"
+        // 2026-11-22：Finding::id() 现在含 `{kind}-{site}`，这里断言"被移除的是 0002
+        // 那条，且保留的是 0001"，不再写死完整文件名（写死会在主键演进时误报）。
+        assert_eq!(first.removed.len(), 1, "{first:?}");
+        assert!(
+            first.removed[0].contains("0002"),
+            "确定性：保留更小 id；实际移除 {:?}",
+            first.removed
         );
         assert!(d.join("findings/r1-0001.json").is_file());
         assert!(d.join("findings/r1-0002.json.deduped").is_file());
