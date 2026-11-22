@@ -129,10 +129,31 @@ impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
             tasks.spawn(async move { run_instance(adapter, semaphore, run_ctx, index).await });
         }
 
+        // **单实例失败不能带走其它实例**（2026-11-22 审计 P0-2 同型）：
+        // 原来 `joined.map_err(join_error)?` 一出错就 return，JoinSet drop 时
+        // 其余实例被 abort，已完成的测量结果一起丢。
         let mut outcomes = Vec::with_capacity(ctx.instances as usize);
+        let mut errors: Vec<String> = Vec::new();
         while let Some(joined) = tasks.join_next().await {
-            // 实例任务 panic 不能静默：返回错误让轮次边界去处理。
-            outcomes.push(joined.map_err(join_error)?);
+            match joined {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(e) => errors.push(join_error(e).to_string()),
+            }
+        }
+        if !errors.is_empty() {
+            tracing::warn!(
+                failed = errors.len(),
+                ok = outcomes.len(),
+                first = %errors[0],
+                "部分实例失败：保留其它实例的结果"
+            );
+        }
+        if outcomes.is_empty() && !errors.is_empty() {
+            return Err(FuzzForgeError::Process(format!(
+                "全部 {} 个实例都失败：{}",
+                errors.len(),
+                errors.join(" | ")
+            )));
         }
         outcomes.sort_by(|a, b| a.report.id.as_str().cmp(b.report.id.as_str()));
 

@@ -405,11 +405,33 @@ pub async fn run_campaign_set(
     for spec in specs {
         tasks.spawn(async move { run_one(spec).await });
     }
+    // **单路失败不能带走其它路**（2026-11-22 审计 P0-2）：
+    // 原来 `joined...??` 会在第一路出错时提前 return，`JoinSet` 被 drop 时
+    // 其余任务被 abort —— 11 条路的产物与证据一起丢。
+    // 现在把错误收起来，保留已完成的结果；只有"一路都没成"才整体报错。
     let mut outcomes = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     while let Some(joined) = tasks.join_next().await {
-        let outcome = joined
-            .map_err(|e| FuzzForgeError::Process(format!("campaign 任务 panic 或取消: {e}")))??;
-        outcomes.push(outcome);
+        match joined {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(e)) => errors.push(e.to_string()),
+            Err(e) => errors.push(format!("campaign 任务 panic 或取消: {e}")),
+        }
+    }
+    if !errors.is_empty() {
+        tracing::warn!(
+            failed = errors.len(),
+            ok = outcomes.len(),
+            first = %errors[0],
+            "部分 campaign failed：保留已完成路的结果，不再整体中断"
+        );
+    }
+    if outcomes.is_empty() && !errors.is_empty() {
+        return Err(FuzzForgeError::Process(format!(
+            "全部 {} 路 campaign 都失败：{}",
+            errors.len(),
+            errors.join(" | ")
+        )));
     }
     outcomes.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(outcomes)
@@ -561,11 +583,26 @@ fn setarch_prefix() -> Option<std::path::PathBuf> {
 /// 会让确认阶段无限阻塞，而且阻塞在 tokio worker 上（2026-11-19 评审 P0-2 隐患 1）。
 ///
 /// 返回 `None` = 没跑起来；`Some((crashed, stderr))` = 跑完了。
+/// 一次崩溃重放的**三态**结果。
+///
+/// 2026-11-22 审计 P0-1：原来只有 `Option<(bool, String)>`，spawn 失败与超时都塌成
+/// `None`/`false`，最后和"跑完但没崩"合并成 {@link CrashVerdict::NotReproduced} ——
+/// **确认机制自身失败，会把真崩溃静默丢掉**（评审实测 277 个 artifact 全判不复现）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplayOutcome {
+    /// 崩溃复现了，附 stderr（用于提取栈顶）。
+    Crashed(String),
+    /// 进程正常跑完、没有崩溃证据。
+    Clean,
+    /// **没跑起来**：spawn 失败 / 超时 / 等待出错。既不能算复现，也不能算不复现。
+    Inconclusive,
+}
+
 fn replay_with_timeout(
     binary: &std::path::Path,
     artifact: &std::path::Path,
     limit: std::time::Duration,
-) -> Option<(bool, String)> {
+) -> ReplayOutcome {
     use std::io::Read;
     use std::process::{Command, Stdio};
     // 关 ASLR 再跑（P0-1）：否则 ASan 启动期随机 SIGSEGV 会把
@@ -578,7 +615,7 @@ fn replay_with_timeout(
         }
         None => Command::new(binary),
     };
-    let mut child = cmd
+    let mut child = match cmd
         .arg(artifact)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -587,7 +624,11 @@ fn replay_with_timeout(
         // 确认 50 个 artifact 就往工作目录写 50 次（评审 P2）。
         .current_dir(std::env::temp_dir())
         .spawn()
-        .ok()?;
+    {
+        Ok(c) => c,
+        // spawn 失败 = 重放机制自身的问题，**不是"没复现"**
+        Err(_) => return ReplayOutcome::Inconclusive,
+    };
     // **必须并发读 stderr**：大 ASan 报告/深递归栈轻易超过 64KB 管道缓冲，
     // 只 try_wait 不读管道会让子进程卡在 write() → 60s 后被 kill →
     // 记成 NotReproduced，**把真崩溃判成不复现**（正好抵消本轮的 oracle 修复）。
@@ -619,11 +660,12 @@ fn replay_with_timeout(
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Some((false, String::new())); // 超时按"没复现"处理
+                    // **超时不能算"没复现"**：那是重放环境的问题，不是崩溃性质的问题
+                    return ReplayOutcome::Inconclusive;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => return ReplayOutcome::Inconclusive,
         }
     }
     let buf = stderr_handle
@@ -638,7 +680,11 @@ fn replay_with_timeout(
     } else {
         !exit_status.success()
     };
-    Some((crashed, buf))
+    if crashed {
+        ReplayOutcome::Crashed(buf)
+    } else {
+        ReplayOutcome::Clean
+    }
 }
 
 /// stderr 里有没有 sanitizer 的**确定性崩溃证据**。
@@ -663,13 +709,19 @@ fn sanitizer_evidence(stderr: &str) -> bool {
 /// `uniq` 恒等于 tries，所有崩溃（含真实复现的）都会被判 Flaky。
 fn verdict_from_hits(
     hits: u32,
+    inconclusive: u32,
     uniq: usize,
     tries: u32,
     top: Option<String>,
 ) -> CrashVerdict {
     let tries = tries.max(1);
     if hits == 0 {
-        CrashVerdict::NotReproduced
+        // 一次都没跑起来 ≠ 没复现（2026-11-22 审计 P0-1）
+        if inconclusive > 0 {
+            CrashVerdict::Unverified
+        } else {
+            CrashVerdict::NotReproduced
+        }
     } else if hits * 3 >= tries * 2 && uniq <= 1 {
         CrashVerdict::Confirmed { top: top.unwrap_or_default() }
     } else {
@@ -712,12 +764,17 @@ pub fn confirm_crash_artifacts(
         }
         let mut tops: Vec<String> = Vec::new();
         let mut hits = 0u32;
+        let mut inconclusive = 0u32;
         for _ in 0..tries.max(1) {
-            let out = replay_with_timeout(binary, art, replay_timeout);
-            let Some((crashed, stderr_text)) = out else { continue };
-            if !crashed {
-                continue; // 没崩 = 这一次没复现
-            }
+            let stderr_text = match replay_with_timeout(binary, art, replay_timeout) {
+                ReplayOutcome::Crashed(text) => text,
+                ReplayOutcome::Clean => continue, // 跑完了、没崩 = 这一次没复现
+                ReplayOutcome::Inconclusive => {
+                    // 重放机制自身失败（spawn/超时）：既不算复现，也不算不复现
+                    inconclusive += 1;
+                    continue;
+                }
+            };
             hits += 1;
             // **必须归一化 PID**：libFuzzer 的报错行是 `==10567== ERROR: ...`，
             // 每次重放 pid 都不同，不归一化会让 `uniq.len()==3` 恒成立
@@ -734,7 +791,7 @@ pub fn confirm_crash_artifacts(
             tops.push(top);
         }
         let uniq: std::collections::BTreeSet<&String> = tops.iter().collect();
-        let v = verdict_from_hits(hits, uniq.len(), tries, tops.first().cloned());
+        let v = verdict_from_hits(hits, inconclusive, uniq.len(), tries, tops.first().cloned());
         match v {
             CrashVerdict::Confirmed { .. } => confirmed.push(art.clone()),
             other => suspected.push((art.clone(), other)),
@@ -813,7 +870,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     let mut exit_code: Option<i32> = None;
     let mut panic_at: Option<String> = None;
     let mut slices_run = 0u32;
-    let mut prev_files = count_files(&spec.corpus);
+    // `None` = 还没读到过（或读失败）：下一片读到数字之前不做增量判断
+    let mut prev_files: Option<u64> = count_files(&spec.corpus);
     let mut new_units = 0u64;
 
     let mut slice_stats: Vec<SliceStat> = Vec::new();
@@ -991,11 +1049,25 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         // plateau：边际发现率（新增语料 / 新增 execs）连续两片低于峰值的 1%。
         //
         // 零增长仍然直接算（`flat_slices`），避免速率在 execs 极小时除零。
+        // **语料数读不到时不能当成"零增长"**：那会让 plateau 误判饱和、整轮提前停火
+        // （2026-11-22 审计 P0-3）。这一片跳过增量统计，只保留 execs/覆盖数据。
         let now_files = count_files(&spec.corpus);
-        let grew = now_files.saturating_sub(prev_files);
+        if now_files.is_none() {
+            tracing::warn!(
+                slice,
+                dir = %spec.corpus.display(),
+                "语料目录读失败：本片不参与 plateau 判据（既不记增长也不记零增长）"
+            );
+        }
+        let grew = match (now_files, prev_files) {
+            (Some(now), Some(prev)) => now.saturating_sub(prev),
+            _ => 0,
+        };
+        let grew_known = now_files.is_some() && prev_files.is_some();
         new_units = new_units.saturating_add(grew);
-        prev_files = now_files;
-
+        if let Some(now) = now_files {
+            prev_files = Some(now);
+        }
         let delta_execs = execs.saturating_sub(execs_before_slice);
         let rate = if delta_execs > 0 {
             grew as f64 / delta_execs as f64
@@ -1012,15 +1084,19 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             .unwrap_or(0.01);
         let saturated = grew == 0 || (plateau.peak_rate > 0.0 && rate < plateau.peak_rate * frac);
 
-        if grew == 0 {
+        if !grew_known {
+            // 未知片：不动 flat/rate_flat，也不允许它单独把某一路判成饱和
+        } else if grew == 0 {
             plateau.flat_slices += 1;
         } else {
             plateau.flat_slices = 0;
         }
-        if saturated {
-            plateau.rate_flat += 1;
-        } else {
-            plateau.rate_flat = 0;
+        if grew_known {
+            if saturated {
+                plateau.rate_flat += 1;
+            } else {
+                plateau.rate_flat = 0;
+            }
         }
         plateau.slices = slices_run;
 
@@ -1094,7 +1170,10 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         slices_run,
         execs,
         last_exec_per_sec: last_eps,
-        corpus_files: count_files(&spec.corpus),
+        corpus_files: count_files(&spec.corpus).unwrap_or_else(|| {
+            tracing::warn!(dir = %spec.corpus.display(), "语料目录读失败：corpus_files 记为 0（仅展示用）");
+            0
+        }),
         new_units,
         coverage,
         features,
@@ -1178,10 +1257,15 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     })
 }
 
-fn count_files(dir: &Path) -> u64 {
+/// 语料文件数；**读不到目录返回 `None`，不是 0**（2026-11-22 审计 P0-3）。
+///
+/// 原来 `Err(_) => 0`：目录权限/IO 抖动会被当成"这一片零新语料"，
+/// 于是 plateau 判据认为已饱和 → 提前停火，整轮结果被记成"收敛"。
+/// 现在把"未知"和"0"分开：未知的片不参与 plateau 计数。
+fn count_files(dir: &Path) -> Option<u64> {
     match std::fs::read_dir(dir) {
-        Ok(it) => it.flatten().filter(|e| e.path().is_file()).count() as u64,
-        Err(_) => 0,
+        Ok(it) => Some(it.flatten().filter(|e| e.path().is_file()).count() as u64),
+        Err(_) => None,
     }
 }
 
@@ -1267,17 +1351,17 @@ SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /home/x/src/libheif/api/
         let raw_uniq: std::collections::BTreeSet<&String> = raw_owned.iter().collect();
         assert_eq!(raw_uniq.len(), 3, "原始行因 PID 不同应当有 3 种（这是回归的根源）");
         assert_eq!(uniq.len(), 1, "归一化后应当只剩一种栈顶");
-        let v = verdict_from_hits(3, uniq.len(), 3, tops.first().cloned());
+        let v = verdict_from_hits(3, 0, uniq.len(), 3, tops.first().cloned());
         assert!(matches!(v, CrashVerdict::Confirmed { .. }), "稳定复现必须 Confirmed，实际 {v:?}");
     }
 
     #[test]
     fn verdict_marks_unreproduced_and_flaky() {
-        assert_eq!(verdict_from_hits(0, 0, 3, None), CrashVerdict::NotReproduced);
+        assert_eq!(verdict_from_hits(0, 0, 0, 3, None), CrashVerdict::NotReproduced);
         // 只崩 1/3：不稳定，既不算确认也不算"不复现"
-        assert!(matches!(verdict_from_hits(1, 1, 3, None), CrashVerdict::Flaky));
+        assert!(matches!(verdict_from_hits(1, 0, 1, 3, None), CrashVerdict::Flaky));
         // 崩 3/3 但栈顶不一致：判 Flaky
-        assert!(matches!(verdict_from_hits(3, 3, 3, None), CrashVerdict::Flaky));
+        assert!(matches!(verdict_from_hits(3, 0, 3, 3, None), CrashVerdict::Flaky));
     }
 
     use super::*;
@@ -1370,6 +1454,41 @@ exit 77
 
     /// 回归（2026-11-21 实测）：libFuzzer 非 fork 模式遇 crash 立刻退出，
     /// 一片 148s 只用了 20~40s。必须**在同一片内续跑**，把剩余时间用完。
+    /// 回归（2026-11-22 审计 P0-1）：重放机制自身失败时，**不能**判成"没复现"。
+    ///
+    /// 原来 spawn 失败/超时都被压成"这次没崩"，3 次全失败 → NotReproduced →
+    /// 真崩溃被静默丢弃（评审实测 277 个 artifact 全判不复现）。
+    #[test]
+    fn inconclusive_replay_is_not_reproduced() {
+        // 三次都跑不起来：既不能确认，也不能说"不复现"
+        assert_eq!(
+            verdict_from_hits(0, 3, 0, 3, None),
+            CrashVerdict::Unverified,
+            "spawn/超时 全部失败时必须 Unverified"
+        );
+        // 真跑完 3 次都没崩：这才是 NotReproduced
+        assert_eq!(verdict_from_hits(0, 0, 0, 3, None), CrashVerdict::NotReproduced);
+        // 有一次崩、两次没跑起来：仍按命中率判，不能因为不确定就抹掉证据
+        assert!(matches!(
+            verdict_from_hits(1, 2, 1, 3, None),
+            CrashVerdict::Flaky
+        ));
+    }
+
+    /// 回归：语料目录读失败必须是 `None`，不能是 0（否则 plateau 误判饱和、提前停火）。
+    #[test]
+    fn count_files_distinguishes_empty_from_unreadable() {
+        let dir = std::env::temp_dir().join(format!("ffcount_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(count_files(&dir), Some(0), "空目录 = 0 个文件");
+        std::fs::write(dir.join("a"), b"x").unwrap();
+        assert_eq!(count_files(&dir), Some(1));
+        let missing = dir.join("不存在");
+        assert_eq!(count_files(&missing), None, "读不到必须是 None，不是 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn crash_early_restarts_same_slice() {
         let dir = base("restart");
