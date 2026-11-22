@@ -556,6 +556,59 @@ pub fn timeout_exit_is_measurable(combined: &str, execs: u64) -> bool {
     summary && has_stats
 }
 
+/// libFuzzer 产出的 artifact 种类（**通用分类**，不看具体目标）。
+///
+/// 为什么要分类（2026-11-22 体检）：原来只有 `crash-` / `leak-` 算证据，
+/// `timeout-` / `oom-` / `slow-unit-` / `seed_*` 一律被无视 —— 于是
+/// "资源耗尽类"（上游照样发 advisory 的那一类）在证据链里完全不存在。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    /// `crash-*`：确定性崩溃（sanitizer/信号）
+    Crash,
+    /// `leak-*`：LeakSanitizer 报告
+    Leak,
+    /// `timeout-*`：单输入超时（hang）
+    Timeout,
+    /// `oom-*`：单输入 OOM
+    Oom,
+    /// `slow-unit-*`：慢输入（不是崩溃，是性能/复杂度信号）
+    SlowUnit,
+    /// `seed_*` / `crash-da39a3ee…` 之外的种子自崩（libFuzzer 用 `seed_` 前缀）
+    SeedCrash,
+    Other,
+}
+
+/// 按文件名判定 artifact 种类（libFuzzer 的命名约定是公开且稳定的）。
+pub fn artifact_kind(name: &str) -> ArtifactKind {
+    if name.starts_with("crash-") {
+        ArtifactKind::Crash
+    } else if name.starts_with("leak-") {
+        ArtifactKind::Leak
+    } else if name.starts_with("timeout-") {
+        ArtifactKind::Timeout
+    } else if name.starts_with("oom-") {
+        ArtifactKind::Oom
+    } else if name.starts_with("slow-unit-") {
+        ArtifactKind::SlowUnit
+    } else if name.starts_with("seed_") {
+        ArtifactKind::SeedCrash
+    } else {
+        ArtifactKind::Other
+    }
+}
+
+/// 是否算"崩溃类证据"（进确认/账本链路）。
+///
+/// 2026-11-22：把 `timeout-` / `oom-` 也纳入 —— 资源类证据同样是可交付的发现
+/// （上游对 CPU/内存放大给过 advisory）。`slow-unit-` 不进这里：
+/// 它不是崩溃，是"性能信号"，由单独的 slow-unit 通道记账。
+pub fn is_crash_evidence(name: &str) -> bool {
+    matches!(
+        artifact_kind(name),
+        ArtifactKind::Crash | ArtifactKind::Leak | ArtifactKind::Timeout | ArtifactKind::Oom
+    )
+}
+
 /// 这一片是否产出了"崩溃证据"（crash-/leak- artifact）。
 ///
 /// 有证据 = 这一片真的跑过、真的抓到了东西 → 即使进程非 0 退出也算测量成功。
@@ -567,7 +620,7 @@ pub fn crash_artifacts_in(dir: &std::path::Path) -> u64 {
             it.flatten()
                 .filter(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
-                    e.path().is_file() && (n.starts_with("crash-") || n.starts_with("leak-"))
+                    e.path().is_file() && is_crash_evidence(&n)
                 })
                 .count() as u64
         })
@@ -794,7 +847,7 @@ pub fn confirm_crash_artifacts(
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            p.is_file() && (n.starts_with("crash-") || n.starts_with("leak-"))
+            p.is_file() && is_crash_evidence(&n)
         })
         .collect();
     arts.sort();
@@ -1684,6 +1737,27 @@ exit 77
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回归（2026-11-22 体检）：资源类 artifact 必须算证据。
+    /// 原来只认 `crash-` / `leak-`，`timeout-` / `oom-` 被整条链路无视。
+    #[test]
+    fn resource_artifacts_are_evidence() {
+        use ArtifactKind::*;
+        assert_eq!(artifact_kind("crash-abc"), Crash);
+        assert_eq!(artifact_kind("leak-abc"), Leak);
+        assert_eq!(artifact_kind("timeout-abc"), Timeout);
+        assert_eq!(artifact_kind("oom-abc"), Oom);
+        assert_eq!(artifact_kind("slow-unit-abc"), SlowUnit);
+        assert_eq!(artifact_kind("seed_1"), SeedCrash);
+        assert_eq!(artifact_kind("something"), Other);
+        // 证据口径：崩溃 + 泄漏 + 超时 + OOM
+        for n in ["crash-x", "leak-x", "timeout-x", "oom-x"] {
+            assert!(is_crash_evidence(n), "{n} 必须算证据");
+        }
+        // 慢输入不算崩溃证据（走单独的 slow-unit 通道）
+        assert!(!is_crash_evidence("slow-unit-x"));
+        assert!(!is_crash_evidence("seed_1"));
+    }
+
     #[tokio::test]
     async fn crash_early_restarts_same_slice() {
         let dir = base("restart");
@@ -1815,17 +1889,18 @@ exit 0
         assert_eq!(parse_panic("nothing here"), None);
     }
 
-    /// 默认 campagne（SP / 独立 corpus）argv 逐项精确匹配：没有 -fork、corpus 最后。
+    /// 崩溃/资源证据计数（2026-11-22 口径：crash/leak/timeout/oom 都算，
+    /// slow-unit 不算 —— 它是性能信号，走单独通道）。
     #[test]
-    fn crash_artifacts_count_counts_only_crash_and_leak() {
+    fn crash_artifacts_count_includes_resource_evidence() {
         let d = std::env::temp_dir().join(format!("ff_crashcnt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for n in ["crash-a", "crash-b", "leak-c", "timeout-d", "slow-unit-e", "oom-f"] {
             std::fs::write(d.join(n), b"x").unwrap();
         }
-        // 只有 crash-/leak- 算"崩溃证据"；timeout/oom/slow-unit 不算。
-        assert_eq!(crash_artifacts_in(&d), 3);
+        // crash(2) + leak(1) + timeout(1) + oom(1) = 5；slow-unit 不算。
+        assert_eq!(crash_artifacts_in(&d), 5);
         let _ = std::fs::remove_dir_all(&d);
         // 目录不存在 → 0
         assert_eq!(crash_artifacts_in(std::path::Path::new("/nonexistent/x")), 0);
