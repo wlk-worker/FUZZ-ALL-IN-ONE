@@ -3300,9 +3300,12 @@ fn round_failure_reason(out: &std::path::Path) -> String {
 fn classify_degraded(reason: &str) -> DegradedKind {
     match reason {
         // 只产出 guidance、一个站点都没打中 = 零进展（2026-11-22 架构审计）
-        "zero_guidance_gain" | "elite_only_no_variant" | "guidance_no_site_hit" => {
-            DegradedKind::NoProgress
-        }
+        "zero_guidance_gain"
+        | "elite_only_no_variant"
+        | "guidance_no_site_hit"
+        // 修完仍无产出：最贵的故障，必须计入 NoProgress 才有重试上限
+        //（2026-11-22 验收 R-01：放进 Infeasible 会无限重烧 K 路 harness）
+        | "no_measured_variant_after_repair" => DegradedKind::NoProgress,
         // **第三态**（2026-11-22 架构审计）：方向一个站点都没打中 = harness 到不了目标。
         //
         // 注意（2026-11-22 验收 R-01）：`no_measured_variant_after_repair` **不**放这里。
@@ -3735,9 +3738,10 @@ mod tests {
             classify_degraded("direction_unreachable"),
             DegradedKind::Infeasible
         ));
+        // "修完仍无产出"留在 NoProgress：它必须有重试上限
         assert!(matches!(
             classify_degraded("no_measured_variant_after_repair"),
-            DegradedKind::Infeasible
+            DegradedKind::NoProgress
         ));
         // 基础设施没跑成 → 可重试
         for r in ["zero_measured", "no_campaign", "candidate_crash_without_measured"] {
