@@ -2531,13 +2531,40 @@ pub fn capability_report(
             .unwrap_or_default();
         (libs, flags)
     };
-    let uninstrumented = crate::build_heal::uninstrumented_libs(&dep_libs, &dep_link_flags);
+    // 机械检测 + Builder 自报合并（2026-11-22 验收 R-10）：
+    // 提示词让 Builder 写 `uninstrumented_libs`，但代码原来不读 —— 那个字段白写。
+    // 现在两边取并集：机械检测抓"链进来了但没插桩"，自报补"Builder 知道但没链进来"的。
+    let mut uninstrumented = crate::build_heal::uninstrumented_libs(&dep_libs, &dep_link_flags);
+    if let Ok(text) = std::fs::read_to_string(build.join("facts.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(arr) = v.get("uninstrumented_libs").and_then(|x| x.as_array()) {
+                for e in arr.iter().filter_map(|x| x.as_str()) {
+                    let e = e.trim();
+                    if !e.is_empty() && !uninstrumented.iter().any(|x| x == e) {
+                        uninstrumented.push(e.to_string());
+                    }
+                }
+            }
+        }
+    }
+    uninstrumented.sort();
+    uninstrumented.dedup();
 
+    let instrumented_libs: Vec<String> = {
+        let mut v: Vec<String> = dep_libs
+            .iter()
+            .filter(|p| p.extension().map(|e| e == "a").unwrap_or(false))
+            .map(|p| p.display().to_string())
+            .collect();
+        v.sort();
+        v
+    };
     let report = serde_json::json!({
         "compiled_objects": compiled.len(),
         // 这些库的内部代码 ASan 完全看不到（要么从源码带 ASan 重编，要么承认是黑盒）
         "uninstrumented_libs": uninstrumented,
         "uninstrumented_libs_count": uninstrumented.len(),
+        "instrumented_libs": instrumented_libs,
         "source_files": sources.len(),
         "skipped_sources": skipped.len(),
         "missing_dependencies": missing_deps,
@@ -3268,6 +3295,11 @@ fn direction_hit_total(root: &std::path::Path) -> Option<u64> {
     )
 }
 
+/// 本轮 guidance 方向是否**一个站点都没打中**。
+///
+/// 语义（2026-11-22 验收 B2）：必须有**吃到 guidance 且带目标**的槽位，
+/// 且它们一个都没中，才算"不可达"；全 fallback / 空账本一律 false
+///（那是"没引导"，走 unknown，而不是给一个假的 infeasible 结论）。
 fn direction_hits_are_zero(root: &std::path::Path) -> bool {
     // 语义收紧（2026-11-22 验收 B2）：必须有**吃到 guidance 且带目标**的槽位，
     // 且它们一个站点都没中，才算"不可达"。全 fallback / 空账本一律 false
@@ -7597,6 +7629,41 @@ impl RoundDispatcher {
             let _ = std::fs::create_dir_all(dir);
         }
         crate::evolve::write_json_atomic(&path, &payload);
+        // **方向冷却表接线**（2026-11-22 验收：`retire_dead_directions` 原本零调用）：
+        // 用本轮每路的 (方向 key, 站点命中数) 更新冷却表；连续 2 轮零命中 → 冷却 3 轮。
+        // 与 `skip_attempted` 的"最近 N 轮失败才跳过"互补：一个记次数、一个记冷却。
+        let cooldown_attempts: Vec<(String, u64)> = out
+            .iter()
+            .filter_map(|(id, v)| {
+                let targets = v.get("targets").and_then(|x| x.as_u64()).unwrap_or(0);
+                if targets == 0 {
+                    return None; // fallback 方向没有可追踪的 key
+                }
+                let hit = v.get("hit").and_then(|x| x.as_u64()).unwrap_or(0);
+                let name = v
+                    .get("guidance")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let key = if name.is_empty() {
+                    format!("harness:{id}")
+                } else {
+                    format!("guidance:{name}")
+                };
+                Some((key, hit))
+            })
+            .collect();
+        if !cooldown_attempts.is_empty() {
+            let cooled =
+                crate::evolve::retire_dead_directions(&root.join("state"), &cooldown_attempts, 3);
+            if !cooled.is_empty() {
+                tracing::info!(
+                    step = "coverage:retire",
+                    cooled = cooled.len(),
+                    "方向冷却表已更新（连续 2 轮零命中 → 冷却 3 轮）"
+                );
+            }
+        }
         tracing::info!(
             step = "coverage:direction_gain",
             slots = payload["round_slots"].as_object().map(|o| o.len()).unwrap_or(0),

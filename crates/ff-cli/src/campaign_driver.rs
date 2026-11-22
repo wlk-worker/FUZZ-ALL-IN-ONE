@@ -590,16 +590,15 @@ async fn kill_child_tree(child: &mut tokio::process::Child) {
         killed += kids.len();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    // **先快照再杀**（上面已经做了）；这里只是收掉 child 自己。
+    //
+    // 2026-11-22 验收 R-09：原来在 `child.wait()` **之后**再做一次
+    // `descendants_of_deep(pid)` —— 那时子进程已被 init 收养、PPid 链断了，
+    // 那次扫描恒为空集，纯装饰。删掉，避免制造"已清理"的错觉。
     let _ = child.start_kill();
     let _ = child.wait().await;
-    // 收尾：child 死后可能又有遗留（子进程自己 fork 的），尽力再扫一次
-    let left = descendants_of_deep(pid);
-    for p in &left {
-        kill_pid(*p, 9);
-    }
-    killed += left.len();
     if killed > 0 {
-        tracing::warn!(pid, killed, remaining = left.len(), "看门狗：进程树已清理");
+        tracing::warn!(pid, killed, "看门狗：进程树已清理");
     }
 }
 

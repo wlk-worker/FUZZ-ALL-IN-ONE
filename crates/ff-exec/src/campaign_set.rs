@@ -401,6 +401,11 @@ pub async fn run_campaign_set(
         )));
     }
 
+    // 落盘错误的根目录要在 specs 被 move 之前取
+    let err_root: Option<std::path::PathBuf> = specs
+        .first()
+        .map(|s| s.log_dir.clone())
+        .filter(|p| !p.as_os_str().is_empty());
     let mut tasks = tokio::task::JoinSet::new();
     for spec in specs {
         tasks.spawn(async move { run_one(spec).await });
@@ -425,6 +430,24 @@ pub async fn run_campaign_set(
             first = %errors[0],
             "部分 campaign failed：保留已完成路的结果，不再整体中断"
         );
+        // **错误必须落盘**（2026-11-22 验收 R-06）：只 warn 的话，12 路里 1 路
+        // spawn 失败会被上层记成"这轮 measured 了"，磁盘/运行时问题被洗成进展。
+        if let Some(base) = specs_first_out_dir(&outcomes, err_root.as_deref()) {
+            let state = base.join("state");
+            let _ = std::fs::create_dir_all(&state);
+            let payload = serde_json::json!({
+                "ok": outcomes.len(),
+                "failed": errors.len(),
+                "errors": errors,
+            });
+            let p = state.join("campaign_errors.json");
+            let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
     }
     if outcomes.is_empty() && !errors.is_empty() {
         return Err(FuzzForgeError::Process(format!(
@@ -722,6 +745,10 @@ fn verdict_from_hits(
         } else {
             CrashVerdict::NotReproduced
         }
+    } else if inconclusive > 0 {
+        // 2026-11-22 验收：只要有一次没跑起来，就不能声称"确定性复现"——
+        // 重放环境本身不稳时判 Confirmed，PoC 到人手里复现不出来。
+        CrashVerdict::Unverified
     } else if hits * 3 >= tries * 2 && uniq <= 1 {
         CrashVerdict::Confirmed { top: top.unwrap_or_default() }
     } else {
@@ -853,6 +880,20 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     // 位置参数必须最后：libFuzzer 把非 `-` 开头的参数当 corpus。
     args.push(spec.corpus.to_string_lossy().into_owned());
     args
+}
+
+/// 部分失败的错误写到哪里：优先 "outcome.log 的上级目录"，退化到第一个 spec 的 log_dir。
+fn specs_first_out_dir(
+    outcomes: &[CampaignOutcome],
+    fallback: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(o) = outcomes.first() {
+        // log 形如 `<out>/fuzzers/fuzzer_<id>/logs`（或 artifact_root/logs）
+        if let Some(p) = o.log.parent().and_then(|p| p.parent()) {
+            return Some(p.to_path_buf());
+        }
+    }
+    fallback.map(|p| p.to_path_buf())
 }
 
 async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> {
@@ -1474,10 +1515,11 @@ exit 77
         );
         // 真跑完 3 次都没崩：这才是 NotReproduced
         assert_eq!(verdict_from_hits(0, 0, 0, 3, None), CrashVerdict::NotReproduced);
-        // 有一次崩、两次没跑起来：仍按命中率判，不能因为不确定就抹掉证据
+        // 有一次崩、两次没跑起来：**不能**判 Flaky（那会抹掉唯一一次证据），
+        // 也不能判 Confirmed（环境不稳）→ Unverified，交给人复核
         assert!(matches!(
             verdict_from_hits(1, 2, 1, 3, None),
-            CrashVerdict::Flaky
+            CrashVerdict::Unverified
         ));
     }
 
