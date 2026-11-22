@@ -324,6 +324,12 @@ pub struct CampaignOutcome {
     pub site_share: f64,
     /// 种子语料自己就崩（首片 0 execs 且已产出 artifact）→ 24 片空转没有意义。
     pub seed_self_crash: bool,
+    /// `slow-unit-*` 慢输入（不是崩溃，是性能/复杂度信号）。
+    ///
+    /// 2026-11-22：这类 artifact 原来完全没有读者 —— 而"单输入几十秒"正是
+    /// 资源耗尽类发现的入口（上游对 CPU 放大发过 advisory）。这里单独收一份，
+    /// 不与 crash 混为一谈。
+    pub slow_units: Vec<PathBuf>,
     pub id: String,
     pub status: CampaignStatus,
     pub slices_run: u32,
@@ -603,9 +609,15 @@ pub fn artifact_kind(name: &str) -> ArtifactKind {
 /// （上游对 CPU/内存放大给过 advisory）。`slow-unit-` 不进这里：
 /// 它不是崩溃，是"性能信号"，由单独的 slow-unit 通道记账。
 pub fn is_crash_evidence(name: &str) -> bool {
+    // `seed_*` 也算：种子语料自己就能崩，那是**真实崩溃**（责任交给 triage 判：
+    // 库内还是 harness）。原来它被无视，于是"每片 1 exec 的空转槽"找不到原因。
     matches!(
         artifact_kind(name),
-        ArtifactKind::Crash | ArtifactKind::Leak | ArtifactKind::Timeout | ArtifactKind::Oom
+        ArtifactKind::Crash
+            | ArtifactKind::Leak
+            | ArtifactKind::Timeout
+            | ArtifactKind::Oom
+            | ArtifactKind::SeedCrash
     )
 }
 
@@ -931,6 +943,15 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
         if max_execs > 0 {
             args.push(format!("-runs={max_execs}"));
         }
+    }
+    // **比较反馈**（2026-11-22）：把 `trace-cmp` 的比较操作数变成覆盖反馈。
+    // 默认开；`FF_VALUE_PROFILE=0` 可回退（A/B 对照用）。
+    // 代价：exec 成本涨 5~15%，所以预算要按 exec/s 重新校准，不能只看 exec 数。
+    let vp = std::env::var("FF_VALUE_PROFILE")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    if vp {
+        args.push("-use_value_profile=1".to_string());
     }
     // 单输入超时/OOM 默认**不**中断整片：一个病态输入会让几十万次执行作废，
     // 而 timeout artifact 照常落盘、照样进 triage。
@@ -1416,6 +1437,25 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             if total > 0 { top as f64 / total as f64 } else { 0.0 }
         },
         seed_self_crash,
+        slow_units: {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&spec.artifact_root)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && artifact_kind(
+                                    &p.file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                ) == ArtifactKind::SlowUnit
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        },
         ub_sites: ub_sites.clone(),
         corpus_files: count_files(&spec.corpus).unwrap_or_else(|| {
             tracing::warn!(dir = %spec.corpus.display(), "语料目录读失败：corpus_files 记为 0（仅展示用）");
@@ -1754,8 +1794,10 @@ exit 77
             assert!(is_crash_evidence(n), "{n} 必须算证据");
         }
         // 慢输入不算崩溃证据（走单独的 slow-unit 通道）
+        // 慢输入不算崩溃证据（走单独的 slow-unit 通道）
         assert!(!is_crash_evidence("slow-unit-x"));
-        assert!(!is_crash_evidence("seed_1"));
+        // 种子自崩**算**证据（种子语料自己就能崩 = 真实崩溃，责任交给 triage）
+        assert!(is_crash_evidence("seed_1"));
     }
 
     #[tokio::test]
@@ -1944,6 +1986,8 @@ exit 0
                 "-artifact_prefix=/work/fuzzer/crashes/".to_string(),
                 "-timeout=30".to_string(),
                 "-dict=/work/tokens.dict".to_string(),
+                // 2026-11-22：比较反馈默认开（FF_VALUE_PROFILE=0 可回退）
+                "-use_value_profile=1".to_string(),
                 // 2026-11-16 起：超时/OOM 不再中断整片（一个病态输入不该作废几十万次执行）
                 // 说明：detect_stack_use_after_return 通过 ASAN_OPTIONS 下发（见 executor）
                 "-ignore_timeouts=1".to_string(),

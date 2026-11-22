@@ -2585,6 +2585,11 @@ pub fn capability_report(
         // 否则会带着"更小的解码面"跑完一轮，还被判成"测到了"。
         "verdict": if !disabled_backends.is_empty() {
             "backends_disabled"
+        } else if !uninstrumented.is_empty() {
+            // 2026-11-22：外部依赖未插桩 = **观测域缩水**（不是"没漏洞"）。
+            // 这条必须排在 skipped / missing 之前：它比"少编了几个源文件"更严重 ——
+            // 漏编至少还能被覆盖率看见，未插桩的 .so 里出事只有段错误能碰到。
+            "uninstrumented_deps"
         } else if skipped.is_empty() && missing_deps.is_empty() {
             "all_sources_compiled"
         } else if !codec_plugin_sources.is_empty()
