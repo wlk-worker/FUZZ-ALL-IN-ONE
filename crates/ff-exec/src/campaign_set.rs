@@ -309,6 +309,11 @@ pub fn judge_plateau(stats: &[SliceStat]) -> PlateauVerdict {
 /// 一路 campaign 的结果。归因表的最小单元。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignOutcome {
+    /// 本槽观测到的 UBSan 站点（`file:line` → 出现片数/次数）。
+    ///
+    /// 2026-11-22：UBSan 从 hard-fail 改成 recover 之后，**它不再产生 crash artifact**，
+    /// 于是 `artifact → triage → findings` 那条链对它完全瞎。这里把它从 stderr 捞回来。
+    pub ub_sites: std::collections::BTreeMap<String, u64>,
     pub id: String,
     pub status: CampaignStatus,
     pub slices_run: u32,
@@ -928,6 +933,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(16);
+    // UBSan 站点计数（stderr 里 `runtime error:` 行的 file:line）
+    let mut ub_sites: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let mut slice_stats: Vec<SliceStat> = Vec::new();
     // 连续零新边的片数：慢 harness 的兜底早停（不依赖 execs 充分性）
     let mut zero_edge_streak: u32 = 0;
@@ -1029,6 +1036,16 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
 
         let stdout = read_tail(&stdout_log, 128 * 1024).unwrap_or_default();
         let stderr = read_tail(&stderr_log, 128 * 1024).unwrap_or_default();
+        // UBSan 站点采集（recover 模式下它是唯一载体）：每次出现 +1，
+        // 键是 `file:line`（同一点位不同输入合并）。
+        for line in stderr.lines() {
+            if !line.contains("runtime error:") {
+                continue;
+            }
+            if let Some(site) = ff_core::fuzzlog::first_site(line) {
+                *ub_sites.entry(site).or_insert(0) += 1;
+            }
+        }
         let combined = format!("{stdout}\n{stderr}");
 
         execs = execs.saturating_add(parse_execs(&combined).unwrap_or(0));
@@ -1276,12 +1293,36 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         features = None;
     }
 
+    // 落盘：每槽一份（并发安全），轮末由上层汇总。
+    if !ub_sites.is_empty() {
+        let work = spec.artifact_root.parent().unwrap_or(&spec.cwd);
+        let _ = std::fs::create_dir_all(work);
+        let payload = serde_json::json!({
+            "harness": spec.id,
+            "ub_sites": ub_sites.iter().map(|(k, v)| (k.clone(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
+        });
+        let p = work.join("ub_sightings.json");
+        let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        tracing::warn!(
+            harness = %spec.id,
+            sites = ub_sites.len(),
+            total = ub_sites.values().sum::<u64>(),
+            top = ub_sites.iter().max_by_key(|(_, v)| **v).map(|(k, v)| format!("{k}×{v}")).unwrap_or_default(),
+            "UBSan 观测（recover 模式不产生 artifact）：已记账到 ub_sightings.json"
+        );
+    }
     Ok(CampaignOutcome {
         id: spec.id,
         status,
         slices_run,
         execs,
         last_exec_per_sec: last_eps,
+        ub_sites: ub_sites.clone(),
         corpus_files: count_files(&spec.corpus).unwrap_or_else(|| {
             tracing::warn!(dir = %spec.corpus.display(), "语料目录读失败：corpus_files 记为 0（仅展示用）");
             0

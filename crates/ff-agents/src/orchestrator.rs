@@ -2893,12 +2893,12 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
     // 而 `verify_build_artifacts` 只查 `__ubsan` 计数 > 0，这种库**能通过校验**。
     let has_vptr_fn = text.contains("vptr,function")
         || (text.contains("fno-sanitize=vptr") && text.contains("fno-sanitize=function"));
-    if text.contains("undefined")
-        && text.contains("-fno-sanitize-recover")
-        && has_int
-        && fortified
-        && has_vptr_fn
-    {
+    // **认值不认前缀**（2026-11-22）：原来 `contains("-fno-sanitize-recover")`
+    // 对 `=all` 也为真 → 历史脚本永远被判"已合规"，`=address` 的切换永远不生效。
+    let hard_fail_ok = text.contains("-fno-sanitize-recover=address")
+        || (std::env::var("FF_UBSAN_HARD_FAIL").ok().as_deref() == Some("all")
+            && text.contains("-fno-sanitize-recover=all"));
+    if text.contains("undefined") && hard_fail_ok && has_int && fortified && has_vptr_fn {
         return;
     }
     // integer 子集（无符号溢出/截断）默认不在 `undefined` 里，单独补齐：
@@ -2942,8 +2942,18 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 // 新脚本从未跑通，campaign 复用更早的 ASan-only 库
                 //（实测 `nm libheif.a | grep -c __ubsan` = 0，4 轮 UB 全不可见）。
                 let mut extra = String::new();
-                if !l.contains("-fno-sanitize-recover") {
-                    extra.push_str(" -fno-sanitize-recover=all");
+                // 策略与 `c_tool::ubsan_hard_fail_flag` 同源（2026-11-22）：
+                // 默认只让 ASan 硬崩；旧行为 `FF_UBSAN_HARD_FAIL=all`。
+                if !l.contains("-fno-sanitize-recover=address") {
+                    // 历史脚本可能带着 `=all`：**原地替换**，否则它会一直被判定合规
+                    if l.contains("-fno-sanitize-recover=all") {
+                        l = l.replace("-fno-sanitize-recover=all", "-fno-sanitize-recover=address");
+                    } else if !l.contains("-fno-sanitize-recover") {
+                        extra.push_str(&format!(" {}", crate::c_tool::ubsan_hard_fail_flag()));
+                    } else {
+                        // 裸 `-fno-sanitize-recover`（无值）：补成 address 口径
+                        l = l.replace("-fno-sanitize-recover", "-fno-sanitize-recover=address");
+                    }
                 }
                 if !l.contains("FORTIFY_SOURCE") {
                     extra.push_str(" -D_FORTIFY_SOURCE=3");
@@ -12787,6 +12797,38 @@ mod tests {
             .expect("json");
             assert_eq!(meta["canonical"], true, "{}", p.id);
         }
+    }
+
+    /// 回归（2026-11-22 验收 T4）：历史 build.sh 里的 `-fno-sanitize-recover=all`
+    /// 必须被**原地改成** `=address`，且返回"已改动"以触发重建；二次调用幂等。
+    #[test]
+    fn ensure_ubsan_flags_rewrites_all_to_address() {
+        let dir = std::env::temp_dir().join(format!("ffub_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        let script = dir.join("build/build.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/bash\nSAN_FLAGS=\"-g -O1 -fsanitize=fuzzer-no-link,address,undefined,implicit-integer-truncation,implicit-signed-integer-truncation -fno-sanitize-recover=all -D_FORTIFY_SOURCE=3 -fno-sanitize=vptr,function\"\n",
+        )
+        .unwrap();
+        let changed = ensure_ubsan_flags_changed(&script);
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(changed, "必须报告已改动，否则不会触发重建：{text}");
+        assert!(
+            !text.contains("-fno-sanitize-recover=all"),
+            "旧的 =all 必须被改写：{text}"
+        );
+        assert!(
+            text.contains("-fno-sanitize-recover=address"),
+            "必须换成 =address：{text}"
+        );
+        // 幂等：第二次不应再改
+        assert!(
+            !ensure_ubsan_flags_changed(&script),
+            "二次调用必须幂等"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

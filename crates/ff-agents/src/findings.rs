@@ -705,7 +705,6 @@ mod from_triage_tests {
         }
     }
 
-    #[test]
     /// 回归（2026-11-22 评审）：同一 harness 同一轮的两条发现不能共用 id，
     /// 否则后写的会覆盖先写的（落盘是 `<id>.json`）。
     #[test]

@@ -134,7 +134,13 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
         // 哈希函数与 UTF-8 解码器都故意依赖它 —— 2026-11-18 实测 harfbuzz 上
         // 命中的 2 个 crash 全都是这类良性回绕，零真实价值。
         "-fsanitize=fuzzer,address,undefined,implicit-integer-truncation,implicit-signed-integer-truncation".into(),
-        "-fno-sanitize-recover=all".into(),
+        // **只让 ASan 硬崩**（2026-11-22 实测）：UBSan 报告（enum-load / null-arg /
+        // signed-overflow）若也 abort，一片 148s 的预算会被"同一处良性 UB"啃成 ~37s：
+        // 实测 67 个 artifact 全是 `memcpy(dst,nullptr,0)`，ETR 只有 0.18。
+        // 改成 `=address` 后 UBSan 仍**插桩**（`-fsanitize=…,undefined` 不变），
+        // 只是不再 abort —— 证据从 stderr 采集（见 fuzzlog::first_site / ub_sightings）。
+        // 想要旧行为：`FF_UBSAN_HARD_FAIL=all`。
+        ubsan_hard_fail_flag().into(),
         // glibc 的 FORTIFY：把 memcpy/memset 换成带长度校验的版本。
         // 编译期能确定目标缓冲区大小时，写超直接 abort（→ crash artifact）。
         // 成本为零（只加长度比较），与 ASan 兼容。
@@ -732,6 +738,20 @@ pub struct CToolFactory {
     pub nm: Option<PathBuf>,
 }
 
+/// UBSan 的 hard-fail 策略 token。
+///
+/// - 默认 `-fno-sanitize-recover=address`：只有 ASan 类错误终止进程
+/// - `FF_UBSAN_HARD_FAIL=all` 回退到旧行为（逐字节一致，用于对照实验）
+///
+/// 为什么参数化而不是写死：审计口径要求"每个策略变更都能一条环境变量回滚"，
+/// 而且这个 token 出现在**两处**（harness TU 与库的 build.sh），必须同源。
+pub fn ubsan_hard_fail_flag() -> &'static str {
+    match std::env::var("FF_UBSAN_HARD_FAIL").ok().as_deref() {
+        Some("all") => "-fno-sanitize-recover=all",
+        _ => "-fno-sanitize-recover=address",
+    }
+}
+
 impl CToolFactory {
     pub fn new(compiler: Option<PathBuf>, nm: Option<PathBuf>) -> Self {
         Self { compiler, nm }
@@ -779,6 +799,21 @@ mod tests {
     ///   error: invalid argument '-std=c++20' not allowed with 'C'
     /// 四路各烧满 20 epoch 重写 harness，约 300 万 token 全废。
     #[test]
+    /// 回归（2026-11-22）：UBSan 必须**插桩但不再 abort**。
+    ///
+    /// 默认 `-fno-sanitize-recover=address`：只有 ASan 类错误终止进程。
+    /// 若有人把 `=all` 写回来，一片 148s 的预算会被同一处良性 UB 啃成几十秒
+    /// （实测 ETR 0.18）。
+    #[test]
+    fn ubsan_hard_fail_is_address_not_all() {
+        // 默认
+        assert_eq!(ubsan_hard_fail_flag(), "-fno-sanitize-recover=address");
+        // 回退开关
+        std::env::set_var("FF_UBSAN_HARD_FAIL", "all");
+        assert_eq!(ubsan_hard_fail_flag(), "-fno-sanitize-recover=all");
+        std::env::remove_var("FF_UBSAN_HARD_FAIL");
+    }
+
     fn clang_command_drops_cxx_std_for_c_tu() {
         let facts = BuildFacts {
             c_std: Some("c++20".into()),
