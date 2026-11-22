@@ -1092,10 +1092,13 @@ impl Toolbox {
                 Some(tool) => {
                     reg.insert(tool);
                 }
-                None => tracing::warn!(
+                // 语言专用工具（Rust/C 工厂）与 `exit` 由别的组合路径注入，
+                // 这里判断不了"全局未实现" —— 只记 debug，真防线是
+                // `whitelist_has_no_phantom_coverage_tools` 那条测试。
+                None => tracing::debug!(
                     agent = ?kind,
                     tool = name,
-                    "白名单里的工具没有被实现：已跳过（检查 whitelist 是否列了不存在的名字）"
+                    "该组合路径未提供此工具（可能由语言工厂注入）"
                 ),
             }
         }
