@@ -3174,6 +3174,27 @@ pub fn last_round_still_growing(base: &std::path::Path, round: u32) -> bool {
     gain * 100 >= now
 }
 
+/// 失败方向是否还在冷却期内（纯函数，便于单测）。
+///
+/// - `entry_round`：账本里记录的轮次字符串（`"r5"`）；旧数据可能是 `None`
+/// - `cur_round`：当前轮号（0 = 解析不出，保守按"还在冷却"处理）
+/// - 返回 `true` = 仍要跳过该方向
+///
+/// 语义：失败后只封 `cooldown` 轮，之后允许重试（种子/参数可能换一批就成了）。
+/// 旧账本没有轮号时按"刚失败过"处理 —— 宁可多冷却一轮，也不要立刻回到"每轮撞同一个"。
+pub fn direction_still_cooling(entry_round: Option<&str>, cur_round: u64, cooldown: u64) -> bool {
+    if cur_round == 0 {
+        return true;
+    }
+    match entry_round
+        .and_then(|r| r.strip_prefix('r'))
+        .and_then(|r| r.parse::<u64>().ok())
+    {
+        Some(er) => cur_round.saturating_sub(er) <= cooldown,
+        None => true,
+    }
+}
+
 pub fn plan_direction_specs(
     guidances: &[(String, String)],
     k: u32,
@@ -5194,8 +5215,33 @@ impl RoundDispatcher {
                 if set.is_empty() {
                     return true;
                 }
+                // **失败方向改为"冷却"而不是"永久删除"**（2026-11-22 审计）：
+                // 账本里已经有 `round` 字段，用它判"是不是最近几轮才失败过"。
+                // 永久删除的后果：方向池单调缩水（libheif 实测 4→2→…），
+                // 而"上一轮没打中"不等于"这个方向永远不会打中"（种子/参数可能换一批就成）。
+                let cooldown: u64 = std::env::var("FF_DIRECTION_COOLDOWN_ROUNDS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(3);
+                let cur_round = self
+                    .ctx
+                    .env
+                    .root()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix('r'))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
                 !done.iter().any(|e| {
                     let failed = e.get("gain").and_then(|x| x.as_bool()) == Some(false);
+                    // 冷却期内才跳过；超过冷却期允许同方向重试（换种子/换参数）
+                    let entry_round = e.get("round").and_then(|x| x.as_str());
+                    let still_cooling = direction_still_cooling(entry_round, cur_round, cooldown);
+                    if !still_cooling {
+                        // 冷却期满：允许同一方向重试（换种子/换参数），不再永久封杀
+                        return false;
+                    }
                     let same_names = e
                         .get("names")
                         .and_then(|x| x.as_array())
@@ -8471,6 +8517,21 @@ impl RoundDispatcher {
                 libs = libs.len(),
                 "可链接的公开函数太少（<24）：不启用可调用过滤，也不给 API 清单"
             );
+            // **落盘可读痕迹**（2026-11-22 审计）：返回 None 意味着可达性过滤整个关闭，
+            // 但这件事原来只活在一条 WARN 里 —— 轮报告、事后复盘都看不到。
+            let state = self.ctx.env.root().join("state");
+            let _ = std::fs::create_dir_all(&state);
+            let _ = std::fs::write(
+                state.join("api_surface_thin.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "names": out.len(),
+                    "dirs": dirs.len(),
+                    "libs": libs.len(),
+                    "threshold": 24,
+                    "consequence": "可达性过滤已关闭：guidance/blocker 里的内部函数不会被剔除",
+                }))
+                .unwrap_or_default(),
+            );
             return None;
         }
         tracing::info!(
@@ -10746,6 +10807,22 @@ mod tests {
     ///
     /// **断言不能用 tokio timeout**（它正是失效的那一环），必须线程 + recv_timeout，
     /// 否则测试自己也会挂死。
+    /// 回归（2026-11-22 审计）：失败方向只冷却 N 轮，之后允许重试。
+    /// 原来 `skip_attempted` 是**永久删除** → 方向池单调缩水（实测 4→2→…）。
+    #[test]
+    fn direction_cooldown_expires() {
+        // 第 5 轮失败，冷却 3 轮：r6/r7/r8 跳过，r9 起可以重试
+        assert!(direction_still_cooling(Some("r5"), 6, 3));
+        assert!(direction_still_cooling(Some("r5"), 8, 3));
+        assert!(!direction_still_cooling(Some("r5"), 9, 3));
+        // 旧账本没有轮号：保守当作刚失败过
+        assert!(direction_still_cooling(None, 6, 3));
+        // 轮号解析不出来：也保守跳过
+        assert!(direction_still_cooling(Some("r5"), 0, 3));
+        // 成功过的方向不在账本过滤范围（由调用方用 gain 判定），这里只测轮次语义
+        assert!(!direction_still_cooling(Some("r1"), 20, 3));
+    }
+
     #[test]
     fn stage_must_not_reenter_k_plan() {
         use super::*;

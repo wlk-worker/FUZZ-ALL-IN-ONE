@@ -444,6 +444,18 @@ async fn run_ff_env(
         .and_then(|p| std::fs::metadata(p).ok())
         .map(|m| m.len())
         .unwrap_or(0);
+    // **进度信号不只看日志**（2026-11-22 审计）：长编译（clang 一次 TU 可 10+ 分钟）
+    // 期间日志不动，但编排器会往 `state/agent_progress.jsonl` 写"开始/结束"记录。
+    // 只看日志会把合法长动作误杀（与"事故 2 超时分层错"同构）。
+    // heartbeat 路径是 `<out>/state/heartbeat.json`，据此推出 out 目录。
+    let progress_path: Option<PathBuf> = heartbeat
+        .as_ref()
+        .and_then(|hb| hb.parent())
+        .and_then(|state| state.parent())
+        .map(|out| out.join("state/agent_progress.jsonl"));
+    let mut seen_progress: Option<u128> = progress_path
+        .as_ref()
+        .and_then(|p| newest_mtime_nanos(p));
     let mut last_growth = tokio::time::Instant::now();
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
@@ -457,13 +469,19 @@ async fn run_ff_env(
                         timeout.as_secs()
                     )));
                 }
-                // 输出静默检查：日志文件一个字都没长大 → 判定卡死
+                // 输出静默检查：日志文件没长大 **且** 进度文件没更新 → 判定卡死
+                let progress_now = progress_path.as_ref().and_then(|p| newest_mtime_nanos(p));
+                let progress_moved = progress_now.is_some() && progress_now != seen_progress;
+                if progress_moved {
+                    seen_progress = progress_now;
+                    last_growth = tokio::time::Instant::now();
+                }
                 if let Some(lp) = &log_path {
                     let len = std::fs::metadata(lp).map(|m| m.len()).unwrap_or(seen_len);
                     if len != seen_len {
                         seen_len = len;
                         last_growth = tokio::time::Instant::now();
-                    } else if last_growth.elapsed() >= silence_after {
+                    } else if !progress_moved && last_growth.elapsed() >= silence_after {
                         kill_child_tree(&mut child).await;
                         return Err(FuzzForgeError::State(format!(
                             "子命令 {}s 没有任何输出增长（疑似死锁）：已 kill 子进程及其后代",
@@ -512,6 +530,16 @@ fn previous_infra_streak(base: &std::path::Path) -> u32 {
         }
     }
     best.map(|(_, s)| s).unwrap_or(0)
+}
+
+/// 文件最后修改时间（纳秒）；读不到返回 `None`。
+///
+/// 用来判断"编排器是否还在推进"：日志与 `state/agent_progress.jsonl`
+/// 任意一个在动，就不算卡死。
+fn newest_mtime_nanos(path: &std::path::Path) -> Option<u128> {
+    let md = std::fs::metadata(path).ok()?;
+    let t = md.modified().ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos())
 }
 
 fn heartbeat_stale_secs() -> std::time::Duration {
