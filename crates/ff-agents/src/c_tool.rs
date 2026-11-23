@@ -693,13 +693,63 @@ impl BuildScriptTool {
         if out.success() {
             return Ok(());
         }
+        // **未定义符号 → 补系统库**（2026-11-23 GPAC 实测，接上之前从未被调用的解析器）：
+        // `config.mak` 里其实写着 `-lssl -lcrypto`，只是 facts.json 没抄。
+        // 这类"外部库缺失"可机械判定，不该让 LLM 写空桩糊过去。
+        let stderr = out.render();
+        let syms = crate::link_resolve::undefined_symbols(&stderr);
+        if !syms.is_empty() {
+            let add = crate::link_resolve::resolve(&syms, &facts.link_flags);
+            if !add.is_empty() {
+                if let Err(e) = append_link_flags(&dir, &add) {
+                    return Err(format!("补链接库失败（写回 facts.json）：{e}"));
+                }
+                tracing::warn!(
+                    symbols = syms.len(),
+                    added = ?add,
+                    "链接探测：外部库缺失 → 已补 link_flags 并重试一次"
+                );
+                let facts2 = facts_from_dir(self.sb.src_root(), None);
+                // 与所有链接点一致：先修悬空软链再取 link_args（结构护栏）
+                for w in crate::build_heal::repair_link_dirs(&facts2.link_flags) {
+                    eprintln!("[ff] 依赖目录软链: {w}");
+                }
+                let mut parts2 = parts.clone();
+                parts2.extend(facts2.link_args());
+                let cmd2 = format!(
+                    "printf 'int main(void){{return 0;}}\n' | '{}' {}",
+                    compiler,
+                    parts2.join(" ")
+                );
+                let out2 = self
+                    .runner
+                    .run(&crate::tool::ShellSpec {
+                        command: cmd2,
+                        cwd: self.sb.src_root().to_path_buf(),
+                        timeout: std::time::Duration::from_secs(900),
+                    })
+                    .await
+                    .map_err(|e| format!("链接探测重试无法执行：{e}"))?;
+                if out2.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "补链接库后仍失败（已补 {add:?}）：\n{}",
+                    out2.render()
+                ));
+            }
+            return Err(format!(
+                "库不完整：以下符号没有任何库提供：{syms:?}\n\
+                 说明构建脚本漏编了源文件，或依赖库需要手工指定路径。\n{stderr}"
+            ));
+        }
         Err(format!(
             "库不完整：whole-archive 链接探测失败（exit={}）。\n\
              说明有符号是「库内没人定义、facts.link_flags 也没覆盖」——\
              典型原因是构建脚本漏编了某些源文件（例如预生成的 parser/lexer）。\n\
              请补齐 build.sh 后重跑本工具，不要靠 harness 侧绕过。\n{}",
             out.status,
-            out.render()
+            stderr
         ))
     }
 }
