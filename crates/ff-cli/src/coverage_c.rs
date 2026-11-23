@@ -277,19 +277,6 @@ pub fn plan_from_compile_db(
     // 否则覆盖率分母会静默缩水 —— 这正是 capability_report 想防的同一类事。
     let mut dropped_due_to_missing_o = 0usize;
     for e in arr {
-        let file = e.get("file").and_then(|x| x.as_str()).unwrap_or("");
-        let Some(stem) = std::path::Path::new(file)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| normalize_stem(s).to_string())
-        else {
-            continue;
-        };
-        if !stems.iter().any(|s| s == &stem) {
-            // 真实构建没编这个 TU（被 WITH_*=OFF 关掉）——不该进分母，但要记数
-            dropped_due_to_missing_o += 1;
-            continue;
-        }
         let workdir = e
             .get("directory")
             .and_then(|x| x.as_str())
@@ -306,6 +293,35 @@ pub fn plan_from_compile_db(
         } else {
             continue;
         };
+        // **源文件从 argv 里反推**（2026-11-23 GPAC 实测）：有些构建系统产出的
+        // compile_commands.json **没有 `file` 字段**（GPAC 就是：只有 arguments），
+        // 旧实现按 `file` 取 stem → 全部 `continue` → 计划为空 → 静默退回 facts 口径
+        // → 缺私有宏 → 编译失败，而日志只说"db 与 build/*.o 不同源"。
+        let file_field = e.get("file").and_then(|x| x.as_str()).unwrap_or("");
+        let src_file: String = if !file_field.is_empty() {
+            file_field.to_string()
+        } else {
+            argv.iter()
+                .rev()
+                .find(|a| {
+                    let a = a.trim_matches('"');
+                    a.ends_with(".c") || a.ends_with(".cc") || a.ends_with(".cpp")
+                })
+                .map(|a| a.trim_matches('"').to_string())
+                .unwrap_or_default()
+        };
+        let Some(stem) = std::path::Path::new(&src_file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| normalize_stem(s).to_string())
+        else {
+            continue;
+        };
+        if !stems.iter().any(|s| s == &stem) {
+            // 真实构建没编这个 TU（被 WITH_*=OFF 关掉）——不该进分母，但要记数
+            dropped_due_to_missing_o += 1;
+            continue;
+        }
         // 丢弃：编译器本身（我们自己指定）、-o 及其值、依赖生成、旧覆盖率 flags
         let mut cleaned: Vec<String> = Vec::new();
         let mut skip_next = false;
@@ -348,7 +364,7 @@ pub fn plan_from_compile_db(
         out.push(CovUnit {
             stem,
             workdir,
-            source: std::path::PathBuf::from(file),
+            source: std::path::PathBuf::from(&src_file),
             argv: cleaned,
         });
     }
@@ -1167,6 +1183,30 @@ mod tests {
         assert!(xc < harness, "-x c 必须在 harness 之前：{s}");
         assert!(harness < xnone, "-x none 必须在 harness 之后：{s}");
         assert!(xnone < lib, "-x none 必须在 libcov.a 之前（否则归档会被当源码读）：{s}");
+    }
+
+    /// 回归（2026-11-23 GPAC 实测）：compile_commands.json **可以没有 `file` 字段**
+    /// （GPAC 就是这样，源文件只在 arguments 里）。旧实现按 `file` 取 stem →
+    /// 全部 continue → 计划为空 → 静默退回 facts 口径 → 覆盖率永远失败。
+    #[test]
+    fn plan_uses_argv_source_when_file_field_missing() {
+        let d = std::env::temp_dir().join(format!("ff_cdb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let db = d.join("compile_commands.json");
+        std::fs::write(
+            &db,
+            r#"[{"directory":"/w/src","arguments":["/usr/bin/clang","-O1","-I/inc","-c","-o","../build/bitstream.o","../src/utils/bitstream.c"]}]"#,
+        )
+        .unwrap();
+        let units = plan_from_compile_db(&db, &["bitstream".to_string()]).expect("必须能规划");
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].stem, "bitstream");
+        assert!(units[0].source.to_string_lossy().ends_with("bitstream.c"));
+        // 缺 file 且 argv 里也没有源文件 → 规划为空（不静默造字）
+        std::fs::write(&db, r#"[{"directory":"/w","arguments":["/usr/bin/clang","-c"]}]"#).unwrap();
+        assert!(plan_from_compile_db(&db, &["x".to_string()]).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// 回归：profraw 用 `test -s`（0 字节必须在 merge 前就失败）。
