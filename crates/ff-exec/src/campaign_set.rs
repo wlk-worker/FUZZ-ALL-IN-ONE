@@ -1036,6 +1036,8 @@ pub fn confirm_crash_artifacts(
         std::env::var("FF_CRASH_CONFIRM_BUDGET_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
+            // 0 不能静默禁用确认（仓内其它旋钮都要求 >0）
+            .filter(|n: &u64| *n > 0)
             .unwrap_or(300),
     );
     let started = std::time::Instant::now();

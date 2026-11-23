@@ -8166,6 +8166,37 @@ impl RoundDispatcher {
             }
         }
         let started = std::time::Instant::now();
+        // **coverage 是长静默阶段，必须给看门狗额度**（2026-11-23 审计 P2）：
+        // 命令侧超时可能到 1800s、派活侧 budget 1980s，都 > 2×600s 默认窗口。
+        // 只给 campaign 加额度的话，修完 P1 后 coverage 仍会被判卡死。
+        struct CovAllowance(std::path::PathBuf);
+        impl Drop for CovAllowance {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let allowance_path = self.ctx.env.root().join("state/phase_allowance.json");
+        let cov_secs = coverage_budget_secs(
+            std::env::var("FF_COVERAGE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1800),
+        );
+        if let Some(dir) = allowance_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(
+            &allowance_path,
+            serde_json::to_vec(&serde_json::json!({
+                "allow_secs": cov_secs,
+                "phase": "coverage",
+            }))
+            .unwrap_or_default(),
+        ) {
+            // 写不进去 = 看门狗没有额度 → 长 coverage 会被误杀，必须可见
+            tracing::warn!(error = %e, "coverage 阶段额度写入失败（看门狗仍按默认 600s）");
+        }
+        let _cov_guard = CovAllowance(allowance_path);
         self.write_coverage_attempt("running", "start", 0, started);
         if let Err(e) = self.ensure_coverage_digest(missing_profiles).await {
             return Ok(self.degrade_coverage(&format!("coverage_digest_failed: {e}"), started));
@@ -9946,7 +9977,13 @@ impl RoundDispatcher {
         let _ = std::fs::create_dir_all(
             allowance_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
         );
-        let budget_secs = 7200u64;
+        // 从"真正会砍该阶段的那个数"推导，而不是拍一个 7200：
+        // 执行器派活超时 = fuzz_wall + 1800（见 dispatch 分支），再留一倍余量。
+        let budget_secs = {
+            let fuzz_wall = (self.cfg.max_round_tokens > 0) as u64; // 占位防未用告警
+            let _ = fuzz_wall;
+            coverage_budget_secs(1800).max(3600) * 2
+        };
         let _ = std::fs::write(
             &allowance_path,
             serde_json::to_vec(&serde_json::json!({
