@@ -1986,18 +1986,31 @@ fn count_defined_symbol(lib: &std::path::Path, prefix: &str) -> Option<usize> {
     if !out.status.success() {
         return None;
     }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| {
-                let mut it = l.split_whitespace();
-                let (Some(_), Some(ty), Some(name)) = (it.next(), it.next(), it.next()) else {
-                    return false;
-                };
-                ty == "U" && name.starts_with(prefix)
-            })
-            .count(),
-    )
+    Some(parse_nm_undefined(&String::from_utf8_lossy(&out.stdout), prefix))
+}
+
+/// 数 `nm` 输出里"未定义的某前缀符号"个数。
+///
+/// `nm` 的两种输出格式都必须吃：
+/// - 已定义：`0000000000000000 T name`（3 列）
+/// - **未定义：`                 U name`（2 列，无地址）**
+/// 2026-11-23 实测：只按 3 列解析会数出 0（插桩符号恰好都是 U 行）。
+fn parse_nm_undefined(text: &str, prefix: &str) -> usize {
+    text.lines()
+        .filter_map(|l| {
+            let toks: Vec<&str> = l.split_whitespace().collect();
+            if toks.len() < 2 {
+                return None;
+            }
+            let ty = toks[toks.len() - 2];
+            let name = toks[toks.len() - 1];
+            if ty == "U" && name.starts_with(prefix) {
+                Some(())
+            } else {
+                None
+            }
+        })
+        .count()
 }
 
 /// 产物里的 DWARF 版本最大值（读不到返回 None）。
@@ -11449,6 +11462,15 @@ mod tests {
     ///
     /// LLM fallback / 全 fallback 方向 / 首轮都不写 `direction_gain.json`，
     /// 如果把这三种情况当成 0，正常轮会被判零进展、两轮就停链。
+    /// 回归（2026-11-23）：nm 的未定义行是两列（`U name`），必须能数出来。
+    #[test]
+    fn parse_nm_undefined_handles_two_column_form() {
+        let text = "os_divers.o:\n                 U __ubsan_handle_add_overflow\n                 U __asan_init\n                 U puts\n0000000000000000 T main\n";
+        assert_eq!(super::parse_nm_undefined(text, "__ubsan"), 1);
+        assert_eq!(super::parse_nm_undefined(text, "__asan"), 1);
+        assert_eq!(super::parse_nm_undefined(text, "__sanitizer_cov"), 0);
+    }
+
     #[test]
     fn direction_hit_total_distinguishes_missing_ledger() {
         let dir = std::env::temp_dir().join(format!("ffdht_{}", std::process::id()));
