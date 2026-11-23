@@ -1000,6 +1000,21 @@ fn verdict_from_hits(
     }
 }
 
+/// 撞 artifact 上限而提前结束的片，**也必须**记饱和与 park。
+///
+/// 2026-11-23 审计：上限分支直接 `continue` / `break`，跳过了
+/// `park_slow_inputs` 与 plateau 记账 → "每片都撞上限"的槽位永远不被判饱和、
+/// 慢输入永远留在热语料，白烧满预算（是漏账，不是死锁）。
+fn account_capped_slice(corpus: &std::path::Path, artifact_root: &std::path::Path, plateau: &mut Plateau) {
+    let parked = park_slow_inputs(corpus, artifact_root);
+    if parked > 0 {
+        tracing::info!(parked, "上限片：慢输入已移出热语料");
+    }
+    // 撞上限 = 本片没有（或极少）新语料收益 → 按零增长记，参与饱和判定
+    plateau.flat_slices += 1;
+    plateau.rate_flat += 1;
+}
+
 pub fn confirm_crash_artifacts(
     binary: &std::path::Path,
     artifact_root: &std::path::Path,
@@ -1467,6 +1482,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
                         }
+                        account_capped_slice(&spec.corpus, &spec.artifact_root, &mut plateau);
                         continue;
                     }
                     // **artifact 上限**（2026-11-21 实测）：允许"崩一次继续跑"之后，
@@ -1490,6 +1506,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
                         }
+                        account_capped_slice(&spec.corpus, &spec.artifact_root, &mut plateau);
                         break;
                     }
                     tracing::warn!(
@@ -1865,6 +1882,24 @@ mod tests {
     /// → 一个 6/6 次稳定复现的 UB 报告被判 `not_reproduced`（误伤）：
     ///   heif_encoding.cc:53:29: runtime error: load of value 4294967295,
     ///   which is not a valid value for type 'heif_compression_format'
+    /// 回归（2026-11-23 审计 C）：撞 artifact 上限的片必须记饱和（flat_slices）。
+    /// 原来上限分支直接 continue/break，plateau 永远不动 → 该槽位永不判饱和。
+    #[test]
+    fn capped_slice_counts_as_flat() {
+        let d = std::env::temp_dir().join(format!("ff_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let corpus = d.join("corpus");
+        let arts = d.join("crashes");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&arts).unwrap();
+        let mut p = Plateau::default();
+        let before = p.flat_slices;
+        super::account_capped_slice(&corpus, &arts, &mut p);
+        assert_eq!(p.flat_slices, before + 1, "撞上限的片必须记一次 flat");
+        assert!(p.rate_flat >= 1, "速率也必须记平");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn sanitizer_evidence_detects_ubsan_exit1() {
         let ubsan = "\
