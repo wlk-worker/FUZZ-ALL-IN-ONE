@@ -463,6 +463,16 @@ fn tu_count_in_db(path: &Path) -> Option<usize> {
     (!entries.is_empty()).then_some(entries.len())
 }
 
+/// 单轮硬超时 = **fuzz 墙钟 + 非 fuzz 开销**，不再乘 `2k+2`。
+///
+/// 旧公式 `fuzz_secs × (2k+2) + 45min`（2026-11-07）在 k=4、fuzz_secs=28260 时
+/// 推出 **78.5 小时** —— 也就是说"每轮 fuzz 上限 2 小时"从来没有被任何机制执行过
+/// （2026-11-24 两位专家独立指出同一处）。
+///
+/// 新公式依据 `ff-core/src/budget.rs::plan_budget` 的墙钟恒等式：
+///   wall = min(fuzz_secs/4, 180) + (fuzz_secs − global)/k
+/// 再加非 fuzz 开销（harness 4 路 ~10min + coverage 下限 1800s + triage ~10min + 余量）
+/// = 3600s。k 取 max(1) 防除零。
 fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
     if let Ok(s) = std::env::var("FF_ROUND_TIMEOUT_SECS") {
         if let Ok(n) = s.parse::<u64>() {
@@ -471,9 +481,15 @@ fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
             }
         }
     }
-    let fuzz = args.fuzz_secs.saturating_mul(args.k as u64 * 2 + 2);
-    // 下限 90 分钟；fuzz 时长调大时按实际规模放大，避免误杀长轮。
-    std::time::Duration::from_secs(fuzz.saturating_add(45 * 60).max(90 * 60))
+    std::time::Duration::from_secs(round_timeout_secs(args.fuzz_secs, args.k))
+}
+
+/// 纯函数版（可单测）：`wall + 3600`，下限 90 分钟。
+fn round_timeout_secs(fuzz_secs: u64, k: u32) -> u64 {
+    let k = k.max(1) as u64;
+    let global = (fuzz_secs / 4).min(180).max(1);
+    let per_sp = fuzz_secs.saturating_sub(global) / k;
+    global.saturating_add(per_sp).saturating_add(3600).max(90 * 60)
 }
 
 /// 让子进程自己当进程组组长（`pgid == pid`）。
@@ -4279,6 +4295,23 @@ mod unique_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-24）：单轮超时必须是"fuzz 墙钟 + 非 fuzz 开销"。
+    /// 旧公式 `fuzz×(2k+2)+45min` 在 k=4、fuzz=28260 时给出 78.5 小时，
+    /// 等于"每轮 fuzz 上限"没有任何机制执行。
+    #[test]
+    fn round_timeout_tracks_wall_clock_not_2k_plus_2() {
+        // k=4, fuzz=28260 → wall = 180 + 7020 = 7200 → +3600 = 10800s = 3h
+        assert_eq!(super::round_timeout_secs(28_260, 4), 10_800);
+        // 旧公式会给出 28260*10+2700 = 285300s（79h）——必须远离这个量级
+        assert!(super::round_timeout_secs(28_260, 4) < 285_300 / 10);
+        // 小预算也保底 90 分钟（harness+coverage 要留够）
+        assert_eq!(super::round_timeout_secs(60, 4), 90 * 60);
+        // k 越大墙钟越短（SP 并行），超时也应随之缩短
+        let a = super::round_timeout_secs(28_260, 4);
+        let b = super::round_timeout_secs(28_260, 8);
+        assert!(b < a, "k=8 的墙钟应更短：{b} vs {a}");
+    }
 
     fn write_marker(
         base: &std::path::Path,

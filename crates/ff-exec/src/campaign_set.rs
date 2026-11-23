@@ -1195,6 +1195,16 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     // （2026-11-16 readline r1 实测：1,684,234 execs + 8387 新语料，被一次 timeout 全部作废。）
     args.push("-ignore_timeouts=1".to_string());
     args.push("-ignore_ooms=1".to_string());
+    // **stderr 限流**（2026-11-24 专家测算）：被测目标解析失败时每条约 75 字节，
+    // 实测 SP 槽 stderr 达 3.05 MB/s，4 路 ≈7 MB/s → 2 小时 ≈ **50 GB/轮**。
+    // `FF_STDERR_QUIET=1` 时给 libFuzzer 加 `-close_fd_mask=2`（关掉 stderr 写）。
+    //
+    // **代价必须说清**：关掉 stderr 会同时失去 `ub_sightings.json` 的 UB 站点采集
+    // （那是从 stderr 尾部解析出来的）。所以默认**关**，只在"磁盘吃紧、且本目标
+    // 不靠 UBSan 站点做判据"时开。
+    if std::env::var("FF_STDERR_QUIET").map(|v| v != "0").unwrap_or(false) {
+        args.push("-close_fd_mask=2".to_string());
+    }
     // fork 只在全局共享 corpus 层、且 N>1 时出现；SP/独立 corpus 一律没有。
     if !spec.independent_corpus && spec.fork > 1 {
         args.push(format!("-fork={}", spec.fork));
@@ -1929,6 +1939,32 @@ pub fn parse_panic(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-24）：stderr 限流是**显式开关**，默认不能悄悄改变行为。
+    #[test]
+    fn stderr_quiet_is_opt_in() {
+        let spec = CampaignSpec {
+            id: "0001".into(),
+            binary: "/bin/true".into(),
+            cwd: std::env::temp_dir(),
+            corpus: std::env::temp_dir().join("c"),
+            artifact_root: std::env::temp_dir().join("a"),
+            log_dir: std::env::temp_dir().join("l"),
+            duration: std::time::Duration::from_secs(10),
+            slices: 1,
+            dictionary: None,
+            fork: 0,
+            independent_corpus: true,
+            max_execs: None,
+        };
+        std::env::remove_var("FF_STDERR_QUIET");
+        let a = super::fuzz_argv(&spec);
+        assert!(!a.iter().any(|x| x.contains("close_fd_mask")), "默认不得关 stderr");
+        std::env::set_var("FF_STDERR_QUIET", "1");
+        let b = super::fuzz_argv(&spec);
+        std::env::remove_var("FF_STDERR_QUIET");
+        assert!(b.iter().any(|x| x == "-close_fd_mask=2"), "开关打开时必须加：{b:?}");
+    }
     /// 回归：UBSan 的报错形态必须被认成崩溃证据。
     ///
     /// 2026-11-20 libheif v8 实测：`-fno-sanitize-recover=all` 下 UBSan

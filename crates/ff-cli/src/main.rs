@@ -243,7 +243,10 @@ struct CampaignCliArgs {
     k: Option<u32>,
     #[arg(long = "fuzz-secs", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     fuzz_secs: Option<u64>,
-    /// 每层切成几片（片间判 plateau，可提前停）。默认 1 = 一整片，行为与历史一致。
+    /// 每层切成几片（片间判 plateau，可提前停）。
+    ///
+    /// 默认 **4**：≥2 片才有判定资格、2 片结构上判不出饱和、3 片等于跑满，
+    /// 4 片才能在第 3 片结束时提前停。
     #[arg(long = "slices", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
     slices: Option<u32>,
     #[arg(long = "agent-epochs", value_name = "N")]
@@ -506,7 +509,7 @@ fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FuzzF
         None => Err(FuzzForgeError::config(
             "必须显式指定 --preset：smoke（验管道：60s/轮、1 片，挖不到洞）\
              或 campaign（真跑：默认 k=4、fuzz 墙钟约 2 小时、token 不设上限；\
-             要收敛判据请再配 --slices 3）。不再隐式按 smoke 跑，因为它结构性无法收敛。",
+             已默认 4 片，可提前收敛）。不再隐式按 smoke 跑，因为它结构性无法收敛。",
         )),
     }
 }
@@ -583,7 +586,11 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         base: args.base,
         k: args.k.unwrap_or(pk),
         fuzz_secs: args.fuzz_secs.unwrap_or(pfs),
-        slices: args.slices.unwrap_or(1),
+        // **默认 4 片**（2026-11-24）：`--slices 1` 时 `judge_plateau` 第一步就
+        // `Insufficient("切片不足2片")`；`2` 片更糟（尾窗=全部片，λ_tail≡λ_mean，
+        // 结构上永远判不出饱和）；`3` 片要到最后一片结束才能判 = 没有提前停。
+        // 4 片是"能提前收敛"的最小值（第 3 片结束即可判停）。
+        slices: args.slices.unwrap_or(4),
         agent_epochs: args.agent_epochs.unwrap_or(pae),
         manager_epochs: args.manager_epochs.unwrap_or(pme),
         max_round_tokens: args.max_round_tokens.unwrap_or(pbudget),
