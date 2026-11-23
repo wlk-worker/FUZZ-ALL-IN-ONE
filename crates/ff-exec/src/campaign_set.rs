@@ -917,14 +917,10 @@ fn replay_with_timeout(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    // 杀整组（含 fork 出来的后代），再回收
-                    #[cfg(unix)]
-                    unsafe {
-                        let pgid = child.id() as i32;
-                        if pgid > 0 {
-                            libc::kill(-pgid, libc::SIGKILL);
-                        }
-                    }
+                    // 杀整组（含 fork 出来的后代），再回收。
+                    // 复用 `process::kill_group`（2026-11-23 审计 P4）：那里有
+                    // "别 shell out 到 kill（-pid 会被吃成 pid 0）"的既有教训与 SAFETY 说明。
+                    crate::process::kill_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     // **超时不能算"没复现"**：那是重放环境的问题，不是崩溃性质的问题
@@ -1013,6 +1009,12 @@ fn account_capped_slice(corpus: &std::path::Path, artifact_root: &std::path::Pat
     // 撞上限 = 本片没有（或极少）新语料收益 → 按零增长记，参与饱和判定
     plateau.flat_slices += 1;
     plateau.rate_flat += 1;
+    // **记账不等于停**（2026-11-23 审计 P5）：`plateau.reached` 原来只在正常
+    // 尾部路径设置，撞上限的片 `continue/break` 把那个判断跳过了 →
+    // "每片都撞上限"的槽位仍然跑到 `slices_effective` 尽头，白烧预算只解决一半。
+    if plateau.rate_flat >= 2 {
+        plateau.reached = true;
+    }
 }
 
 pub fn confirm_crash_artifacts(
@@ -1890,6 +1892,53 @@ mod tests {
     /// 原来上限分支直接 continue/break，plateau 永远不动 → 该槽位永不判饱和。
     /// 回归（2026-11-23 审计）：`list_artifacts` 必须与 `is_crash_evidence` 同口径。
     /// 旧实现只认 crash/leak → 只产出 timeout 的片触发限流却永不进确认块。
+    /// 回归（2026-11-23 审计 P8）：确认链**只重放内存安全类 artifact**。
+    ///
+    /// 之前这条链零测试覆盖：把 timeout/oom 加进 `is_crash_evidence` 后，
+    /// 16 个 timeout × 3 次 × 60s = 2880s 静默，直接触发看门狗误杀整轮。
+    #[test]
+    fn confirm_skips_resource_artifacts() {
+        let d = std::env::temp_dir().join(format!("ff_confirm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        std::fs::create_dir_all(&crashes).unwrap();
+        for n in ["crash-aaa", "timeout-bbb", "oom-ccc"] {
+            std::fs::write(crashes.join(n), b"x").unwrap();
+        }
+        let spawns = d.join("spawns.txt");
+        let fake = d.join("fake_bin.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\n\
+                 case \"$1 $2 $3\" in *timeout-*|*oom-*) sleep 30;; esac\n\
+                 echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2\nexit 2\n",
+                spawns.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("FF_CRASH_CONFIRM_TIMEOUT_SECS", "1");
+        let started = std::time::Instant::now();
+        let (_confirmed, suspected) = super::confirm_crash_artifacts(&fake, &crashes, 1, 50);
+        let elapsed = started.elapsed();
+        std::env::remove_var("FF_CRASH_CONFIRM_TIMEOUT_SECS");
+        let log = std::fs::read_to_string(&spawns).unwrap_or_default();
+        assert!(log.contains("crash-aaa"), "内存安全 artifact 必须重放：{log}");
+        assert!(!log.contains("timeout-bbb"), "timeout 不得进重放链：{log}");
+        assert!(!log.contains("oom-ccc"), "oom 不得进重放链：{log}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "资源类被跳过时不该等待：{elapsed:?}"
+        );
+        assert!(suspected.iter().any(|(p, _)| p.ends_with("timeout-bbb")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn list_artifacts_matches_evidence_predicate() {
         let d = std::env::temp_dir().join(format!("ff_list_{}", std::process::id()));

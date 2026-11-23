@@ -4118,114 +4118,144 @@ pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
     }
     std::thread::spawn(move || {
         let path = root.join("state/progress.jsonl");
+        let allowance = root.join("state/phase_allowance.json");
+        let env_limit = || -> u64 {
+            std::env::var("FF_STALL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n >= 30)
+                .unwrap_or(600)
+        };
+        let read_allow = || -> Option<u64> {
+            let text = std::fs::read_to_string(&allowance).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+            v.get("allow_secs").and_then(|x| x.as_u64()).filter(|n| *n > 0)
+        };
         let mut last = String::new();
-        let mut quiet = 0u32;
+        // **按"时刻差"计时，不按 tick 计数**（2026-11-23 审计 P1）：
+        // 旧实现 quiet 是跨阶段累加的 tick 数，额度抬高时只是把阈值临时变大；
+        // campaign 结束删掉额度文件的那一刻 limit 回落，`quiet` 早已超过新阈值
+        // → 立刻写 stall.json，600s 后 exit(71)。事故只是从"死在确认里"
+        // 变成"死在确认后"。改成 elapsed 后，额度变化会重新计时。
+        let mut last_change = std::time::Instant::now();
+        let mut last_allow: Option<u64> = None;
+        let mut alarmed = false;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
             let cur = std::fs::read_to_string(&path).unwrap_or_default();
             let tail = cur.lines().last().unwrap_or("").to_string();
-            if tail == last {
-                quiet += 1;
-            } else {
-                quiet = 0;
+            if tail != last {
                 last = tail;
+                last_change = std::time::Instant::now();
+                alarmed = false;
             }
-            // 默认 600s：spawn→join 之间本来就要 1–2 分钟，60s 会每轮误报。
-            let mut limit: u32 = std::env::var("FF_STALL_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|n| *n >= 30)
-                .map(|n| n / 10)
-                .unwrap_or(60);
-            // **阶段预算**（2026-11-23 实测）：progress.jsonl 只有 fanout 阶段写，
-            // campaign 阶段（切片/确认/覆盖率）一行都不写 → post-fanout 静默
-            // ≥2×limit 就被 exit(71) 杀掉，与是否真卡死无关
-            // （现场：16 个资源类 artifact × 3 次 × 60s = 2880s 的重放被误判成卡死）。
-            // 现在跑长阶段的一方写 `state/phase_allowance.json`（`allow_secs`），
-            // 看门狗取两者较大值；阶段结束删除该文件即恢复默认。
-            if let Ok(text) = std::fs::read_to_string(root.join("state/phase_allowance.json")) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(allow) = v.get("allow_secs").and_then(|x| x.as_u64()) {
-                        let ticks = ((allow / 10) as u32).clamp(limit, 60 * 60 * 24);
-                        if ticks > limit {
-                            limit = ticks;
-                        }
+            let allow = read_allow();
+            if allow != last_allow {
+                // 阶段边界（进入/离开长阶段）都重新计时：额度只增不减这件事
+                // 由写文件的一方保证，看门狗只按"当前额度"判。
+                last_allow = allow;
+                last_change = std::time::Instant::now();
+                alarmed = false;
+            }
+            let limit_s = env_limit().max(allow.unwrap_or(0));
+            let quiet_s = last_change.elapsed().as_secs();
+            if quiet_s < limit_s {
+                continue;
+            }
+            if !alarmed {
+                let mut tasks = Vec::new();
+                if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+                    for e in rd.flatten() {
+                        let d = e.path();
+                        let comm = std::fs::read_to_string(d.join("comm"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let stat = std::fs::read_to_string(d.join("stat")).unwrap_or_default();
+                        let wchan = std::fs::read_to_string(d.join("wchan"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let state = stat
+                            .rsplit(')')
+                            .next()
+                            .and_then(|s| s.split_whitespace().next())
+                            .unwrap_or("?")
+                            .to_string();
+                        tasks.push(serde_json::json!({
+                            "tid": e.file_name().to_string_lossy(),
+                            "comm": comm,
+                            "state": state,
+                            "wchan": wchan,
+                        }));
                     }
                 }
-            }
-            if quiet < limit {
+                let payload = serde_json::json!({
+                    "quiet_secs": quiet_s,
+                    "limit_secs": limit_s,
+                    "last_step": last,
+                    "tasks": tasks,
+                });
+                let _ = std::fs::write(
+                    root.join("state/stall.json"),
+                    serde_json::to_vec_pretty(&payload).unwrap_or_default(),
+                );
+                tracing::error!(
+                    step = "watchdog:stall",
+                    last = %last,
+                    quiet_secs = quiet_s,
+                    limit_secs = limit_s,
+                    "无进度，已写 state/stall.json"
+                );
+                alarmed = true;
                 continue;
             }
-            quiet = 0;
-            let mut tasks = Vec::new();
-            if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
-                for e in rd.flatten() {
-                    let d = e.path();
-                    let comm = std::fs::read_to_string(d.join("comm"))
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    let stat = std::fs::read_to_string(d.join("stat")).unwrap_or_default();
-                    let wchan = std::fs::read_to_string(d.join("wchan"))
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    // stat 的第 3 个字段是状态（R/S/D/...）
-                    let state = stat
-                        .rsplit(')')
-                        .next()
-                        .and_then(|s| s.split_whitespace().next())
-                        .unwrap_or("?")
-                        .to_string();
-                    tasks.push(serde_json::json!({
-                        "tid": e.file_name().to_string_lossy(),
-                        "comm": comm,
-                        "state": state,
-                        "wchan": wchan,
-                    }));
-                }
-            }
-            let payload = serde_json::json!({
-                "quiet_secs": limit * 10,
-                "last_step": last,
-                "tasks": tasks,
-            });
-            let _ = std::fs::write(
-                root.join("state/stall.json"),
-                serde_json::to_vec_pretty(&payload).unwrap_or_default(),
-            );
-            tracing::error!(
-                step = "watchdog:stall",
-                last = %last,
-                quiet_secs = limit * 10,
-                "无进度，已写 state/stall.json"
-            );
-            // 连续第二次 stall（再一个 limit 周期也没动）→ 判定真卡死，直接退出。
-            // 卡死时进程不会自己退，上层驱动只能干等；exit(1) 让它变成可重试的失败。
             let abort_enabled = std::env::var("FF_STALL_ABORT").ok().as_deref() != Some("0");
             if !abort_enabled {
-                continue;
-            }
-            let mut stalled_rounds = 0u32;
-            for _ in 0..limit {
-                std::thread::sleep(std::time::Duration::from_secs(10));
-                let cur = std::fs::read_to_string(&path).unwrap_or_default();
-                if cur.lines().last().unwrap_or("") != last {
-                    stalled_rounds = 0;
-                    break;
-                }
-                stalled_rounds += 1;
-            }
-            if stalled_rounds == 0 {
-                quiet = 0;
+                // 只报警不退出：把计时推后，避免每 10s 重复写同一个报警
+                last_change = std::time::Instant::now();
+                alarmed = false;
                 continue;
             }
             tracing::error!(
                 step = "watchdog:abort",
                 last = %last,
-                quiet_secs = (limit * 2) * 10,
-                "连续两个周期无进度：判定卡死，中止本次 agent-round"
+                quiet_secs = quiet_s,
+                limit_secs = limit_s,
+                "连续两个周期无进度：判定卡死，杀掉子进程后中止本次 agent-round"
             );
+            // **exit 前必须杀子进程树**（2026-11-23 审计 P3）：现场父进程被
+            // exit(71) 杀掉后，replay 子进程 ppid 变 init、100% CPU 继续跑 2 分 46 秒。
+            // 这里枚举 /proc 找本进程的直接子进程，逐个 SIGKILL（用正 pid，避免
+            // `kill -9 -pid` 被 shell 吃成 pid 0 的老坑）。
+            let me = std::process::id();
+            let mut killed = 0usize;
+            if let Ok(rd) = std::fs::read_dir("/proc") {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let Ok(pid) = name.parse::<u32>() else { continue };
+                    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    // stat 形如 `pid (comm) S ppid ...`；comm 里可能有空格/括号
+                    let Some(rest) = stat.rsplit(')').next() else { continue };
+                    let mut it = rest.split_whitespace();
+                    let _state = it.next();
+                    let ppid = it.next().and_then(|v| v.parse::<u32>().ok());
+                    if ppid != Some(me) {
+                        continue;
+                    }
+                    let _ = std::process::Command::new("kill")
+                        .arg("-9")
+                        .arg(pid.to_string())
+                        .status();
+                    killed += 1;
+                }
+            }
+            if killed > 0 {
+                tracing::error!(killed, "看门狗已清理子进程");
+            }
             std::process::exit(71);
         }
     });
