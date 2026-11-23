@@ -233,7 +233,9 @@ struct CampaignCliArgs {
     /// 总时长（秒）：不设则无限进化，直到手动停止；设了则按 --fuzz-secs 自动算轮数
     #[arg(long = "total-secs", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     total_secs: Option<u64>,
-    /// 预设：smoke（验管道）或 campaign（真跑）
+    /// 预设：smoke（验管道：60s/轮、1 片，挖不到洞）或 campaign（真跑）
+    ///
+    /// **必须显式指定**（2026-11-24 起不再隐式按 smoke 跑）。
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=12))]
@@ -490,14 +492,25 @@ async fn main() -> ExitCode {
 }
 
 
+/// 解析 `--preset`。**必须显式指定**，不再静默按 smoke 跑。
+///
+/// 为什么去掉兜底（2026-11-24）：`smoke` 是 `k=8, fuzz_secs=60` 且 `--slices` 默认 1
+/// → 每轮只有 1 片 → plateau 判据恒为 `Insufficient("切片不足2片")`。
+/// 也就是说"不写 --preset"跑的是一个**结构性无法收敛**的档位，却看起来像默认配置。
+/// 默认值在 2026-11-07 引入时还没有 slices 概念（11-20 才加），当时无害；现在会误导。
+fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FuzzForgeError> {
+    match name {
+        Some(n) => campaign_driver::preset(n)
+            .ok_or_else(|| FuzzForgeError::config(format!("未知 preset: {n}（可选 smoke / campaign）"))),
+        None => Err(FuzzForgeError::config(
+            "必须显式指定 --preset：smoke（验管道：60s/轮、1 片，挖不到洞）             或 campaign（真跑：600s/轮，建议再配 --slices 3 才有收敛判据）。             不再隐式按 smoke 跑，因为它结构性无法收敛。",
+        )),
+    }
+}
+
 /// `ff campaign`：多轮驱动器（产品主入口）。
 async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
-    let preset = match args.preset.as_deref() {
-        Some(name) => campaign_driver::preset(name).ok_or_else(|| {
-            FuzzForgeError::config(format!("未知 preset: {name}（可选 smoke / campaign）"))
-        })?,
-        None => (8, 60, 16, 14, 3_000_000),
-    };
+    let preset = resolve_preset(args.preset.as_deref())?;
     if !args.src.is_dir() {
         return Err(FuzzForgeError::config(format!(
             "源码树不存在：{}",
@@ -1592,6 +1605,25 @@ fn preserved_failure_reason(existing: Option<&str>, fallback: String) -> String 
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-24）：`--preset` 必须显式给；不写不再静默按 smoke 跑。
+    /// 旧行为（None => smoke 60s/1 片）结构性无法收敛，却看起来像默认配置。
+    #[test]
+    fn campaign_requires_explicit_preset() {
+        // 不写 → 明确报错，且错误里必须告诉用户两个可选值
+        let err = super::resolve_preset(None).expect_err("不写 --preset 必须报错");
+        let msg = format!("{err}");
+        assert!(msg.contains("--preset"), "{msg}");
+        assert!(msg.contains("smoke") && msg.contains("campaign"), "{msg}");
+        // 写错 → 未知 preset
+        let err = super::resolve_preset(Some("nope")).expect_err("未知 preset 必须报错");
+        assert!(format!("{err}").contains("未知 preset"), "{err}");
+        // 两个合法值都要能解析出预设
+        let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("smoke")).expect("smoke");
+        assert_eq!((k, fuzz, tokens), (8, 60, 3_000_000));
+        let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("campaign")).expect("campaign");
+        assert_eq!((k, fuzz, tokens), (8, 600, 6_000_000));
+    }
 
     /// 回归（评审 P0）：agent-round 的错误文本不能覆盖 orchestrator 写的 build_failed。
     #[test]
