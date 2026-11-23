@@ -51,7 +51,7 @@ ff-testkit ──> ff-core + ff-store + ff-exec + ff-cov + ff-llm（确定性替
 | `ff-cov` | 覆盖率解析、快照归一化、缺口打分（纯计算） | "只做纯计算：不启动子进程、不访问网络、不写磁盘"（`crates/ff-cov/src/lib.rs:3`）；畸形输入不 panic（`:9-12`）；缺口排序必须确定性（`:10-11`）。 |
 | `ff-llm` | OpenAI 兼容 `/chat/completions` 客户端 + 回放/录制 | 三种实现都满足 `LlmClient`（`crates/ff-llm/src/lib.rs:3-10`）；API key 只在内存、`Debug` 打 `<redacted>`（`:12-13`，实现见 `crates/ff-llm/src/openai.rs:56-68`）；默认 120s 注释但常量 90s（`openai.rs:24-36`，见 §7 备注）。 |
 | `ff-agents` | 轮次编排、确定性判定表、gate、triage、findings、seed/evolve、harness 模板 | 设计上"只依赖 `ff-core` 的契约类型与 trait，不 import `ff-store`/`ff-exec`/`ff-cov`/`ff-llm` 的具体类型"（`crates/ff-agents/src/lib.rs:4-5`）；判定表与渲染是纯函数（`:6`）。**事实校正**：`crates/ff-agents/Cargo.toml:13` 确实依赖了 `ff-cov`（注释解释为方向有效性判定需要 `CoverageProfile`，`Cargo.toml:12`），所以"不依赖 ff-cov"指的是不使用其 I/O/执行实现——读代码时以 Cargo 依赖为准。 |
-| `ff-cli` | 唯一集成层：参数解析、装配真实实现、子命令 | 24 个模块（`crates/ff-cli/src/main.rs:24-47`）；`main()` 把 21 个子命令分发到各 `*_cmd`（`main.rs:76-108`、`main.rs:403-481`）；错误统一走 stderr 且退出码非零（`main.rs:482-489`）。 |
+| `ff-cli` | 唯一集成层：参数解析、装配真实实现、子命令 | 24 个模块（`crates/ff-cli/src/main.rs:24-47`）；`Command` 枚举共 **15 个子命令**（`main.rs:76-108`：run/resume/status/agent-round/campaign-set/coverage/guidances/panic-table/findings/minimize/campaign/report/triage/repair/replay），`main()` 逐个分发（`main.rs:403-481`）；错误统一走 stderr 且退出码非零（`main.rs:482-489`）。 |
 | `ff-testkit` | 四个 seam 的纯内存替身 + N 轮编排 helper | "纯内存、零 I/O、可复现"（`crates/ff-testkit/src/lib.rs:1-18`）；不读系统时间/环境变量/随机（`:11-16`）。 |
 
 ### 2.3 关键模块一句话
@@ -280,17 +280,16 @@ orchestrator 侧的前置：`ensure_coverage_digest` 必须先有 `coverage/deno
     │   └── coverage/{profile.json,digest.md,coverage_report.md}
     ├── fuzzers/global/{corpus,crashes,logs}   # 双层全局层（orchestrator.rs:9905-9938）
     ├── coverage/{denominator.json,denominator.md,attempt.json}
-    ├── crash_reports/harness_<id>_triage.md, smoke_<id>/   # triage / smoke 证据
+    ├── crash_reports/harness_<id>_triage.{md,json}, smoke/  # triage 证据 / smoke 崩溃副本（gate.rs:630-641）
     ├── coverage_guidance/harness_<id>_s<n>_guidance.md, provenance.json
     ├── inputs/prev_guidance/             # 只读：上一轮 guidance 副本（:1044-1046）
     ├── seeds/, dictionary/tokens.dict    # 确定性种子/字典（seed.rs:13, 371）
     ├── panic_sites.md, panic_sites.meta.md
     ├── transcripts/<kind>_<id>_<pid>_<ms>.json   # 每个会话的完整轨迹（orchestrator.rs:955-965）
     ├── capability_report.json            # 本轮构建能力报告（orchestrator.rs:2766）
-    ├── progress.jsonl                    # 独立诊断通道（orchestrator.rs:4084-4100）
     ├── gate/<id>.json, gate/<id>.md, gate/history/  # 准入报告（gate.rs:89-160）
     ├── state/                            # heartbeat.json（:5113）、heartbeat_<Kind>_<id>.json（:3866-3871）、
-    │                                     # progress.jsonl（:4084）、agent_progress.jsonl（:877）、
+    │                                     # progress.jsonl（trace_step，写 <root>/state/；:4084/:4104 注释与实现有出入，见 §8）、agent_progress.jsonl（:877）、
     │                                     # cost_ledger.jsonl（:1352-1382）、plateau.json（:5284-5287）、
     │                                     # direction_gain.json / duplicates.json、dispatch_timeout.json（:11348）、
     │                                     # phase_allowance.json（:10019/:10036）、stall.json（:4246-4249）
@@ -301,6 +300,10 @@ orchestrator 侧的前置：`ensure_coverage_digest` 必须先有 `coverage/deno
     ├── ub_sightings.json, global_layer.json, campaign_errors.json
     └── campaign_round_complete.json      # 断点续跑标记（见下）
 ```
+
+> 注 1：`fuzzers/fuzzer_<id>/crashes`、`logs/` **只有在真的跑过 campaign 时才出现**——目录由 `run_one` 创建（`campaign_set.rs:1225-1234`）。若本轮 SP 层被预算关闭（见 §5(a)），该槽只会有 `corpus/`、`coverage/`、`binary.json`、`lineage.json` 等，artifact 与分片日志全部落在 `fuzzers/global/{crashes,logs}`。
+>
+> 注 2：`progress.jsonl` 只出现在 `rN/state/` 下（看门狗读 `root.join("state/progress.jsonl")`，`orchestrator.rs:4166`），轮根目录没有这份文件。
 
 **断点续跑的两个标记**：
 
@@ -519,7 +522,7 @@ None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
 
 ## 5. 正常跑应该用什么参数
 
-> 以下命令都以仓库根为工作目录，假设 `cargo build --release` 已产出 `target/release/ff`（`[[bin]] name = "ff"`——**未验证**：本次只读到 `main.rs:64-70` 的 `#[command(name = "ff")]`，bin 名需看 `crates/ff-cli/Cargo.toml`，未读）。
+> 以下命令都以仓库根为工作目录，**二进制名是 `ff-cli`**（不是 `ff`）：`crates/ff-cli/Cargo.toml:1-2` 的 `[package] name = "ff-cli"` 且无 `[[bin]]` 段，产物是 `target/release/ff-cli`（实跑样本 `~/runs/gpac-v1/manifest.json` 的 `binary` 字段也指向它，且 `<base>/.run/ff-cli` 是它的快照）。`main.rs:64-70` 的 `#[command(name = "ff")]` 只改 usage/help 里显示的名字，**不改产物名**。
 >
 > 三个场景都要求先导出 LLM 凭据（`agent-round` 缺凭据会直接报错，`main.rs:815-816`；`campaign` 走同一路径）：
 >
@@ -532,7 +535,7 @@ None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
 ### (a) 管线冒烟验证（最快确认"能跑通"）
 
 ```bash
-./target/release/ff campaign \
+./target/release/ff-cli campaign \
   --crate smallvec --src ~/targets/smallvec --base ~/runs/smoke-smallvec \
   --preset smoke \
   --slices 2 \
@@ -543,7 +546,7 @@ None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
 
 - `--preset smoke` = `k=8, fuzz_secs=60, agent_epochs=16, manager_epochs=14, tokens=3,000,000`（`campaign_driver.rs:3312`），是唯一"便宜但走完整链路"的档位；
 - `--total-secs 900` → 计划轮数 `900/(60+240) = 3` 轮（`campaign_driver.rs:56-61`）。**不要**同时给 `--rounds`（该 CLI 没有这个参数，`main.rs:220-262`）；
-- `--slices 2`：`floor_slices = min(3,2) = 2`，`slices_effective` 至少 2 片，`judge_plateau` 才能给出 `Saturated/Improving` 而不是 `Insufficient("切片不足2片")`（`campaign_set.rs:232-234`、`:1282-1287`）；
+- `--slices 2`：`floor_slices = min(3,2) = 2`，`slices_effective` 至少 2 片，**只是让判定"有资格"进入 2 片逻辑**；`judge_plateau` 还有第二个 `Insufficient`：`need_execs = max(3/(frac·λ_mean), FF_PLATEAU_MIN_EXECS=50000)`，样本不够就返回 `Insufficient("边际已很低但 execs 不足")`（`campaign_set.rs:268-277`、`:301`）。2 片 × 30s 多数到不了 5 万 execs，所以 60s 档更常见的结果仍是这个 `Insufficient`——**这正是冒烟不能判覆盖、更不能判漏洞的原因**（判定资格 ≠ 判定结论）；
 - 60s 的 fuzz_secs 正好落在双层预算的**边界**（`fuzz_secs >= 60` 才启用 `plan_budget`，`main.rs:842-846`）。但要注意：`plan_budget(60,1,k)` 里 `global_target=15`、SP 池只剩 45s，`affordable_sp_count = 45/60 = 0`，于是 **SP 层被显式关闭、全局层独享 60s**（`budget.rs:284-297`）。所以 smoke 只验证「全局层」分支；想顺带验证 SP 层，把 `--fuzz-secs` 提到 ≥80s（例如 120s：global=30s、SP 1 路 90s）；
 - 想看 smoke 是否真的执行了 gate：默认 `FF_GATE_SMOKE=fast`（每槽 5s，≥1000 execs，`gate.rs:552-566`）。
 
@@ -553,19 +556,21 @@ None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
 
 ```bash
 # Rust 目标
-./target/release/ff campaign \
+./target/release/ff-cli campaign \
   --crate <crate> --src ~/targets/<crate> --base ~/runs/<crate>-$(date +%Y%m%d) \
   --preset campaign \
   --k 8 --fuzz-secs 1800 --slices 3 \
   --agent-epochs 20 --manager-epochs 16 \
   --max-round-tokens 8000000 \
+  --total-budget 60000000 \
   --total-secs 21600          # 6h，按 1800+240 算约 10 轮
 
 # C/C++ 目标（C 路线会打开 plateau 硬门）
-./target/release/ff campaign \
+./target/release/ff-cli campaign \
   --crate <name> --lang c --src ~/targets/<name> --base ~/runs/<name>-$(date +%Y%m%d) \
   --preset campaign --k 6 --fuzz-secs 1800 --slices 3 \
   --agent-epochs 20 --manager-epochs 16 --max-round-tokens 8000000 \
+  --total-budget 60000000 \
   --total-secs 21600
 ```
 
@@ -574,12 +579,13 @@ None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
 - **`--k` 不要超过 12**（clap 上限 `1..=12`，`main.rs:239-240`；执行层硬上限也是 12，`campaign_set.rs:29`、`:430-435`）；
 - **`--fuzz-secs 1800` 会走双层**：`plan_budget(1800,1,8)` → `global_target=min(1800/4,180)=180`、`sp_total=1620`、`sp_count=min(1620/60,8)=8`、`per_sp=floor(1620/8)=202s`；余数 `1800-202×8=184s` **全部归全局层**（`budget.rs:299-301`），所以实际是 `global=184s`、SP 每路 202s。真实每槽只拿到 ~200s，这是设计（全局层吃串行长预算，SP 层并行吃短预算）；
 - **`--slices 3` 在双层下是「每层各 3 片」**：`run_double_layer` 用 `slices` 同时切全局层与 SP 层（`orchestrator.rs:9920-9923`、`:9975-9976`）；每片 `duration = 层秒数/3`（全局 ≈61s、SP ≈67s）。因为 `floor_slices=3`，这正好能被 plateau 判据消化；
+- **`--total-budget` 必须有**：10 轮 × 单轮 8M 的最坏值是 80M，`--total-budget 60000000` 才是真正的兜底；只给 `--total-secs` 时，`Progressing` 类的 degraded 不会停链（见 §5.1），钱仍按轮次烧（`:1235-1264`）；
 - **C 目标默认 `FF_REQUIRE_PLATEAU=1`**：任何 measured 槽没到 `saturated*` 就把本轮判 `degraded / plateau_unreached`（`campaign_driver.rs:1289-1304`、`:3357-3362`）。这是 C 路线"没收敛就不算完成"的口径；Rust 目标默认关，行为与历史一致。
 
 ### (c) 多轮进化（跨轮精英 + guidance 前递）
 
 ```bash
-./target/release/ff campaign \
+./target/release/ff-cli campaign \
   --crate <crate> --src ~/targets/<crate> --base ~/runs/<crate>-evolve \
   --preset campaign \
   --k 8 --fuzz-secs 1200 --slices 3 \
@@ -609,13 +615,15 @@ slices_effective = max(budget/min_slice_d, floor_slices).min(spec.slices)   (:12
 - `--slices 1` → `spec.slices = 1` → `floor_slices = 1`，且最后一步 `.min(spec.slices)` 把结果**钉死在 1**。所以该层永远只有 1 片。
 - `judge_plateau` 的第一条就是"有效片 < 2 → `Insufficient("切片不足2片")`"（`campaign_set.rs:231-234`）。1 片永远进不了 `Saturated`。
 - driver 的硬门 `unplateaued_slots` 只认 `saturated*` 前缀（`campaign_driver.rs:3366-3382`），因此 `Insufficient` 会被当成"未收敛"。
-- 对 C 目标（`FF_REQUIRE_PLATEAU` 默认开）结果就是：**只要该轮有 measured 槽、且 `state/plateau.json` 里存的不是 `saturated*`，本轮就一定被判 `degraded / plateau_unreached`，写不出 `status=complete`**（`campaign_driver.rs:1289-1304`）；`completed_rounds` 只数 complete（`:836-855`），续跑会把该轮当未完成归档重跑（`:1032-1041`）。反例（不触发该门的轮次）是「一个 measured 槽都没有」：此时 `state/plateau.json` 是空对象，`unplateaued_slots` 返回 `None`（`:3366-3382`），门不生效。
+- 对 C 目标（`FF_REQUIRE_PLATEAU` 默认开）结果就是：**只要该轮有 measured 槽、且 `state/plateau.json` 里存的不是 `saturated*`，本轮就一定被判 `degraded / plateau_unreached`，写不出 `status=complete`**（`campaign_driver.rs:1289-1304`）。反例（不触发该门的轮次）是「一个 measured 槽都没有」：此时 `state/plateau.json` 是空对象，`unplateaued_slots` 返回 `None`（`:3366-3382`），门不生效。
+- **但"degraded"不等于"重跑"**：`plateau_unreached` 被归类为 `DegradedKind::Progressing`（`:3439`，注释明确"这不是失败，还在长"），`can_continue = true`（`:1328`），marker 写 `status=degraded, continued=true`（`:1340-1365`）。续跑的可复用判据是 `complete || (degraded && continued)`（`:1010-1011`），所以**下一次运行会跳过这些轮次，不会归档重跑**。真实后果更值得注意：`Progressing` **不消耗任何 streak**（`:1376-1378`），链不会停，会一路烧到 `--total-secs` / `--total-budget`；而 `completed_rounds` 只数 complete（`:836-855`），报告会出现「轮数 N（complete 0）」、分母也可能一直没能冻结（`frozen_denominator` 只在某轮目录里存在 `coverage/denominator.json` 时被设置，`:1014-1019`、`:1192-1197`）。**要停就显式设 `--total-budget`（或 `--total-secs` 到期）。**
 
 反过来，要让 plateau 有结论，必须让某层预算够切成 ≥2 片。由于 `min_slice_d` 会被 `budget/2` 夹住，**总预算 ≤2400s 时 `budget/min_slice_d` 恒为 2**，于是 `--slices ≥3` 会被 `floor_slices=3` 抬到 3 片（每片 `budget/3`）。所以：
 
 - 现实建议：`--slices 3` + 让每层 ≥1800s（本仓库的 `campaign` preset 是 600s，所以必须显式调大 `--fuzz-secs`）；
 - 想让 `--slices N`（N>3）真的生效：该层预算 ≥ `N × 1200s`，或调小 `FF_MIN_SLICE_SECS`（但要接受"每片重放整份 corpus"的回放税，`campaign_set.rs:1266-1272`、`:1299-1313`）；
 - 单层（`fuzz_secs < 60`）时 `budget = fuzz_secs × slices`，同样受这套 clamp 支配。
+- 两个读日志的注意点：① 「切片数自适应」只在 `slices_effective != spec.slices` 时打印（`campaign_set.rs:1289-1297`），**日志里没有这行 ≠ 切片没生效**（恰恰相反，相等时它就是静默的）；② `slice_duration = budget / slices_effective` 是 `Duration` 整数除法（`:1288`），除不尽会向下取整，不要按"恰好等于"读。
 
 ---
 
@@ -696,7 +704,7 @@ if ty == "U" || ty == "w" || ty == "v" { return None; }   // 未定义/弱符号
 
 ### 7.7 看门狗容差与阶段额度
 
-四层计时器，数值必须"内层严格小于外层"，否则会互相误杀：
+五层计时器，数值必须"内层严格小于外层"，否则会互相误杀：
 
 | 层 | 阈值 | 默认 | 位置 |
 |---|---|---|---|
@@ -721,8 +729,8 @@ if ty == "U" || ty == "w" || ty == "v" { return None; }   // 未定义/弱符号
 
 **未验证（源码里没读到直接证据）**：
 
-1. `crates/ff-cli/Cargo.toml` 的 `[[bin]]` 名是否为 `ff`（命令别名按 `main.rs:64-70` 的 `#[command(name = "ff")]` 推断）；
-2. `--slices` 在真实 1800s 预算下的**实际**片数/收敛标签（结论来自公式推导，未实跑）；
+1. ~~`crates/ff-cli/Cargo.toml` 的 `[[bin]]` 名是否为 `ff`~~ → **已结案**：bin 名是 `ff-cli`（`crates/ff-cli/Cargo.toml:1-2`；`target/release/ff-cli`；`~/runs/gpac-v1/manifest.json` 的 `binary` 字段）；
+2. `--slices` 在真实 1800s 预算下的**实际**片数/收敛标签（结论来自公式推导 + 源码复核，未实跑）。现有实跑样本只覆盖 `slices=1` 的退化分支（`state/plateau.json` 实值为 `insufficient(切片不足2片)`），自适应分支**零样本**；可用不花 LLM 钱的 `campaign-set` 造正例：复用 `r1/harnesses`，`--slices 4 --slice-secs 15` → 期望 3 片 × ~20s + 日志「切片数自适应 configured=4 effective=3」；
 3. `FF_REQUIRE_PLATEAU` 对 Rust 目标的实际影响（代码默认关，但历史文档可能有别的用法，未读）；
 4. `anchor_from_ubsan` / `ub_kind` 等 triage 细分判据（只读了模块头部与入口，未逐条读）；
 5. `ff coverage` 的 Rust 分支在"某槽 corpus 崩"时的具体跳过集合（读了日志文案，未构造用例）；
@@ -733,18 +741,22 @@ if ty == "U" || ty == "w" || ty == "v" { return None; }   // 未定义/弱符号
 - `crates/ff-core/src/lib.rs:3` 声明"零 I/O"，但 `crates/ff-core/src/budget.rs:58` 读 `/proc/meminfo`；
 - `crates/ff-agents/src/lib.rs:4-5` 声明不依赖 `ff-cov`，但 `crates/ff-agents/Cargo.toml:13` 是依赖；
 - `crates/ff-llm/src/openai.rs:25` 注释"120 秒"，常量是 90s（`:26`）；
-- `crates/ff-exec/src/campaign_set.rs:1270` 注释写 `FF_MIN_SLICE_SECS` 默认 600s，代码默认 1200（`:1277`）。
+- `crates/ff-exec/src/campaign_set.rs:1270` 注释写 `FF_MIN_SLICE_SECS` 默认 600s，代码默认 1200（`:1277`）；
+- `crates/ff-agents/src/orchestrator.rs:4084` 的 `progress_trace` 注释写 `<root>/state/progress.jsonl`，但实现是 `dir.join("progress.jsonl")`（`dir` 为入参，`:4104`）；真正写 `state/progress.jsonl` 的是 `trace_step`（`:4084-4100` 之前的 `trace_step`，看门狗在 `:4166` 读它）；
+- `crates/ff-agents/src/gate.rs:711` 注释写"smoke 崩溃产物复制到 `crash_reports/smoke_<id>/`"，实现 `gate_crash_dir` 返回的是单目录 `<round>/crash_reports/smoke`（`:630-637`）。
 
 ---
 
 ## 附录 A：实跑产物补充（**非源码证据**）
 
-> 来源：`~/runs/gpac-v1` 实跑样本，由 Technical Writer（agent-77）核对后提供；本节明确标注为"运行期观测"，与正文的源码结论分开。凡在 `crates/` 里 grep 不到写入点的，都按观测记录、不当源码事实。
+> 来源：`~/runs/gpac-v1` 实跑样本，由 Technical Writer（agent-77）核对后提供；本节把"运行期观测"与"源码结论"分开标注。原则：能在源码里定位写入点的，按源码引用（见 A.1）；只有观测、没有源码证据的，明确写"未验证"。
 
-### A.1 只在实跑产物里见到、本次未在源码中定位写入点的文件
+### A.1 实跑产物 → 源码写入点（**全部已定位**）
 
-- `rN/state/coverage_degraded.md`：本轮覆盖降级的人读说明（样本内容是"coverage 超时 >300s"）。`grep -rn 'coverage_degraded.md' crates --include='*.rs'` 无命中，**未验证**其写入者。
-- `<base>/state/repair_failures.json`：修复失败记录（本次未读到写入点，**未验证**）。
+此前标注"未验证写入点"的两项，复核后都在源码里（第一次 grep 因 `head -20` 截断而漏读，属查证方法问题，非代码问题）：
+
+- `rN/state/coverage_degraded.md`：本轮覆盖降级的人读说明（样本内容"coverage 超时 >300s"）← `orchestrator.rs:9280` 写文件，`:9281` 拼 `coverage_degraded: {reason}（state/coverage_degraded.md）`；
+- `<base>/state/repair_failures.json`：repair 计数落盘到**轮外**（`orchestrator.rs:1154-1159`，加载见 `:1388`，保存见 `:7170-7190`）。
 
 ### A.2 与源码一致的实跑观测
 
@@ -769,4 +781,4 @@ if ty == "U" || ty == "w" || ty == "v" { return None; }   // 未定义/弱符号
 
 ### A.5 冒烟能验什么、不能验什么
 
-`--preset smoke` 每槽 60s（`campaign_driver.rs:3312`），双层下每层秒数更小（全局 15s 量级、SP 每槽十几秒），远低于 `FF_MIN_SLICE_SECS=1200`，因此片数被 `floor_slices=3` 抬到 3 片、每片十几秒（§5.1 公式）。结论：冒烟验证"链路能通、产物齐全、gate/续跑标记正确"，**不能**用来评估漏洞发现能力；真实挖洞请用 §5(b) 的长跑参数。
+`--preset smoke` 每槽 60s（`campaign_driver.rs:3312`）。这个预算下 **SP 层被关闭**（`affordable_sp_count=0`，`budget.rs:284-297`），全局层独享 60s：`--slices 2` → 2 片 × 30s，`--slices 3` → 3 片 × 20s（远低于 `FF_MIN_SLICE_SECS=1200`，片数被 `floor_slices` 兜住）。片数是凑够了，但 execs 很可能仍低于 `FF_PLATEAU_MIN_EXECS=50000`，plateau 照样返 `Insufficient("边际已很低但 execs 不足")`（`campaign_set.rs:268-277`）。结论：冒烟验证「链路能通、产物齐全、gate/续跑标记正确」，**不能**用来判覆盖、更不能判漏洞；真实挖洞请用 §5(b) 的长跑参数。
