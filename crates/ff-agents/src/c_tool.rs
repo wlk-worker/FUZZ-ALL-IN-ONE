@@ -155,12 +155,47 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
     if let Some(m) = mirror_runtime_source() {
         parts.push(m.display().to_string());
     }
+    // **guard page 输入包装**（2026-11-23 通用改动）：把 LLM 写的
+    // `LLVMFuzzerTestOneInput` 重命名为 body，由 ffz_guard.c 提供真入口。
+    // 效果：任何越过输入末尾的读（同一 allocation 内 / 未插桩 .so / SIMD）
+    // 都变成 SIGSEGV → artifact，关闭 ASan 结构性看不见的那一类。
+    // `FF_GUARD_INPUT=0` 可回退。
+    if guard_input_enabled() {
+        parts.push("-DLLVMFuzzerTestOneInput=ff_harness_body".into());
+        if let Some(g) = guard_runtime_source() {
+            parts.push(g.display().to_string());
+        }
+    }
     // 链接前修悬空 dev 软链（`link_args()` 是纯渲染 getter，不做 I/O；2026-11-21 评审）
     for w in crate::build_heal::repair_link_dirs(&facts.link_flags) {
         eprintln!("[ff] 依赖目录软链: {w}");
     }
     parts.extend(facts.link_args());
     parts.join(" ")
+}
+
+/// `guard page` 输入包装是否启用（默认启用，`FF_GUARD_INPUT=0` 关闭）。
+///
+/// 通用开关：任何 C 目标都适用；关闭后行为与历史完全一致（回退路径）。
+pub fn guard_input_enabled() -> bool {
+    std::env::var("FF_GUARD_INPUT")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// `ffz_guard.c` 的位置（与 `ffz_mirror.c` 同一套候选路径）。
+pub fn guard_runtime_source() -> Option<std::path::PathBuf> {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        cands.push(std::path::Path::new(&manifest).join("../ff-exec/src/ffz_guard.c"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("ffz_guard.c"));
+        }
+    }
+    cands.push(std::path::PathBuf::from("/usr/share/rustfuzz/ffz_guard.c"));
+    cands.into_iter().find(|p| p.is_file())
 }
 
 /// 共享内存镜像运行时的 C 源文件位置。
@@ -812,6 +847,32 @@ mod tests {
         std::env::set_var("FF_UBSAN_HARD_FAIL", "all");
         assert_eq!(ubsan_hard_fail_flag(), "-fno-sanitize-recover=all");
         std::env::remove_var("FF_UBSAN_HARD_FAIL");
+    }
+
+    /// 回归（2026-11-23）：guard page 包装默认开、可回退，且命令里必须
+    /// 既重命名入口宏、又带上 `ffz_guard.c`（否则链接会缺真入口）。
+    #[test]
+    fn guard_input_is_wired_into_harness_build() {
+        std::env::remove_var("FF_GUARD_INPUT");
+        assert!(guard_input_enabled(), "默认必须启用");
+        std::env::set_var("FF_GUARD_INPUT", "0");
+        assert!(!guard_input_enabled(), "必须可关闭");
+        std::env::remove_var("FF_GUARD_INPUT");
+
+        let facts = BuildFacts::default();
+        let cmd = clang_command(
+            std::path::Path::new("/usr/bin/clang"),
+            &facts,
+            std::path::Path::new("/w/harness_0001.c"),
+            std::path::Path::new("/w/fuzz_0001"),
+        );
+        assert!(
+            cmd.contains("-DLLVMFuzzerTestOneInput=ff_harness_body"),
+            "必须把 LLM 写的入口改名成 body：{cmd}"
+        );
+        if guard_runtime_source().is_some() {
+            assert!(cmd.contains("ffz_guard.c"), "必须链接 guard 运行时：{cmd}");
+        }
     }
 
     fn clang_command_drops_cxx_std_for_c_tu() {
