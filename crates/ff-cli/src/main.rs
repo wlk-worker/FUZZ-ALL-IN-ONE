@@ -524,6 +524,9 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         }
         if !acquired {
             // 锁已存在：用 pid 活性判断是不是上一个进程崩溃残留
+            // **只看 pid 活性不够**（2026-11-23 实测）：WSL 重启后 pid 会被重用，
+            // 锁里残留的 `pid=20` 可能正好是内核线程 → /proc/20 存在 → 永远判"有进程在跑"，
+            // 于是崩溃过的 base 再也起不来。除活性外还要核对那个 pid 到底是不是 ff-cli。
             let stale = std::fs::read_to_string(&lock)
                 .ok()
                 .and_then(|s| {
@@ -531,7 +534,19 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
                         .strip_prefix("pid=")
                         .and_then(|p| p.parse::<u32>().ok())
                 })
-                .map(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+                .map(|pid| {
+                    let proc_dir = format!("/proc/{pid}");
+                    if !std::path::Path::new(&proc_dir).exists() {
+                        return true; // 进程已不在
+                    }
+                    // 活着，但得确认是同一个工具（防 pid 重用）
+                    let comm = std::fs::read_to_string(format!("{proc_dir}/comm")).unwrap_or_default();
+                    let cmd = std::fs::read_to_string(format!("{proc_dir}/cmdline")).unwrap_or_default();
+                    let looks_like_us = comm.contains("ff-cli")
+                        || cmd.contains("ff-cli")
+                        || cmd.contains("/.run/ff-cli");
+                    !looks_like_us
+                })
                 .unwrap_or(true);
             if stale {
                 let _ = std::fs::write(&lock, format!("pid={}", std::process::id()));
