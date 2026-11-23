@@ -4451,6 +4451,25 @@ impl RoundDispatcher {
                         // 目标里有成员叫 `printf`，`-D_FORTIFY_SOURCE=3` 把它展开成
                         // `__printf_chk` → `no member named '__printf_chk'`。
                         // 去掉 FORTIFY 重试一次（其余 sanitizer 不动），而不是判死。
+                        // **脚本自带 verify 段把好构建判死**（2026-11-23 GPAC）：
+                        // `nm "$BUILD_DIR/libx.a"` 路径猜错 → 计数 0 → 脚本判断
+                        // "没插桩"，然后写 `continue`（不在循环里）→ bash exit 1。
+                        // 我们的能力报告自己会查插桩，所以摘掉这段尾部自检后重试。
+                        if crate::build_heal::self_verify_failure(&log) {
+                            match crate::build_heal::strip_self_verify(script) {
+                                Ok(true) => {
+                                    tracing::warn!(
+                                        exit = o.status,
+                                        "build.sh 自检段误判（路径/continue）→ 摘掉自检后重试"
+                                    );
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "摘自检段失败，按原错误处理");
+                                }
+                            }
+                        }
                         if crate::build_heal::fortify_macro_collision(&log) {
                             match crate::build_heal::strip_fortify(script) {
                                 Ok(true) => {

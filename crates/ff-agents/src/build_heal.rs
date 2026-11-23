@@ -557,6 +557,66 @@ pub fn strip_fortify(build_sh: &Path) -> std::io::Result<bool> {
     Ok(changed)
 }
 
+/// 构建失败是不是**脚本自带的 verify 段**造成的（通用类，2026-11-23 GPAC 实测）。
+///
+/// 两种表现：
+/// 1. `nm "$BUILD_DIR/libxxx.a"` —— 静态库其实在 `bin/gcc/` 之类的别处，
+///    路径猜错 → nm 报错 → 计数为 0 → 脚本自判"没插桩"；
+/// 2. 于是它写 `continue`，但**不在循环里** → bash 报
+///    `continue: only meaningful in a loop` → 整个脚本 exit 1，
+///    尽管库已经编好（实测 322 MB，`__sanitizer_cov` 11 / `__asan_` 53）。
+///
+/// 管线自己有能力检查插桩（capability report / `uninstrumented_libs`），
+/// 不该被脚本里这段自检判死。
+pub fn self_verify_failure(log: &str) -> bool {
+    for line in log.lines() {
+        if line.contains("only meaningful in a loop")
+            || line.contains("no coverage instrumentation symbols")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 摘掉 build.sh 尾部的自检段（从 verify 标记到文件末）。
+///
+/// 只删"自检/打印统计"这类**不影响产物**的尾部；找不到标记就不动（返回 false）。
+pub fn strip_self_verify(build_sh: &Path) -> std::io::Result<bool> {
+    let text = std::fs::read_to_string(build_sh)?;
+    let markers = [
+        "=== verify instrumentation ===",
+        "no coverage instrumentation symbols",
+        "sanitizer_cov refs:",
+    ];
+    let mut cut: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in text.lines() {
+        if markers.iter().any(|m| line.contains(m)) {
+            // 往前退到所在的 `if`（如果有），尽量从块头开始切
+            cut = Some(offset);
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    let Some(mut c) = cut else { return Ok(false) };
+    // 如果这一行前面紧邻 `if [`/`if test`，把 if 也摘掉
+    let head = &text[..c];
+    if let Some(prev_start) = head.rfind("if [") {
+        let tail_since = &head[prev_start..];
+        if tail_since.lines().count() <= 3 {
+            c = prev_start;
+        }
+    }
+    let mut out = text[..c].to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("echo \"ff: self-verify section removed by build_heal\"\n");
+    std::fs::write(build_sh, out)?;
+    Ok(true)
+}
+
 pub fn disable_backends(build_sh: &Path, flags: &[String]) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(build_sh)?;
     let mut out_text = text.clone();
@@ -1108,6 +1168,32 @@ mod instrumented_detect_tests {
 
     /// 回归（2026-11-22 实测）：自己编的 `lib*.a` 带 `__asan_*` 时必须判"已插桩"，
     /// 不能因为用了 `nm -D`（对静态库恒空）就误报成未插桩。
+    /// 回归（2026-11-23 GPAC 实测）：build.sh 自带 verify 段路径猜错 + 顶层
+    /// `continue` → 明明编好了却被判失败。必须能识别并摘掉这段自检。
+    #[test]
+    fn self_verify_section_is_detected_and_stripped() {
+        let log = "FATAL: no coverage instrumentation symbols in libgpac_static.a\n./build.sh: line 300: continue: only meaningful in a loop\n";
+        assert!(self_verify_failure(log), "必须识别");
+        assert!(!self_verify_failure("error: expected ';'"));
+
+        let d = std::env::temp_dir().join(format!("ff_sv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sh = d.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\necho build-ok\n# ---- verify\necho \"=== verify instrumentation ===\"\nn_cov=$(nm lib.a | grep -c cov)\nif [ \"$n_cov\" -eq 0 ]; then\n  echo FATAL\n  continue\nfi\necho done\n",
+        )
+        .unwrap();
+        assert!(strip_self_verify(&sh).unwrap(), "必须摘掉自检段");
+        let t = std::fs::read_to_string(&sh).unwrap();
+        assert!(t.contains("echo build-ok"), "产物步骤必须保留：{t}");
+        assert!(!t.contains("continue"), "顶层 continue 必须消失：{t}");
+        assert!(!t.contains("verify instrumentation"), "自检段必须消失：{t}");
+        assert!(!strip_self_verify(&sh).unwrap(), "二次调用幂等");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 回归（2026-11-23 GPAC 实测）：`-D_FORTIFY_SOURCE` 与目标里的同名成员
     /// （`printf`）冲突时，必须能被识别并去掉该 flag 重试。
     #[test]
