@@ -1846,7 +1846,11 @@ fn list_artifacts(dir: &Path) -> Vec<PathBuf> {
     if let Ok(it) = std::fs::read_dir(dir) {
         for e in it.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("crash") || name.starts_with("leak") {
+            // **口径必须与 `is_crash_evidence` 一致**（2026-11-23 审计）：
+            // 旧实现只认 crash/leak，而片级限流与确认块用的是 is_crash_evidence
+            // （含 timeout/oom/seed）→ 只产出 timeout 的片会触发限流却永远进不了确认块，
+            // 两个谓词各自"正确"却互相拆台。
+            if is_crash_evidence(&name) {
                 out.push(e.path());
             }
         }
@@ -1884,6 +1888,28 @@ mod tests {
     ///   which is not a valid value for type 'heif_compression_format'
     /// 回归（2026-11-23 审计 C）：撞 artifact 上限的片必须记饱和（flat_slices）。
     /// 原来上限分支直接 continue/break，plateau 永远不动 → 该槽位永不判饱和。
+    /// 回归（2026-11-23 审计）：`list_artifacts` 必须与 `is_crash_evidence` 同口径。
+    /// 旧实现只认 crash/leak → 只产出 timeout 的片触发限流却永不进确认块。
+    #[test]
+    fn list_artifacts_matches_evidence_predicate() {
+        let d = std::env::temp_dir().join(format!("ff_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["crash-a", "leak-b", "timeout-c", "oom-d", "slow-unit-e", "other-f"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let got: Vec<String> = super::list_artifacts(&d)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(got.contains(&"crash-a".to_string()), "{got:?}");
+        assert!(got.contains(&"timeout-c".to_string()), "timeout 必须算证据：{got:?}");
+        assert!(got.contains(&"oom-d".to_string()), "oom 必须算证据：{got:?}");
+        assert!(!got.contains(&"slow-unit-e".to_string()), "慢输入不算崩溃证据：{got:?}");
+        assert!(!got.contains(&"other-f".to_string()), "{got:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn capped_slice_counts_as_flat() {
         let d = std::env::temp_dir().join(format!("ff_cap_{}", std::process::id()));

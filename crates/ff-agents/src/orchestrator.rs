@@ -10933,33 +10933,57 @@ impl RoundDispatcher {
         {
             let mut items: Vec<serde_json::Value> = Vec::new();
             let base = self.ctx.env.root().join("fuzzers");
+            // **artifact 在 `fuzzers/<slot>/crashes/` 里，不在 `<slot>/` 根上**
+            // （2026-11-23 审计）：旧实现只 read_dir 一层，于是迟到地"本轮没有资源类证据"，
+            // `resource_artifacts.json` 永远是 0/0 —— 盘上的 timeout-*/oom-* 全被丢掉。
+            // 现在按「槽 → 子目录 → 文件」扫两级，并按统一口径 `is_crash_evidence` 判定。
             if let Ok(rd) = std::fs::read_dir(&base) {
                 for e in rd.flatten() {
                     let dir = e.path();
+                    if !dir.is_dir() {
+                        continue;
+                    }
                     let slot = dir
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let Ok(inner) = std::fs::read_dir(&dir) else { continue };
-                    for f in inner.flatten() {
-                        let p = f.path();
-                        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        let kind = if name.starts_with("timeout-") {
-                            "timeout"
-                        } else if name.starts_with("oom-") {
-                            "oom"
-                        } else {
-                            continue;
-                        };
-                        let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                        items.push(serde_json::json!({
-                            "slot": slot,
-                            "kind": kind,
-                            "path": p.display().to_string(),
-                            "bytes": bytes,
-                        }));
-                        if items.len() >= 200 {
-                            break;
+                    let mut dirs = vec![dir.clone()];
+                    if let Ok(inner) = std::fs::read_dir(&dir) {
+                        for f in inner.flatten() {
+                            let p = f.path();
+                            if p.is_dir() {
+                                dirs.push(p);
+                            }
+                        }
+                    }
+                    for d in dirs {
+                        let Ok(files) = std::fs::read_dir(&d) else { continue };
+                        for f in files.flatten() {
+                            let p = f.path();
+                            if !p.is_file() {
+                                continue;
+                            }
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let kind = if name.starts_with("timeout-") {
+                                "timeout"
+                            } else if name.starts_with("oom-") {
+                                "oom"
+                            } else {
+                                continue;
+                            };
+                            let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                            items.push(serde_json::json!({
+                                "slot": slot,
+                                "kind": kind,
+                                "path": p.display().to_string(),
+                                "bytes": bytes,
+                            }));
+                            if items.len() >= 200 {
+                                break;
+                            }
                         }
                     }
                 }
