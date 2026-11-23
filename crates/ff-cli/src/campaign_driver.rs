@@ -797,6 +797,7 @@ fn write_manifest(args: &CampaignArgs, completed: u32) {
         "planned_rounds": args.planned_rounds(),
         "rounds_total": round_dirs(&args.base).len(),
         "rounds_completed": completed,
+        "rounds_advanced": advanced_rounds(&args.base),
         "k": args.k,
         "fuzz_secs": args.fuzz_secs,
         "max_round_tokens": args.max_round_tokens,
@@ -834,6 +835,33 @@ fn round_marker_eligible(out: &Path) -> bool {
 }
 
 /// 只数 status=complete 的标记；degraded 不算完成轮次。
+/// "推进态"轮次：marker 是 `degraded` 且 `continued=true`。
+///
+/// 为什么单独数（2026-11-23）: `completed_rounds` 只数 `status=complete`，
+/// 而实践里 coverage 一旦降级（`plateau_unreached` 等）整轮就是 degraded，
+/// 于是**跑了 10 轮、report 里仍写 `complete 0`** —— 看起来像"一轮都没成功"，
+/// 实际每轮都产出了 measured campaign + guidance。两类数字必须分开陈述：
+///   - complete：三件齐（coverage ok、guidance 齐、有 measured）
+///   - advanced：本轮已终态、且进化链继续（下一轮不重做这一轮）
+fn advanced_rounds(base: &Path) -> u32 {
+    round_dirs(base)
+        .into_iter()
+        .filter(|n| {
+            let marker = base
+                .join(format!("r{n}"))
+                .join("campaign_round_complete.json");
+            std::fs::read_to_string(marker)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .map(|v| {
+                    v.get("status").and_then(|s| s.as_str()) == Some("degraded")
+                        && v.get("continued").and_then(|x| x.as_bool()).unwrap_or(false)
+                })
+                .unwrap_or(false)
+        })
+        .count() as u32
+}
+
 fn completed_rounds(base: &Path) -> u32 {
     round_dirs(base)
         .into_iter()
@@ -1657,12 +1685,17 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         args.crate_name,
         args.src.display(),
         format!(
-            "{}（complete {}）",
+            "{}（complete {}，推进 {}）",
             round_dirs(&args.base).len(),
             std::fs::read_to_string(args.base.join("manifest.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| v.get("rounds_completed").and_then(|x| x.as_u64()))
+                .unwrap_or(0),
+            std::fs::read_to_string(args.base.join("manifest.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("rounds_advanced").and_then(|x| x.as_u64()))
                 .unwrap_or(0)
         ),
         args.k,
@@ -3812,6 +3845,30 @@ mod unique_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-23）: 跑了 N 轮都被判 degraded（持续推进）时，
+    /// report 不能只写 `complete 0` —— "推进态"必须单独可见。
+    #[test]
+    fn advanced_rounds_counts_degraded_continued() {
+        let base = std::env::temp_dir().join(format!("ff_adv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for (n, status, cont) in [("1", "degraded", true), ("2", "degraded", true), ("3", "complete", false)] {
+            let d = base.join(format!("r{n}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("campaign_round_complete.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "round": n, "status": status, "continued": cont
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(super::completed_rounds(&base), 1, "只有 r3 是 complete");
+        assert_eq!(super::advanced_rounds(&base), 2, "r1/r2 是推进态");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 回归（评审 P2）：覆盖率的测量噪声不能当成退化，但真实回退必须抓住。
     #[test]
     fn ratchet_ignores_measurement_noise_only() {
