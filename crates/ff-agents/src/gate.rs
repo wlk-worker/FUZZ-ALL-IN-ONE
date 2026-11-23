@@ -274,7 +274,7 @@ impl Gate {
         let source_text = std::fs::read_to_string(&src).unwrap_or_default();
         let shape = self.lang.detect_shape(&source_text);
         // 与 compile sweep 共用同一口径（`HarnessShape::expected_compiled`），避免两份实现漂移。
-        let Some(expected) = self.lang.expected_compiled(&source_text) else {
+        let Some(mut expected) = self.lang.expected_compiled(&source_text) else {
             return Ok(quarantined(
                 self,
                 id,
@@ -282,6 +282,14 @@ impl Gate {
                 ProtocolVersion::Unknown,
             ));
         };
+        // **编译源还会被运行期预注入改一次**（2026-11-23 GPAC 实测）：
+        // pipeline 在编译前会 `inject_mirror_record`（崩溃前落盘的镜像调用），
+        // 于是"编译源"永远比"从 body 推出的 wrapper"多一行 →
+        // gate 判 `source_copy_mismatch` 把**所有** harness 隔离。
+        // 修法：对期望值施加同一个（幂等的）注入，再比对。
+        if shape == ff_core::SourceShape::Body {
+            expected = crate::c_lang::inject_mirror_record(expected);
+        }
         let compiled = self.compiled_source(id);
         if !compiled.is_file() {
             return Ok(quarantined(
