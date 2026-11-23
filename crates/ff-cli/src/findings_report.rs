@@ -413,7 +413,46 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     section("二、确定性 UB（非内存安全，需人工定级）", &ub, "（无）");
     section("三、可复现的 DoS（暴露面与查重待人工）", &dos, "（无）");
     section("四、疑似漏洞（需人工判断）", &suspected, "（无）");
+    // **资源类证据必须有消费者**（2026-11-23 审计 P7）：`resource_artifacts.json`
+    // 之前只有写者没有读者 → 盘上的 timeout-*/oom-* 永远不会出现在报告里，
+    // "DoS 栏恒 0"不是没抓到，是没人读。
+    if let Some(sec) = render_resource_artifacts(base) {
+        out.push_str(&sec);
+    }
     out
+}
+
+/// 把 `<base>/resource_artifacts.json` 渲染成一节（没有该文件或为空则返回 None）。
+///
+/// 只陈述**盘上有什么**（种类、数量、体积、代表路径），不判责任归属：
+/// 资源类证据的责任（库违约 vs 调用方违约）仍需人工核对，与第三节口径一致。
+fn render_resource_artifacts(base: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(base.join("resource_artifacts.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let items = v.get("items")?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str("\n## 五、资源类证据（timeout / OOM，需人工核对责任归属）\n\n");
+    out.push_str(&format!(
+        "- 本文件由轮末扫描产出：timeout **{}** 个 / OOM **{}** 个（最多列 20 条）\n",
+        v.get("timeout").and_then(|x| x.as_u64()).unwrap_or(0),
+        v.get("oom").and_then(|x| x.as_u64()).unwrap_or(0),
+    ));
+    out.push_str("\n| 槽位 | 种类 | 字节 | 输入 |\n|---|---|---|---|\n");
+    for it in items.iter().take(20) {
+        let slot = it.get("slot").and_then(|x| x.as_str()).unwrap_or("?");
+        let kind = it.get("kind").and_then(|x| x.as_str()).unwrap_or("?");
+        let bytes = it.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+        let path = it.get("path").and_then(|x| x.as_str()).unwrap_or("?");
+        out.push_str(&format!("| {slot} | {kind} | {bytes} | `{path}` |\n"));
+    }
+    out.push_str(
+        "\n> 资源类条目**没有**经过 3 次内存安全确认（按设计跳过，否则单条 60s 会拖死整轮）；\n\
+         > 它们说明「某个输入让目标超时/OOM」，是否算缺陷取决于部署条件，需人工判断。\n",
+    );
+    Some(out)
 }
 
 /// 生成并写入 `<base>/findings-report.md`。
@@ -423,11 +462,17 @@ pub fn run(args: ReportArgs) -> Result<(), FuzzForgeError> {
     let md = render(&args.base, &groups);
     let path = args.base.join("findings-report.md");
     ff_store::atomic::atomic_write(&path, md.as_bytes())?;
+    let res_n = std::fs::read_to_string(args.base.join("resource_artifacts.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("items").and_then(|x| x.as_array()).map(|a| a.len()))
+        .unwrap_or(0);
     println!(
-        "report: 确定 {} / DoS {} / 疑似 {} → {}",
+        "report: 确定 {} / DoS {} / 疑似 {} / 资源类 {} → {}",
         groups.iter().filter(|g| g.bucket == Bucket::Confirmed).count(),
         groups.iter().filter(|g| g.bucket == Bucket::Dos).count(),
         groups.iter().filter(|g| g.bucket == Bucket::Suspected).count(),
+        res_n,
         path.display()
     );
     Ok(())
@@ -467,6 +512,31 @@ mod tests {
         let d = b.join(round).join("findings");
         std::fs::create_dir_all(&d).expect("dir");
         std::fs::write(d.join(name), serde_json::to_vec(v).expect("json")).expect("write");
+    }
+
+    /// 回归（2026-11-23 审计 P7）：资源类证据必须有消费者。
+    #[test]
+    fn resource_artifacts_are_rendered() {
+        let b = base("res");
+        std::fs::write(
+            b.join("resource_artifacts.json"),
+            serde_json::to_vec(&json!({
+                "round": 2, "timeout": 2, "oom": 1,
+                "items": [
+                    {"slot":"0001","kind":"timeout","path":"/x/timeout-a","bytes":24},
+                    {"slot":"0002","kind":"oom","path":"/x/oom-b","bytes":32}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let md = render(&b, &[]);
+        assert!(md.contains("资源类证据"), "必须有资源类一节：{md}");
+        assert!(md.contains("timeout-a"), "必须列出代表输入：{md}");
+        assert!(md.contains("没有"), "必须声明未经 3 次确认：{md}");
+        std::fs::write(b.join("resource_artifacts.json"), b"{}").unwrap();
+        assert!(!render(&b, &[]).contains("资源类证据"));
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
