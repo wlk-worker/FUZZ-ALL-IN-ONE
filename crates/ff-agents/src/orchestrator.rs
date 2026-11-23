@@ -2987,6 +2987,10 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 if !l.contains("FORTIFY_SOURCE") {
                     extra.push_str(" -D_FORTIFY_SOURCE=3");
                 }
+                // 同上：DWARF5 在 GNU ld 2.38 下链接会报 FORM 0x23 错误
+                if !l.contains("-gdwarf-4") && !l.contains("-gdwarf-5") {
+                    extra.push_str(" -gdwarf-4");
+                }
                 // vptr 必须和上面两个一起走 flags_into_quote（进引号）。
                 // 2026-11-20 v10 实测教训：裸 push_str 让它跑到引号**外面**，
                 // 被 shell 当命令 → `set -euo pipefail` 下脚本第 37 行退出 →

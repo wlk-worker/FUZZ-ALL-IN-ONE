@@ -126,6 +126,12 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
     let mut parts: Vec<String> = vec![
         compiler.display().to_string(),
         "-g".into(),
+        // **DWARF 版本必须和系统链接器匹配**（2026-11-23 GPAC 实测）：
+        // clang 14 默认产出 DWARF5，而 Ubuntu 22.04 的 GNU ld 2.38 读到
+        // 某些 FORM（0x23）直接报 `DWARF error: invalid or unhandled FORM value`，
+        // 链接失败。机器上没有 lld/gold/mold，只能把调试信息降到 DWARF4。
+        // 纯工具链兼容性，与具体目标/库无关。
+        "-gdwarf-4".into(),
         "-O1".into(),
         "-fno-omit-frame-pointer".into(),
         // UBSan 一起链：整数溢出/移位/除零这类漏洞只靠 ASan 永远看不到（评审第③项）。
