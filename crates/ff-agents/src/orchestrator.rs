@@ -1955,19 +1955,43 @@ pub fn verify_build_artifacts(
     let script = build.join("build.sh");
 
     // ① 找产物库（.a 或 .so）
-    let mut libs: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&build) {
+    //
+    // **不能只看 `<src>/build` 一层**（2026-11-23 GPAC 实测）：不少构建系统把静态库
+    // 放到 `<src>/bin/<toolchain>/libxxx.a`，build/ 里只留对象文件（或一份旧拷贝）。
+    // 旧实现从 build/ 平铺读、取 `libs[0]`（readdir 顺序不定）→ 可能选中旧拷贝，
+    // 于是"库比脚本旧"的假失败永远过不去。这里改成：递归收集 build/ 与 bin/，
+    // 统一按 (mtime, size) 取**最新最大**的那份为准。
+    fn collect_libs(root: &std::path::Path, depth: u32, out: &mut Vec<std::path::PathBuf>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(root) else { return };
         for e in rd.flatten() {
             let p = e.path();
+            if p.is_dir() {
+                collect_libs(&p, depth + 1, out);
+                continue;
+            }
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
             if matches!(ext, "a" | "so") {
-                libs.push(p);
+                out.push(p);
             }
         }
     }
+    let mut libs: Vec<std::path::PathBuf> = Vec::new();
+    collect_libs(&build, 0, &mut libs);
+    collect_libs(&src.join("bin"), 0, &mut libs);
     if libs.is_empty() {
-        return Err(format!("构建产物里没有 .a/.so：{}", build.display()));
+        return Err(format!("构建产物里没有 .a/.so（build/ 与 bin/ 下都没有）：{}", build.display()));
     }
+    // 最新优先，其次体积（真正的主库通常最大）
+    libs.sort_by(|a, b| {
+        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+        let sa = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
+        let sb = std::fs::metadata(b).map(|m| m.len()).unwrap_or(0);
+        mb.cmp(&ma).then(sb.cmp(&sa))
+    });
 
     // ② 产物必须**新于**脚本（防"新脚本 + 旧库"这种静默复用）
     if let (Ok(sm), Ok(lm)) = (
