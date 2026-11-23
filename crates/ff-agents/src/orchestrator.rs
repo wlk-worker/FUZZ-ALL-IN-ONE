@@ -8229,19 +8229,22 @@ impl RoundDispatcher {
             std::env::var("FF_COVERAGE_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(1800),
+                // 与 `coverage_budget_secs` 的其它两个调用方保持一致（默认 300）：
+                // 默认 1800 会让真卡死晚 1500s 才被发现。
+                .unwrap_or(300),
         );
         if let Some(dir) = allowance_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(
-            &allowance_path,
-            serde_json::to_vec(&serde_json::json!({
-                "allow_secs": cov_secs,
-                "phase": "coverage",
-            }))
-            .unwrap_or_default(),
-        ) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "allow_secs": cov_secs,
+            "phase": "coverage",
+        }))
+        .unwrap_or_default();
+        let tmp = allowance_path.with_extension("json.tmp");
+        let write_res = std::fs::write(&tmp, &body)
+            .and_then(|_| std::fs::rename(&tmp, &allowance_path));
+        if let Err(e) = write_res {
             // 写不进去 = 看门狗没有额度 → 长 coverage 会被误杀，必须可见
             tracing::warn!(error = %e, "coverage 阶段额度写入失败（看门狗仍按默认 600s）");
         }
@@ -10026,13 +10029,14 @@ impl RoundDispatcher {
         let _ = std::fs::create_dir_all(
             allowance_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
         );
-        // 从"真正会砍该阶段的那个数"推导，而不是拍一个 7200：
-        // 执行器派活超时 = fuzz_wall + 1800（见 dispatch 分支），再留一倍余量。
-        let budget_secs = {
-            let fuzz_wall = (self.cfg.max_round_tokens > 0) as u64; // 占位防未用告警
-            let _ = fuzz_wall;
-            coverage_budget_secs(1800).max(3600) * 2
-        };
+        // **真推导**（2026-11-23 审计）：执行器派活超时是"真正会砍 campaign 的那个数"，
+        // 看门狗窗口要比它更大才有意义（否则看门狗先杀，派活超时永远轮不到）。
+        let budget_secs = executor_dispatch_secs(
+            self.cfg.budget.as_ref(),
+            self.cfg.campaign_budget_s,
+            self.cfg.slices,
+        )
+        .saturating_add(coverage_budget_secs(300));
         let _ = std::fs::write(
             &allowance_path,
             serde_json::to_vec(&serde_json::json!({
