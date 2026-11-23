@@ -307,7 +307,7 @@ orchestrator 侧的前置：`ensure_coverage_digest` 必须先有 `coverage/deno
 
 **断点续跑的两个标记**：
 
-- `rN/campaign_round_complete.json`：driver 唯一认的完成标记。`status=complete`，或 `status=degraded && continued=true`，且 `target_commit` 等于当前源树 sha → 跳过（`campaign_driver.rs:996-1021`）；`completed_rounds` 只数 `status=complete`（`:836-855`）。
+- `rN/campaign_round_complete.json`：driver 唯一认的「越过本轮」标记。三态口径只有一个定义处——`enum RoundOutcome { Complete, Advanced, Failed }`（`campaign_driver.rs:864-895`）：**完成** = `status=complete`；**推进** = `status=degraded && continued=true`（已落终态、链继续，但至少一道闸没过）；**失败** = 其余（无标记/坏 JSON/`failed`/`degraded && continued=false`）。`target_commit` 等于当前源树 sha、且 `RoundOutcome::moved_on()` 为真（完成或推进）→ 跳过（`:1137-1163`）。`manifest.json` 的 `rounds_completed / rounds_advanced / rounds_failed` 同一来源、由 `round_tally` 从盘上 marker 现算，三者互斥且合计 = 轮目录数（`:793-805`、`:954-964`）。
 - `rN/round_verdict.json`：orchestrator/agent-round 产出的机器可读判定；driver 只信它的 `marker_eligible`，文件不存在才退回 `round_report.md`（`:821-834`）。
 
 ---
@@ -326,17 +326,17 @@ orchestrator 侧的前置：`ensure_coverage_digest` 必须先有 `coverage/deno
 | `--lang <LANG>` | `rust` | `rust` 或 `c`（C 走 clang + libFuzzer + ASan） | `main.rs:225-226` |
 | `--src <PATH>` | 必填 | 目标源码树，**全程只读**（写入落在 `<base>/src`） | `main.rs:228-229`、`campaign_driver.rs:863-887` |
 | `--base <PATH>` | 必填 | 运行根目录；`r1..rN` 建在其下，重复执行即续跑 | `main.rs:231-232` |
-| `--total-secs <N>` | 无（无限进化） | 总时长；给了就按 `total/(fuzz_secs+240)` 算轮数 | `main.rs:233-235`、`campaign_driver.rs:52-61` |
+| `--total-secs <N>` | 无（无限进化） | 总时长；轮数 ≈ `total_secs / (fuzz_secs + 240)`，再 `max(1)`、`min(1000)`（`planned_rounds_from`）。**这是唯一的轮数口径**：显示、`report.md`、循环守卫同源 | `main.rs:233-235`、`campaign_driver.rs:45-61`、`:1112-1127` |
 | `--preset <NAME>` | 无 | `smoke` 或 `campaign`，覆盖 k/fuzz_secs/epochs/tokens | `main.rs:236-238`、`campaign_driver.rs:3309-3316` |
 | `--k <N>` | preset（8） | 本轮并行路数，硬上限 12（clap 范围 1..=12） | `main.rs:239-240` |
-| `--fuzz-secs <N>` | preset（smoke 60 / campaign 600） | 每路每片秒数（双层时是"每层总秒数除以片数"的基数） | `main.rs:241-242` |
-| `--slices <N>` | **1** | 每层切几片；1 = 一整片（历史行为），>1 才有 plateau 空间 | `main.rs:243-245`、`main.rs:570` |
+| `--fuzz-secs <N>` | preset（smoke 60 / campaign 600） | 每路每片秒数。两处起作用：① 进轮数公式的分母 `(fuzz_secs + 240)`（`campaign_driver.rs:52-61`）；② 双层时是该层总秒数的基数，最终片长 = 该层预算 / `slices_effective`（`campaign_set.rs:1279-1288`） | `main.rs:241-242`、`campaign_driver.rs:52-61` |
+| `--slices <N>` | **1** | 每层切几片；1 = 一整片（历史行为），>1 才有 plateau 空间。实际片数被钳过：`slices_effective = clamp(该层预算 / 片长下限, 3, slices)`，其中片长下限 = `min(FF_MIN_SLICE_SECS=1200, 该层预算/2)`、`floor_slices = min(3, slices)`（公式与推论见 §3.5、§5.1） | `main.rs:244-245`、`main.rs:570`、`campaign_set.rs:1273-1288` |
 | `--agent-epochs <N>` | preset（16 / 18） | 单个专家会话最大 epoch | `main.rs:246-247` |
 | `--manager-epochs <N>` | preset（14 / 16） | Manager 最大 epoch | `main.rs:248-249` |
 | `--max-round-tokens <N>` | preset（3,000,000 / 6,000,000） | 一轮 token 硬上限；**0 = 不设上限** | `main.rs:250-252`、`orchestrator.rs:11386-11400` |
 | `--crate-version <SEMVER>` | 无 | 写进 findings 账本（不能叫 `--version`） | `main.rs:253-255` |
 | `--commit <SHA>` | 无 | 显式 provenance；缺省用 `--src` 内容 sha256 | `main.rs:256-258`、`campaign_driver.rs:866-869` |
-| `--total-budget <N>` | 无 | 跨轮 token 总预算，用尽后显式停止并写 report | `main.rs:259-261`、`campaign_driver.rs:1235-1264` |
+| `--total-budget <N>` | 无 | 跨轮 token 总预算：每轮结束后用 `sum_round_tokens` 累加各轮 `round_report.json` 的 tokens，`used >= budget` 即写 marker（`continued=false`、`reason=budget_exhausted`）+ `report.md` 并返回停止。**它不参与轮数推导**（轮数只看 `--total-secs`），是运行期刹车 | `main.rs:259-261`、`campaign_driver.rs:3350`、`:1381-1410` |
 
 preset 的真实数值（`campaign_driver.rs:3309-3316`）：
 
@@ -345,6 +345,8 @@ preset 的真实数值（`campaign_driver.rs:3309-3316`）：
 "campaign" => (k=8, fuzz_secs=600, agent_epochs=18, manager_epochs=16, max_round_tokens=6_000_000)
 None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
 ```
+
+> 两个推导公式（源码同源，细节见 §3.5 / §5.1 / §6）：**轮数** ≈ `--total-secs / (--fuzz-secs + 240)`（`campaign_driver.rs:52-61`）；**一层的片数** = `clamp(该层预算 / 片长下限, 3, --slices)`（`campaign_set.rs:1273-1288`）。
 
 #### `ff agent-round`（单轮，`crates/ff-cli/src/main.rs:131-163`）
 
@@ -616,7 +618,7 @@ slices_effective = max(budget/min_slice_d, floor_slices).min(spec.slices)   (:12
 - `judge_plateau` 的第一条就是"有效片 < 2 → `Insufficient("切片不足2片")`"（`campaign_set.rs:231-234`）。1 片永远进不了 `Saturated`。
 - driver 的硬门 `unplateaued_slots` 只认 `saturated*` 前缀（`campaign_driver.rs:3366-3382`），因此 `Insufficient` 会被当成"未收敛"。
 - 对 C 目标（`FF_REQUIRE_PLATEAU` 默认开）结果就是：**只要该轮有 measured 槽、且 `state/plateau.json` 里存的不是 `saturated*`，本轮就一定被判 `degraded / plateau_unreached`，写不出 `status=complete`**（`campaign_driver.rs:1289-1304`）。反例（不触发该门的轮次）是「一个 measured 槽都没有」：此时 `state/plateau.json` 是空对象，`unplateaued_slots` 返回 `None`（`:3366-3382`），门不生效。
-- **但"degraded"不等于"重跑"**：`plateau_unreached` 被归类为 `DegradedKind::Progressing`（`:3439`，注释明确"这不是失败，还在长"），`can_continue = true`（`:1328`），marker 写 `status=degraded, continued=true`（`:1340-1365`）。续跑的可复用判据是 `complete || (degraded && continued)`（`:1010-1011`），所以**下一次运行会跳过这些轮次，不会归档重跑**。真实后果更值得注意：`Progressing` **不消耗任何 streak**（`:1376-1378`），链不会停，会一路烧到 `--total-secs` / `--total-budget`；而 `completed_rounds` 只数 complete（`:836-855`），报告会出现「轮数 N（complete 0）」、分母也可能一直没能冻结（`frozen_denominator` 只在某轮目录里存在 `coverage/denominator.json` 时被设置，`:1014-1019`、`:1192-1197`）。**要停就显式设 `--total-budget`（或 `--total-secs` 到期）。**
+- **但"degraded"既不该重跑，也不等于"完成"**：`plateau_unreached` 被归类为 `DegradedKind::Progressing`（`:3619`，注释明确"这不是失败，还在长"，`:3521`），`can_continue = true`（`:1474`），marker 写 `status=degraded, continued=true`（`:1486-1516`）。于是它落进三态里的**推进**（`RoundOutcome::Advanced`，`:873-881`）：续跑判据 `RoundOutcome::moved_on()` 为真，**下一次运行会跳过这些轮次，不会归档重跑**（`:1137-1163`）。真实后果更值得注意：`Progressing` **不消耗任何 streak**（`:1518-1524`），链不会停，会一路烧到 `--total-secs` / `--total-budget`；而报告抬头是「轮数: N（完成 X / 推进 Y / 失败 Z）」（N = 轮目录数，`:1809-1825`），这些轮只进"推进"、不进"完成"，所以会出现「完成 0 / 推进 N」——**`rounds_advanced` 不是成功数**（`round_tally` `:954-964`）。分母也可能一直没能冻结（`frozen_denominator` 只在某轮目录里存在 `coverage/denominator.json` 时被设置，`:1100`、`:1156-1161`、`:1338-1344`）。**要停就显式设 `--total-budget`（或 `--total-secs` 到期）。**
 
 反过来，要让 plateau 有结论，必须让某层预算够切成 ≥2 片。由于 `min_slice_d` 会被 `budget/2` 夹住，**总预算 ≤2400s 时 `budget/min_slice_d` 恒为 2**，于是 `--slices ≥3` 会被 `floor_slices=3` 抬到 3 片（每片 `budget/3`）。所以：
 
