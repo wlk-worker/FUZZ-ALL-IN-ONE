@@ -1946,6 +1946,54 @@ pub fn read_explore_marker(round_root: &std::path::Path) -> Option<(String, Stri
 /// 结果：`nm libheif.a | grep -c __ubsan` = **0**，整类 UB 漏洞在 4 轮里完全不可见。
 ///
 /// 这条校验与目标无关：任何 C/C++ 构建，`nm` 一问就知道 sanitizer 有没有落地。
+/// 统计静态库/动态库里**已定义**的某前缀符号数量（`nm` 一次成型）。
+///
+/// 用于"UBSan 到底有没有落地"这类判据：GPAC 实测产物里
+/// `__asan_init 400 / __sanitizer_cov 2775 / __ubsan 0` —— 只查 ASan/覆盖率
+/// 会让"没编 UBSan"的库过关。
+fn count_defined_symbol(lib: &std::path::Path, prefix: &str) -> usize {
+    let Ok(out) = std::process::Command::new("nm")
+        .args(["--defined-only"])
+        .arg(lib)
+        .output()
+    else {
+        return 0;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| {
+            let mut it = l.split_whitespace();
+            let (Some(_), Some(ty), Some(name)) = (it.next(), it.next(), it.next()) else {
+                return false;
+            };
+            ty != "U" && name.starts_with(prefix)
+        })
+        .count()
+}
+
+/// 产物里的 DWARF 版本最大值（读不到返回 None）。
+///
+/// 为什么需要：clang 默认 DWARF5，而 Ubuntu 22.04 的 GNU ld 2.38 在打印
+/// undefined 诊断时会读 `.debug_info` 并报 `FORM 0x23` —— 版本必须在构建期
+/// 就挡住，而不是等链接期看一条与结论无关的错误。
+fn dwarf_version_max(lib: &std::path::Path) -> Option<u32> {
+    let out = std::process::Command::new("readelf")
+        .args(["--debug-dump=info"])
+        .arg(lib)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut max = 0u32;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Version:") {
+            if let Ok(v) = rest.trim().parse::<u32>() {
+                max = max.max(v);
+            }
+        }
+    }
+    if max == 0 { None } else { Some(max) }
+}
+
 pub fn verify_build_artifacts(
     src: &std::path::Path,
     want_ubsan: bool,
@@ -2004,6 +2052,32 @@ pub fn verify_build_artifacts(
                 libs[0].file_name().and_then(|s| s.to_str()).unwrap_or("?"),
                 script.file_name().and_then(|s| s.to_str()).unwrap_or("?")
             ));
+        }
+    }
+
+    // ②b **产物必须是本次构建**（2026-11-23 GPAC 实测）：
+    // 脚本被改过但对象没重建时，.a 的 mtime 会晚于脚本（脚本先写、后构建），
+    // 于是"库比脚本旧"查不出来；但产物里会缺 UBSan/DWARF4。这里补两条硬断言。
+    let primary = libs.first().cloned();
+    if let Some(lib) = primary.as_ref() {
+        if want_ubsan {
+            let ub = count_defined_symbol(lib, "__ubsan");
+            if ub == 0 {
+                return Err(format!(
+                    "产物里没有 __ubsan 符号（{}）：库很可能没重建或用旧对象复用。\
+                     修法：删除 build/*.o 与 lib*.a 后重跑 build.sh（UBSan 未落地时 fuzz 结果不可信）。",
+                    lib.display()
+                ));
+            }
+        }
+        if let Some(v) = dwarf_version_max(lib) {
+            if v > 4 {
+                return Err(format!(
+                    "产物 DWARF 版本 = {v}（>4）：GNU ld 2.38 读不了（会报 FORM 0x23）。\
+                     修法：构建脚本加 -gdwarf-4 后重编（{}）。",
+                    lib.display()
+                ));
+            }
         }
     }
 
