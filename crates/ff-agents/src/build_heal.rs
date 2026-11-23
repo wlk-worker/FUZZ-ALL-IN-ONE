@@ -649,6 +649,19 @@ pub fn library_artifact_ok(src: &Path) -> bool {
         }
     }
     let Some((_, archive)) = best else { return false };
+    // 必须是**本次构建**产出的（比脚本新）；否则可能是上一次的残留
+    let script = src.join("build").join("build.sh");
+    let newer = match (std::fs::metadata(&archive), std::fs::metadata(&script)) {
+        (Ok(a), Ok(s)) => match (a.modified(), s.modified()) {
+            (Ok(am), Ok(sm)) => am >= sm,
+            _ => true,
+        },
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    };
+    if !newer {
+        return false;
+    }
     // 抽首个成员检查插桩符号（ar 解一个成员 ~ 1s，可接受）
     let out = std::process::Command::new("sh")
         .arg("-c")

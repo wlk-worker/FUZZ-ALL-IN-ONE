@@ -4444,7 +4444,8 @@ impl RoundDispatcher {
         }
         // 每类自愈各需一次重试（FORTIFY 撞名、脚本自检误判、可选后端），
         // 3 次会在"刚修完 A 又撞 B"时提前耗尽（2026-11-23 GPAC 实测）。
-        for attempt in 1..=6u32 {
+        const MAX_HEAL_ATTEMPTS: u32 = 6;
+        for attempt in 1..=MAX_HEAL_ATTEMPTS {
             let attempt_started = std::time::SystemTime::now();
             let cmd = crate::build_heal::build_command(script, &build_dir);
             let spec = crate::tool::ShellSpec {
@@ -4535,6 +4536,17 @@ impl RoundDispatcher {
                                 }
                             }
                         }
+                        // **产物已就绪就以产物为准**（2026-11-23 GPAC 实测）：
+                        // 库 322 MB、插桩齐全、mtime 比脚本新，但脚本尾部自检
+                        // 因为路径猜错 + 顶层 continue 而 exit 1。这种"假失败"
+                        // 必须以产物定义成功，否则永远过不去（自愈顺序也救不了）。
+                        if crate::build_heal::library_artifact_ok(&self.ctx.src) {
+                            tracing::warn!(
+                                exit = o.status,
+                                "build.sh exit≠0，但静态库已重新生成且带插桩 → 视为构建成功（以产物为准）"
+                            );
+                            return Ok(());
+                        }
                         return Err(format!(
                             "build.sh 失败（exit={}，第 {attempt} 次尝试，无可关闭的可选后端）",
                             o.status
@@ -4554,8 +4566,12 @@ impl RoundDispatcher {
                 Err(e) => return Err(format!("build.sh 执行失败: {e}")),
             }
         }
+        if crate::build_heal::library_artifact_ok(&self.ctx.src) {
+            tracing::warn!("自愈循环耗尽，但静态库已就绪且带插桩 → 视为构建成功");
+            return Ok(());
+        }
         Err(format!(
-            "build.sh 自愈 3 次后仍失败（已关闭后端 {disabled:?}）"
+            "build.sh 自愈 {MAX_HEAL_ATTEMPTS} 次后仍失败（已关闭后端 {disabled:?}）"
         ))
     }
 
