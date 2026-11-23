@@ -865,6 +865,15 @@ fn replay_with_timeout(
         }
         None => Command::new(binary),
     };
+    // **独立进程组**（2026-11-23 实测）：libFuzzer 在 fork 模式下会再 fork，
+    // 只 kill 直接子进程会留下孤儿（现场：父进程被看门狗 exit(71) 杀掉后，
+    // 一个 harness 子进程 100% CPU 继续重放超时样本 2 分 46 秒）。
+    // 建组后 `kill(-pid)` 能把整棵树带走。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     let mut child = match cmd
         .arg(artifact)
         .stdin(Stdio::null())
@@ -908,6 +917,14 @@ fn replay_with_timeout(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    // 杀整组（含 fork 出来的后代），再回收
+                    #[cfg(unix)]
+                    unsafe {
+                        let pgid = child.id() as i32;
+                        if pgid > 0 {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     // **超时不能算"没复现"**：那是重放环境的问题，不是崩溃性质的问题
@@ -996,6 +1013,15 @@ pub fn confirm_crash_artifacts(
             .and_then(|v| v.parse().ok())
             .unwrap_or(60),
     );
+    // **确认阶段总预算**（2026-11-23 实测）：47 个 artifact × 3 次 × 60s 最坏 2.5 小时，
+    // 会把整轮拖到看门狗超时。超预算的 artifact 不丢弃，记 `Unverified` 保留证据。
+    let budget = std::time::Duration::from_secs(
+        std::env::var("FF_CRASH_CONFIRM_BUDGET_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300),
+    );
+    let started = std::time::Instant::now();
     let mut confirmed = Vec::new();
     let mut suspected = Vec::new();
     let Ok(rd) = std::fs::read_dir(artifact_root) else {
@@ -1029,6 +1055,14 @@ pub fn confirm_crash_artifacts(
             tracing::info!(
                 artifact = %art.display(),
                 "资源类 artifact：跳过 3 次崩溃重放确认（DoS 证据按资源类记账）"
+            );
+            suspected.push((art.clone(), CrashVerdict::Unverified));
+            continue;
+        }
+        if started.elapsed() >= budget {
+            tracing::warn!(
+                artifact = %name,
+                "确认预算用尽：剩余 artifact 记 Unverified（证据保留，不做 3 次重放）"
             );
             suspected.push((art.clone(), CrashVerdict::Unverified));
             continue;

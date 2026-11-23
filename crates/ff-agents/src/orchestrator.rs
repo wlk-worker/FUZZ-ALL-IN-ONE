@@ -4131,12 +4131,28 @@ pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
                 last = tail;
             }
             // 默认 600s：spawn→join 之间本来就要 1–2 分钟，60s 会每轮误报。
-            let limit: u32 = std::env::var("FF_STALL_SECS")
+            let mut limit: u32 = std::env::var("FF_STALL_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
                 .filter(|n| *n >= 30)
                 .map(|n| n / 10)
                 .unwrap_or(60);
+            // **阶段预算**（2026-11-23 实测）：progress.jsonl 只有 fanout 阶段写，
+            // campaign 阶段（切片/确认/覆盖率）一行都不写 → post-fanout 静默
+            // ≥2×limit 就被 exit(71) 杀掉，与是否真卡死无关
+            // （现场：16 个资源类 artifact × 3 次 × 60s = 2880s 的重放被误判成卡死）。
+            // 现在跑长阶段的一方写 `state/phase_allowance.json`（`allow_secs`），
+            // 看门狗取两者较大值；阶段结束删除该文件即恢复默认。
+            if let Ok(text) = std::fs::read_to_string(root.join("state/phase_allowance.json")) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(allow) = v.get("allow_secs").and_then(|x| x.as_u64()) {
+                        let ticks = ((allow / 10) as u32).clamp(limit, 60 * 60 * 24);
+                        if ticks > limit {
+                            limit = ticks;
+                        }
+                    }
+                }
+            }
             if quiet < limit {
                 continue;
             }
@@ -9872,6 +9888,14 @@ impl RoundDispatcher {
     }
 
     async fn run_campaign_set(&self) -> Result<String, String> {
+        // 阶段预算守卫：函数返回（含 Err）即删除，避免预算泄漏到下个阶段。
+        struct AllowanceGuard(std::path::PathBuf);
+        impl Drop for AllowanceGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = AllowanceGuard(self.ctx.env.root().join("state/phase_allowance.json"));
         let runner = match &self.campaign {
             Some(r) => Arc::clone(r),
             None => {
@@ -9883,6 +9907,24 @@ impl RoundDispatcher {
         };
         self.campaign_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // **告诉看门狗"现在是长阶段"**（2026-11-23 实测）：campaign 阶段
+        // （切片 / 崩溃确认 / 覆盖率）不写 progress.jsonl，静默 ≥2×600s 就会被
+        // 判卡死 exit(71)。现场：16 个资源类 artifact × 3 次 × 60s = 2880s 重放
+        // 被误杀，整轮 findings 归零。这里按"执行器派活超时"给足预算，
+        // 阶段结束（无论成败）删除该文件恢复默认。
+        let allowance_path = self.ctx.env.root().join("state/phase_allowance.json");
+        let _ = std::fs::create_dir_all(
+            allowance_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+        );
+        let budget_secs = 7200u64;
+        let _ = std::fs::write(
+            &allowance_path,
+            serde_json::to_vec(&serde_json::json!({
+                "allow_secs": budget_secs,
+                "phase": "campaign",
+            }))
+            .unwrap_or_default(),
+        );
         // 确定性 Seed/Dictionary 组件：源码字面量 -> dictionary/tokens.dict，
         // 通用边界输入 -> seeds/。全程无 LLM。
         let seed_root = self.ctx.env.root();
