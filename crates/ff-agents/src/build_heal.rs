@@ -662,18 +662,26 @@ pub fn library_artifact_ok(src: &Path) -> bool {
     if !newer {
         return false;
     }
-    // 抽首个成员检查插桩符号（ar 解一个成员 ~ 1s，可接受）
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "m=$(ar t {a} 2>/dev/null | head -1); [ -n \"$m\" ] && ar p {a} \"$m\" 2>/dev/null | nm - 2>/dev/null | grep -cE '__sanitizer_cov|__asan_' || true",
-            a = sh_quote(&archive.to_string_lossy())
-        ))
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().map(|n| n > 0).unwrap_or(false),
+    // 抽首个成员检查插桩符号（ar 解一个成员 ~ 1s，可接受）。
+    // **不能 `| nm -`**：`nm` 把 "-" 当文件名而不是 stdin（2026-11-23 实测，
+    // 这会让检查恒为 0 → 明明插桩齐全也判失败）。必须落成临时文件再 nm。
+    let tmp = std::env::temp_dir().join(format!("ff_art_{}.o", std::process::id()));
+    let script_cmd = format!(
+        "m=$(ar t {a} 2>/dev/null | head -1); [ -z \"$m\" ] && exit 3; ar p {a} \"$m\" > {t} 2>/dev/null || exit 4; nm {t} 2>/dev/null | grep -cE '__sanitizer_cov|__asan_' || true",
+        a = sh_quote(&archive.to_string_lossy()),
+        t = sh_quote(&tmp.to_string_lossy())
+    );
+    let out = std::process::Command::new("sh").arg("-c").arg(script_cmd).output();
+    let ok = match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .map(|n| n > 0)
+            .unwrap_or(false),
         Err(_) => false,
-    }
+    };
+    let _ = std::fs::remove_file(&tmp);
+    ok
 }
 
 /// 摘掉 build.sh 尾部的自检段（从 verify 标记到文件末）。
