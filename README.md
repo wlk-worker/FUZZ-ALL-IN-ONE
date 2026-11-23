@@ -50,10 +50,10 @@ target 目录请指向 /tmp（见 PROGRESS.md 的坑位说明）。
 ./target/release/ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
   --base ~/runs/demo --preset smoke --total-secs 600
 
-# 真跑档：多切片 + 长片长才可能拿到 plateau 判定；--total-budget 是钱的兜底
+# 真跑档（默认 k=4 / token 不设上限 / fuzz 墙钟约 2 小时）；
+# 想启用收敛判据必须给 --slices ≥2（判据要"连续两片"，默认 1 片永远 insufficient）
 ./target/release/ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
-  --base ~/runs/demo --preset campaign --slices 3 --fuzz-secs 1800 \
-  --total-secs 28800 --total-budget 60000000
+  --base ~/runs/demo --preset campaign --slices 3 --total-secs 28800
 ```
 
 `ff campaign` 每轮自动做这些事，不需要手工敲：

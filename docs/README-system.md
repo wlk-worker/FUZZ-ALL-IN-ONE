@@ -328,12 +328,12 @@ orchestrator 侧的前置：`ensure_coverage_digest` 必须先有 `coverage/deno
 | `--base <PATH>` | 必填 | 运行根目录；`r1..rN` 建在其下，重复执行即续跑 | `main.rs:231-232` |
 | `--total-secs <N>` | 无（无限进化） | 总时长；轮数 ≈ `total_secs / (fuzz_secs + 240)`，再 `max(1)`、`min(1000)`（`planned_rounds_from`）。**这是唯一的轮数口径**：显示、`report.md`、循环守卫同源 | `main.rs:233-235`、`campaign_driver.rs:45-61`、`:1112-1127` |
 | `--preset <NAME>` | **必填**（2026-11-24 起） | `smoke` 或 `campaign`，覆盖 k/fuzz_secs/epochs/tokens。不写会直接报错：旧行为是隐式按 smoke 跑（60s/轮、1 片），结构性无法收敛 | `main.rs:236-240`、`campaign_driver.rs`、`resolve_preset` |
-| `--k <N>` | preset（8） | 本轮并行路数，硬上限 12（clap 范围 1..=12） | `main.rs:239-240` |
-| `--fuzz-secs <N>` | preset（smoke 60 / campaign 600） | 每路每片秒数。两处起作用：① 进轮数公式的分母 `(fuzz_secs + 240)`（`campaign_driver.rs:52-61`）；② 双层时是该层总秒数的基数，最终片长 = 该层预算 / `slices_effective`（`campaign_set.rs:1279-1288`） | `main.rs:241-242`、`campaign_driver.rs:52-61` |
+| `--k <N>` | preset（**4**，2026-11-24 起） | 本轮并行路数，硬上限 12（clap 范围 1..=12） | `main.rs:239-240` |
+| `--fuzz-secs <N>` | preset（smoke 60 / campaign **28,260** = 墙钟约 2 小时） | 每路每片秒数。两处起作用：① 进轮数公式的分母 `(fuzz_secs + 240)`（`campaign_driver.rs:52-61`）；② 双层时是该层总秒数的基数，最终片长 = 该层预算 / `slices_effective`（`campaign_set.rs:1279-1288`） | `main.rs:241-242`、`campaign_driver.rs:52-61` |
 | `--slices <N>` | **1** | 每层切几片；1 = 一整片（历史行为），>1 才有 plateau 空间。实际片数被钳过：`slices_effective = clamp(该层预算 / 片长下限, 3, slices)`，其中片长下限 = `min(FF_MIN_SLICE_SECS=1200, 该层预算/2)`、`floor_slices = min(3, slices)`（公式与推论见 §3.5、§5.1） | `main.rs:244-245`、`main.rs:570`、`campaign_set.rs:1273-1288` |
 | `--agent-epochs <N>` | preset（16 / 18） | 单个专家会话最大 epoch | `main.rs:246-247` |
 | `--manager-epochs <N>` | preset（14 / 16） | Manager 最大 epoch | `main.rs:248-249` |
-| `--max-round-tokens <N>` | preset（3,000,000 / 6,000,000） | 一轮 token 硬上限；**0 = 不设上限** | `main.rs:250-252`、`orchestrator.rs:11386-11400` |
+| `--max-round-tokens <N>` | preset（**0 = 不设上限**，2026-11-24 起） | 一轮 token 硬上限 | `main.rs:250-252`、`orchestrator.rs:11386-11400` |
 | `--crate-version <SEMVER>` | 无 | 写进 findings 账本（不能叫 `--version`） | `main.rs:253-255` |
 | `--commit <SHA>` | 无 | 显式 provenance；缺省用 `--src` 内容 sha256 | `main.rs:256-258`、`campaign_driver.rs:866-869` |
 | `--total-budget <N>` | 无 | 跨轮 token 总预算：每轮结束后用 `sum_round_tokens` 累加各轮 `round_report.json` 的 tokens，`used >= budget` 即写 marker（`continued=false`、`reason=budget_exhausted`）+ `report.md` 并返回停止。**它不参与轮数推导**（轮数只看 `--total-secs`），是运行期刹车 | `main.rs:259-261`、`campaign_driver.rs:3350`、`:1381-1410` |
@@ -346,10 +346,15 @@ orchestrator 侧的前置：`ensure_coverage_digest` 必须先有 `coverage/deno
 preset 的真实数值（`campaign_driver.rs:3620-3627`）：
 
 ```rust
-"smoke"    => (k=8, fuzz_secs=60,  agent_epochs=16, manager_epochs=14, max_round_tokens=3_000_000)
-"campaign" => (k=8, fuzz_secs=600, agent_epochs=18, manager_epochs=16, max_round_tokens=6_000_000)
-None       => (8, 60, 16, 14, 3_000_000)   // main.rs:499
+// 2026-11-24 起（k=4 / token 无上限 / campaign 墙钟 2 小时）
+"smoke"    => (k=4, fuzz_secs=60,     agent_epochs=16, manager_epochs=14, max_round_tokens=0)
+"campaign" => (k=4, fuzz_secs=28_260, agent_epochs=18, manager_epochs=16, max_round_tokens=0)
+None       => 报错（--preset 必填，见 resolve_preset）
 ```
+
+`fuzz_secs=28_260` 的来历（`ff-core/src/budget.rs::plan_budget`）：
+`global = min(28260/4,180) = 180`、`per_sp = (28260−180)/4 = 7020`、
+墙钟 = `global + per_sp = 7200s = 2 小时`（两层串行、SP 4 路并行）。
 
 > 两个推导公式（源码同源，细节见 §3.5 / §5.1 / §6）：**轮数** ≈ `--total-secs / (--fuzz-secs + 240)`（`campaign_driver.rs:52-61`）；**一层的片数** = `clamp(该层预算 / 片长下限, 3, --slices)`（`campaign_set.rs:1273-1288`）。
 
