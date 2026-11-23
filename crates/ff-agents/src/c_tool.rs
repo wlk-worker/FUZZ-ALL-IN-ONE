@@ -412,6 +412,36 @@ pub struct BuildScriptTool {
     nm: Option<PathBuf>,
 }
 
+/// 把解析出的链接参数追加到 `facts.json.link_flags`（幂等、去重）。
+///
+/// 写回单一事实源是刻意的：harness 链接与覆盖率链接都读 facts，
+/// 只重试不写回 = 下一轮还得再跳一次同样的舞。
+fn append_link_flags(build_dir: &std::path::Path, add: &[String]) -> Result<(), String> {
+    let path = build_dir.join("facts.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("读 {}: {e}", path.display()))?;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 facts.json: {e}"))?;
+    let arr = v
+        .get_mut("link_flags")
+        .and_then(|x| x.as_array_mut())
+        .ok_or_else(|| "facts.json 缺 link_flags".to_string())?;
+    let mut existing: Vec<String> = arr
+        .iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+        .collect();
+    for f in add {
+        if !existing.contains(f) {
+            existing.push(f.clone());
+        }
+    }
+    *arr = existing.into_iter().map(serde_json::Value::String).collect();
+    let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("写临时文件: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 facts.json: {e}"))?;
+    Ok(())
+}
+
 impl BuildScriptTool {
     pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>, nm: Option<PathBuf>) -> Self {
         Self { sb, runner, nm }
