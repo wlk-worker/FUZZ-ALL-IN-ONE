@@ -158,8 +158,11 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
     parts.push(source.display().to_string());
     // 共享内存镜像运行时：崩溃前把输入落到 /dev/shm（栈溢出时唯一能拿到输入的办法）。
     // 找不到源文件就跳过 —— 可选机制不能让 harness 编不过。
-    if let Some(m) = mirror_runtime_source() {
-        parts.push(m.display().to_string());
+    // **mirror 必须永远带**：`inject_mirror_record` 是无条件注入调用的，
+    // 少链一个就是 undefined reference。物化失败 → 硬错误标记。
+    match mirror_runtime_source() {
+        Some(m) => parts.push(m.display().to_string()),
+        None => return format!("{} -ff-runtime-materialize-failed", compiler.display()),
     }
     // **guard page 输入包装**（2026-11-23 通用改动）：把 LLM 写的
     // `LLVMFuzzerTestOneInput` 重命名为 body，由 ffz_guard.c 提供真入口。
@@ -199,17 +202,7 @@ pub fn oracle_enabled() -> bool {
 
 /// `ffz_oracle.h` 的位置（与 guard/mirror 同一套候选路径）。
 pub fn oracle_header_source() -> Option<std::path::PathBuf> {
-    let mut cands: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        cands.push(std::path::Path::new(&manifest).join("../ff-exec/src/ffz_oracle.h"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            cands.push(dir.join("ffz_oracle.h"));
-        }
-    }
-    cands.push(std::path::PathBuf::from("/usr/share/rustfuzz/ffz_oracle.h"));
-    cands.into_iter().find(|p| p.is_file())
+    materialize_embedded("ffz_oracle.h", include_str!("../../ff-exec/src/ffz_oracle.h"))
 }
 
 /// `guard page` 输入包装是否启用（默认启用，`FF_GUARD_INPUT=0` 关闭）。
@@ -223,17 +216,7 @@ pub fn guard_input_enabled() -> bool {
 
 /// `ffz_guard.c` 的位置（与 `ffz_mirror.c` 同一套候选路径）。
 pub fn guard_runtime_source() -> Option<std::path::PathBuf> {
-    let mut cands: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        cands.push(std::path::Path::new(&manifest).join("../ff-exec/src/ffz_guard.c"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            cands.push(dir.join("ffz_guard.c"));
-        }
-    }
-    cands.push(std::path::PathBuf::from("/usr/share/rustfuzz/ffz_guard.c"));
-    cands.into_iter().find(|p| p.is_file())
+    materialize_embedded("ffz_guard.c", include_str!("../../ff-exec/src/ffz_guard.c"))
 }
 
 /// 共享内存镜像运行时的 C 源文件位置。
@@ -241,17 +224,26 @@ pub fn guard_runtime_source() -> Option<std::path::PathBuf> {
 /// 依次找：仓库内 `crates/ff-exec/src/ffz_mirror.c`、可执行文件同目录旁、`/usr/share/rustfuzz/`。
 /// 找不到返回 `None`，镜像机制静默不启用（不能因为可选机制让 harness 编不过）。
 pub fn mirror_runtime_source() -> Option<std::path::PathBuf> {
-    let mut cands: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        cands.push(std::path::Path::new(&manifest).join("../ff-exec/src/ffz_mirror.c"));
+    materialize_embedded("ffz_mirror.c", include_str!("../../ff-exec/src/ffz_mirror.c"))
+}
+
+/// 把内嵌的 C 运行时物化到进程级临时目录（内容不变就不重写）。
+///
+/// 为什么（2026-11-23 GPAC 实测）：原来靠 `CARGO_MANIFEST_DIR`（**只在 build script
+/// 里存在的环境变量**）、`<exe_dir>/ffz_*.c`、`/usr/share/rustfuzz` 三处找源文件，
+/// 运行时全部落空 → 三个 finder 都返回 None；而注入端（`-D` 与
+/// `inject_mirror_record`）是**无条件**写调用的 → harness 链接报
+/// `undefined reference to ffz_mirror_record` / `LLVMFuzzerTestOneInput`。
+///
+/// 现在源文件编译期内嵌、运行期物化；物化失败返回 None → 调用方当作硬错误。
+fn materialize_embedded(name: &str, content: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("rustfuzz-runtime");
+    std::fs::create_dir_all(&dir).ok()?;
+    let p = dir.join(name);
+    if !p.is_file() {
+        std::fs::write(&p, content).ok()?;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            cands.push(dir.join("ffz_mirror.c"));
-        }
-    }
-    cands.push(std::path::PathBuf::from("/usr/share/rustfuzz/ffz_mirror.c"));
-    cands.into_iter().find(|p| p.is_file())
+    Some(p)
 }
 
 /// `compile_and_check_harness`：把 agent 写的 body 包成 TU，编译成 libFuzzer 二进制。
