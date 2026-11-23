@@ -427,7 +427,42 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
 /// 只陈述**盘上有什么**（种类、数量、体积、代表路径），不判责任归属：
 /// 资源类证据的责任（库违约 vs 调用方违约）仍需人工核对，与第三节口径一致。
 fn render_resource_artifacts(base: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(base.join("resource_artifacts.json")).ok()?;
+    // **写者在轮目录，读者在 base**（2026-11-23 审计阻断 2）：orchestrator 写的是
+    // `<base>/r<N>/resource_artifacts.json`，旧实现只读 `<base>/` 根 →
+    // 生产环境永远返回 None（单测之所以绿，是因为测试把文件造在了 base）。
+    // 顺序：base 根 → 最新的 r*/ → attempts/*/。
+    fn find_resource_file(dir: &Path, depth: u8) -> Option<std::path::PathBuf> {
+        let p = dir.join("resource_artifacts.json");
+        if p.is_file() {
+            return Some(p);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let mut rounds: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .map(|n| {
+                            let n = n.to_string_lossy();
+                            n.starts_with('r') || n == "attempts"
+                        })
+                        .unwrap_or(false)
+            })
+            .collect();
+        rounds.sort();
+        for r in rounds.iter().rev() {
+            if let Some(p) = find_resource_file(r, depth - 1) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    let path = find_resource_file(base, 2)?;
+    let text = std::fs::read_to_string(&path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let items = v.get("items")?.as_array()?;
     if items.is_empty() {
@@ -512,6 +547,27 @@ mod tests {
         let d = b.join(round).join("findings");
         std::fs::create_dir_all(&d).expect("dir");
         std::fs::write(d.join(name), serde_json::to_vec(v).expect("json")).expect("write");
+    }
+
+    /// 回归（2026-11-23 审计阻断 2）：资源文件写在**轮目录**，读者必须能找到。
+    /// 旧实现只读 `<base>/resource_artifacts.json` → 生产环境永远是 None。
+    #[test]
+    fn resource_artifacts_found_in_round_dir() {
+        let b = base("res-round");
+        let rd = b.join("r2");
+        std::fs::create_dir_all(&rd).unwrap();
+        std::fs::write(
+            rd.join("resource_artifacts.json"),
+            serde_json::to_vec(&json!({
+                "round": 2, "timeout": 1, "oom": 0,
+                "items": [{"slot":"0001","kind":"timeout","path":"/x/timeout-z","bytes":8}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let md = render(&b, &[]);
+        assert!(md.contains("timeout-z"), "必须从轮目录读到：{md}");
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     /// 回归（2026-11-23 审计 P7）：资源类证据必须有消费者。

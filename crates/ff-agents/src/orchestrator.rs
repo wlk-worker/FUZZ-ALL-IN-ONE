@@ -4111,6 +4111,37 @@ pub fn trace_step(root: &std::path::Path, step: &str, detail: &str) {
 ///
 /// 现场只有进程自己，读 `/proc/self/task/*/{comm,stat,wchan}` **不需要 ptrace**，
 /// 足以区分"futex 等待"还是"文件系统等待"。只启动一次。
+/// 看门狗判据（纯函数，可单测）。
+///
+/// 语义必须与旧实现一致：**第一次到 limit 只报警，第二次到 2×limit 才中止**。
+/// 2026-11-23 审计阻断 1：我重写时把第二个窗口删了，`alarmed` 之后下一 tick
+/// （+10s）就 exit(71) → 容差从 1200s 塌成 610s，比原 bug 更激进
+/// （合法的 900s harness 会话/1200s 编译都会被杀，而它们不写 progress.jsonl）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StallAction {
+    /// 还在容忍窗口内
+    Quiet,
+    /// 到 limit：写 stall.json（只报一次）
+    Alarm,
+    /// 到 2×limit 仍无进度：清理子进程后中止
+    Abort,
+}
+
+pub(crate) fn stall_action(quiet_s: u64, limit_s: u64, alarmed: bool) -> StallAction {
+    if quiet_s < limit_s {
+        return StallAction::Quiet;
+    }
+    if !alarmed {
+        return StallAction::Alarm;
+    }
+    if quiet_s >= limit_s.saturating_mul(2) {
+        StallAction::Abort
+    } else {
+        // 宽限窗口内：不重复报警、也不中止
+        StallAction::Quiet
+    }
+}
+
 pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if STARTED.set(()).is_err() {
@@ -4159,10 +4190,11 @@ pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
             }
             let limit_s = env_limit().max(allow.unwrap_or(0));
             let quiet_s = last_change.elapsed().as_secs();
-            if quiet_s < limit_s {
+            let action = stall_action(quiet_s, limit_s, alarmed);
+            if action == StallAction::Quiet {
                 continue;
             }
-            if !alarmed {
+            if action == StallAction::Alarm {
                 let mut tasks = Vec::new();
                 if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
                     for e in rd.flatten() {
@@ -4222,7 +4254,7 @@ pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
                 last = %last,
                 quiet_secs = quiet_s,
                 limit_secs = limit_s,
-                "连续两个周期无进度：判定卡死，杀掉子进程后中止本次 agent-round"
+                "静默超过 2×阈值：判定卡死，杀掉子进程后中止本次 agent-round"
             );
             // **exit 前必须杀子进程树**（2026-11-23 审计 P3）：现场父进程被
             // exit(71) 杀掉后，replay 子进程 ppid 变 init、100% CPU 继续跑 2 分 46 秒。
@@ -4246,11 +4278,28 @@ pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
                     if ppid != Some(me) {
                         continue;
                     }
-                    let _ = std::process::Command::new("kill")
-                        .arg("-9")
-                        .arg(pid.to_string())
-                        .status();
-                    killed += 1;
+                    // **杀整组**：replay 子进程现在有独立进程组（fork 出来的
+                    // libFuzzer 后代在同一组里），只杀 leader 会留新孤儿。
+                    // 用 `--` 明确分隔，避免 `-pid` 被当成选项（旧注释里的坑）。
+                    let ok = std::process::Command::new("kill")
+                        .args(["-9", "--"])
+                        .arg(format!("-{pid}"))
+                        .status()
+                        .map(|st| st.success())
+                        .unwrap_or(false);
+                    // 组杀失败再退回单 pid（至少带走 leader）
+                    let ok = ok
+                        || std::process::Command::new("kill")
+                            .args(["-9", "--"])
+                            .arg(pid.to_string())
+                            .status()
+                            .map(|st| st.success())
+                            .unwrap_or(false);
+                    if ok {
+                        killed += 1;
+                    } else {
+                        tracing::warn!(pid, "看门狗清理子进程失败");
+                    }
                 }
             }
             if killed > 0 {
@@ -11580,6 +11629,24 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-23 审计阻断 1）：容差必须是 2×limit。
+    /// 我重写时删掉了第二个窗口 → 620s 就杀，比原 bug 更激进。
+    #[test]
+    fn stall_action_keeps_two_window_tolerance() {
+        use super::StallAction::*;
+        // 未到阈值：什么都不做
+        assert_eq!(super::stall_action(0, 600, false), Quiet);
+        assert_eq!(super::stall_action(599, 600, false), Quiet);
+        // 第一次到阈值：只报警
+        assert_eq!(super::stall_action(600, 600, false), Alarm);
+        // 报警后但仍在宽限窗口内：不得中止（这是被删掉的语义）
+        assert_eq!(super::stall_action(610, 600, true), Quiet);
+        assert_eq!(super::stall_action(1199, 600, true), Quiet);
+        // 到 2×limit：中止
+        assert_eq!(super::stall_action(1200, 600, true), Abort);
+        assert_eq!(super::stall_action(5000, 600, true), Abort);
+    }
     /// 回归（2026-11-21 自死锁）：`harness_fanout` 曾在 `k_plan` 守卫内调用
     /// `stage()`（4807→4809→8409→8725→8702→`k_plan.lock()`），同一线程重入
     /// std Mutex → 永久阻塞；日志停在 `RepairPending：收敛到单槽补丁路径`，

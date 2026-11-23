@@ -1487,6 +1487,10 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                             last.valid = last.execs > 0;
                         }
                         account_capped_slice(&spec.corpus, &spec.artifact_root, &mut plateau);
+                        // P5 闭环：判到饱和就停，而不是继续跑满剩余切片
+                        if plateau.reached {
+                            break;
+                        }
                         continue;
                     }
                     // **artifact 上限**（2026-11-21 实测）：允许"崩一次继续跑"之后，
