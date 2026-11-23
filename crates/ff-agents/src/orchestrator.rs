@@ -4455,12 +4455,24 @@ impl RoundDispatcher {
                         // `nm "$BUILD_DIR/libx.a"` 路径猜错 → 计数 0 → 脚本判断
                         // "没插桩"，然后写 `continue`（不在循环里）→ bash exit 1。
                         // 我们的能力报告自己会查插桩，所以摘掉这段尾部自检后重试。
-                        if crate::build_heal::self_verify_failure(&log) {
+                        // 机制判定（不依赖文案）：
+                        //   A. 脚本里有**顶层** continue/break（bash 会直接 exit 1）
+                        //   B. exit≠0，但库其实已建好且带插桩（产物层验证）
+                        let script_text_now = std::fs::read_to_string(script).unwrap_or_default();
+                        let stray_loop_control =
+                            crate::build_heal::top_level_loop_control(&script_text_now).is_some();
+                        let artifact_ok = crate::build_heal::library_artifact_ok(&self.ctx.src);
+                        if stray_loop_control
+                            || crate::build_heal::self_verify_failure(&log)
+                            || (artifact_ok && o.status != 0)
+                        {
                             match crate::build_heal::strip_self_verify(script) {
                                 Ok(true) => {
                                     tracing::warn!(
                                         exit = o.status,
-                                        "build.sh 自检段误判（路径/continue）→ 摘掉自检后重试"
+                                        stray_loop_control,
+                                        artifact_ok,
+                                        "build.sh 自检段误判（顶层 continue 或产物已可用）→ 摘掉自检后重试"
                                     );
                                     continue;
                                 }

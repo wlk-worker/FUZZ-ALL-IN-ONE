@@ -579,6 +579,90 @@ pub fn self_verify_failure(log: &str) -> bool {
     false
 }
 
+/// 脚本里有没有**顶层** `continue` / `break`（do/done 深度为 0）。
+///
+/// 这是纯机制判定，不依赖任何文案：bash 对循环外的 `continue` 直接报
+/// `only meaningful in a loop` 并以 exit 1 结束 —— 而作者本意通常只是
+/// "跳过后面那段自检"。
+pub fn top_level_loop_control(text: &str) -> Option<(usize, String)> {
+    let mut depth: i32 = 0;
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        // `do` 单独一行或以 ; do 结尾；`done` 同理
+        if line.ends_with(" do") || line == "do" || line.ends_with("; do") {
+            depth += 1;
+            continue;
+        }
+        if line == "done" || line.ends_with("; done") || line.ends_with(" done") {
+            depth -= 1;
+            if depth < 0 {
+                depth = 0;
+            }
+            continue;
+        }
+        if depth == 0 {
+            if line == "continue" || line.starts_with("continue ") {
+                return Some((i + 1, "continue".to_string()));
+            }
+            if line == "break" || line.starts_with("break ") {
+                return Some((i + 1, "break".to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// 产物层判定：脚本 exit≠0，但库其实已经建好且带插桩。
+///
+/// 用于识别"脚本自检段误判"——2026-11-23 GPAC 实测：322 MB 的
+/// `libgpac_static.a` 已生成、首成员有 11 个 `__sanitizer_cov`、53 个 `__asan_`，
+/// 而脚本因为自己 `nm` 路径猜错把它判成"没插桩"。
+pub fn library_artifact_ok(src: &Path) -> bool {
+    // 找 `<src>/bin/*/lib*.a` 里最新最大的那个
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    let bin = src.join("bin");
+    if let Ok(rd) = std::fs::read_dir(&bin) {
+        for e in rd.flatten() {
+            let d = e.path();
+            if !d.is_dir() {
+                continue;
+            }
+            if let Ok(rd2) = std::fs::read_dir(&d) {
+                for f in rd2.flatten() {
+                    let p = f.path();
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if !name.starts_with("lib") || !name.ends_with(".a") {
+                        continue;
+                    }
+                    let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    if len < 1024 * 1024 {
+                        continue;
+                    }
+                    if best.as_ref().map(|(l, _)| len > *l).unwrap_or(true) {
+                        best = Some((len, p));
+                    }
+                }
+            }
+        }
+    }
+    let Some((_, archive)) = best else { return false };
+    // 抽首个成员检查插桩符号（ar 解一个成员 ~ 1s，可接受）
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "m=$(ar t {a} 2>/dev/null | head -1); [ -n \"$m\" ] && ar p {a} \"$m\" 2>/dev/null | nm - 2>/dev/null | grep -cE '__sanitizer_cov|__asan_' || true",
+            a = sh_quote(&archive.to_string_lossy())
+        ))
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().map(|n| n > 0).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 /// 摘掉 build.sh 尾部的自检段（从 verify 标记到文件末）。
 ///
 /// 只删"自检/打印统计"这类**不影响产物**的尾部；找不到标记就不动（返回 false）。
@@ -1168,6 +1252,23 @@ mod instrumented_detect_tests {
 
     /// 回归（2026-11-22 实测）：自己编的 `lib*.a` 带 `__asan_*` 时必须判"已插桩"，
     /// 不能因为用了 `nm -D`（对静态库恒空）就误报成未插桩。
+    /// 回归（2026-11-23）：顶层 continue/break 必须**机制性**识别（不依赖文案）。
+    #[test]
+    fn top_level_loop_control_is_detected() {
+        // 顶层 continue（GPAC 实测形态）
+        let bad = "#!/bin/bash\necho a\nif [ x = y ]; then\n  echo FATAL\n  continue\nfi\n";
+        assert_eq!(top_level_loop_control(bad).map(|(n, k)| (n, k)).unwrap().1, "continue");
+        // 循环内的 continue 合法，不许误判
+        let ok = "#!/bin/bash\nfor f in a b; do\n  [ -z $f ] && continue\n  echo $f\ndone\n";
+        assert!(top_level_loop_control(ok).is_none(), "循环内 continue 不应被判");
+        // while 里的 break 合法
+        let ok2 = "while true; do\n  break\ndone\n";
+        assert!(top_level_loop_control(ok2).is_none());
+        // 顶层 break 才是问题
+        let bad2 = "echo a\nbreak\n";
+        assert!(top_level_loop_control(bad2).is_some());
+    }
+
     /// 回归（2026-11-23 GPAC 实测）：build.sh 自带 verify 段路径猜错 + 顶层
     /// `continue` → 明明编好了却被判失败。必须能识别并摘掉这段自检。
     #[test]
