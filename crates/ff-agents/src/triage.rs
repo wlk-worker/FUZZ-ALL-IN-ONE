@@ -304,7 +304,15 @@ pub fn triage_with(
         }
         // （`Triage` 没有 crate_frame 字段——那是 `Fault` 的；这里只需要 anchor）
         // assert 行优先（它带的是"断言所在行"，比 abort 链更贴近根因）
-        if let Some(anchor) = anchor_from_assert(&joined) {
+        if let Some(anchor) = anchor_from_fatal(&joined) {
+            // 库自己的 fatal 处理器：确定性崩溃，是"契约违约"或"库内部不变量被破坏"
+            mechanical.anchor = anchor.clone();
+            mechanical.rationale = format!(
+                "库内 fatal 处理器触发（Fatal error … exiting），位置 {anchor}：\
+                 确定性崩溃；需先判定是调用方违约还是库自身不变量被破坏"
+            );
+            mechanical.ub_kind = "contract-assert".to_string();
+        } else if let Some(anchor) = anchor_from_assert(&joined) {
             mechanical.anchor = anchor.clone();
             mechanical.rationale = format!(
                 "库内断言失败（assert/abort），位置 {anchor}：确定性崩溃，\
@@ -385,6 +393,37 @@ pub fn triage_with(
         ..Attribution::default()
     };
     Ok(mechanical)
+}
+
+/// 从"库自己的 fatal 处理器"输出里取锚点。
+///
+/// 形态（2026-11-23 GPAC 实测，`gf_fatal_assert` 的固定格式）：
+///   `Fatal error bs->nbBits==8 file utils/bitstream.c line 621, exiting`
+/// 这类输出既没有 `panicked at`、也没有 `ERROR: AddressSanitizer` →
+/// 旧实现落到 `unclassified`、锚点写"无 panic 行"，78 个同因 artifact 全部丢失定位。
+///
+/// 通用性：只依赖 "Fatal error … file <path> line <n>" 这个**自报格式**，
+/// 不含任何库名；解析不到就返回 None（由其它分支处理）。
+pub fn anchor_from_fatal(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(idx) = line.find("Fatal error") else {
+            continue;
+        };
+        let rest = &line[idx..];
+        let Some(fpos) = rest.find(" file ") else { continue };
+        let after_file = &rest[fpos + " file ".len()..];
+        let Some(lpos) = after_file.find(" line ") else { continue };
+        let path = after_file[..lpos].trim();
+        let digits: String = after_file[lpos + " line ".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if path.is_empty() || digits.is_empty() {
+            continue;
+        }
+        return Some(format!("{path}:{digits}"));
+    }
+    None
 }
 
 /// 从 UBSan 报告里取出 `<file>:<line>:<col>` 作为锚点。
@@ -1426,6 +1465,16 @@ pub fn verify_fixed(measured: bool, execs: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-23 GPAC 实测）：库自己的 fatal 输出必须能取到锚点。
+    #[test]
+    fn anchor_from_fatal_parses_library_fatal_handler() {
+        let t = "Fatal error bs->nbBits==8 file utils/bitstream.c line 621, exiting\n";
+        assert_eq!(anchor_from_fatal(t).as_deref(), Some("utils/bitstream.c:621"));
+        assert_eq!(anchor_from_fatal("no fatal here"), None);
+        assert_eq!(anchor_from_fatal("Fatal error x file  line 1"), None);
+    }
+
     /// 回归：UBSan 报告必须能定锚（2026-11-21 实测）。
     ///
     /// UBSan 输出形态：`<file>:<line>:<col>: runtime error: ...`
