@@ -11099,11 +11099,17 @@ impl SubAgentRunner for RoundDispatcher {
                 // 而卡死的那一轮 34 分钟没产出任何 epoch —— 40 分钟的超时等于白等。
                 // 正常一轮 harness 生成约 10 分钟（7 个 epoch × 82K tokens），
                 // 所以封顶 1200s：足够容纳慢生成，卡死时也只浪费 20 分钟。
+                // **超时必须随 K 缩放**（2026-11-23 GPAC 实测）：k=8 路 × 20 epoch
+                // 在慢网络下 1200s 必然超（本轮 8 路跑到 7 个源文件、4 个二进制后
+                // 被判 no_campaign，白烧 266 万 token）。
+                // 规则：基础 1200s 覆盖 k=4 的正常情况，每多一路加 180s，封顶 `worst`。
+                let k = self.cfg.k.max(1) as u64;
+                let scaled = 1200u64.saturating_add(180u64.saturating_mul(k.saturating_sub(4)));
                 let secs = std::env::var("FF_DISPATCH_HARNESS_SECS")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .filter(|n| *n > 0)
-                    .unwrap_or(worst.min(1200));
+                    .unwrap_or(worst.min(scaled));
                 tracing::info!(step = "dispatch:harness:begin", secs, "派活开始");
                 let r = tokio::time::timeout(
                     std::time::Duration::from_secs(secs),
