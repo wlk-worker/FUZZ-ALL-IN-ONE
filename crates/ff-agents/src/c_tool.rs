@@ -166,12 +166,44 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
             parts.push(g.display().to_string());
         }
     }
+    // **通用 oracle 头**（2026-11-23）：`-include` 强制注入，harness 无需自己 #include。
+    // 只提供宏（长度守恒 / 往返等价 / 截断拒绝 / 任意不变量），**是否适用、写哪条
+    // 由 harness 作者（LLM）读源码判断** —— 这里不含任何格式/库名。
+    // `FF_ORACLE=0` 可回退。
+    if oracle_enabled() {
+        if let Some(h) = oracle_header_source() {
+            parts.push("-include".into());
+            parts.push(h.display().to_string());
+        }
+    }
     // 链接前修悬空 dev 软链（`link_args()` 是纯渲染 getter，不做 I/O；2026-11-21 评审）
     for w in crate::build_heal::repair_link_dirs(&facts.link_flags) {
         eprintln!("[ff] 依赖目录软链: {w}");
     }
     parts.extend(facts.link_args());
     parts.join(" ")
+}
+
+/// 通用 oracle 头是否注入（默认启用，`FF_ORACLE=0` 关闭）。
+pub fn oracle_enabled() -> bool {
+    std::env::var("FF_ORACLE")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// `ffz_oracle.h` 的位置（与 guard/mirror 同一套候选路径）。
+pub fn oracle_header_source() -> Option<std::path::PathBuf> {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        cands.push(std::path::Path::new(&manifest).join("../ff-exec/src/ffz_oracle.h"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("ffz_oracle.h"));
+        }
+    }
+    cands.push(std::path::PathBuf::from("/usr/share/rustfuzz/ffz_oracle.h"));
+    cands.into_iter().find(|p| p.is_file())
 }
 
 /// `guard page` 输入包装是否启用（默认启用，`FF_GUARD_INPUT=0` 关闭）。
@@ -827,6 +859,10 @@ impl crate::lang::LangToolFactory for CToolFactory {
 
 #[cfg(test)]
 mod tests {
+    /// 环境变量是**进程全局**的：并行测试里改 `FF_*` 会互相踩
+    /// （2026-11-23 实测：guard/oracle 测试与 ubsan 测试并发时互相污染）。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 回归：`facts.c_std` 是 C++ 标准时，**不能**进 C TU 的命令行。
     ///
     /// 2026-11-20 libheif-v7 R1 全灭：build.sh 把库的标准写成 `"c++20"`，
@@ -841,6 +877,7 @@ mod tests {
     /// （实测 ETR 0.18）。
     #[test]
     fn ubsan_hard_fail_is_address_not_all() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 默认
         assert_eq!(ubsan_hard_fail_flag(), "-fno-sanitize-recover=address");
         // 回退开关
@@ -853,6 +890,7 @@ mod tests {
     /// 既重命名入口宏、又带上 `ffz_guard.c`（否则链接会缺真入口）。
     #[test]
     fn guard_input_is_wired_into_harness_build() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("FF_GUARD_INPUT");
         assert!(guard_input_enabled(), "默认必须启用");
         std::env::set_var("FF_GUARD_INPUT", "0");
@@ -873,6 +911,21 @@ mod tests {
         if guard_runtime_source().is_some() {
             assert!(cmd.contains("ffz_guard.c"), "必须链接 guard 运行时：{cmd}");
         }
+        // 通用 oracle 头：默认注入、可回退
+        if oracle_header_source().is_some() {
+            assert!(cmd.contains("-include"), "必须强制注入 oracle 头：{cmd}");
+            assert!(cmd.contains("ffz_oracle.h"), "{cmd}");
+        }
+        std::env::set_var("FF_ORACLE", "0");
+        assert!(!oracle_enabled());
+        let cmd_off = clang_command(
+            std::path::Path::new("/usr/bin/clang"),
+            &BuildFacts::default(),
+            std::path::Path::new("/w/harness_0001.c"),
+            std::path::Path::new("/w/fuzz_0001"),
+        );
+        assert!(!cmd_off.contains("ffz_oracle.h"), "FF_ORACLE=0 必须能关掉");
+        std::env::remove_var("FF_ORACLE");
     }
 
     fn clang_command_drops_cxx_std_for_c_tu() {
