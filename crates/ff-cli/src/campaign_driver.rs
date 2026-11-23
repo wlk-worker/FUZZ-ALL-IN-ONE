@@ -371,18 +371,96 @@ async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, F
     run_ff_env(args, &[], timeout, None).await
 }
 
-/// 每轮子进程硬超时：harness 生成 + campaign + coverage 的最坏情况给足，但绝不无限等。
+/// 每个 TU 的覆盖率编译预算（秒）。
 ///
-/// `FF_ROUND_TIMEOUT_SECS` 可显式覆盖——运维需要按机器调，验收也需要用短超时验证
-/// "超时真的杀进程"（90 分钟没法在测试里等）。
-/// coverage 是聚合步骤，必须有独立短超时；不能复用 agent-round 的 90 分钟下限。
-fn coverage_timeout() -> std::time::Duration {
-    let secs = std::env::var("FF_COVERAGE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
+/// 依据：`coverage_c.rs` 记录的实测单 TU 耗时 0.3 s ～ 8.9 s；3 s/TU 是"串行且偏慢"
+/// 的规划值（400 TU → 1200 s，正好等于 `build_cov_*.sh` 自己等插桩库锁的上限）。
+const COVERAGE_SECS_PER_TU: u64 = 3;
+
+/// 覆盖率超时的**下限**（秒）。
+///
+/// 为什么不能再用 300 s（2026-11-23 GPAC 实测）：
+/// - 400 个 TU 的真实构建（串行或并行）+ 链接 136 MiB 静态库要 **12–20 分钟**；
+/// - 覆盖率脚本自己等插桩库锁的上限就是 **1200 s**。
+///
+/// 于是 300 s 只做了一件事：在轮次里把本来能跑完的 coverage 判成"降级"，
+/// 而子进程（`ff-cli coverage` → `build_cov_*.sh` → clang/ar/`sleep 5`）继续空转 30 分钟。
+/// 下限 = 脚本自身上限 1200 s + 6 分钟链接余量 = **1800 s（30 分钟）**。
+const COVERAGE_TIMEOUT_FLOOR_SECS: u64 = 1800;
+
+/// 推导上限（秒）：超过 2 小时还没跑完，问题不在预算，交给运维显式调。
+const COVERAGE_TIMEOUT_CAP_SECS: u64 = 7200;
+
+/// 覆盖率超时 = `max(下限 1800 s, TU 数 × 3 s)`，封顶 7200 s。
+///
+/// 为什么按 TU 数推导而不是写死：同一个 1800 s 在 40 TU 的小库上白等，在 2000 TU
+/// 的巨型库上仍然不够；而 TU 数是覆盖率构建规模的**机械代理**——`compile_commands.json`
+/// 的条目数就是覆盖率要重新编译的编译单元数。拿不到 db 时按 1800 s 兜底
+/// （= "不知道规模，给足下限"），绝不退回 300 s。
+///
+/// `FF_COVERAGE_TIMEOUT_SECS` 仍然**显式覆盖一切**：运维按机器调，
+/// 验收也要用短超时验证"超时真的杀进程"（90 分钟没法在测试里等）。
+///
+/// 纯函数（TU 数与环境变量都由调用方给），所以边界可测。
+fn coverage_timeout_for(
+    tu_count: Option<usize>,
+    env_override: Option<&str>,
+) -> std::time::Duration {
+    if let Some(secs) = env_override
+        .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(300);
-    std::time::Duration::from_secs(secs)
+    {
+        return std::time::Duration::from_secs(secs);
+    }
+    let derived = tu_count
+        .map(|n| (n as u64).saturating_mul(COVERAGE_SECS_PER_TU))
+        .unwrap_or(COVERAGE_TIMEOUT_FLOOR_SECS)
+        .min(COVERAGE_TIMEOUT_CAP_SECS);
+    std::time::Duration::from_secs(COVERAGE_TIMEOUT_FLOOR_SECS.max(derived))
+}
+
+/// 覆盖率超时（读环境变量 + 数 TU），并把"为什么是这个数"写进日志。
+fn coverage_timeout(out: &Path, src: &Path) -> std::time::Duration {
+    let tu_count = coverage_tu_count(out, src);
+    let env_raw = std::env::var("FF_COVERAGE_TIMEOUT_SECS").ok();
+    let timeout = coverage_timeout_for(tu_count, env_raw.as_deref());
+    let derived = coverage_timeout_for(tu_count, None);
+    if timeout < derived {
+        tracing::warn!(
+            env = env_raw.as_deref().unwrap_or(""),
+            timeout_s = timeout.as_secs(),
+            derived_s = derived.as_secs(),
+            tu_count = ?tu_count,
+            "FF_COVERAGE_TIMEOUT_SECS 低于按 TU 数推导的下限：按显式配置执行，覆盖率可能被判超时"
+        );
+    }
+    tracing::info!(
+        tu_count = ?tu_count,
+        timeout_s = timeout.as_secs(),
+        "coverage 超时预算（下限 1800s / 每 TU 3s / 封顶 7200s）"
+    );
+    timeout
+}
+
+/// 覆盖率构建规模：`compile_commands.json` 的条目数（= 要重新编译的 TU 数）。
+///
+/// 查找顺序：`<out>/build/compile_commands.json`（产物目录），拿不到就退回
+/// `crate::coverage_c::discover_compile_db(src)` —— 必须是 **coverage 自己去发现的那份
+/// db**，否则预算会按错的规模推导（CMake 项目常把 db 落在 `build/cmake-build/`）。
+fn coverage_tu_count(out: &Path, src: &Path) -> Option<usize> {
+    let direct = out.join("build").join("compile_commands.json");
+    if let Some(n) = tu_count_in_db(&direct) {
+        return Some(n);
+    }
+    let db = crate::coverage_c::discover_compile_db(src)?;
+    tu_count_in_db(&db)
+}
+
+/// 数一个 compile database 的条目；解析失败 / 空 db 一律 `None`（不猜）。
+fn tu_count_in_db(path: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    (!entries.is_empty()).then_some(entries.len())
 }
 
 fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
@@ -397,6 +475,23 @@ fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
     // 下限 90 分钟；fuzz 时长调大时按实际规模放大，避免误杀长轮。
     std::time::Duration::from_secs(fuzz.saturating_add(45 * 60).max(90 * 60))
 }
+
+/// 让子进程自己当进程组组长（`pgid == pid`）。
+///
+/// 没有这一步，超时后只能按 `/proc` 快照逐个 kill 后代：父进程一被回收，
+/// `/proc` 里的 PPid 链就断了，`build_cov_*.sh` 拉起的 clang/ar/`sleep 5`
+/// 会被 init 收养并继续空转（2026-11-23 实测：轮次 300 s 判降级后，它们又跑了 30 分钟）。
+/// 有了独立进程组，[`kill_child_tree`] 一次 `kill(-pgid, SIGKILL)` 就能带走整棵构建树。
+///
+/// 代价（明确写出）：子进程不再收到终端 Ctrl+C 的前台组信号。campaign 是长跑任务
+/// （通常 nohup/systemd 起），而"轮次降级留孤儿"是实测过的真实损失，这里选后者优先。
+#[cfg(unix)]
+fn own_process_group(cmd: &mut tokio::process::Command) {
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn own_process_group(_cmd: &mut tokio::process::Command) {}
 
 async fn run_ff_env(
     args: &[String],
@@ -414,6 +509,7 @@ async fn run_ff_env(
         .stdin(Stdio::null())
         // 双保险：即便下面显式 start_kill 失败，drop 时也会带走子进程。
         .kill_on_drop(true);
+    own_process_group(&mut cmd);
     // D19：看门狗。超时视为本轮失败（会写 report 且不写完成标记）。
     // 关键：`cmd.status()` 超时只会丢弃 future，子进程仍然活着并继续写同一个 --base；
     // 必须 spawn 出来、显式 kill、再 wait 回收。
@@ -465,7 +561,7 @@ async fn run_ff_env(
                 if started.elapsed() >= timeout {
                     kill_child_tree(&mut child).await;
                     return Err(FuzzForgeError::State(format!(
-                        "子命令超时（{}s）：已 kill 子进程及其后代，本轮判失败",
+                        "子命令超时（{}s）：已对子进程所在进程组 SIGKILL 并 wait 回收，本轮判失败",
                         timeout.as_secs()
                     )));
                 }
@@ -584,37 +680,86 @@ async fn kill_child_tree(child: &mut tokio::process::Child) {
         let _ = child.wait().await;
         return;
     };
-    // **先拍完整棵树，再按深度倒序杀**（2026-11-22 审计）。
+    // **先拍完整棵树，再杀**（2026-11-22 审计）。
     //
     // 旧实现只快照一次、按快照顺序 kill：父进程一死，孩子立刻被 init 收养，
     // PPid 链断开 → 后面那批再也找不到（实测留下过 4 小时孤儿 agent-round）。
     // 先拍整棵树就绕开了重挂问题；深度倒序保证"先杀叶子再杀父"，
     // 不会有新孤儿在中间产生。
+    let kids = descendants_of_deep(pid);
+    // **整组 SIGKILL**（2026-11-23 实测）：`run_ff_env` 用 `own_process_group` 起子进程，
+    // 所以 pgid == pid，一次 `kill(-pgid, SIGKILL)` 就把 `bash build_cov_*.sh`、clang、
+    // 链接器、`sleep 5` 这一整棵构建树带走 —— 它们都在组里，不会因为父进程被回收
+    // 而变成 /init 的孤儿（旧实现只杀 leader，实测留了 30 分钟空转）。
     //
-    // 注：本 crate 是 `#![forbid(unsafe_code)]`，所以不能用 `prctl(PR_SET_CHILD_SUBREAPER)`
-    // 或 `libc::kill`；用 `kill(1)` 但结果全部检查，失败会记日志（不再静默）。
-    let mut killed = 0usize;
-    for round in 0..3 {
-        let kids = descendants_of_deep(pid);
-        if kids.is_empty() {
-            break;
-        }
-        for p in &kids {
-            kill_pid(*p, round);
-        }
-        killed += kids.len();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // 复用 `ff_exec::process::kill_group`（系统调用）而不是外部 `kill -9 -<pid>`：
+    // procps 会把 `-<pid>` 解析成 pid 0，实际发 `kill(0, SIGKILL)` = 杀调用者自己的
+    // 整个进程组（`ff-exec/src/process.rs` 有 strace 实测记录）。本 crate 是
+    // `#![forbid(unsafe_code)]`，那份带 `// SAFETY:` 的 unsafe 只能留在 ff-exec。
+    #[cfg(unix)]
+    if is_group_leader(pid) {
+        ff_exec::process::kill_group(pid);
+    } else {
+        // 组号不是自己（不该发生：spawn 时就是 `process_group(0)`）：宁可不发组信号，
+        // 也别误杀一个无关进程组。只按 /proc 快照收树。
+        tracing::warn!(pid, "子进程不是进程组组长：跳过组信号，只按进程树收");
     }
-    // **先快照再杀**（上面已经做了）；这里只是收掉 child 自己。
-    //
-    // 2026-11-22 验收 R-09：原来在 `child.wait()` **之后**再做一次
-    // `descendants_of_deep(pid)` —— 那时子进程已被 init 收养、PPid 链断了，
-    // 那次扫描恒为空集，纯装饰。删掉，避免制造"已清理"的错觉。
+    // 快照里补刀：自己 `setpgid` 逃出组的那批（ff-exec 的 fuzz/build 子进程就是这样）
+    // 收不到组信号，只能按 pid 杀。已随组死掉的跳过，避免刷无意义的 warn。
+    let mut killed = 0usize;
+    for p in &kids {
+        if proc_alive(*p) {
+            kill_pid(*p);
+            killed += 1;
+        }
+    }
+    // 兜底收掉 leader 自己，并且**一定 wait 回收**（不留僵尸进程）。
     let _ = child.start_kill();
     let _ = child.wait().await;
-    if killed > 0 {
-        tracing::warn!(pid, killed, "看门狗：进程树已清理");
+    if !kids.is_empty() {
+        tracing::warn!(
+            pid,
+            snapshot = kids.len(),
+            extra_killed = killed,
+            "看门狗：进程树已清理（进程组 SIGKILL + 逃逸后代补刀）"
+        );
     }
+}
+
+/// 子进程是否真是自己进程组的组长（`pgid == pid`）。
+///
+/// 组信号必须打准：`kill(-pgid)` 里的 pgid 若不属于我们的子进程，就会误杀无关进程组
+/// （`ff-exec/src/process.rs` 记录过 `kill(0, SIGKILL)` 把调用者自己整组干掉的事故）。
+/// Linux 上直接读 `/proc/<pid>/stat` 核对；其它 unix 没有 `/proc`，按 spawn 时
+/// `process_group(0)` 的契约信任。
+#[cfg(target_os = "linux")]
+fn is_group_leader(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|text| {
+            let (_, rest) = text.rsplit_once(')')?;
+            rest.split_whitespace().nth(2)?.parse::<u32>().ok()
+        })
+        == Some(pid)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_group_leader(_pid: u32) -> bool {
+    true
+}
+
+/// 进程是否还在（Linux 上 `/proc/<pid>` 存在即算在）。
+///
+/// 只用于"跳过已随组死掉的 pid"，避免对不存在的进程刷 `kill` 失败 warn；
+/// 僵尸也会被当成在——那就多杀一刀，无副作用（它不会再执行）。
+#[cfg(target_os = "linux")]
+fn proc_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_alive(_pid: u32) -> bool {
+    false
 }
 
 /// 递归后代 + 按深度倒序（叶子在前），让"先杀叶子"成为默认。
@@ -656,14 +801,16 @@ fn descendants_of_deep(root: u32) -> Vec<u32> {
 }
 
 /// `kill -9 <pid>`，**检查退出码**（旧实现完全忽略，失败也没人知道）。
-fn kill_pid(pid: u32, round: u32) {
+///
+/// 只对**单个** pid 用；进程组走 `ff_exec::process::kill_group`（见 [`kill_child_tree`]）。
+fn kill_pid(pid: u32) {
     match std::process::Command::new("kill")
         .args(["-9", &pid.to_string()])
         .status()
     {
         Ok(st) if st.success() => {}
-        Ok(st) => tracing::warn!(pid, round, code = ?st.code(), "kill 未成功（进程可能已退出）"),
-        Err(e) => tracing::warn!(pid, round, error = %e, "kill 命令执行失败"),
+        Ok(st) => tracing::warn!(pid, code = ?st.code(), "kill 未成功（进程可能已退出）"),
+        Err(e) => tracing::warn!(pid, error = %e, "kill 命令执行失败"),
     }
 }
 
@@ -1328,7 +1475,10 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
         // coverage 是“下一轮指导”，不是本轮 finding 的前置；失败/全槽崩溃时降级继续，
         // 否则真实的 confirmed 会被 coverage 单点故障挡在 marker 之外（验收 P1-1）。
-        let cov_ok = run_ff(&cov, coverage_timeout()).await.unwrap_or(false);
+        // **超时按 TU 数推导**（2026-11-23）：写死 300 s 会把 GPAC 那种 12–20 分钟的
+        // 覆盖率构建判成"降级"，然后留一堆空转子进程（见 `coverage_timeout_for`）。
+        let cov_timeout = coverage_timeout(&out, &work_src);
+        let cov_ok = run_ff(&cov, cov_timeout).await.unwrap_or(false);
         if !cov_ok {
             tracing::warn!(
                 round = n,
@@ -3713,8 +3863,135 @@ mod watchdog_tests {
         assert!(!heartbeat_stale(&p, Duration::from_secs(300), started));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// 超时/看门狗收树（2026-11-23 实测）：只杀 leader 会留下
+    /// `bash build_cov_*.sh` + `sleep 5` 空转 30 分钟（PPID 变 /init）。
+    /// 这里钉住"整组 SIGKILL + leader 被 wait 回收 + 后代不存活"。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kill_child_tree_reaps_the_whole_process_group() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 & sleep 30 & wait"])
+            .kill_on_drop(true);
+        // 与生产路径（`run_ff_env`）同一个 helper：pgid 必须等于 pid，
+        // 否则 `kill(-pgid)` 打的是空组/别人的组。
+        own_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let pid = child.id().expect("pid");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pgrp_of(pid), Some(pid), "子进程必须是自己进程组的组长");
+        let kids = descendants_of(pid);
+        assert!(!kids.is_empty(), "应先抓到 sleep 后代");
+
+        kill_child_tree(&mut child).await;
+
+        assert!(child.id().is_none(), "leader 必须被 wait 回收（不留僵尸）");
+        for p in kids {
+            assert!(wait_gone(p).await, "后代 {p} 仍存活：整组 SIGKILL 没生效");
+        }
+    }
+
+    /// `/proc/<pid>/stat` 的进程组 id（字段 5；comm 可能带空格/括号，从右括号后取）。
+    #[cfg(target_os = "linux")]
+    fn pgrp_of(pid: u32) -> Option<u32> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = text.rsplit_once(')')?;
+        rest.split_whitespace().nth(2)?.parse().ok()
+    }
+
+    /// 进程是否已经不在了（`/proc` 消失，或已是僵尸 Z/X：不会再执行）。
+    #[cfg(target_os = "linux")]
+    async fn wait_gone(pid: u32) -> bool {
+        for _ in 0..150 {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(text) => {
+                    let state = text
+                        .rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .and_then(|s| s.chars().next());
+                    if matches!(state, None | Some('Z') | Some('X') | Some('x')) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
 }
 
+
+/// 覆盖率超时推导（2026-11-23）：300 s 的旧默认值把 GPAC 的 12–20 分钟覆盖率构建
+/// 判成降级、并留下空转子进程。这里钉住的边界值就是这个 bug 的回归。
+#[cfg(test)]
+mod coverage_timeout_tests {
+    use super::*;
+
+    fn secs(tu: Option<usize>, env: Option<&str>) -> u64 {
+        coverage_timeout_for(tu, env).as_secs()
+    }
+
+    #[test]
+    fn unknown_scale_falls_back_to_the_floor() {
+        // 没有 compile_commands.json（或空 db）→ 不猜规模，给足下限 1800 s（30 分钟）。
+        assert_eq!(secs(None, None), 1800);
+        // 0 个 TU 是"db 空/坏"的同一类事实，同样走下限，绝不退回 300 s。
+        assert_eq!(secs(Some(0), None), 1800);
+    }
+
+    #[test]
+    fn four_hundred_tu_gets_thirty_minutes_not_five() {
+        // GPAC 规模：400 TU × 3 s = 1200 s，仍低于下限 1800 s → 取 1800 s，
+        // 覆盖实测 12–20 分钟的真实构建 + 链接。
+        assert_eq!(secs(Some(400), None), 1800);
+        // 推导项真正接管要等 TU 数 > 600（600 × 3 s = 1800 s）。
+        assert_eq!(secs(Some(800), None), 2400);
+        // 封顶 7200 s：再长的覆盖率是别处出了问题，不该无限放大预算。
+        assert_eq!(secs(Some(1_000_000), None), 7200);
+    }
+
+    #[test]
+    fn explicit_env_overrides_the_derivation() {
+        // 验收要用短超时验证"超时真的杀进程"：显式值必须赢，包括比下限更小。
+        assert_eq!(secs(Some(400), Some("90")), 90);
+        assert_eq!(secs(Some(400), Some("1800")), 1800);
+        // 非法 / 0 不算覆盖（否则 `FF_COVERAGE_TIMEOUT_SECS=abc` 会把预算打成 0）。
+        assert_eq!(secs(Some(400), Some("abc")), 1800);
+        assert_eq!(secs(Some(400), Some("0")), 1800);
+        // 前后空白能容忍（环境变量里带空格是常见事故）。
+        assert_eq!(secs(Some(400), Some(" 1200 ")), 1200);
+    }
+
+    #[test]
+    fn tu_count_comes_from_compile_commands() {
+        let base = std::env::temp_dir().join(format!("ff-cov-tu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // 1) `<out>/build/compile_commands.json`：3 个条目 → 3。
+        let out = base.join("r1");
+        std::fs::create_dir_all(out.join("build")).expect("dir");
+        std::fs::write(
+            out.join("build/compile_commands.json"),
+            r#"[{"file":"a.c"},{"file":"b.c"},{"file":"c.c"}]"#,
+        )
+        .expect("db");
+        assert_eq!(coverage_tu_count(&out, &base), Some(3));
+        // 2) 空 db 不算规模（coverage 自己也会跳过空 db）→ 退回 src 侧的发现顺序。
+        std::fs::write(out.join("build/compile_commands.json"), "[]").expect("empty");
+        std::fs::create_dir_all(base.join("src/build")).expect("dir2");
+        std::fs::write(
+            base.join("src/build/compile_commands.json"),
+            r#"[{"file":"a.c"},{"file":"b.c"}]"#,
+        )
+        .expect("db2");
+        assert_eq!(coverage_tu_count(&out, &base.join("src")), Some(2));
+        // 3) 哪儿都没有 → None（调用方用 1800 s 兜底）。
+        let empty = base.join("nothing");
+        std::fs::create_dir_all(&empty).expect("dir3");
+        assert_eq!(coverage_tu_count(&empty, &empty), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
 
     /// 端到端钉住 P0-1：C 项目的精英 source_path 必须是 `.c` 且真实存在。
     ///
