@@ -789,15 +789,20 @@ fn last_marker_time(base: &Path) -> Option<String> {
 /// `<base>/manifest.json`：每轮结束后重写一次，记录**已完成轮次**。
 /// 只写一次的话，"跑到 r2 崩了"和"根本没开始"在盘上分不出来。
 /// 启动时不能把已完成轮次重置成 0 —— 续跑会把历史抹掉。
-fn write_manifest(args: &CampaignArgs, completed: u32) {
+///
+/// 三个计数互斥、同源（`round_tally`）：`rounds_completed`（完成）/
+/// `rounds_advanced`（推进，degraded+continued）/ `rounds_failed`（没越过本轮）。
+/// 机器消费者不要自己再去数 marker，那会重演"三处各自解释同一个字段"。
+fn write_manifest(args: &CampaignArgs, tally: RoundTally) {
     let last = last_marker_time(&args.base);
     let mut manifest = serde_json::json!({
         "crate": args.crate_name,
         "src": args.src.display().to_string(),
         "planned_rounds": args.planned_rounds(),
         "rounds_total": round_dirs(&args.base).len(),
-        "rounds_completed": completed,
-        "rounds_advanced": advanced_rounds(&args.base),
+        "rounds_completed": tally.complete,
+        "rounds_advanced": tally.advanced,
+        "rounds_failed": tally.failed,
         "k": args.k,
         "fuzz_secs": args.fuzz_secs,
         "max_round_tokens": args.max_round_tokens,
@@ -834,60 +839,178 @@ fn round_marker_eligible(out: &Path) -> bool {
     rr.contains("marker_eligible=true") && !rr.contains("round_status=failed")
 }
 
-/// 只数 status=complete 的标记；degraded 不算完成轮次。
-/// "推进态"轮次：marker 是 `degraded` 且 `continued=true`。
+/// 一轮的终态分类。**定义只在这里**：manifest 计数、report 文案、续跑判据
+/// 共用同一份判定，不允许各自解释 marker 字段。
 ///
-/// 为什么单独数（2026-11-23）: `completed_rounds` 只数 `status=complete`，
-/// 而实践里 coverage 一旦降级（`plateau_unreached` 等）整轮就是 degraded，
-/// 于是**跑了 10 轮、report 里仍写 `complete 0`** —— 看起来像"一轮都没成功"，
-/// 实际每轮都产出了 measured campaign + guidance。两类数字必须分开陈述：
-///   - complete：三件齐（coverage ok、guidance 齐、有 measured）
-///   - advanced：本轮已终态、且进化链继续（下一轮不重做这一轮）
-fn advanced_rounds(base: &Path) -> u32 {
-    round_dirs(base)
-        .into_iter()
-        .filter(|n| {
-            let marker = base
-                .join(format!("r{n}"))
-                .join("campaign_round_complete.json");
-            std::fs::read_to_string(marker)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .map(|v| {
-                    v.get("status").and_then(|s| s.as_str()) == Some("degraded")
-                        && v.get("continued").and_then(|x| x.as_bool()).unwrap_or(false)
-                })
-                .unwrap_or(false)
-        })
-        .count() as u32
+/// 三类互斥，合计恒等于 `round_dirs(base).len()`：
+///
+/// - `Complete`（完成）：marker `status=complete`。按 `ff_agents::decide_round` 的契约，
+///   它意味着三道闸全绿：`measured > 0`；本轮有效 guidance ≥ 3（或显式契约轮
+///   `bootstrap_round` / `elite_improved`）；coverage 没降级到挡路
+///   （`coverage_degraded && guidances_new == 0` 一律判 degraded，**绝不**算 complete）。
+/// - `Advanced`（推进）：marker `status=degraded && continued=true`。本轮**已落终态**、
+///   进化链继续——下一轮建立在它的产物之上，不会重做这一轮。但至少有一道闸没过，
+///   `reason` 说明是哪一道。它不是"完成"：覆盖率降级 / 传感器故障一旦并进完成数，
+///   报告立刻失真（跨轮比较的前提是分母冻结，而降级轮往往连分母都没冻上）。
+/// - `Failed`（失败）：其余全部——无 marker（中断/进行中）、marker 坏 JSON、
+///   `status=failed|timeout`、`degraded && continued=false`（链在此停下）。
+///   **没越过这一轮**：重跑本命令会归档并重做它。
+///
+/// 为什么**不**把 degraded 也算 complete（2026-11-23 决策）：
+/// `/home/wlk/runs/gpac-v1` 的 r1/r2 是 `coverage_degraded_zero_guidance`
+/// （coverage 全槽失败，连 `coverage/denominator.json` 都没生成）：measured=1、
+/// 有效变体=0、本轮新 guidance=0。报告里的 `complete 0` 不是"一轮都没成"，
+/// 而是"两轮都停在覆盖传感器上"——放宽 complete 只会把这个真故障埋进成功数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundOutcome {
+    Complete,
+    Advanced,
+    Failed,
 }
 
-fn completed_rounds(base: &Path) -> u32 {
-    round_dirs(base)
-        .into_iter()
-        .filter(|n| {
-            let marker = base
-                .join(format!("r{n}"))
-                .join("campaign_round_complete.json");
-            std::fs::read_to_string(marker)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| {
-                    v.get("status")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s == "complete")
-                })
-                .unwrap_or(false)
-        })
-        .count() as u32
+impl RoundOutcome {
+    /// 只认 marker 的两个字段：`status`（`None` = 无 marker / 坏 JSON）与 `continued`。
+    fn of(status: Option<&str>, continued: bool) -> Self {
+        match status {
+            Some("complete") => RoundOutcome::Complete,
+            // `continued=false` 的 degraded 是"链在这个点停下"的证据（续跑会重做），
+            // 不能算越过这一轮的"推进"。
+            Some("degraded") if continued => RoundOutcome::Advanced,
+            _ => RoundOutcome::Failed,
+        }
+    }
+
+    /// 链是否已越过这一轮（= 续跑会跳过它）。`Failed` 必须重做。
+    fn moved_on(self) -> bool {
+        !matches!(self, RoundOutcome::Failed)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RoundOutcome::Complete => "完成",
+            RoundOutcome::Advanced => "推进",
+            RoundOutcome::Failed => "失败",
+        }
+    }
+}
+
+/// `rN/campaign_round_complete.json` 解析结果（一次读取，替代原来的多次重复 parse）。
+struct MarkerState {
+    status: String,
+    continued: bool,
+    reason: String,
+    target_commit: Option<String>,
+}
+
+fn marker_state(base: &Path, n: u32) -> Option<MarkerState> {
+    let text = std::fs::read_to_string(
+        base.join(format!("r{n}"))
+            .join("campaign_round_complete.json"),
+    )
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(MarkerState {
+        status: v.get("status").and_then(|s| s.as_str())?.to_string(),
+        continued: v
+            .get("continued")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        reason: v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        target_commit: v
+            .get("target_commit")
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string()),
+    })
+}
+
+fn round_outcome(base: &Path, n: u32) -> RoundOutcome {
+    match marker_state(base, n) {
+        Some(m) => RoundOutcome::of(Some(&m.status), m.continued),
+        None => RoundOutcome::Failed,
+    }
+}
+
+/// 轮次计数（三类互斥，`total()` = 轮目录数）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RoundTally {
+    complete: u32,
+    advanced: u32,
+    failed: u32,
+}
+
+impl RoundTally {
+    fn total(self) -> u32 {
+        self.complete + self.advanced + self.failed
+    }
+}
+
+/// 从盘上的 marker 现算，**不**读 manifest：manifest 可能是上一版二进制写的
+/// （`/home/wlk/runs/gpac-v1` 实测：manifest 没有 `rounds_advanced` 字段，
+/// 报告因此写成"推进 0"，而盘上两轮都是 `degraded+continued`）。
+fn round_tally(base: &Path) -> RoundTally {
+    let mut t = RoundTally::default();
+    for n in round_dirs(base) {
+        match round_outcome(base, n) {
+            RoundOutcome::Complete => t.complete += 1,
+            RoundOutcome::Advanced => t.advanced += 1,
+            RoundOutcome::Failed => t.failed += 1,
+        }
+    }
+    t
+}
+
+/// 落在给定分类里的轮次原因直方图（按出现次数降序、同数按字典序），
+/// 用于 report 的"推进原因"：**必须**能看出推进轮到底是"还在长"还是"传感器坏了"。
+fn outcome_reasons(base: &Path, want: RoundOutcome) -> Vec<(String, u32)> {
+    let mut map: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for n in round_dirs(base) {
+        if round_outcome(base, n) != want {
+            continue;
+        }
+        let reason = marker_state(base, n)
+            .map(|m| m.reason)
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "(no reason)".to_string());
+        *map.entry(reason).or_insert(0) += 1;
+    }
+    let mut out: Vec<(String, u32)> = map.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// report 的「推进原因」小节：把 `Advanced` 轮的原因按类聚合并附人读注解。
+/// 没有推进轮时返回 `None`（不往报告里塞空小节）。
+///
+/// 为什么必须有：`推进 N` 单独一个数字会被读成"成功 N"。`gpac-v1` 的两轮推进
+/// 实际是 `coverage_degraded_zero_guidance`（coverage 全槽失败），必须当场写明。
+fn outcome_reason_block(base: &Path) -> Option<String> {
+    let reasons = outcome_reasons(base, RoundOutcome::Advanced);
+    if reasons.is_empty() {
+        return None;
+    }
+    let mut s = String::from("\n**推进原因**（这些轮没有完成，不能当成功读）：\n");
+    for (reason, count) in reasons {
+        let kind = classify_degraded(&reason);
+        let warn = if kind == DegradedKind::CapabilityOutage {
+            "⚠ "
+        } else {
+            ""
+        };
+        s.push_str(&format!("- {warn}`{reason}` ×{count}：{}\n", kind.note()));
+    }
+    Some(s)
 }
 
 pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
     // 自调用必须用稳定快照，见 exe() 的注释。
     std::env::set_var("FF_RUN_BASE", &args.base);
     std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
-    let already = completed_rounds(&args.base);
-    write_manifest(&args, already);
+    // 计数由盘上 marker 现算（见 `round_tally`）：启动时也要能说清"历史跑成什么样"。
+    write_manifest(&args, round_tally(&args.base));
     // P1-2：工作副本。所有 fuzz 写入（fuzz/、fuzz_targets/、target/）都落在 <base>/src，
     // 用户给的 --src 全程只读；同一 crate 并发跑多个 campaign 也不会互踩 [[bin]]。
     let work_src = args.base.join("src");
@@ -1011,34 +1134,25 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .commit
             .clone()
             .unwrap_or_else(|| source_tree_sha(&args.src));
-        let marker_sha = std::fs::read_to_string(&marker)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| {
-                v.get("target_commit")
-                    .and_then(|x| x.as_str())
-                    .map(|x| x.to_string())
-            });
-        // 续跑判定：sha 一致才跳过；不一致（或标记损坏）才删标记重跑。
+        // 续跑判定：sha 一致、且本轮**已越过**（`RoundOutcome::moved_on`，即
+        // complete 或 degraded+continued）才跳过；其它情况一律删标记重跑。
         // 这两件事必须互斥——上一版把两段叠在一起，出现了"先打印跳过、再删标记"。
         if marker.is_file() {
-            let marker_status = std::fs::read_to_string(&marker)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| {
-                    v.get("status")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.to_string())
-                });
-            let marker_continued = std::fs::read_to_string(&marker)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("continued").and_then(|x| x.as_bool()))
+            let state = marker_state(&args.base, n);
+            let outcome = match state.as_ref() {
+                Some(s) => RoundOutcome::of(Some(&s.status), s.continued),
+                None => RoundOutcome::Failed,
+            };
+            let same_sha = state
+                .as_ref()
+                .and_then(|s| s.target_commit.as_deref())
+                .map(|s| s == current_sha.as_str())
                 .unwrap_or(false);
-            let reusable = marker_status.as_deref() == Some("complete")
-                || (marker_status.as_deref() == Some("degraded") && marker_continued);
-            if marker_sha.as_deref() == Some(current_sha.as_str()) && reusable {
-                println!("[campaign] R{n} 已完成且源树未变（sha 一致），跳过");
+            if same_sha && outcome.moved_on() {
+                println!(
+                    "[campaign] R{n} 已{}且源树未变（sha 一致），跳过",
+                    outcome.label()
+                );
                 if frozen_denominator.is_none() {
                     let d = out.join("coverage/denominator.json");
                     if d.is_file() {
@@ -1047,18 +1161,22 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 }
                 continue;
             }
-            if marker_status.as_deref() != Some("complete") {
-                println!(
-                    "[campaign] R{n} 标记不是 complete（{}）：重跑该轮",
-                    marker_status.unwrap_or_else(|| "missing".to_string())
-                );
-            } else {
-                println!("[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮");
+            match (&state, same_sha) {
+                // 已越过本轮但源树变了：重做（否则旧产物会被当成本轮结果）。
+                (Some(_), false) => println!(
+                    "[campaign] R{n} 标记存在但源树 sha 已变（或标记损坏）：重跑该轮"
+                ),
+                // 没越过本轮（链停了 / 判失败 / 无 status）：必须重跑。
+                (Some(s), true) => println!(
+                    "[campaign] R{n} 没越过本轮（status={}，continued={}）：重跑该轮",
+                    s.status, s.continued
+                ),
+                (None, _) => println!("[campaign] R{n} 标记损坏（读不出 status）：重跑该轮"),
             }
             let _ = std::fs::remove_file(&marker);
         }
-        // 失败轮根本没有 marker：归档必须覆盖所有“未 complete 的轮”。
-        // complete 轮已在上面的 continue 跳过；否则旧 harnesses/ 会被当成本轮产物。
+        // 失败轮根本没有 marker：归档必须覆盖所有"没越过本轮的轮"。
+        // 已越过（完成/推进）的轮在上面 continue 跳过；否则旧 harnesses/ 会被当成本轮产物。
         if let Some(archived) = archive_attempt(&args.base, n, &out) {
             println!("[campaign] R{n} 上一 attempt 已移到 {}", archived.display());
         } else if out.exists() {
@@ -1396,7 +1514,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         ff_store::atomic_write_json(&marker, &marker_body).map_err(|e| {
             FuzzForgeError::State(format!("写完成标记失败（{}）: {e}", marker.display()))
         })?;
-        write_manifest(&args, completed_rounds(&args.base));
+        write_manifest(&args, round_tally(&args.base));
         if marker_status != "complete" {
             if can_continue {
                 match kind {
@@ -1680,31 +1798,29 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         ));
     }
 
+    // 轮次计数直接从盘上 marker 现算：manifest 可能是**上一版二进制**写的
+    //（`/home/wlk/runs/gpac-v1` 实测：manifest 没有 `rounds_advanced`，报告会静默写成"推进 0"）。
+    let tally = round_tally(&args.base);
+    debug_assert_eq!(
+        tally.total(),
+        round_dirs(&args.base).len() as u32,
+        "三态必须覆盖全部轮目录（否则就是丢轮）"
+    );
     let mut md = format!(
-        "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}（第 1 轮确定，后续复用）\n- 分母口径：**参与并集的 harness 链接进二进制的分支并集**，不是 crate 全量分支；冻结后跨轮/跨 harness 比较才成立。\n\n",
+        "# campaign 报告\n\n- crate: `{}`\n- 源码: `{}`\n- 轮数: {}（完成 {} / 推进 {} / 失败 {}）\n- 轮次口径（三类互斥，合计 = 轮目录数）:\n  - 完成：三道闸全绿——`measured>0`、本轮有效 guidance ≥ 3（或契约轮 `bootstrap_round` / `elite_improved`）、coverage 没降级到挡路（`coverage_degraded && guidances_new==0` 必判 degraded）；\n  - 推进：本轮已落终态、进化链继续（下一轮建立在它的产物之上，不会重做），但至少一道闸没过。原因见下方「推进原因」，**不要读成成功**；\n  - 失败：没越过本轮——无终态标记（中断/进行中）、标记损坏、判 failed，或 degraded 且 `continued=false`（链在此停下）。重跑本命令会归档并重做。\n- K: {}，每轮 fuzz {}s，单轮预算 {} tokens\n- 分母: {}\n- 分母口径：**参与并集的 harness 链接进二进制的分支并集**，不是 crate 全量分支；冻结后跨轮/跨 harness 比较才成立。\n\n",
         args.crate_name,
         args.src.display(),
-        format!(
-            "{}（complete {}，推进 {}）",
-            round_dirs(&args.base).len(),
-            std::fs::read_to_string(args.base.join("manifest.json"))
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("rounds_completed").and_then(|x| x.as_u64()))
-                .unwrap_or(0),
-            std::fs::read_to_string(args.base.join("manifest.json"))
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("rounds_advanced").and_then(|x| x.as_u64()))
-                .unwrap_or(0)
-        ),
+        tally.total(),
+        tally.complete,
+        tally.advanced,
+        tally.failed,
         args.k,
         args.fuzz_secs,
         args.max_round_tokens,
         if all_have_denominator {
-            "crate 级冻结"
+            "crate 级冻结（第 1 轮确定，后续复用）"
         } else {
-            "未冻结（有轮次缺分母，不可跨轮比较）"
+            "未冻结（有轮次缺分母，不可跨轮比较；冻结那次是第 1 个真正测到覆盖的轮）"
         }
     );
     md.push_str("| 轮 | 状态 | measured | 有效变体 | tokens(归属) | tokens(预算) | llm_error | 分母 | 覆盖(并集/分母) | 覆盖(最好单路) | triage | findings |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
@@ -1714,6 +1830,18 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
         ));
     }
     md.push_str("\n> `覆盖(并集/分母)` 括号里的“分母外N”是已覆盖但不在冻结分母中的分支（后续轮新链接进来的代码）；它不计入分子，避免把不可比的分支算成进展。\n");
+    if let Some(block) = outcome_reason_block(&args.base) {
+        md.push_str(&block);
+    }
+    if tally.failed > 0 {
+        let failed: Vec<u32> = round_dirs(&args.base)
+            .into_iter()
+            .filter(|n| round_outcome(&args.base, *n) == RoundOutcome::Failed)
+            .collect();
+        md.push_str(&format!(
+            "\n**失败轮**：{failed:?} 没有越过本轮（无终态标记/判失败/链停）；下次运行会归档到 attempts/ 并重做。\n"
+        ));
+    }
 
     if empty_total > 0 {
         md.push_str(&format!(
@@ -1782,7 +1910,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
             sum_round_tokens(&args.base)
         ));
     }
-    md.push_str("\n> 断点续跑：再次运行同一命令时，只有写了 `campaign_round_complete.json` 的轮次会被跳过（该标记在 agent-round + coverage + findings 全部成功后写入）。\n");
+    md.push_str("\n> 断点续跑：再次运行同一命令时，**已越过本轮**（完成 `status=complete`，或推进 `status=degraded && continued=true`）且源树 sha 未变的轮次会被跳过；其余（失败/链停/标记损坏）会归档到 `attempts/` 并重做。\n");
     let path: PathBuf = args.base.join("report.md");
     std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
     println!("[campaign] 报告：{}", path.display());
@@ -3383,6 +3511,25 @@ enum DegradedKind {
     Other,
 }
 
+impl DegradedKind {
+    /// 人读一句话（report「推进原因」用）：读者必须一眼看出这是"还在长"、
+    /// "真没进展"，还是"传感器坏了"——三者都会被写成 degraded，但含义完全不同。
+    fn note(self) -> &'static str {
+        match self {
+            DegradedKind::Infra => "这一轮没跑起来（基础设施故障），产物不完整",
+            DegradedKind::Contract => "契约没满足（K 溢出 / guidance 数量不够），不是进展",
+            DegradedKind::Progressing => "覆盖还在长、没收敛（是进展，但仍不算完成）",
+            DegradedKind::NoProgress => "测到了但零增益（真没进展）",
+            DegradedKind::Unmeasured => "guidance 增量不可测（度量管线问题）",
+            DegradedKind::Infeasible => "方向不可达（harness 到不了目标函数）",
+            DegradedKind::CapabilityOutage => {
+                "覆盖能力故障（传感器坏了：本轮 measured/guidance 不可用，**不是进展**）"
+            }
+            DegradedKind::Other => "未分级原因（fail-closed，需显式登记）",
+        }
+    }
+}
+
 /// 本轮是否要求「所有 measured 槽都收敛」才算完成。
 ///
 /// 默认：C/C++ 开、Rust 关。理由：Rust 侧现有行为不许变（历史轮次的可比性），
@@ -3846,26 +3993,132 @@ mod unique_tests {
 #[cfg(test)]
 mod tests {
 
-    /// 回归（2026-11-23）: 跑了 N 轮都被判 degraded（持续推进）时，
-    /// report 不能只写 `complete 0` —— "推进态"必须单独可见。
-    #[test]
-    fn advanced_rounds_counts_degraded_continued() {
-        let base = std::env::temp_dir().join(format!("ff_adv_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        for (n, status, cont) in [("1", "degraded", true), ("2", "degraded", true), ("3", "complete", false)] {
-            let d = base.join(format!("r{n}"));
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(
-                d.join("campaign_round_complete.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "round": n, "status": status, "continued": cont
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+    fn write_marker(
+        base: &std::path::Path,
+        n: u32,
+        status: &str,
+        continued: bool,
+        reason: &str,
+    ) {
+        let d = base.join(format!("r{n}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("campaign_round_complete.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "round": n,
+                "status": status,
+                "continued": continued,
+                "reason": reason,
+                "target_commit": "src-sha256:deadbeef",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn test_args(base: &std::path::Path) -> CampaignArgs {
+        CampaignArgs {
+            crate_name: "demo".into(),
+            lang: "c".into(),
+            src: base.join("src"),
+            base: base.to_path_buf(),
+            k: 4,
+            fuzz_secs: 60,
+            slices: 1,
+            agent_epochs: 1,
+            manager_epochs: 1,
+            max_round_tokens: 0,
+            crate_version: None,
+            commit: Some("src-sha256:deadbeef".into()),
+            total_budget: None,
+            total_secs: None,
         }
-        assert_eq!(super::completed_rounds(&base), 1, "只有 r3 是 complete");
-        assert_eq!(super::advanced_rounds(&base), 2, "r1/r2 是推进态");
+    }
+
+    /// 回归（2026-11-23 复盘）：把"完成 / 推进 / 失败"钉成**一份**定义。
+    ///
+    /// 真实形状来自 `/home/wlk/runs/gpac-v1`：r1/r2 是 degraded+continued=true
+    /// （coverage 传感器全挂，`coverage/` 里只有 attempt.json），续跑会跳过它们，
+    /// 但它们不是"完成"；`degraded+continued=false` 是链停，续跑必须重做。
+    #[test]
+    fn round_outcomes_are_complete_advanced_or_failed() {
+        let base = std::env::temp_dir().join(format!("ff_outcome_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        write_marker(&base, 1, "complete", false, "three_valid_guidances");
+        write_marker(&base, 2, "degraded", true, "coverage_degraded_zero_guidance");
+        write_marker(&base, 3, "degraded", false, "zero_guidance_gain");
+        write_marker(&base, 4, "failed", false, "build_failed: exit=1");
+        // 中断/进行中：目录在、没有终态标记
+        std::fs::create_dir_all(base.join("r5")).unwrap();
+        write_marker(&base, 6, "complete", true, "");
+        std::fs::write(base.join("r6/campaign_round_complete.json"), "{not json").unwrap();
+
+        assert_eq!(round_outcome(&base, 1), RoundOutcome::Complete);
+        assert_eq!(round_outcome(&base, 2), RoundOutcome::Advanced);
+        assert_eq!(round_outcome(&base, 3), RoundOutcome::Failed, "链停不能算推进");
+        assert_eq!(round_outcome(&base, 4), RoundOutcome::Failed);
+        assert_eq!(round_outcome(&base, 5), RoundOutcome::Failed, "无终态标记 = 没越过");
+        assert_eq!(round_outcome(&base, 6), RoundOutcome::Failed, "坏标记必须重做，不许当完成");
+
+        let tally = round_tally(&base);
+        assert_eq!(
+            tally,
+            RoundTally {
+                complete: 1,
+                advanced: 1,
+                failed: 4
+            }
+        );
+        assert_eq!(tally.total(), 6, "三态合计必须等于轮目录数");
+
+        // 续跑判据 ⇔ `moved_on()`：只有"完成/推进"跳过，链停/失败一律重做。
+        assert!(round_outcome(&base, 1).moved_on());
+        assert!(round_outcome(&base, 2).moved_on());
+        assert!(!round_outcome(&base, 3).moved_on(), "degraded 但链停 → 重做");
+        assert_eq!(
+            outcome_reasons(&base, RoundOutcome::Advanced),
+            vec![("coverage_degraded_zero_guidance".to_string(), 1)]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回归（2026-11-23）：report 抬头必须一眼给出三态，且推进轮要带原因。
+    ///
+    /// 旧文案 `轮数: 2（complete 0）` 会被读成"两轮都没跑成"；真相是两轮都停在
+    /// 覆盖传感器上。计数还必须**从盘上 marker 现算**：manifest 可能是上一版二进制写的。
+    #[test]
+    fn report_headline_states_three_outcomes_and_advanced_reason() {
+        let base = std::env::temp_dir().join(format!("ff_rept_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        write_marker(&base, 1, "degraded", true, "coverage_degraded_zero_guidance");
+        write_marker(&base, 2, "degraded", true, "coverage_degraded_zero_guidance");
+        write_marker(&base, 3, "degraded", false, "zero_guidance_gain");
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        // 陈旧 manifest（上一版二进制写的）：报告不许信它。
+        std::fs::write(
+            base.join("manifest.json"),
+            r#"{"rounds_completed":0,"rounds_advanced":0}"#,
+        )
+        .unwrap();
+
+        write_report(&test_args(&base)).expect("write_report");
+
+        let md = std::fs::read_to_string(base.join("report.md")).expect("report.md");
+        assert!(
+            md.contains("轮数: 3（完成 0 / 推进 2 / 失败 1）"),
+            "抬头必须三态并重：\n{md}"
+        );
+        assert!(md.contains("完成：三道闸全绿"), "必须当场给出定义：\n{md}");
+        assert!(md.contains("推进：本轮已落终态"), "{md}");
+        assert!(md.contains("失败：没越过本轮"), "{md}");
+        assert!(md.contains("**推进原因**"), "{md}");
+        assert!(md.contains("`coverage_degraded_zero_guidance` ×2"), "{md}");
+        assert!(
+            md.contains("覆盖能力故障"),
+            "必须点明这是传感器故障、不是进展：\n{md}"
+        );
+        assert!(md.contains("**失败轮**：[3]"), "{md}");
+        assert!(!md.contains("complete 0"), "旧文案不许回来：\n{md}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
