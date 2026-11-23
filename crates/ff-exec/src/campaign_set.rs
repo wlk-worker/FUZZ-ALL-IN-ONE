@@ -1499,10 +1499,18 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
                         }
-                        let grew_now = match (count_files(&spec.corpus), prev_files) {
+                        // **`prev_files` 必须在这里推进**（2026-11-23 审计 P5 收尾）：
+                        // 它原来只在正常尾部更新，capped 分支直接 continue →
+                        // 第二次撞上限时 `grew_now` 变成"自上次正常片以来的累计增量"，
+                        // 只要之前长过语料就永远算"有增长" → flat 永不累计 →
+                        // `reached` 永不置位 → 早停失效，仍跑满剩余切片。
+                        let now_files = count_files(&spec.corpus);
+                        let grew_now = match (now_files, prev_files) {
                             (Some(now), Some(prev)) => now.saturating_sub(prev),
                             _ => 0,
                         };
+                        prev_files = now_files;
+                        new_units = new_units.saturating_add(grew_now);
                         account_capped_slice(
                             &spec.corpus,
                             &spec.artifact_root,
@@ -1536,10 +1544,13 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
                         }
-                        let grew_now = match (count_files(&spec.corpus), prev_files) {
+                        let now_files = count_files(&spec.corpus);
+                        let grew_now = match (now_files, prev_files) {
                             (Some(now), Some(prev)) => now.saturating_sub(prev),
                             _ => 0,
                         };
+                        prev_files = now_files;
+                        new_units = new_units.saturating_add(grew_now);
                         account_capped_slice(
                             &spec.corpus,
                             &spec.artifact_root,
