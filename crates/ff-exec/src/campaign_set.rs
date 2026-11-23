@@ -1016,6 +1016,30 @@ pub fn confirm_crash_artifacts(
             suspected.push((art.clone(), CrashVerdict::Unverified));
             continue;
         }
+        // **`timeout-` / `oom-` 不做 3 次重放确认**（2026-11-23 实测）：
+        // 它们本来就是"单输入超时/OOM"类资源证据，每重放一次要等满 `replay_timeout`
+        // （默认 60s）。47 个 artifact 里有 8 个 timeout → 确认阶段静默 8×60s，
+        // 触发 600s stall 看门狗把整轮打断（日志里连"确认中"都看不到）。
+        // 处理：直接按 DoS/资源证据记账，不进内存安全确认链。
+        let name = art
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with("timeout-") || name.starts_with("oom-") {
+            tracing::info!(
+                artifact = %art.display(),
+                "资源类 artifact：跳过 3 次崩溃重放确认（DoS 证据按资源类记账）"
+            );
+            suspected.push((art.clone(), CrashVerdict::Unverified));
+            continue;
+        }
+        // 让"长确认"也产生进度信号（否则看门狗按静默 600s 判死）
+        tracing::info!(
+            i = i + 1,
+            total = arts.len(),
+            artifact = %name,
+            "确认崩溃（3 次重放）"
+        );
         let mut tops: Vec<String> = Vec::new();
         let mut hits = 0u32;
         let mut inconclusive = 0u32;
