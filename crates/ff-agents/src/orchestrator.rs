@@ -2117,14 +2117,6 @@ pub fn verify_build_artifacts(
                 ),
                 Some(_) => {}
             }
-            #[allow(unreachable_code)]
-            if false {
-                return Err(format!(
-                    "产物里没有 __ubsan 符号（{}）：库很可能没重建或用旧对象复用。\
-                     修法：删除 build/*.o 与 lib*.a 后重跑 build.sh（UBSan 未落地时 fuzz 结果不可信）。",
-                    lib.display()
-                ));
-            }
         }
         if let Some(v) = dwarf_version_max(lib) {
             if v > 4 {

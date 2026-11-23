@@ -251,8 +251,12 @@ pub fn inject_mirror_record(src: String) -> String {
         return src;
     };
     let brace = pos + head.len() + rel;
-    let mut out = String::with_capacity(src.len() + 64);
+    let mut out = String::with_capacity(src.len() + 96);
     out.push_str(&src[..=brace]);
+    // **先声明原型**（2026-11-23 实测）：LLM 写的 harness 里没有这个声明，
+    // 注入调用后 clang 报 `implicit declaration of function 'ffz_mirror_record'`，
+    // 每路 harness 都吃一条警告、还把模型的注意力带偏。
+    out.push_str("\n  void ffz_mirror_record(const void*, unsigned long);");
     out.push_str("\n  ffz_mirror_record(data, size); /* 崩溃前落盘 */");
     out.push_str(&src[brace + 1..]);
     out
@@ -269,9 +273,11 @@ mod tests {
         let call = once.find("ffz_mirror_record").unwrap();
         let ret = once.find("return 0;").unwrap();
         assert!(call < ret, "镜像调用必须在函数体最前面");
-        // 幂等
+        // 幂等：**调用**只出现一次（原型声明不算——它有参数表 `(const void*, ...)`）
         let twice = inject_mirror_record(once.clone());
-        assert_eq!(twice.matches("ffz_mirror_record").count(), 1);
+        assert_eq!(twice.matches("ffz_mirror_record(data, size)").count(), 1);
+        // 原型必须存在（否则 clang 报 implicit declaration）
+        assert!(twice.contains("void ffz_mirror_record(const void*, unsigned long);"));
         // 没有入口时原样返回
         let none = "void f(void) {}".to_string();
         assert_eq!(inject_mirror_record(none.clone()), none);
