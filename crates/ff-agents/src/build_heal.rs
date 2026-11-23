@@ -512,6 +512,51 @@ fn backend_flags_on(script_text: &str) -> Vec<(String, String)> {
 /// 支持四种 canonical（见 `backend_flags_on`）：
 /// `cmake:WITH_x` → `-DWITH_x=OFF`；`enable:x` → `--disable-x`；
 /// `with:x` → `--without-x`；`meson:x` → `-Dx=disabled`。
+/// 编译失败是不是**FORTIFY 宏撞名**导致的（通用类，2026-11-23 实测）。
+///
+/// 现象：目标代码里某个结构体成员/变量名与 glibc 加固函数同名（`printf`、
+/// `sprintf`、`snprintf`、`memcpy`…），我们注入的 `-D_FORTIFY_SOURCE=3` 把它
+/// 宏展开成 `__printf_chk`，于是编译报：
+///   `error: no member named '__printf_chk' in 'struct __gf_file_io'`
+/// 这不是目标的问题，而是"加固宏 + 同名成员"的固有冲突。
+///
+/// 处理：**去掉 FORTIFY 重试一次**（其余 sanitizer 全部保留），不是永久关掉。
+pub fn fortify_macro_collision(log: &str) -> bool {
+    for line in log.lines() {
+        if !line.contains("error:") {
+            continue;
+        }
+        if line.contains("__") && line.contains("_chk") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从 build.sh 里删掉 `-D_FORTIFY_SOURCE=<n>`（返回是否真的改了）。
+pub fn strip_fortify(build_sh: &Path) -> std::io::Result<bool> {
+    let text = std::fs::read_to_string(build_sh)?;
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for line in text.lines() {
+        let mut l = line.to_string();
+        while let Some(i) = l.find("-D_FORTIFY_SOURCE") {
+            let rest = &l[i..];
+            let end = rest
+                .find(|c: char| c == ' ' || c == '"' || c == '\\' || c == '\n')
+                .unwrap_or(rest.len());
+            l.replace_range(i..i + end, "");
+            changed = true;
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    if changed {
+        std::fs::write(build_sh, out)?;
+    }
+    Ok(changed)
+}
+
 pub fn disable_backends(build_sh: &Path, flags: &[String]) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(build_sh)?;
     let mut out_text = text.clone();
@@ -1063,6 +1108,35 @@ mod instrumented_detect_tests {
 
     /// 回归（2026-11-22 实测）：自己编的 `lib*.a` 带 `__asan_*` 时必须判"已插桩"，
     /// 不能因为用了 `nm -D`（对静态库恒空）就误报成未插桩。
+    /// 回归（2026-11-23 GPAC 实测）：`-D_FORTIFY_SOURCE` 与目标里的同名成员
+    /// （`printf`）冲突时，必须能被识别并去掉该 flag 重试。
+    #[test]
+    fn fortify_macro_collision_is_detected_and_stripped() {
+        // 真实日志行（GPAC utils/os_file.c:1351）
+        let log = "/src/utils/os_file.c:1351:33: error: no member named '__printf_chk' in 'struct __gf_file_io'\n";
+        assert!(fortify_macro_collision(log), "必须识别加固宏撞名");
+        // 普通编译错误不误判
+        assert!(!fortify_macro_collision("error: expected ';' after return statement"));
+        assert!(!fortify_macro_collision("1 warning generated."));
+
+        // 去掉 flag 且保留其它参数
+        let d = std::env::temp_dir().join(format!("ff_fort_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sh = d.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nSAN=\"-O1 -fsanitize=address -D_FORTIFY_SOURCE=3 -fno-sanitize=vptr\"\n",
+        )
+        .unwrap();
+        assert!(strip_fortify(&sh).unwrap(), "必须改写脚本");
+        let t = std::fs::read_to_string(&sh).unwrap();
+        assert!(!t.contains("FORTIFY_SOURCE"), "FORTIFY 必须去掉：{t}");
+        assert!(t.contains("-fsanitize=address"), "其它 sanitizer 必须保留：{t}");
+        assert!(!strip_fortify(&sh).unwrap(), "二次调用应幂等");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn archive_instrumentation_is_detected() {
         if !have("clang") || !have("ar") || !have("nm") {

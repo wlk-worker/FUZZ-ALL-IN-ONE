@@ -4447,6 +4447,25 @@ impl RoundDispatcher {
                         }
                     };
                     if changed.is_empty() {
+                        // **FORTIFY 宏撞名回退**（2026-11-23 实测 GPAC）：
+                        // 目标里有成员叫 `printf`，`-D_FORTIFY_SOURCE=3` 把它展开成
+                        // `__printf_chk` → `no member named '__printf_chk'`。
+                        // 去掉 FORTIFY 重试一次（其余 sanitizer 不动），而不是判死。
+                        if crate::build_heal::fortify_macro_collision(&log) {
+                            match crate::build_heal::strip_fortify(script) {
+                                Ok(true) => {
+                                    tracing::warn!(
+                                        exit = o.status,
+                                        "FORTIFY 宏与目标成员名撞名 → 去掉 -D_FORTIFY_SOURCE 后重试"
+                                    );
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "去 FORTIFY 失败，按原错误处理");
+                                }
+                            }
+                        }
                         return Err(format!(
                             "build.sh 失败（exit={}，第 {attempt} 次尝试，无可关闭的可选后端）",
                             o.status
