@@ -1975,7 +1975,11 @@ fn count_defined_symbol(lib: &std::path::Path, prefix: &str) -> Option<usize> {
         std::fs::write(&tmp, &dump.stdout).ok()?;
         target = tmp;
     }
-    let out = std::process::Command::new("nm").arg("--defined-only").arg(&target).output().ok()?;
+    // **插桩符号在库对象里是"未定义引用"（U），不是"已定义"**（2026-11-23 实测）：
+    // clang 对 UBSan/ASan/覆盖率生成的是对 `__ubsan_handle_*` / `__asan_*` /
+    // `__sanitizer_cov_trace_pc_guard` 的**调用**，实现由链接期的运行时提供。
+    // 所以必须数 `U` 行，数"已定义"永远得 0。
+    let out = std::process::Command::new("nm").arg(&target).output().ok()?;
     if target != lib {
         let _ = std::fs::remove_file(&target);
     }
@@ -1990,7 +1994,7 @@ fn count_defined_symbol(lib: &std::path::Path, prefix: &str) -> Option<usize> {
                 let (Some(_), Some(ty), Some(name)) = (it.next(), it.next(), it.next()) else {
                     return false;
                 };
-                ty != "U" && name.starts_with(prefix)
+                ty == "U" && name.starts_with(prefix)
             })
             .count(),
     )
