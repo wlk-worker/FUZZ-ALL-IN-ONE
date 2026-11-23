@@ -3617,11 +3617,21 @@ fn source_tree_sha(src: &Path) -> String {
 }
 
 /// 分档默认参数：冒烟 vs 真跑（产品文档里要区分这两档）。
+///
+/// 2026-11-24 按用户要求改默认值：
+/// - `k = 4`：默认四路；
+/// - `max_round_tokens = 0`：**不设 token 上限**（0 的语义见 `orchestrator` 的预算闸门）；
+/// - `campaign` 的 `fuzz_secs = 28260`：这是"每轮 fuzz 墙钟 ≈ 2 小时"的反推值，不是拍脑袋 ——
+///   分配公式（`ff-core/src/budget.rs::plan_budget`）：
+///     global = min(fuzz_secs/4, 180)            = 180
+///     per_sp = (fuzz_secs − sp_used) / k        = (28260 − 180)/4 = 7020
+///     墙钟   = global + per_sp                  = 7200s = 2 小时（两层串行，SP 4 路并行）
+///   `smoke` 的 60s 保持不变：它是"只验管道"的档位，不是用来挖洞的。
 pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
     match name {
         // (k, fuzz_secs, agent_epochs, manager_epochs, max_round_tokens)
-        "smoke" => Some((8, 60, 16, 14, 3_000_000)),
-        "campaign" => Some((8, 600, 18, 16, 6_000_000)),
+        "smoke" => Some((4, 60, 16, 14, 0)),
+        "campaign" => Some((4, 28_260, 18, 16, 0)),
         _ => None,
     }
 }

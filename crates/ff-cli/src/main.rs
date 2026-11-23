@@ -236,6 +236,7 @@ struct CampaignCliArgs {
     /// 预设：smoke（验管道：60s/轮、1 片，挖不到洞）或 campaign（真跑）
     ///
     /// **必须显式指定**（2026-11-24 起不再隐式按 smoke 跑）。
+    /// 两档的默认值均为 k=4、token 不设上限；campaign 的 fuzz 预算按"墙钟约 2 小时"反推。
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=12))]
@@ -503,7 +504,9 @@ fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FuzzF
         Some(n) => campaign_driver::preset(n)
             .ok_or_else(|| FuzzForgeError::config(format!("未知 preset: {n}（可选 smoke / campaign）"))),
         None => Err(FuzzForgeError::config(
-            "必须显式指定 --preset：smoke（验管道：60s/轮、1 片，挖不到洞）             或 campaign（真跑：600s/轮，建议再配 --slices 3 才有收敛判据）。             不再隐式按 smoke 跑，因为它结构性无法收敛。",
+            "必须显式指定 --preset：smoke（验管道：60s/轮、1 片，挖不到洞）\
+             或 campaign（真跑：默认 k=4、fuzz 墙钟约 2 小时、token 不设上限；\
+             要收敛判据请再配 --slices 3）。不再隐式按 smoke 跑，因为它结构性无法收敛。",
         )),
     }
 }
@@ -1619,10 +1622,11 @@ mod tests {
         let err = super::resolve_preset(Some("nope")).expect_err("未知 preset 必须报错");
         assert!(format!("{err}").contains("未知 preset"), "{err}");
         // 两个合法值都要能解析出预设
+        // 2026-11-24 新默认：k=4、token 无上限(0)、campaign 的 fuzz 预算按"墙钟 2 小时"反推
         let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("smoke")).expect("smoke");
-        assert_eq!((k, fuzz, tokens), (8, 60, 3_000_000));
+        assert_eq!((k, fuzz, tokens), (4, 60, 0), "smoke: 四路、60s、不限 token");
         let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("campaign")).expect("campaign");
-        assert_eq!((k, fuzz, tokens), (8, 600, 6_000_000));
+        assert_eq!((k, fuzz, tokens), (4, 28_260, 0), "campaign: 四路、2 小时墙钟、不限 token");
     }
 
     /// 回归（评审 P0）：agent-round 的错误文本不能覆盖 orchestrator 写的 build_failed。
