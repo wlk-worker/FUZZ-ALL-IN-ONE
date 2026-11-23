@@ -126,7 +126,7 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
     let mut parts: Vec<String> = vec![
         compiler.display().to_string(),
         "-g".into(),
-        // **DWARF 版本必须和系统链接器匹配**（2026-11-23 GPAC 实测）：
+        // **DWARF 版本必须和系统链接器匹配**（2026-11-23 某 C 多媒体库实测）：
         // clang 14 默认产出 DWARF5，而 Ubuntu 22.04 的 GNU ld 2.38 读到
         // 某些 FORM（0x23）直接报 `DWARF error: invalid or unhandled FORM value`，
         // 链接失败。机器上没有 lld/gold/mold，只能把调试信息降到 DWARF4。
@@ -229,7 +229,7 @@ pub fn mirror_runtime_source() -> Option<std::path::PathBuf> {
 
 /// 把内嵌的 C 运行时物化到进程级临时目录（内容不变就不重写）。
 ///
-/// 为什么（2026-11-23 GPAC 实测）：原来靠 `CARGO_MANIFEST_DIR`（**只在 build script
+/// 为什么（2026-11-23 某 C 多媒体库实测）：原来靠 `CARGO_MANIFEST_DIR`（**只在 build script
 /// 里存在的环境变量**）、`<exe_dir>/ffz_*.c`、`/usr/share/rustfuzz` 三处找源文件，
 /// 运行时全部落空 → 三个 finder 都返回 None；而注入端（`-D` 与
 /// `inject_mirror_record`）是**无条件**写调用的 → harness 链接报
@@ -693,7 +693,7 @@ impl BuildScriptTool {
         if out.success() {
             return Ok(());
         }
-        // **未定义符号 → 补系统库**（2026-11-23 GPAC 实测，接上之前从未被调用的解析器）：
+        // **未定义符号 → 补系统库**（2026-11-23 某 C 多媒体库实测，接上之前从未被调用的解析器）：
         // `config.mak` 里其实写着 `-lssl -lcrypto`，只是 facts.json 没抄。
         // 这类"外部库缺失"可机械判定，不该让 LLM 写空桩糊过去。
         let stderr = out.render();

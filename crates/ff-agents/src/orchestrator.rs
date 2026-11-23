@@ -1948,12 +1948,12 @@ pub fn read_explore_marker(round_root: &std::path::Path) -> Option<(String, Stri
 /// 这条校验与目标无关：任何 C/C++ 构建，`nm` 一问就知道 sanitizer 有没有落地。
 /// 统计静态库/动态库里**已定义**的某前缀符号数量（`nm` 一次成型）。
 ///
-/// 用于"UBSan 到底有没有落地"这类判据：GPAC 实测产物里
+/// 用于"UBSan 到底有没有落地"这类判据：某 C 多媒体库实测产物里
 /// `__asan_init 400 / __sanitizer_cov 2775 / __ubsan 0` —— 只查 ASan/覆盖率
 /// 会让"没编 UBSan"的库过关。
 /// 返回 `None` = **测不了**（nm/ar 不可用），调用方不得据此判失败。
 fn count_defined_symbol(lib: &std::path::Path, prefix: &str) -> Option<usize> {
-    // 大归档（GPAC 363 MB）全量 nm 又慢又容易在管道下被 SIGPIPE 打断；
+    // 大归档（某 C 多媒体库 363 MB）全量 nm 又慢又容易在管道下被 SIGPIPE 打断；
     // 只抽**第一个成员**检查（实测 os_divers.o 就有 70 个插桩符号）。
     let name = lib.file_name()?.to_string_lossy().into_owned();
     let mut target = lib.to_path_buf();
@@ -2046,7 +2046,7 @@ pub fn verify_build_artifacts(
 
     // ① 找产物库（.a 或 .so）
     //
-    // **不能只看 `<src>/build` 一层**（2026-11-23 GPAC 实测）：不少构建系统把静态库
+    // **不能只看 `<src>/build` 一层**（2026-11-23 某 C 多媒体库实测）：不少构建系统把静态库
     // 放到 `<src>/bin/<toolchain>/libxxx.a`，build/ 里只留对象文件（或一份旧拷贝）。
     // 旧实现从 build/ 平铺读、取 `libs[0]`（readdir 顺序不定）→ 可能选中旧拷贝，
     // 于是"库比脚本旧"的假失败永远过不去。这里改成：递归收集 build/ 与 bin/，
@@ -2097,7 +2097,7 @@ pub fn verify_build_artifacts(
         }
     }
 
-    // ②b **产物必须是本次构建**（2026-11-23 GPAC 实测）：
+    // ②b **产物必须是本次构建**（2026-11-23 某 C 多媒体库实测）：
     // 脚本被改过但对象没重建时，.a 的 mtime 会晚于脚本（脚本先写、后构建），
     // 于是"库比脚本旧"查不出来；但产物里会缺 UBSan/DWARF4。这里补两条硬断言。
     let primary = libs.first().cloned();
@@ -3194,7 +3194,7 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
         tracing::info!(path = %build_sh.display(), "build.sh 已补上 UBSan 参数");
     }
 
-    // **运行前静态体检**（2026-11-23 GPAC 实测）：脚本里若有**顶层** continue/break
+    // **运行前静态体检**（2026-11-23 某 C 多媒体库实测）：脚本里若有**顶层** continue/break
     // （bash 会直接 exit 1），先把尾部自检段摘掉 —— 不等失败再修。
     // 纯机制判定（do/done 深度），与文案无关。
     if let Ok(text) = std::fs::read_to_string(build_sh) {
@@ -4572,7 +4572,7 @@ impl RoundDispatcher {
             .unwrap_or_else(|| self.ctx.src.clone());
         let mut disabled: Vec<String> = Vec::new();
 
-        // **运行前静态体检**（2026-11-23 GPAC 实测）：build.sh 里若有**顶层**
+        // **运行前静态体检**（2026-11-23 某 C 多媒体库实测）：build.sh 里若有**顶层**
         // `continue`/`break`，bash 会在执行到那里时直接 exit 1 —— 而库往往已经
         // 编好（实测 322 MB 静态库 + 插桩齐全）。旧实现把它放在 `ensure_ubsan_flags`
         // 的尾部，但那个函数在"flag 已齐"时会提前 return，于是这条体检永远不跑。
@@ -4593,7 +4593,7 @@ impl RoundDispatcher {
             }
         }
         // 每类自愈各需一次重试（FORTIFY 撞名、脚本自检误判、可选后端），
-        // 3 次会在"刚修完 A 又撞 B"时提前耗尽（2026-11-23 GPAC 实测）。
+        // 3 次会在"刚修完 A 又撞 B"时提前耗尽（2026-11-23 某 C 多媒体库实测）。
         const MAX_HEAL_ATTEMPTS: u32 = 8;
         // **重试语义 = fixpoint，不是固定次数**（2026-11-23 专家评审）：
         // 用"错误集合的哈希"判断是否有进展；连续两次同一错误 → 立即停并升级，
@@ -4677,11 +4677,11 @@ impl RoundDispatcher {
                         }
                     };
                     if changed.is_empty() {
-                        // **FORTIFY 宏撞名回退**（2026-11-23 实测 GPAC）：
+                        // **FORTIFY 宏撞名回退**（2026-11-23 实测 某 C 多媒体库）：
                         // 目标里有成员叫 `printf`，`-D_FORTIFY_SOURCE=3` 把它展开成
                         // `__printf_chk` → `no member named '__printf_chk'`。
                         // 去掉 FORTIFY 重试一次（其余 sanitizer 不动），而不是判死。
-                        // **脚本自带 verify 段把好构建判死**（2026-11-23 GPAC）：
+                        // **脚本自带 verify 段把好构建判死**（2026-11-23 某 C 多媒体库）：
                         // `nm "$BUILD_DIR/libx.a"` 路径猜错 → 计数 0 → 脚本判断
                         // "没插桩"，然后写 `continue`（不在循环里）→ bash exit 1。
                         // 我们的能力报告自己会查插桩，所以摘掉这段尾部自检后重试。
@@ -4727,7 +4727,7 @@ impl RoundDispatcher {
                                 }
                             }
                         }
-                        // **产物已就绪就以产物为准**（2026-11-23 GPAC 实测）：
+                        // **产物已就绪就以产物为准**（2026-11-23 某 C 多媒体库实测）：
                         // 库 322 MB、插桩齐全、mtime 比脚本新，但脚本尾部自检
                         // 因为路径猜错 + 顶层 continue 而 exit 1。这种"假失败"
                         // 必须以产物定义成功，否则永远过不去（自愈顺序也救不了）。
@@ -11099,7 +11099,7 @@ impl SubAgentRunner for RoundDispatcher {
                 // 而卡死的那一轮 34 分钟没产出任何 epoch —— 40 分钟的超时等于白等。
                 // 正常一轮 harness 生成约 10 分钟（7 个 epoch × 82K tokens），
                 // 所以封顶 1200s：足够容纳慢生成，卡死时也只浪费 20 分钟。
-                // **超时必须随 K 缩放**（2026-11-23 GPAC 实测）：k=8 路 × 20 epoch
+                // **超时必须随 K 缩放**（2026-11-23 某 C 多媒体库实测）：k=8 路 × 20 epoch
                 // 在慢网络下 1200s 必然超（本轮 8 路跑到 7 个源文件、4 个二进制后
                 // 被判 no_campaign，白烧 266 万 token）。
                 // 规则：基础 1200s 覆盖 k=4 的正常情况，每多一路加 180s，封顶 `worst`。

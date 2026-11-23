@@ -557,7 +557,7 @@ pub fn strip_fortify(build_sh: &Path) -> std::io::Result<bool> {
     Ok(changed)
 }
 
-/// 构建失败是不是**脚本自带的 verify 段**造成的（通用类，2026-11-23 GPAC 实测）。
+/// 构建失败是不是**脚本自带的 verify 段**造成的（通用类，2026-11-23 某 C 多媒体库实测）。
 ///
 /// 两种表现：
 /// 1. `nm "$BUILD_DIR/libxxx.a"` —— 静态库其实在 `bin/gcc/` 之类的别处，
@@ -617,8 +617,8 @@ pub fn top_level_loop_control(text: &str) -> Option<(usize, String)> {
 
 /// 产物层判定：脚本 exit≠0，但库其实已经建好且带插桩。
 ///
-/// 用于识别"脚本自检段误判"——2026-11-23 GPAC 实测：322 MB 的
-/// `libgpac_static.a` 已生成、首成员有 11 个 `__sanitizer_cov`、53 个 `__asan_`，
+/// 用于识别"脚本自检段误判"——2026-11-23 某 C 多媒体库实测：322 MB 的
+/// 目标静态库 已生成、首成员有 11 个 `__sanitizer_cov`、53 个 `__asan_`，
 /// 而脚本因为自己 `nm` 路径猜错把它判成"没插桩"。
 pub fn library_artifact_ok(src: &Path) -> bool {
     // 找 `<src>/bin/*/lib*.a` 里最新最大的那个
@@ -1276,7 +1276,7 @@ mod instrumented_detect_tests {
     /// 回归（2026-11-23）：顶层 continue/break 必须**机制性**识别（不依赖文案）。
     #[test]
     fn top_level_loop_control_is_detected() {
-        // 顶层 continue（GPAC 实测形态）
+        // 顶层 continue（某 C 多媒体库实测形态）
         let bad = "#!/bin/bash\necho a\nif [ x = y ]; then\n  echo FATAL\n  continue\nfi\n";
         assert_eq!(top_level_loop_control(bad).map(|(n, k)| (n, k)).unwrap().1, "continue");
         // 循环内的 continue 合法，不许误判
@@ -1290,7 +1290,7 @@ mod instrumented_detect_tests {
         assert!(top_level_loop_control(bad2).is_some());
     }
 
-    /// 回归（2026-11-23 GPAC 实测）：build.sh 自带 verify 段路径猜错 + 顶层
+    /// 回归（2026-11-23 某 C 多媒体库实测）：build.sh 自带 verify 段路径猜错 + 顶层
     /// `continue` → 明明编好了却被判失败。必须能识别并摘掉这段自检。
     #[test]
     fn self_verify_section_is_detected_and_stripped() {
@@ -1316,11 +1316,11 @@ mod instrumented_detect_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 回归（2026-11-23 GPAC 实测）：`-D_FORTIFY_SOURCE` 与目标里的同名成员
+    /// 回归（2026-11-23 某 C 多媒体库实测）：`-D_FORTIFY_SOURCE` 与目标里的同名成员
     /// （`printf`）冲突时，必须能被识别并去掉该 flag 重试。
     #[test]
     fn fortify_macro_collision_is_detected_and_stripped() {
-        // 真实日志行（GPAC utils/os_file.c:1351）
+        // 真实日志行（某 C 多媒体库 utils/os_file.c:1351）
         let log = "/src/utils/os_file.c:1351:33: error: no member named '__printf_chk' in 'struct __gf_file_io'\n";
         assert!(fortify_macro_collision(log), "必须识别加固宏撞名");
         // 普通编译错误不误判

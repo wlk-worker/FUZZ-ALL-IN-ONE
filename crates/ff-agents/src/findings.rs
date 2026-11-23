@@ -237,7 +237,7 @@ impl Finding {
         // 不在 HARD_EVIDENCE_KINDS 里 → 不会被升成"确定"（评审口径）。
         let is_assert = panic_line.contains("Assertion")
             || panic_line.contains("__assert_fail")
-            // 库自己的 fatal 处理器（2026-11-23 GPAC 实测）：
+            // 库自己的 fatal 处理器（2026-11-23 某 C 多媒体库实测）：
             // `Fatal error <expr> file <path> line <n>, exiting`
             // 这类是**契约违约/加固拦截**，不是内存破坏 → 归 contract-assert。
             || panic_line.contains("Fatal error")

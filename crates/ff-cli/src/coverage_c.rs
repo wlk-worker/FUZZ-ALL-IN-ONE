@@ -293,8 +293,8 @@ pub fn plan_from_compile_db(
         } else {
             continue;
         };
-        // **源文件从 argv 里反推**（2026-11-23 GPAC 实测）：有些构建系统产出的
-        // compile_commands.json **没有 `file` 字段**（GPAC 就是：只有 arguments），
+        // **源文件从 argv 里反推**（2026-11-23 某 C 多媒体库实测）：有些构建系统产出的
+        // compile_commands.json **没有 `file` 字段**（某 C 多媒体库 就是：只有 arguments），
         // 旧实现按 `file` 取 stem → 全部 `continue` → 计划为空 → 静默退回 facts 口径
         // → 缺私有宏 → 编译失败，而日志只说"db 与 build/*.o 不同源"。
         let file_field = e.get("file").and_then(|x| x.as_str()).unwrap_or("");
@@ -1185,8 +1185,8 @@ mod tests {
         assert!(xnone < lib, "-x none 必须在 libcov.a 之前（否则归档会被当源码读）：{s}");
     }
 
-    /// 回归（2026-11-23 GPAC 实测）：compile_commands.json **可以没有 `file` 字段**
-    /// （GPAC 就是这样，源文件只在 arguments 里）。旧实现按 `file` 取 stem →
+    /// 回归（2026-11-23 某 C 多媒体库实测）：compile_commands.json **可以没有 `file` 字段**
+    /// （某 C 多媒体库 就是这样，源文件只在 arguments 里）。旧实现按 `file` 取 stem →
     /// 全部 continue → 计划为空 → 静默退回 facts 口径 → 覆盖率永远失败。
     #[test]
     fn plan_uses_argv_source_when_file_field_missing() {

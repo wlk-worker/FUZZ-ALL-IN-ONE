@@ -397,7 +397,7 @@ pub fn triage_with(
 
 /// 从"库自己的 fatal 处理器"输出里取锚点。
 ///
-/// 形态（2026-11-23 GPAC 实测，`gf_fatal_assert` 的固定格式）：
+/// 形态（2026-11-23 某 C 多媒体库实测，`库的 fatal_assert` 的固定格式）：
 ///   `Fatal error bs->nbBits==8 file utils/bitstream.c line 621, exiting`
 /// 这类输出既没有 `panicked at`、也没有 `ERROR: AddressSanitizer` →
 /// 旧实现落到 `unclassified`、锚点写"无 panic 行"，78 个同因 artifact 全部丢失定位。
@@ -1466,7 +1466,7 @@ pub fn verify_fixed(measured: bool, execs: u64) -> bool {
 #[cfg(test)]
 mod tests {
 
-    /// 回归（2026-11-23 GPAC 实测）：库自己的 fatal 输出必须能取到锚点。
+    /// 回归（2026-11-23 某 C 多媒体库实测）：库自己的 fatal 输出必须能取到锚点。
     #[test]
     fn anchor_from_fatal_parses_library_fatal_handler() {
         let t = "Fatal error bs->nbBits==8 file utils/bitstream.c line 621, exiting\n";

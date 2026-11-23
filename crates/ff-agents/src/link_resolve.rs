@@ -1,6 +1,6 @@
 //! 把链接器报的 `undefined reference` 解析成"该补哪个库"。
 //!
-//! 2026-11-23 GPAC 实测：目标库启用了 OpenSSL（`config.mak` 里有 `-lssl -lcrypto`），
+//! 2026-11-23 某 C 多媒体库实测：目标库启用了 OpenSSL（`config.mak` 里有 `-lssl -lcrypto`），
 //! 但 facts.json 没抄过来 → harness 链接报 934 条 `undefined reference to SSL_*/EVP_*`，
 //! LLM 于是自己写了 58 个**空桩**把链接糊过去 —— 这是正确性风险（空实现、行为错），
 //! 且每个槽位都在重复烧 token 试错。
