@@ -3043,6 +3043,21 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
         let _ = std::fs::write(build_sh, out);
         tracing::info!(path = %build_sh.display(), "build.sh 已补上 UBSan 参数");
     }
+
+    // **运行前静态体检**（2026-11-23 GPAC 实测）：脚本里若有**顶层** continue/break
+    // （bash 会直接 exit 1），先把尾部自检段摘掉 —— 不等失败再修。
+    // 纯机制判定（do/done 深度），与文案无关。
+    if let Ok(text) = std::fs::read_to_string(build_sh) {
+        if crate::build_heal::top_level_loop_control(&text).is_some() {
+            match crate::build_heal::strip_self_verify(build_sh) {
+                Ok(true) => tracing::warn!(
+                    path = %build_sh.display(),
+                    "build.sh 含顶层 continue/break → 已在运行前摘掉自检段"
+                ),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// 这一槽是否**允许自由改写精英**（不受 append-only / 子序列约束）。
@@ -4406,7 +4421,9 @@ impl RoundDispatcher {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.ctx.src.clone());
         let mut disabled: Vec<String> = Vec::new();
-        for attempt in 1..=3u32 {
+        // 每类自愈各需一次重试（FORTIFY 撞名、脚本自检误判、可选后端），
+        // 3 次会在"刚修完 A 又撞 B"时提前耗尽（2026-11-23 GPAC 实测）。
+        for attempt in 1..=6u32 {
             let attempt_started = std::time::SystemTime::now();
             let cmd = crate::build_heal::build_command(script, &build_dir);
             let spec = crate::tool::ShellSpec {
