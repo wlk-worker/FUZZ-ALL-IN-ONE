@@ -887,30 +887,61 @@ pub fn run_script(src: &Path, id: &str, corpus: &Path, profdata: &Path, bin: &Pa
     //
     // 改法：`xargs -P` 并行，profraw 用 `%m_%p`（pid）分开写，最后由 llvm-profdata
     // 一次性 merge —— 合并是幂等的，多进程各写各的文件没有竞争。
-    // 并行度：`FF_COV_PARALLEL` 可调，默认 CPU 数的 3/4（留出给编译/fuzz 的余量）。
+    // **并行度按内存算，不按核数**（2026-11-23 实测事故）：32 核 / 15 GB 上用
+    // `-P 24` 跑 ASan 回放（每个 0.4~0.5 GB）→ 换页风暴打在虚拟磁盘上 →
+    // 47 分钟无进展、且持续扩大 vhdx。正确做法：
+    //   P = clamp(可用内存 × 0.7 / 单进程 RSS 估计, 1, 16)
+    // `FF_COV_PARALLEL` 可覆盖（调试用），`FF_COV_RSS_MB` 可调单进程估计。
     let par = std::env::var("FF_COV_PARALLEL")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|n| *n > 0)
         .unwrap_or_else(|| {
-            let n = std::thread::available_parallelism()
+            let rss_mb = std::env::var("FF_COV_RSS_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n >= 100)
+                .unwrap_or(500);
+            let avail_mb = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("MemAvailable:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .map(|kb| kb / 1024)
+                .unwrap_or(4096);
+            let by_mem = (avail_mb as f64 * 0.7 / rss_mb as f64) as u32;
+            let cores = std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4);
-            (n * 3 / 4).clamp(1, 32)
+            by_mem.clamp(1, cores.min(16))
         });
+
+    // **回放条数上限**（2026-11-23 实测事故）：26,748 份语料 × 3 harness = 80,244 次回放，
+    // 每次留一个 profraw（~1 MiB）→ 单轮写 80 GB。默认上限 2000 条/harness，
+    // 超出部分按字节序取前 N（确定性，可复现）；`FF_COV_REPLAY_MAX` 可调。
+    let replay_max: u64 = std::env::var("FF_COV_REPLAY_MAX")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n >= 50)
+        .unwrap_or(2000);
     format!(
         "set -eu\n\
          rm -rf '{pd}' && mkdir -p '{pd}'\n\
-         find '{corpus}' -maxdepth 1 -type f -print0 | xargs -0 -r -P {par} -I{{}} \\\n\
+         find '{corpus}' -maxdepth 1 -type f -print0 | sort -z | head -z -n {replay_max} | xargs -0 -r -P {par} -I{{}} \\\n\
            sh -c 'LLVM_PROFILE_FILE=\"{pd}/%m_%p.profraw\" {aslr}\"$1\" -runs=1 \"$2\" >/dev/null 2>&1 || true' _ '{bin}' {{}}\n\
          ls '{pd}'/*.profraw >/dev/null 2>&1 || {{ echo 'coverage: 一个 profraw 都没有' >&2; exit 1; }}\n\
          llvm-profdata merge -sparse '{pd}'/*.profraw -o '{out}'\n\
+         rm -rf '{pd}'\n\
          test -s '{out}'\n",
         pd = profdir.display(),
         corpus = corpus.display(),
         bin = bin.display(),
         out = profdata.display(),
         par = par,
+        replay_max = replay_max,
         // **必须关 ASLR**：ASan 启动期随机 SIGSEGV 会让那一份语料的覆盖丢失，
         // 于是同一产物的 covered 在 1547~1567 之间抖（2026-11-21 评审 P2 的根因）。
         aslr = ff_agents::gate::aslr_off_prefix(),

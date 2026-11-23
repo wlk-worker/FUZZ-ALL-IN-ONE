@@ -656,7 +656,7 @@ pub fn condense_hot_corpus(corpus: &std::path::Path, cap: usize) -> usize {
             files.push((m.len(), p));
         }
     }
-    if files.len() <= cap {
+    if cap == usize::MAX || files.len() <= cap {
         return 0;
     }
     // 体积升序：小文件回放便宜且更容易被变异
@@ -1217,11 +1217,16 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     // 这里的剪法是**廉价门**：按体积升序保留 N 份（体积只是 t_i 的弱代理），
     // 其余移入 `<corpus>.cold/`（带 manifest，可回取、不删除）。
     // 真正的"按独有边/回放秒"排序是后续 P1，需要离线测 t_i。
+    // **默认不收敛**（2026-11-23 实测纠正）：按体积收敛到 200 份后，同一槽的
+    // UBSan 站点从 9 个掉到 3 个、edges 从 62k 掉到 47~56k、hot 里最大文件只剩
+    // 258 字节 —— 深路径被整体消灭，吞吐提升（~5×）无法补偿。
+    // 结论：语料去留只能由"边际特征"决定，不能由体积决定。
+    // 保留这个旋钮仅供**磁盘熔断**（盘要满时临时压一下），默认关闭。
     let hot_cap: usize = std::env::var("FF_HOT_CORPUS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| *n >= 16)
-        .unwrap_or(200);
+        .unwrap_or(usize::MAX);
     condense_hot_corpus(&spec.corpus, hot_cap);
 
     for slice in 0..slices_effective {
