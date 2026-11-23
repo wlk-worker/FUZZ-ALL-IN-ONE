@@ -570,6 +570,15 @@ pub async fn prepare(
         tracing::warn!(harness = %id, error = %e, "覆盖率跳过：写插桩构建脚本失败");
         return None;
     }
+    // **构建期必须有可见心跳**（2026-11-23 gpac-v1 实测）：建 400 TU 的插桩库是
+    // 这条链上最长的单步（分钟级），旧代码在这段时间里一行日志都不打，
+    // 事后完全分不清"在编"和"卡在锁上"。这里先报开工与脚本位置（脚本落盘了，
+    // 可以脱离 ff-cli 直接 `bash <脚本>` 复现），失败时再报收尾。
+    tracing::info!(
+        harness = %id,
+        script = %script_path.display(),
+        "覆盖率：开始插桩构建（逐 TU 编译 → ar → 链接）"
+    );
     let out = match runner
         .run(&ShellSpec {
             command: format!("bash {}", shq(&script_path.display().to_string())),
@@ -598,6 +607,7 @@ pub async fn prepare(
         return None;
     }
 
+    tracing::info!(harness = %id, "覆盖率：插桩构建完成，开始回放 corpus 并合并 profdata");
     let run = run_script(src, id, corpus, &p.profdata, &p.bin);
     let out = match runner
         .run(&ShellSpec {
@@ -667,6 +677,27 @@ fn cov_flags() -> String {
     flags
 }
 
+/// 插桩编译的并行度（`FF_COV_COMPILE_JOBS` 可覆盖）。
+///
+/// 2026-11-23 gpac-v1 实测：400 TU 串行 = 13–20 分钟（单 TU 0.3 s ～ 8.9 s），
+/// 而 `FF_COVERAGE_TIMEOUT_SECS` 默认只有 300 s —— 串行必然被判超时。
+/// 并行度按核数取并封顶 8：每个 ASan+插桩 clang 进程约 0.3–0.6 GB，
+/// 8 路峰值远低于本机的可用内存（32 核 / 15 GB）。
+/// 之所以不像语料回放那样按内存压到 1，是因为编译期的峰值内存随单 TU 大小
+/// 变化而不是随并行数线性叠加 —— 每路只编一个文件、结束即释放。
+fn cov_compile_jobs() -> u32 {
+    std::env::var("FF_COV_COMPILE_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4)
+                .clamp(1, 8)
+        })
+}
+
 /// **覆盖率脚本的唯一渲染器**（2026-11-21 评审 R-1）。
 ///
 /// 原来 `build_script_from_plan` 与 `build_script` 各写一份约 100 行的骨架，
@@ -691,6 +722,11 @@ fn render_cov_script(
     let cov_dir = src.join("build").join("cov");
     let marker = cov_dir.join("lib_done_marker");
     let lock = cov_dir.join("lib_lock");
+    // 锁里写持有者 pid：等待方靠它区分「别人正在建库」和「别人已经死了」。
+    // 只有 mkdir 互斥、退出时 rmdir 放锁的话，持锁进程被 SIGKILL 就永久残锁。
+    let lock_pid = lock.join("pid");
+    // 并行编译的命令清单：heredoc 写入 → `tr` 转 NUL → `xargs -0`（不做引号解析）。
+    let tu_list = cov_dir.join("tu_list");
     let lk = lock.display();
     let fp = fingerprint;
 
@@ -711,42 +747,88 @@ fn render_cov_script(
         mk = marker.display(),
         fp = fp,
     ));
-    s.push_str("if [ \"$LIB_OK\" = 0 ]; then WAIT_SECS=0; while ! mkdir '");
-    s.push_str(&lk.to_string());
-    s.push_str("' 2>/dev/null; do\n");
+    // **串行锁 + 陈旧锁识别**（2026-11-23 gpac-v1 实测，本文件最贵的一条）。
+    //
+    // 事故：19:33 一次 coverage 建库被 SIGKILL，`trap` 不执行 → `lib_lock`
+    // 永久残留。此后每一次 coverage 都卡在 `mkdir` 失败 → marker 不存在 →
+    // `sleep 5` 空转 1200s 后 exit 1；而父进程 300s 先判 degraded，
+    // 于是日志停在「派活」那一行、`coverage_report.md` 永不出现。
+    //
+    // 现在：锁里写持有者 pid。等待方每轮判断两件事：
+    //   ① 有 pid 文件 → `kill -0` 判活；进程已不在就认定陈旧锁，清掉重抢。
+    //   ② 无 pid 文件（刚 mkdir 完、还没写 pid 的那个窗口）→ 按锁目录年龄
+    //      > 2 分钟判陈旧。
+    // 顺带补一个原本就有的泄漏：抢到锁之后才发现别人已建好库时，必须放掉。
+    let lock_s = lk.to_string();
+    let lock_pid_s = lock_pid.display().to_string();
+    let marker_s = marker.display().to_string();
+    let lib_s = p.lib.display().to_string();
+    let list_s = tu_list.display().to_string();
+    // marker + 指纹的判定在脚本里要复用三次，抽成一份免得各写一份、日后漂移。
+    let mk_ok = format!(
+        "[ -f '{lib_s}' ] && [ -f '{marker_s}' ] && [ \"$(cat '{marker_s}' 2>/dev/null)\" = '{fp}' ]"
+    );
+    s.push_str("MAX_WAIT=\"${FF_COV_LIB_WAIT_SECS:-1200}\"\nOWN_LOCK=0\n");
+    s.push_str("if [ \"$LIB_OK\" = 0 ]; then\n  WAIT_SECS=0; STALE_RETRIES=0\n");
+    s.push_str("  while [ \"$OWN_LOCK\" = 0 ] && [ \"$LIB_OK\" = 0 ]; do\n");
     s.push_str(&format!(
-        "    if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; break; fi\n",
-        lib = p.lib.display(),
-        mk = marker.display(),
-        fp = fp,
+        "    if mkdir '{lock_s}' 2>/dev/null; then OWN_LOCK=1; break; fi\n"
     ));
-    s.push_str("    WAIT_SECS=$((WAIT_SECS + 5))\n");
-    s.push_str("    if [ \"$WAIT_SECS\" -ge 1200 ]; then echo 'coverage: 等插桩库超时(1200s)' >&2; exit 1; fi\n");
-    s.push_str("    sleep 5\n  done\nfi\n");
+    s.push_str(&format!("    if {mk_ok}; then LIB_OK=1; break; fi\n"));
+    s.push_str("    STALE=0\n");
+    s.push_str(&format!(
+        "    if [ -f '{lock_pid_s}' ]; then\n      _lp=$(cat '{lock_pid_s}' 2>/dev/null || true)\n      if [ -n \"$_lp\" ] && kill -0 \"$_lp\" 2>/dev/null; then STALE=0; else STALE=1; fi\n"
+    ));
+    s.push_str(&format!(
+        "    elif [ -n \"$(find '{lock_s}' -maxdepth 0 -mmin +2 2>/dev/null)\" ]; then\n      STALE=1\n    fi\n"
+    ));
+    s.push_str(&format!(
+        "    if [ \"$STALE\" = 1 ] && [ \"$STALE_RETRIES\" -lt 5 ]; then\n      STALE_RETRIES=$((STALE_RETRIES + 1))\n      echo \"coverage: 清理陈旧插桩库锁（持有进程已不存在）：{lock_s}\" >&2\n      rm -rf '{lock_s}' 2>/dev/null || true\n      continue\n    fi\n"
+    ));
+    s.push_str(
+        "    WAIT_SECS=$((WAIT_SECS + 5))\n    if [ \"$WAIT_SECS\" -ge \"$MAX_WAIT\" ]; then echo \"coverage: 等插桩库超时(${MAX_WAIT}s)\" >&2; exit 1; fi\n    if [ $((WAIT_SECS % 60)) -eq 0 ]; then echo \"coverage: 仍在等另一个进程建插桩库（已等 ${WAIT_SECS}s）\" >&2; fi\n    sleep 5\n  done\nfi\n",
+    );
     // **拿锁后必须复查 marker**：别人可能已经建好库，本进程不该再全量重编。
+    s.push_str(&format!("if {mk_ok}; then LIB_OK=1; fi\n"));
+    // 抢到锁却发现别人已建好 → 我们只是白抢了一把空锁，必须放掉，否则又泄漏。
     s.push_str(&format!(
-        "if [ -f '{lib}' ] && [ -f '{mk}' ] && [ \"$(cat '{mk}' 2>/dev/null)\" = '{fp}' ]; then LIB_OK=1; fi\n",
-        lib = p.lib.display(),
-        mk = marker.display(),
-        fp = fp,
+        "if [ \"$OWN_LOCK\" = 1 ] && [ \"$LIB_OK\" = 1 ]; then rm -rf '{lock_s}'; OWN_LOCK=0; fi\n"
     ));
+    s.push_str("if [ \"$LIB_OK\" = 0 ]; then\n");
+    // 锁目录里现在有 pid 文件，`rmdir` 必然失败 → 整个锁又泄漏一遍，所以一律 `rm -rf`。
+    // pid 用 `echo` 而不是 `printf '%s'`：后者是 marker 行的特征串，
+    // 指纹回归测试靠它定位 marker，不能在这里也出现一次。
     s.push_str(&format!(
-        "if [ \"$LIB_OK\" = 0 ]; then\n  trap 'rmdir \"{lk}\" 2>/dev/null || true' EXIT\n"
+        "  echo \"$$\" > '{lock_pid_s}' 2>/dev/null || true\n  trap 'rm -rf \"{lock_s}\" 2>/dev/null || true' EXIT\n"
     ));
+    // 重建前清空 cov/*.o：ar 用 glob，陈旧对象会以"错的宏"混进档案，把根因藏回去。
+    s.push_str(&format!("  rm -f '{}'/*.o\n", cov_dir.display()));
+    // **逐 TU 并行编译**（2026-11-23 gpac-v1 实测）：400 TU 串行要 13–20 分钟
+    // （单 TU 实测 0.3 s ～ 8.9 s），远超 `FF_COVERAGE_TIMEOUT_SECS` 的默认 300 s
+    // —— 所以就算锁没卡住，串行也必然被判超时。并行度按核数、封顶 8。
+    let jobs = cov_compile_jobs();
+    let n_tu = compile_lines.len();
+    s.push_str(&format!("  cat > '{list_s}' <<'__FFCOV_TU_LIST__'\n"));
     for line in compile_lines {
         s.push_str(&line);
     }
+    s.push_str("__FFCOV_TU_LIST__\n");
+    s.push_str(&format!(
+        "  echo \"coverage: 开始插桩编译 {n_tu} 个 TU（-P {jobs} 并行）\" >&2\n"
+    ));
+    // `tr` 转 NUL 再交给 `xargs -0`：`-0` 下引号/反斜杠都不是特殊字符，
+    // 逐 TU 命令行里那些单引号和 `-DNAME=\"a b\"` 才不会被 xargs 再解析一遍。
+    s.push_str(&format!(
+        "  tr '\\n' '\\0' < '{list_s}' | xargs -0 -r -P {jobs} -I{{}} sh -c {{}}\n  rm -f '{list_s}'\n"
+    ));
     s.push_str(&format!(
         "  rm -f '{lib}' && ar rcs '{lib}' '{}'/*.o\n",
         cov_dir.display(),
         lib = p.lib.display(),
     ));
-    // 打 marker + 放锁，让等待中的进程立刻复用
+    // 打 marker + 放锁，让等待中的进程立刻复用（锁里有 pid 文件 → 必须 `rm -rf`）
     s.push_str(&format!(
-        "  printf '%s' '{fp}' > '{mk}'\n  rmdir '{lk}' 2>/dev/null || true\nfi\n",
-        mk = marker.display(),
-        fp = fp,
-        lk = lock.display(),
+        "  printf '%s' '{fp}' > '{marker_s}'\n  rm -rf '{lock_s}'\nfi\n"
     ));
     // 链接前修悬空 dev 软链（`libdav1d.so -> libdav1d.so.5` 之类），
     // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
@@ -802,9 +884,8 @@ pub fn build_script_from_plan(
         }
         format!("{:x}", h.finish())
     };
+    // 清空 `cov/*.o` 由 `render_cov_script` 在拿到锁之后统一做（唯一渲染器）。
     let mut lines: Vec<String> = Vec::new();
-    // 重建前清空 cov/*.o：ar 用 glob，陈旧对象会以"错的宏"混进档案，把根因藏回去。
-    lines.push(format!("  rm -f '{}'/*.o\n", cov_dir.display()));
     for u in units {
         // 逐参数引用：路径/宏值含空格时不会被 shell 再切一次
         let args = u.argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ");
@@ -853,7 +934,7 @@ pub fn build_script(
         include_args.hash(&mut h);
         format!("{:x}", h.finish())
     };
-    let mut lines: Vec<String> = vec![format!("  rm -f '{}'/*.o\n", cov_dir.display())];
+    let mut lines: Vec<String> = Vec::new();
     let mut compiled_lines = 0usize;
     for stem in stems {
         // 源码不一定在 `<src>/<stem>.c`。找不到就跳过该 TU，
@@ -1109,8 +1190,15 @@ mod tests {
             &[],
         )
         .expect("应生成脚本");
-        // 每个 TU 一行带 -c
-        assert_eq!(s.matches(" -c ").count(), 2, "每个 TU 都必须带 -c：\n{s}");
+        // 每个 TU 一行带 -c。
+        // 注意：不能再用 `s.matches(" -c ")` 计数 —— 并行回放要在脚本里写
+        // `xargs … sh -c {}`，那句里也有 ` -c `。改成逐 TU 行断言，既不受影响
+        // 又比计数更强（能定位到具体哪一行丢的 -c）。
+        let tu_lines: Vec<&str> = s.lines().filter(|l| l.starts_with("( cd '")).collect();
+        assert_eq!(tu_lines.len(), 2, "应有 2 条逐 TU 编译行：\n{s}");
+        for l in &tu_lines {
+            assert!(l.contains(" -c "), "每个 TU 都必须带 -c：{l}");
+        }
         // 私有宏必须原样保留（这就是 error_dlopen 的根因）
         assert_eq!(s.matches("-DENABLE_PLUGIN_LOADING=1").count(), 2);
         // 链接行仍要 -x c / -x none
@@ -1183,6 +1271,191 @@ mod tests {
         assert!(xc < harness, "-x c 必须在 harness 之前：{s}");
         assert!(harness < xnone, "-x none 必须在 harness 之后：{s}");
         assert!(xnone < lib, "-x none 必须在 libcov.a 之前（否则归档会被当源码读）：{s}");
+    }
+
+    /// 跑生成出来的脚本，返回 (是否成功, stderr, 墙钟)。
+    ///
+    /// 轮询而不是 `wait()`：万一哪天回归成"空转 1200s"，测试必须**失败**而不是挂死。
+    fn run_cov_script(dir: &Path, script: &str) -> (bool, String, std::time::Duration) {
+        use std::io::Read;
+        let p = dir.join("cov.sh");
+        std::fs::write(&p, script).unwrap();
+        let start = std::time::Instant::now();
+        let mut child = std::process::Command::new("bash")
+            .arg(&p)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut status = None;
+        while start.elapsed() < std::time::Duration::from_secs(60) {
+            if let Some(s) = child.try_wait().unwrap() {
+                status = Some(s);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let Some(st) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("脚本 60s 未结束：陈旧锁没有被识别，仍在 sleep 空转");
+        };
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
+        (st.success(), err, start.elapsed())
+    }
+
+    /// 单 TU 的覆盖率脚本。编译器用 `/bin/true`：编译"成功"但**不产 .o**，
+    /// 于是后面的 `ar` 必然失败——正好用来给脚本收尾，且不依赖真实工具链。
+    fn one_tu_cov_script(dir: &Path) -> String {
+        std::fs::write(dir.join("a.c"), "int f(void){return 0;}").unwrap();
+        build_script_from_plan(
+            dir,
+            "0001",
+            Path::new("/bin/true"),
+            &[],
+            &[CovUnit {
+                stem: "a".into(),
+                workdir: dir.to_path_buf(),
+                source: dir.join("a.c"),
+                argv: vec!["-c".into(), "a.c".into()],
+            }],
+            &[],
+        )
+        .expect("应生成脚本")
+    }
+
+    /// 回归（2026-11-23 gpac-v1 实测 P0）：**陈旧 `lib_lock` 必须被识别并清理**。
+    ///
+    /// 事故链：19:33 一次建库被 SIGKILL → `trap` 不执行 → `lib_lock` 残留；
+    /// 此后每次 coverage 都在 `mkdir` 失败上 `sleep 5` 空转 1200s 再 exit 1，
+    /// 而父进程 300s 先判 degraded —— 表现为「日志停在派活那行、`coverage_report.md`
+    /// 永不出现」，很容易被误判成"编译慢"。
+    ///
+    /// 这条测试真的把脚本跑起来：造一个持有者 pid 已不存在的锁，断言它秒级清理、
+    /// 不空转，并且退出后锁真的没了（锁里有 pid 文件 → `rmdir` 必失败 → 必须 `rm -rf`）。
+    #[test]
+    fn cov_script_recovers_from_lock_held_by_dead_pid() {
+        let dir = std::env::temp_dir().join(format!("ffcov_deadpid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cov = dir.join("build/cov");
+        std::fs::create_dir_all(cov.join("lib_lock")).unwrap();
+        // 持有者已死：pid 999999 基本不可能存在。
+        std::fs::write(cov.join("lib_lock/pid"), "999999").unwrap();
+        let script = one_tu_cov_script(&dir);
+
+        let (ok, err, el) = run_cov_script(&dir, &script);
+        assert!(
+            err.contains("清理陈旧插桩库锁"),
+            "必须报出清理陈旧锁：\n{err}\n--- script ---\n{script}"
+        );
+        assert!(!err.contains("仍在等"), "不该进等待分支：\n{err}");
+        assert!(!ok, "ar 没 .o 可归档，脚本应以失败收尾：\n{err}");
+        assert!(
+            !cov.join("lib_lock").exists(),
+            "退出后锁必须被放掉（锁内 pid 文件使 rmdir 失败 → 必须 rm -rf）：\n{err}"
+        );
+        assert!(
+            el < std::time::Duration::from_secs(30),
+            "清理陈旧锁必须是秒级，实测 {el:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **gpac-v1 现场那把锁的真实形状**：`lib_lock` 里**没有 pid 文件**
+    /// （出事时跑的旧脚本从不写 pid），只能按锁目录年龄判陈旧（`find -mmin +2`）。
+    /// 这条覆盖的是分支 ②，和上一条（有 pid、持有者已死）互补。
+    #[test]
+    fn cov_script_recovers_from_lock_without_pid_file() {
+        let dir = std::env::temp_dir().join(format!("ffcov_nopid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cov = dir.join("build/cov");
+        let lock = cov.join("lib_lock");
+        std::fs::create_dir_all(&lock).unwrap();
+        // mtime 推到 5 分钟前，`-mmin +2` 才会命中
+        let touched = std::process::Command::new("touch")
+            .args(["-d", "5 minutes ago"])
+            .arg(&lock)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(touched, "需要 GNU touch 来伪造陈旧锁的 mtime");
+        let script = one_tu_cov_script(&dir);
+
+        let (ok, err, el) = run_cov_script(&dir, &script);
+        assert!(
+            err.contains("清理陈旧插桩库锁"),
+            "无 pid 文件的残锁也必须被识别：\n{err}\n--- script ---\n{script}"
+        );
+        assert!(!ok, "ar 没 .o 可归档，脚本应以失败收尾：\n{err}");
+        assert!(!lock.exists(), "退出后锁必须被放掉：\n{err}");
+        assert!(
+            el < std::time::Duration::from_secs(30),
+            "必须秒级清理，实测 {el:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（2026-11-23 gpac-v1 实测）：插桩编译必须并行，且脚本必须是合法 shell。
+    ///
+    /// 400 TU 串行 13–20 分钟 > `FF_COVERAGE_TIMEOUT_SECS` 默认 300 s，
+    /// 串行等于每轮必判超时；并行度可被 `FF_COV_COMPILE_JOBS` 覆盖。
+    #[test]
+    fn cov_script_compiles_tus_in_parallel() {
+        let dir = std::env::temp_dir().join(format!("ffcov_par2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let unit = |stem: &str| CovUnit {
+            stem: stem.into(),
+            workdir: dir.clone(),
+            source: dir.join(format!("{stem}.c")),
+            argv: vec!["-c".into(), format!("{stem}.c")],
+        };
+        let s = build_script_from_plan(
+            &dir,
+            "0001",
+            Path::new("/usr/bin/clang"),
+            &[],
+            &[unit("a"), unit("b")],
+            &[],
+        )
+        .expect("应生成脚本");
+        // 并行：xargs -0（不做引号解析）+ 逐条 `sh -c`
+        assert!(s.contains("xargs -0 -r -P"), "编译必须并行：\n{s}");
+        assert!(s.contains("sh -c {}"), "\n{s}");
+        assert!(
+            s.contains("tr '\\n' '\\0'"),
+            "NUL 分隔避免 xargs 再解析引号：\n{s}"
+        );
+        // 两个 TU 都要在清单里，且各自带 -c
+        let tu_lines: Vec<&str> = s.lines().filter(|l| l.starts_with("( cd '")).collect();
+        assert_eq!(tu_lines.len(), 2, "应有 2 条逐 TU 编译行：\n{s}");
+        for l in &tu_lines {
+            assert!(l.contains(" -c "), "每个 TU 都必须带 -c：{l}");
+        }
+        // 陈旧锁识别三件套
+        assert!(s.contains("lib_lock/pid"), "锁必须记录持有者 pid：\n{s}");
+        assert!(s.contains("kill -0"), "必须用 kill -0 判活：\n{s}");
+        assert!(
+            s.contains("-mmin +2"),
+            "无 pid 文件时按锁目录年龄判陈旧：\n{s}"
+        );
+        // 锁内有 pid 文件 → rmdir 必失败，脚本里不能再出现 rmdir
+        assert!(!s.contains("rmdir"), "锁释放必须 rm -rf：\n{s}");
+        // 必须是合法 shell
+        let p = dir.join("cov.sh");
+        std::fs::write(&p, &s).unwrap();
+        let ok = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&p)
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        assert!(ok, "生成的脚本语法不合法：\n{s}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归（2026-11-23 某 C 多媒体库实测）：compile_commands.json **可以没有 `file` 字段**
