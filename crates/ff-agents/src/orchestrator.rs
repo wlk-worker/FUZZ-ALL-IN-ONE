@@ -4546,7 +4546,11 @@ impl RoundDispatcher {
         }
         // 每类自愈各需一次重试（FORTIFY 撞名、脚本自检误判、可选后端），
         // 3 次会在"刚修完 A 又撞 B"时提前耗尽（2026-11-23 GPAC 实测）。
-        const MAX_HEAL_ATTEMPTS: u32 = 6;
+        const MAX_HEAL_ATTEMPTS: u32 = 8;
+        // **重试语义 = fixpoint，不是固定次数**（2026-11-23 专家评审）：
+        // 用"错误集合的哈希"判断是否有进展；连续两次同一错误 → 立即停并升级，
+        // 而不是把 3 改成 30（那会把"死循环"和"多类自愈串联"混为一谈）。
+        let mut last_err_sig: Option<u64> = None;
         for attempt in 1..=MAX_HEAL_ATTEMPTS {
             let attempt_started = std::time::SystemTime::now();
             let cmd = crate::build_heal::build_command(script, &build_dir);
@@ -4573,6 +4577,43 @@ impl RoundDispatcher {
                     let out = format!("{}\n{}", o.stdout, o.stderr);
                     let log = crate::build_heal::diagnostic_log(&out, &build_dir, attempt_started);
                     let script_text = std::fs::read_to_string(script).unwrap_or_default();
+                    // 错误签名：只看"错误行"（去掉地址/数字/路径噪声后哈希）
+                    let sig = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        for line in log.lines() {
+                            let l = line.trim();
+                            if l.contains("error:")
+                                || l.contains("undefined reference")
+                                || l.contains("Error ")
+                                || l.contains("FATAL")
+                            {
+                                // 抹掉易变部分：地址、0x…、行号
+                                let norm: String = l
+                                    .chars()
+                                    .filter(|c| !c.is_ascii_digit() || *c == '.')
+                                    .take(160)
+                                    .collect();
+                                norm.hash(&mut h);
+                            }
+                        }
+                        h.finish()
+                    };
+                    if last_err_sig == Some(sig) {
+                        tracing::error!(
+                            attempt,
+                            "构建自愈无进展（同一错误集合重复）→ 停止重试并升级"
+                        );
+                        // 仍然先给"产物已就绪"一次机会
+                        if crate::build_heal::library_artifact_ok(&self.ctx.src) {
+                            tracing::warn!("自愈无进展，但静态库已就绪且带插桩 → 视为构建成功");
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "构建自愈无进展：第 {attempt} 次尝试与上次错误完全相同，停止重试"
+                        ));
+                    }
+                    last_err_sig = Some(sig);
                     let flags = crate::build_heal::failing_backends(&log, &script_text);
                     let changed = if flags.is_empty() {
                         Vec::new()
