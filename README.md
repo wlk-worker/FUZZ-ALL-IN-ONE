@@ -45,13 +45,15 @@ target 目录请指向 /tmp（见 PROGRESS.md 的坑位说明）。
 目标 crate 放在 `~/targets/<crate>/`（带 `src/` 与 `Cargo.toml`）。
 
 ```bash
-# 冒烟档（验管道，几分钟）
-ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
-  --base ~/runs/demo --rounds 2 --preset smoke
+# 冒烟档（验管道；**挖不到洞**，只验证构建/harness/fuzz/覆盖/报告能否走完）
+# 轮数 ≈ --total-secs / (--fuzz-secs + 240)；600s ≈ 2 轮
+./target/release/ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
+  --base ~/runs/demo --preset smoke --total-secs 600
 
-# 真跑档（每轮 10 分钟起）
-ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
-  --base ~/runs/demo --rounds 8 --preset campaign
+# 真跑档：多切片 + 长片长才可能拿到 plateau 判定；--total-budget 是钱的兜底
+./target/release/ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
+  --base ~/runs/demo --preset campaign --slices 3 --fuzz-secs 1800 \
+  --total-secs 28800 --total-budget 60000000
 ```
 
 `ff campaign` 每轮自动做这些事，不需要手工敲：
