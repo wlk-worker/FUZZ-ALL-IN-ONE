@@ -1001,14 +1001,27 @@ fn verdict_from_hits(
 /// 2026-11-23 审计：上限分支直接 `continue` / `break`，跳过了
 /// `park_slow_inputs` 与 plateau 记账 → "每片都撞上限"的槽位永远不被判饱和、
 /// 慢输入永远留在热语料，白烧满预算（是漏账，不是死锁）。
-fn account_capped_slice(corpus: &std::path::Path, artifact_root: &std::path::Path, plateau: &mut Plateau) {
+fn account_capped_slice(
+    corpus: &std::path::Path,
+    artifact_root: &std::path::Path,
+    plateau: &mut Plateau,
+    grew: i64,
+) {
     let parked = park_slow_inputs(corpus, artifact_root);
     if parked > 0 {
         tracing::info!(parked, "上限片：慢输入已移出热语料");
     }
-    // 撞上限 = 本片没有（或极少）新语料收益 → 按零增长记，参与饱和判定
-    plateau.flat_slices += 1;
-    plateau.rate_flat += 1;
+    plateau.slices += 1;
+    // **按实际语料增量判 flat**（2026-11-23 审计）：原来无条件记零增长，
+    // 而 `plateau.reached` 现在会让调用方 `break` —— 一个"产出 16+ artifact
+    // 但语料仍在长"的槽位会在 2 片后被误判饱和停掉。
+    if grew <= 0 {
+        plateau.flat_slices += 1;
+        plateau.rate_flat += 1;
+    } else {
+        plateau.flat_slices = 0;
+        plateau.rate_flat = 0;
+    }
     // **记账不等于停**（2026-11-23 审计 P5）：`plateau.reached` 原来只在正常
     // 尾部路径设置，撞上限的片 `continue/break` 把那个判断跳过了 →
     // "每片都撞上限"的槽位仍然跑到 `slices_effective` 尽头，白烧预算只解决一半。
@@ -1481,12 +1494,21 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                             slice,
                             slice_new,
                             cap = max_artifacts_per_slice,
-                            "单片 artifact 超上限 → 停止本片（继续下一片，不停整个槽位）"
+                            "单片 artifact 超上限 → 结束本片（若已判饱和则整个槽位停；否则继续下一片）"
                         );
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
                         }
-                        account_capped_slice(&spec.corpus, &spec.artifact_root, &mut plateau);
+                        let grew_now = match (count_files(&spec.corpus), prev_files) {
+                            (Some(now), Some(prev)) => now.saturating_sub(prev),
+                            _ => 0,
+                        };
+                        account_capped_slice(
+                            &spec.corpus,
+                            &spec.artifact_root,
+                            &mut plateau,
+                            grew_now as i64,
+                        );
                         // P5 闭环：判到饱和就停，而不是继续跑满剩余切片
                         if plateau.reached {
                             break;
@@ -1514,7 +1536,16 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
                         }
-                        account_capped_slice(&spec.corpus, &spec.artifact_root, &mut plateau);
+                        let grew_now = match (count_files(&spec.corpus), prev_files) {
+                            (Some(now), Some(prev)) => now.saturating_sub(prev),
+                            _ => 0,
+                        };
+                        account_capped_slice(
+                            &spec.corpus,
+                            &spec.artifact_root,
+                            &mut plateau,
+                            grew_now as i64,
+                        );
                         break;
                     }
                     tracing::warn!(
@@ -1975,9 +2006,14 @@ mod tests {
         std::fs::create_dir_all(&arts).unwrap();
         let mut p = Plateau::default();
         let before = p.flat_slices;
-        super::account_capped_slice(&corpus, &arts, &mut p);
+        super::account_capped_slice(&corpus, &arts, &mut p, 0);
         assert_eq!(p.flat_slices, before + 1, "撞上限的片必须记一次 flat");
         assert!(p.rate_flat >= 1, "速率也必须记平");
+        // **语料仍在长时不得记零增长**（否则 reached 会误停槽位）
+        let mut p2 = Plateau::default();
+        super::account_capped_slice(&corpus, &arts, &mut p2, 7);
+        assert_eq!(p2.flat_slices, 0, "语料有增长就不能记 flat：{p2:?}");
+        assert!(!p2.reached, "有增长时不得判饱和");
         let _ = std::fs::remove_dir_all(&d);
     }
 

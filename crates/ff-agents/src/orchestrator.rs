@@ -4127,6 +4127,21 @@ pub(crate) enum StallAction {
     Abort,
 }
 
+/// 原子写阶段额度（tmp + rename）。看门狗随时可能在读，半截文件会被当成"没额度"。
+fn write_allowance(path: &std::path::Path, secs: u64, phase: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "allow_secs": secs,
+        "phase": phase,
+    }))
+    .unwrap_or_default();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
 pub(crate) fn stall_action(quiet_s: u64, limit_s: u64, alarmed: bool) -> StallAction {
     if quiet_s < limit_s {
         return StallAction::Quiet;
@@ -4258,8 +4273,9 @@ pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
             );
             // **exit 前必须杀子进程树**（2026-11-23 审计 P3）：现场父进程被
             // exit(71) 杀掉后，replay 子进程 ppid 变 init、100% CPU 继续跑 2 分 46 秒。
-            // 这里枚举 /proc 找本进程的直接子进程，逐个 SIGKILL（用正 pid，避免
-            // `kill -9 -pid` 被 shell 吃成 pid 0 的老坑）。
+            // 这里枚举 /proc 找本进程的直接子进程，**按进程组杀**（`kill -9 -- -pid`）：
+            // replay 子进程用 `process_group(0)` 起的，只杀 leader 会把 libFuzzer
+            // fork 的后代留成新孤儿；`--` 用来避免 `-pid` 被当作选项。
             let me = std::process::id();
             let mut killed = 0usize;
             if let Ok(rd) = std::fs::read_dir("/proc") {
@@ -8236,15 +8252,7 @@ impl RoundDispatcher {
         if let Some(dir) = allowance_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let body = serde_json::to_vec(&serde_json::json!({
-            "allow_secs": cov_secs,
-            "phase": "coverage",
-        }))
-        .unwrap_or_default();
-        let tmp = allowance_path.with_extension("json.tmp");
-        let write_res = std::fs::write(&tmp, &body)
-            .and_then(|_| std::fs::rename(&tmp, &allowance_path));
-        if let Err(e) = write_res {
+        if let Err(e) = write_allowance(&allowance_path, cov_secs, "coverage") {
             // 写不进去 = 看门狗没有额度 → 长 coverage 会被误杀，必须可见
             tracing::warn!(error = %e, "coverage 阶段额度写入失败（看门狗仍按默认 600s）");
         }
@@ -10037,14 +10045,10 @@ impl RoundDispatcher {
             self.cfg.slices,
         )
         .saturating_add(coverage_budget_secs(300));
-        let _ = std::fs::write(
-            &allowance_path,
-            serde_json::to_vec(&serde_json::json!({
-                "allow_secs": budget_secs,
-                "phase": "campaign",
-            }))
-            .unwrap_or_default(),
-        );
+        if let Err(e) = write_allowance(&allowance_path, budget_secs, "campaign") {
+            // 写不进去 = 看门狗按默认 600s 判，长 campaign 会被误杀：必须可见
+            tracing::warn!(error = %e, "campaign 阶段额度写入失败（看门狗仍按默认阈值）");
+        }
         // 确定性 Seed/Dictionary 组件：源码字面量 -> dictionary/tokens.dict，
         // 通用边界输入 -> seeds/。全程无 LLM。
         let seed_root = self.ctx.env.root();
