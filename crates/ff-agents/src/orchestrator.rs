@@ -4421,6 +4421,27 @@ impl RoundDispatcher {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.ctx.src.clone());
         let mut disabled: Vec<String> = Vec::new();
+
+        // **运行前静态体检**（2026-11-23 GPAC 实测）：build.sh 里若有**顶层**
+        // `continue`/`break`，bash 会在执行到那里时直接 exit 1 —— 而库往往已经
+        // 编好（实测 322 MB 静态库 + 插桩齐全）。旧实现把它放在 `ensure_ubsan_flags`
+        // 的尾部，但那个函数在"flag 已齐"时会提前 return，于是这条体检永远不跑。
+        // 这里放在**所有跑 build.sh 的必经路径**上，纯机制判定（do/done 深度）。
+        if let Ok(text) = std::fs::read_to_string(script) {
+            if crate::build_heal::top_level_loop_control(&text).is_some() {
+                match crate::build_heal::strip_self_verify(script) {
+                    Ok(true) => tracing::warn!(
+                        path = %script.display(),
+                        "build.sh 含顶层 continue/break（运行前体检）→ 已摘掉尾部自检段"
+                    ),
+                    Ok(false) => tracing::warn!(
+                        path = %script.display(),
+                        "build.sh 含顶层 continue/break 但找不到自检段标记 → 保持原样"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "运行前体检改写失败"),
+                }
+            }
+        }
         // 每类自愈各需一次重试（FORTIFY 撞名、脚本自检误判、可选后端），
         // 3 次会在"刚修完 A 又撞 B"时提前耗尽（2026-11-23 GPAC 实测）。
         for attempt in 1..=6u32 {
