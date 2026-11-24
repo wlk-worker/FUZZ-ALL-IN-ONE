@@ -1526,9 +1526,13 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                     .map(|p| p.to_path_buf())
                     .or_else(|| {
                         // log_dir = <round>/fuzzers/fuzzer_XXXX/logs → 上溯到轮根
+                        // `log_dir = <round>/fuzzers/fuzzer_XXXX/logs`：
+                        // ancestors 0=logs,1=fuzzer_XXXX,2=fuzzers,3=<round>,4=<base>
+                        // **轮根是 nth(3)**，写 nth(4) 会落到 <base>/state，
+                        // 而读侧（orchestrator）读的是 `<round>/state` → 样本永远为空。
                         spec.log_dir
                             .ancestors()
-                            .nth(4)
+                            .nth(3)
                             .map(|p| p.join("state"))
                     });
                 if let Some(dir) = state {

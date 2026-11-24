@@ -357,6 +357,30 @@ fn build_finding(
             false,
         ),
     };
+    // **锚点仲裁**（2026-11-24 实测）：自证重放（gdb）用单一基址解析 DWARF 相对路径，
+    // 库帧 `quickjs/quickjs.c:18065` 解析失败 → 跳过，最终返回 **harness 帧**
+    // `build/harness_0004.c:116`，把真实崩溃点覆盖掉；报告因此写"崩溃于 harness"。
+    // 规则：自证锚点落在 harness/build 目录时，**优先采用 triage 的机械锚点**（它已排除 harness 帧）。
+    let anchor_is_harness = anchor.contains("build/harness_")
+        || anchor.contains("/harnesses/")
+        || anchor.ends_with(".c:") ;
+    // triage 报告的机械锚点不在结构体里，直接从 md 文本取（同一来源，不新增解析器）。
+    let triage_anchor = parse_field(triage_text, "- 机械锚点：").unwrap_or_default();
+    let anchor = if anchor_is_harness
+        && !triage_anchor.is_empty()
+        && !triage_anchor.contains("build/harness_")
+        && !triage_anchor.contains("/harnesses/")
+    {
+        tracing::warn!(
+            self_replay = %anchor,
+            triage = %triage_anchor,
+            "自证锚点落在 harness 帧 → 改用 triage 的库帧锚点"
+        );
+        triage_anchor
+    } else {
+        anchor
+    };
+
     let crate_frame = match (&self_replay, triage_meta.crate_frame.as_deref()) {
         (Some(ev), _) => {
             if src
