@@ -1455,6 +1455,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         }
 
         // 判据 v2 的观测量：只看本片新增边与 fuzz execs。
+        let mut etr_converged = false;
         {
             let cov_after = coverage.unwrap_or(0);
             let ft_after = features.unwrap_or(0);
@@ -1498,6 +1499,25 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 replay_secs: 0,
                 entered_fuzz_loop: slice_execs > 0,
             };
+            // **ETR 早停**（ADR-0001 Phase 2/3）：剩余未覆盖边 / 边际边率 ≤ 阈值
+            // 时，继续投钱买不到东西 → 关该 lane，把墙钟还给别的 lane 或提前结束本轮。
+            // 以前只有 `--fuzz-secs` 到点这一种停法（固定切片是它的替代品）。
+            let etr_stop = std::env::var("FF_ETR_STOP_SECS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(30.0);
+            if let Some(etr) = sample.etr_secs() {
+                if etr <= etr_stop && sample.edges_remaining() > 0 {
+                    tracing::info!(
+                        harness = %spec.id,
+                        slice,
+                        etr_secs = etr,
+                        remaining_edges = sample.edges_remaining(),
+                        "ETR 达标：这条 lane 已接近挖完，提前收口"
+                    );
+                    etr_converged = true;
+                }
+            }
             if let Ok(line) = serde_json::to_string(&sample) {
                 let state = spec
                     .log_dir
@@ -1672,6 +1692,12 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 harness = %spec.id,
                 "首片 0 execs 且已产 artifact：判定『种子语料自崩』，提前结束该槽（避免空转剩余切片）"
             );
+            break;
+        }
+
+        // ETR 达标 → 本 lane 提前收口（不再跑剩余切片）
+        if etr_converged {
+            plateau.reached = true;
             break;
         }
 

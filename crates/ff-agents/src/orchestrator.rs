@@ -9963,7 +9963,23 @@ impl RoundDispatcher {
                 _ => None,
             })
             .collect();
-        let global_slice_secs = (budget.global_secs / u64::from(slices)).max(1);
+        // **有实测样本才让分配接管时长**（首轮没有数据 → 沿用静态切分，
+        // 否则探针权重会把全局层从 180s 压到公平份额，等于凭空改首轮行为）。
+        let use_alloc = !samples.is_empty() && !alloc.grants.is_empty();
+        let grant_wall = |lane: &ff_core::policy::LaneId, fallback: u64| -> u64 {
+            if use_alloc {
+                alloc
+                    .grants
+                    .iter()
+                    .find(|g| &g.lane == lane)
+                    .map(|g| g.wall)
+                    .unwrap_or(fallback)
+            } else {
+                fallback
+            }
+        };
+        let global_wall = grant_wall(&ff_core::policy::LaneId::Global, budget.global_secs);
+        let global_slice_secs = (global_wall / u64::from(slices)).max(1);
         let global = CampaignPlan {
             id: base.id.clone(),
             binary: base.binary.clone(),
@@ -9983,7 +9999,7 @@ impl RoundDispatcher {
         let ledger = serde_json::json!({
             "layer": "global",
             "fork": budget.global_fork,
-            "secs": budget.global_secs,
+            "secs": global_wall,
             "corpus": corpus.display().to_string(),
             "results": global_results
                 .iter()
@@ -10016,11 +10032,23 @@ impl RoundDispatcher {
             .filter(|plan| !denied_sp.contains(&plan.id))
             .map(|plan| {
                 let mut sp = plan.clone();
-                sp.duration_secs = (budget.sp_secs / u64::from(slices)).max(1);
+                let lane = ff_core::policy::LaneId::Sp { harness: plan.id.clone() };
+                let wall = grant_wall(&lane, budget.sp_secs);
+                sp.duration_secs = (wall / u64::from(slices)).max(1);
                 sp.slices = slices;
                 sp.fork = 0;
                 sp.independent_corpus = true;
-                sp.max_execs = None;
+                // `sp_max_execs` 以前是**死旋钮**（这里恒置 None，计划里算好的上限被丢弃）。
+                // 现在改成显式开关：`FF_SP_MAX_EXECS=1` 时才真的下发 `-runs=N`。
+                // 默认关，因为它的标定 2000 exec/s 与实测（~1000）差 2×，贸然开会让
+                // 槽位提前退出。想用就自己开，并知道这个偏差。
+                sp.max_execs = if std::env::var("FF_SP_MAX_EXECS").map(|v| v != "0").unwrap_or(false)
+                    && budget.sp_max_execs > 0
+                {
+                    Some(budget.sp_max_execs)
+                } else {
+                    None
+                };
                 sp
             })
             .collect();
@@ -10030,7 +10058,8 @@ impl RoundDispatcher {
         tracing::info!(
             k = sp_plans.len(),
             secs = budget.sp_secs,
-            max_execs = budget.sp_max_execs,
+            alloc_used = use_alloc,
+            max_execs = sp_plans.first().and_then(|p| p.max_execs).unwrap_or(0),
             "双层执行：SP 层（独立 corpus）"
         );
         let mut sp_results = runner.run_set(sp_plans).await?;
