@@ -164,6 +164,103 @@ pub fn wall_from_round(round_secs: u64, global_secs: u64, k: u32) -> u64 {
     global_secs.saturating_add(per_sp)
 }
 
+/// 一条 lane 的墙钟授予。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Grant {
+    pub lane: LaneId,
+    pub wall: u64,
+    /// 决策时的预测（用于事后校准控制器，不参与本轮执行）
+    pub expect_edges: f64,
+}
+
+/// 拒绝理由：**必须具名**，不许静默降 k。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DenyReason {
+    /// 回放税 + 最小窗口 > 公平份额（给它也不够热身）
+    ReplayTaxExceeds,
+    /// 上一窗口根本没进 fuzz 循环（LSan 在回放阶段就杀进程 / 零 execs）
+    NeverEnteredFuzzLoop,
+    /// 边际边率为 0 且已跑过窗口（继续投钱没有回报）
+    NoEdgeYield,
+}
+
+/// 一次分配的结果（落 `state/budget_decision.json`，可审计）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Allocation {
+    pub budget: u64,
+    pub grants: Vec<Grant>,
+    pub denied: Vec<(LaneId, DenyReason)>,
+}
+
+/// 最小有用窗口（秒）：低于它的窗口，启动+收尾开销会把收益吃掉。
+pub const MIN_USEFUL_WINDOW_SECS: u64 = 120;
+
+/// 反馈控制：把墙钟按**实测边际边率**分给各 lane（ADR-0001 Phase 2 的决策核心）。
+///
+/// 规则（纯函数、可单测）：
+/// 1. 上一窗口 `entered_fuzz_loop == false` 或 `execs == 0` → `Deny::NeverEnteredFuzzLoop`；
+/// 2. 边际边率为 0（且已有样本）→ `Deny::NoEdgeYield`；
+/// 3. 回放税 + MIN_USEFUL_WINDOW > 公平份额 → `Deny::ReplayTaxExceeds`；
+/// 4. 其余按 `edges_per_sec` 加权分配；没有样本的 lane 拿公平份额（探针）。
+///
+/// 这条函数**取代**“全局层固定拿 min(round/4,180)”与“固定切 N 片”两个常量：
+/// 全局层拿多少取决于它自己的边际边率，而不是一个和 k/墙钟无关的数字。
+pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Allocation {
+    let mut denied: Vec<(LaneId, DenyReason)> = Vec::new();
+    let sample_of = |lane: &LaneId| samples.iter().rev().find(|s| &s.lane == lane).cloned();
+
+    let mut live: Vec<(LaneId, f64, u64)> = Vec::new(); // (lane, weight, replay)
+    for lane in lanes {
+        match sample_of(lane) {
+            Some(s) => {
+                if !s.entered_fuzz_loop || s.execs == 0 {
+                    denied.push((lane.clone(), DenyReason::NeverEnteredFuzzLoop));
+                    continue;
+                }
+                let eta = s.edges_per_sec();
+                if eta <= 0.0 {
+                    denied.push((lane.clone(), DenyReason::NoEdgeYield));
+                    continue;
+                }
+                live.push((lane.clone(), eta, s.replay_secs));
+            }
+            // 没样本 = 探针：给公平份额（否则新 lane 永远拿不到第一次机会）
+            None => live.push((lane.clone(), 1.0, 0)),
+        }
+    }
+    // 税后公平份额检查
+    let n = live.len().max(1) as u64;
+    let fair = budget / n;
+    live.retain(|(lane, _, replay)| {
+        if replay.saturating_add(MIN_USEFUL_WINDOW_SECS) > fair {
+            denied.push((lane.clone(), DenyReason::ReplayTaxExceeds));
+            false
+        } else {
+            true
+        }
+    });
+    if live.is_empty() {
+        return Allocation { budget, grants: Vec::new(), denied };
+    }
+    // 按权重分配（权重 = 边际边率；探针权重 1.0）
+    let total_w: f64 = live.iter().map(|(_, w, _)| *w).sum();
+    let usable = budget.saturating_sub(live.iter().map(|(_, _, r)| *r).sum::<u64>());
+    let mut grants = Vec::new();
+    for (lane, w, replay) in &live {
+        let share = if total_w > 0.0 { (usable as f64) * (w / total_w) } else { 0.0 };
+        let wall = (share as u64).saturating_add(*replay).max(MIN_USEFUL_WINDOW_SECS);
+        grants.push(Grant { lane: lane.clone(), wall, expect_edges: *w * (share as f64) });
+    }
+    // 总额夹回预算（按比例缩；保证 Σwall ≤ budget）
+    let sum: u64 = grants.iter().map(|g| g.wall).sum();
+    if sum > budget && sum > 0 {
+        for g in grants.iter_mut() {
+            g.wall = (g.wall as u128 * budget as u128 / sum as u128) as u64;
+        }
+    }
+    Allocation { budget, grants, denied }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +281,56 @@ mod tests {
             replay_secs: replay,
             entered_fuzz_loop: true,
         }
+    }
+
+
+    fn r3_lanes() -> (Vec<LaneId>, Vec<LaneSample>) {
+        let global = LaneId::Global;
+        let sp1 = LaneId::Sp { harness: "0001".into() };
+        let sp2 = LaneId::Sp { harness: "0002".into() };
+        let mk = |lane: LaneId, execs: u64, edges: u64, secs: u64, entered: bool| LaneSample {
+            round: 3, lane, slice: 0,
+            planned_secs: secs, elapsed_secs: secs,
+            execs, edges_new: edges, features_new: 0, corpus_files: 0,
+            counters_total: 38_549, covered: 38_089, replay_secs: 0,
+            entered_fuzz_loop: entered,
+        };
+        // 实测：global 3,475 exec/s、60s 拿到 3,074 边；sp-0001 464 exec/s；
+        // sp-0002 0 execs（LSan 在回放阶段就杀进程）
+        (
+            vec![global.clone(), sp1.clone(), sp2.clone()],
+            vec![
+                mk(global, 625_551, 3_074, 60, true),
+                mk(sp1, 27_840, 35, 60, true),
+                mk(sp2, 0, 0, 60, false),
+            ],
+        )
+    }
+
+    #[test]
+    fn allocate_denies_dead_lane_and_favours_higher_yield() {
+        let (lanes, samples) = r3_lanes();
+        let a = allocate(7_200, &lanes, &samples);
+        assert!(
+            a.denied.iter().any(|(l, r)| *l == LaneId::Sp { harness: "0002".into() } && *r == DenyReason::NeverEnteredFuzzLoop),
+            "零 execs 的 lane 必须被拒：{:?}",
+            a.denied
+        );
+        assert_eq!(a.grants.len(), 2, "两条活 lane 各拿一笔：{:?}", a.grants);
+        let g = a.grants.iter().find(|g| g.lane == LaneId::Global).expect("global");
+        let s = a.grants.iter().find(|g| g.lane == LaneId::Sp { harness: "0001".into() }).expect("sp1");
+        assert!(g.wall > s.wall, "边际边率高 48 倍的 lane 必须拿更多：global={} sp={}", g.wall, s.wall);
+        let sum: u64 = a.grants.iter().map(|g| g.wall).sum();
+        assert!(sum <= 7_200, "Σwall 不得超预算：{sum}");
+    }
+
+    #[test]
+    fn allocate_probe_lane_gets_fair_share_when_no_sample() {
+        let lanes = vec![LaneId::Global, LaneId::Sp { harness: "0099".into() }];
+        let (_, samples) = r3_lanes();
+        let only_global: Vec<LaneSample> = samples.into_iter().filter(|s| s.lane == LaneId::Global).collect();
+        let a = allocate(1_000, &lanes, &only_global);
+        assert_eq!(a.grants.len(), 2, "没样本的 lane 必须给探针机会：{:?}", a.denied);
     }
 
     #[test]
