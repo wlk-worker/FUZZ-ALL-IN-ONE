@@ -11010,6 +11010,36 @@ impl RoundDispatcher {
             .filter(|r| r.state == CampaignState::Measured)
             .count();
         // triage / repair 的共用上下文（repair 依赖 triage 报告，必须先建好）。
+        // **跨轮站点台账**（ADR-0001 / r3 审计 P0-1）：每次 triage 把
+        // `(kind, 库帧锚点)` 追加到 `state/crash_sites.jsonl`。
+        // 它是"novel site"的唯一事实源：报告去重、以及后续"这一轮是否真的
+        // 出新洞"都按它判，而不是按 artifact 数量。
+        let sites_path = root.join("state").join("crash_sites.jsonl");
+        let record_site = |kind: &str, site: &str, harness: &str| {
+            if site.is_empty() || site.contains("build/harness_") {
+                return;
+            }
+            let rec = serde_json::json!({
+                "round": self.round_number(),
+                "harness": harness,
+                "kind": kind,
+                "site": site,
+                "unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            });
+            if let Some(dir) = sites_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&sites_path)
+            {
+                let _ = writeln!(f, "{}", rec);
+            }
+        };
+        let _ = &record_site; // 供下面每槽 triage 后调用
+
         let repair_dir = root.join("crash_reports");
         std::fs::create_dir_all(&repair_dir).map_err(|e| format!("建 crash_reports 失败: {e}"))?;
         let table_sha = sha256(table.render_md().as_bytes());
@@ -11027,7 +11057,7 @@ impl RoundDispatcher {
                 .map(|r| (r.id.clone(), r.crashes.first().cloned(), r.panic_at.clone()));
             if let Some((id, crash, panic_at)) = &target {
                 if let (Some(binary), Some(artifact)) = (binaries.get(id), crash.as_ref()) {
-                    if let Err(e) = self
+                    match self
                         .triage_slot(
                             id,
                             panic_at.as_deref(),
@@ -11039,7 +11069,18 @@ impl RoundDispatcher {
                         )
                         .await
                     {
-                        tracing::warn!(harness = %id, error = %e, "repair 前的 triage 失败，退回通用 repair");
+                        Ok(t) => {
+                            let site = t.anchor.clone();
+                            let kind = t.ub_kind.clone();
+                            record_site(
+                                if kind.is_empty() { "crash" } else { &kind },
+                                &site,
+                                id,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(harness = %id, error = %e, "repair 前的 triage 失败，退回通用 repair");
+                        }
                     }
                 }
             }
