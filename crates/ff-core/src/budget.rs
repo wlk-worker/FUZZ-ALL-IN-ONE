@@ -77,7 +77,7 @@ pub const SP_SHARE_NUM: u64 = 2;
 pub const SP_SHARE_DEN: u64 = 5;
 
 /// 把 SP 秒预算换算成 execs 上限时的保守 exec/s 估计。
-/// **仅用于计划侧估算**，不是实测值：实测约 1,000 exec/s（GPAC）。
+/// **仅用于计划侧估算**，不是实测值：实测约 1,000 exec/s（大目标）。
 /// 生产路径已改为按 `LaneSample::exec_per_sec()` 推导（见 orchestrator 的
 /// `sp.max_execs`），这里只保留给 `BudgetPlan.sp_max_execs` 的初值/测试用。
 pub const SP_EXECS_PER_SEC: u64 = 2_000;

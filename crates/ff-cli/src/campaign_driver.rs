@@ -379,7 +379,7 @@ const COVERAGE_SECS_PER_TU: u64 = 3;
 
 /// 覆盖率超时的**下限**（秒）。
 ///
-/// 为什么不能再用 300 s（2026-11-23 GPAC 实测）：
+/// 为什么不能再用 300 s（2026-11-23 某 C 多媒体库实测）：
 /// - 400 个 TU 的真实构建（串行或并行）+ 链接 136 MiB 静态库要 **12–20 分钟**；
 /// - 覆盖率脚本自己等插桩库锁的上限就是 **1200 s**。
 ///
@@ -1036,7 +1036,7 @@ fn round_marker_eligible(out: &Path) -> bool {
 ///   **没越过这一轮**：重跑本命令会归档并重做它。
 ///
 /// 为什么**不**把 degraded 也算 complete（2026-11-23 决策）：
-/// `/home/wlk/runs/gpac-v1` 的 r1/r2 是 `coverage_degraded_zero_guidance`
+/// `/home/wlk/runs/该次运行` 的 r1/r2 是 `coverage_degraded_zero_guidance`
 /// （coverage 全槽失败，连 `coverage/denominator.json` 都没生成）：measured=1、
 /// 有效变体=0、本轮新 guidance=0。报告里的 `complete 0` 不是"一轮都没成"，
 /// 而是"两轮都停在覆盖传感器上"——放宽 complete 只会把这个真故障埋进成功数。
@@ -1128,7 +1128,7 @@ impl RoundTally {
 }
 
 /// 从盘上的 marker 现算，**不**读 manifest：manifest 可能是上一版二进制写的
-/// （`/home/wlk/runs/gpac-v1` 实测：manifest 没有 `rounds_advanced` 字段，
+/// （`/home/wlk/runs/该次运行` 实测：manifest 没有 `rounds_advanced` 字段，
 /// 报告因此写成"推进 0"，而盘上两轮都是 `degraded+continued`）。
 fn round_tally(base: &Path) -> RoundTally {
     let mut t = RoundTally::default();
@@ -1164,7 +1164,7 @@ fn outcome_reasons(base: &Path, want: RoundOutcome) -> Vec<(String, u32)> {
 /// report 的「推进原因」小节：把 `Advanced` 轮的原因按类聚合并附人读注解。
 /// 没有推进轮时返回 `None`（不往报告里塞空小节）。
 ///
-/// 为什么必须有：`推进 N` 单独一个数字会被读成"成功 N"。`gpac-v1` 的两轮推进
+/// 为什么必须有：`推进 N` 单独一个数字会被读成"成功 N"。`该次运行` 的两轮推进
 /// 实际是 `coverage_degraded_zero_guidance`（coverage 全槽失败），必须当场写明。
 fn outcome_reason_block(base: &Path) -> Option<String> {
     let reasons = outcome_reasons(base, RoundOutcome::Advanced);
@@ -1517,7 +1517,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         }
         // coverage 是“下一轮指导”，不是本轮 finding 的前置；失败/全槽崩溃时降级继续，
         // 否则真实的 confirmed 会被 coverage 单点故障挡在 marker 之外（验收 P1-1）。
-        // **超时按 TU 数推导**（2026-11-23）：写死 300 s 会把 GPAC 那种 12–20 分钟的
+        // **超时按 TU 数推导**（2026-11-23）：写死 300 s 会把大目标那种 12–20 分钟的
         // 覆盖率构建判成"降级"，然后留一堆空转子进程（见 `coverage_timeout_for`）。
         let cov_timeout = coverage_timeout(&out, &work_src);
         let cov_ok = run_ff(&cov, cov_timeout).await.unwrap_or(false);
@@ -1991,7 +1991,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     }
 
     // 轮次计数直接从盘上 marker 现算：manifest 可能是**上一版二进制**写的
-    //（`/home/wlk/runs/gpac-v1` 实测：manifest 没有 `rounds_advanced`，报告会静默写成"推进 0"）。
+    //（`/home/wlk/runs/该次运行` 实测：manifest 没有 `rounds_advanced`，报告会静默写成"推进 0"）。
     let tally = round_tally(&args.base);
     debug_assert_eq!(
         tally.total(),
@@ -3978,7 +3978,7 @@ mod watchdog_tests {
 }
 
 
-/// 覆盖率超时推导（2026-11-23）：300 s 的旧默认值把 GPAC 的 12–20 分钟覆盖率构建
+/// 覆盖率超时推导（2026-11-23）：300 s 的旧默认值把 该目标 的 12–20 分钟覆盖率构建
 /// 判成降级、并留下空转子进程。这里钉住的边界值就是这个 bug 的回归。
 #[cfg(test)]
 mod coverage_timeout_tests {
@@ -3998,7 +3998,7 @@ mod coverage_timeout_tests {
 
     #[test]
     fn four_hundred_tu_gets_thirty_minutes_not_five() {
-        // GPAC 规模：400 TU × 3 s = 1200 s，仍低于下限 1800 s → 取 1800 s，
+        // 大目标规模：400 TU × 3 s = 1200 s，仍低于下限 1800 s → 取 1800 s，
         // 覆盖实测 12–20 分钟的真实构建 + 链接。
         assert_eq!(secs(Some(400), None), 1800);
         // 推导项真正接管要等 TU 数 > 600（600 × 3 s = 1800 s）。
@@ -4420,7 +4420,7 @@ mod tests {
 
     /// 回归（2026-11-23 复盘）：把"完成 / 推进 / 失败"钉成**一份**定义。
     ///
-    /// 真实形状来自 `/home/wlk/runs/gpac-v1`：r1/r2 是 degraded+continued=true
+    /// 真实形状来自 `/home/wlk/runs/该次运行`：r1/r2 是 degraded+continued=true
     /// （coverage 传感器全挂，`coverage/` 里只有 attempt.json），续跑会跳过它们，
     /// 但它们不是"完成"；`degraded+continued=false` 是链停，续跑必须重做。
     #[test]

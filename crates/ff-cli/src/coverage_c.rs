@@ -570,7 +570,7 @@ pub async fn prepare(
         tracing::warn!(harness = %id, error = %e, "覆盖率跳过：写插桩构建脚本失败");
         return None;
     }
-    // **构建期必须有可见心跳**（2026-11-23 gpac-v1 实测）：建 400 TU 的插桩库是
+    // **构建期必须有可见心跳**（2026-11-23 某 C 多媒体库实测）：建 400 TU 的插桩库是
     // 这条链上最长的单步（分钟级），旧代码在这段时间里一行日志都不打，
     // 事后完全分不清"在编"和"卡在锁上"。这里先报开工与脚本位置（脚本落盘了，
     // 可以脱离 ff-cli 直接 `bash <脚本>` 复现），失败时再报收尾。
@@ -744,7 +744,7 @@ fn cov_flags() -> String {
 
 /// 插桩编译的并行度（`FF_COV_COMPILE_JOBS` 可覆盖）。
 ///
-/// 2026-11-23 gpac-v1 实测：400 TU 串行 = 13–20 分钟（单 TU 0.3 s ～ 8.9 s），
+/// 2026-11-23 某 C 多媒体库实测：400 TU 串行 = 13–20 分钟（单 TU 0.3 s ～ 8.9 s），
 /// 而 `FF_COVERAGE_TIMEOUT_SECS` 默认只有 300 s —— 串行必然被判超时。
 /// 并行度按核数取并封顶 8：每个 ASan+插桩 clang 进程约 0.3–0.6 GB，
 /// 8 路峰值远低于本机的可用内存（32 核 / 15 GB）。
@@ -812,7 +812,7 @@ fn render_cov_script(
         mk = marker.display(),
         fp = fp,
     ));
-    // **串行锁 + 陈旧锁识别**（2026-11-23 gpac-v1 实测，本文件最贵的一条）。
+    // **串行锁 + 陈旧锁识别**（2026-11-23 某 C 多媒体库实测，本文件最贵的一条）。
     //
     // 事故：19:33 一次 coverage 建库被 SIGKILL，`trap` 不执行 → `lib_lock`
     // 永久残留。此后每一次 coverage 都卡在 `mkdir` 失败 → marker 不存在 →
@@ -868,7 +868,7 @@ fn render_cov_script(
     ));
     // 重建前清空 cov/*.o：ar 用 glob，陈旧对象会以"错的宏"混进档案，把根因藏回去。
     s.push_str(&format!("  rm -f '{}'/*.o\n", cov_dir.display()));
-    // **逐 TU 并行编译**（2026-11-23 gpac-v1 实测）：400 TU 串行要 13–20 分钟
+    // **逐 TU 并行编译**（2026-11-23 某 C 多媒体库实测）：400 TU 串行要 13–20 分钟
     // （单 TU 实测 0.3 s ～ 8.9 s），远超 `FF_COVERAGE_TIMEOUT_SECS` 的默认 300 s
     // —— 所以就算锁没卡住，串行也必然被判超时。并行度按核数、封顶 8。
     let jobs = cov_compile_jobs();
@@ -1413,7 +1413,7 @@ mod tests {
         .expect("应生成脚本")
     }
 
-    /// 回归（2026-11-23 gpac-v1 实测 P0）：**陈旧 `lib_lock` 必须被识别并清理**。
+    /// 回归（2026-11-23 某 C 多媒体库实测 P0）：**陈旧 `lib_lock` 必须被识别并清理**。
     ///
     /// 事故链：19:33 一次建库被 SIGKILL → `trap` 不执行 → `lib_lock` 残留；
     /// 此后每次 coverage 都在 `mkdir` 失败上 `sleep 5` 空转 1200s 再 exit 1，
@@ -1450,7 +1450,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **gpac-v1 现场那把锁的真实形状**：`lib_lock` 里**没有 pid 文件**
+    /// **该次运行 现场那把锁的真实形状**：`lib_lock` 里**没有 pid 文件**
     /// （出事时跑的旧脚本从不写 pid），只能按锁目录年龄判陈旧（`find -mmin +2`）。
     /// 这条覆盖的是分支 ②，和上一条（有 pid、持有者已死）互补。
     #[test]
@@ -1484,7 +1484,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 回归（2026-11-23 gpac-v1 实测）：插桩编译必须并行，且脚本必须是合法 shell。
+    /// 回归（2026-11-23 某 C 多媒体库实测）：插桩编译必须并行，且脚本必须是合法 shell。
     ///
     /// 400 TU 串行 13–20 分钟 > `FF_COVERAGE_TIMEOUT_SECS` 默认 300 s，
     /// 串行等于每轮必判超时；并行度可被 `FF_COV_COMPILE_JOBS` 覆盖。
