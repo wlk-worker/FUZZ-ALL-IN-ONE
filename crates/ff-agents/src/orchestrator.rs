@@ -5735,18 +5735,15 @@ impl RoundDispatcher {
             // 用公开头文件里的函数名兜底，至少让 harness 拿到一份真实可调用的清单。
             match (&callable, base.len()) {
                 (Some(set), n) if n < 400 => {
-                    let mut v: Vec<&String> = set.iter().collect();
-                    v.sort();
                     tracing::info!(
                         step = "fanout:api_surface:c_fallback",
-                        n = v.len(),
+                        n = set.len(),
                         "api_surface 过小，改用公开头文件的函数名"
                     );
-                    v.iter()
-                        .take(120)
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    // **分层抽样**，不是 `sort().take(120)`：后者只给字母序前 120 名
+                    // （实测 3,897 个可链接名里前 120 全是 `AVI_*`/`Track_*`，`gf_*` 零个），
+                    // agent 的词表里没有任何真实入口，只能自己编。
+                    sample_api_names(set, 120).join("\n")
                 }
                 _ => base,
             }
@@ -16050,5 +16047,95 @@ mod acceptance_fixes_site_quality {
         for s in ["", "无 panic 行；exit=77", "exit=1", "三次重放不一致"] {
             assert_eq!(site_quality(s), "unresolved", "{s}");
         }
+    }
+}
+
+/// 按**前缀族分层**抽样公开 API 名：每组轮转取一个，直到 `limit`。
+///
+/// 为什么不能 `sort().take(n)`（2026-11-24 实测）：C 目标的可链接名有 3,897 个，
+/// 字母序前 120 全部来自 `AVI_*` / `Track_*` 角落，**一个目标主前缀的符号都没有**。
+/// 那一轮 agent 的 API 词表里没有任何真实入口，于是编出了归档里根本不存在的
+/// `gf_bs_from_memory`（4 个槽位因此各烧一轮）。
+///
+/// 判据只用名字自己的形状（第一个 `_` 之前的部分），**不写任何库名**；
+/// 没有稳定前缀族的名字单独成组（组键加 `\u{1}` 前缀，保证不与真实族同名），
+/// 这样它们也会被轮转抽到，而不是永远排在字母序末尾。
+pub fn sample_api_names(names: &std::collections::BTreeSet<String>, limit: usize) -> Vec<String> {
+    if limit == 0 || names.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: std::collections::BTreeMap<String, Vec<&String>> =
+        std::collections::BTreeMap::new();
+    for n in names {
+        let key = crate::link_gate::prefix_family(n)
+            .map(|f| f.to_string())
+            .unwrap_or_else(|| format!("\u{1}{n}"));
+        groups.entry(key).or_default().push(n);
+    }
+    for v in groups.values_mut() {
+        v.sort();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(limit.min(names.len()));
+    let mut round = 0usize;
+    'outer: loop {
+        let mut took = false;
+        for v in groups.values() {
+            if let Some(name) = v.get(round) {
+                out.push((*name).clone());
+                took = true;
+                if out.len() >= limit {
+                    break 'outer;
+                }
+            }
+        }
+        if !took {
+            break;
+        }
+        round += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod acceptance_fixes_api_sampling {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn set<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// P0 回归：名字再多也不能让单一前缀族吃掉全部配额。
+    #[test]
+    fn sampling_covers_minority_prefix_families() {
+        let mut names = BTreeSet::new();
+        for i in 0..2_000 {
+            names.insert(format!("AVI_audio_{i:04}"));
+        }
+        for i in 0..50 {
+            names.insert(format!("gf_bs_{i:03}"));
+        }
+        for i in 0..20 {
+            names.insert(format!("WebVTT_{i:02}"));
+        }
+        let picked = sample_api_names(&names, 120);
+        assert_eq!(picked.len(), 120, "配额必须用满");
+        let gf = picked.iter().filter(|n| n.starts_with("gf_")).count();
+        assert!(gf >= 30, "少数族必须被覆盖：gf={gf}");
+        let families: std::collections::BTreeSet<&str> = picked
+            .iter()
+            .filter_map(|n| crate::link_gate::prefix_family(n))
+            .collect();
+        assert!(families.len() >= 3, "必须覆盖 ≥3 个前缀族：{families:?}");
+        // 确定性：同样输入两次结果必须一致
+        assert_eq!(picked, sample_api_names(&names, 120));
+    }
+
+    #[test]
+    fn sampling_handles_edge_cases() {
+        assert!(sample_api_names(&BTreeSet::new(), 10).is_empty());
+        assert!(sample_api_names(&set(["a"]), 0).is_empty());
+        let picked = sample_api_names(&set(["a", "b_1", "c_2"]), 10);
+        assert_eq!(picked.len(), 3);
     }
 }

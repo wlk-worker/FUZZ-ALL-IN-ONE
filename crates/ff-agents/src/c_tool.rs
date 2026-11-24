@@ -416,6 +416,15 @@ impl Tool for CompileCHarnessTool {
                     }
                 }
                 if refs.is_empty() {
+                    // 先落审计再早退：被拒却无痕迹，只能靠翻 transcript 反推（2026-11-24 实测）。
+                    // 这里用 `judge` 的同一套结论类型，让 `reason` 与正常路径同口径。
+                    let verdict = crate::link_gate::judge(
+                        archive.len(),
+                        &[],
+                        &archive,
+                        None,
+                    );
+                    audit_link(&self.sb, &[], &[], &verdict);
                     return Err(ToolError::new(format!(
                         "H1 门禁：harness 没有调用目标库的任何导出符号（目标库导出 {} 个）。\
                          说明它只用了依赖/引擎的 API；静态库成员会被链接器按需丢弃，\
@@ -507,7 +516,8 @@ async fn archive_symbols(
             timeout: std::time::Duration::from_secs(180),
         };
         if let Ok(o) = runner.run(&spec).await {
-            out.extend(crate::link_gate::parse_archive_symbols(&o.render()));
+            // 机器解析：必须用全量输出（`render()` 只给模型看 225 行）。
+            out.extend(crate::link_gate::parse_archive_symbols(o.stdout_raw()));
         }
     }
     out
@@ -529,7 +539,8 @@ async fn binary_symbols(
     };
     let o = runner.run(&spec).await.ok()?;
     let mut out = std::collections::BTreeSet::new();
-    for line in o.render().lines() {
+    // 机器解析：二进制符号流有 5 万+ 行，绝不能走展示用截断。
+    for line in o.stdout_raw().lines() {
         let sym = line.trim();
         if sym.is_empty() || sym.ends_with(':') || sym.starts_with('.') {
             continue;
@@ -574,7 +585,8 @@ async fn call_site_listing(
         })
         .await
     {
-        Ok(o) => o.render(),
+        // 机器解析：调用点清单可达上千行，不能走展示用截断。
+        Ok(o) => o.stdout_raw().to_string(),
         Err(_) => String::new(),
     }
 }

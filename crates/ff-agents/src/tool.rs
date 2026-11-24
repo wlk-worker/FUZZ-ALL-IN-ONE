@@ -73,6 +73,56 @@ impl ShellOutput {
         }
         truncate_chars(&head, MAX_OUTPUT_CHARS)
     }
+
+    /// **机器解析专用**：完整 stdout，不截行、不截字符。
+    ///
+    /// 为什么必须有（2026-11-24 实测）：`render()` 按 `CMD_OUTPUT_LINES=225` 截行，
+    /// 那是给模型看的预算。H1 门禁拿 `render()` 解析 `nm`，于是
+    /// 8,464 个符号的归档只被看到前 225 个（错误文案里的"目标库导出 225 个"就是它），
+    /// 二进制符号流前 225 行里 `gf_*` 为 0 → 每个 harness 都被判
+    /// `no_reachable_symbol`，整轮 4/4 被拒。**解析管道绝不能复用展示用截断。**
+    pub fn stdout_raw(&self) -> &str {
+        self.stdout.as_str()
+    }
+
+    /// **机器解析专用**：完整 stderr。
+    pub fn stderr_raw(&self) -> &str {
+        self.stderr.as_str()
+    }
+}
+
+#[cfg(test)]
+mod machine_output_is_not_truncated {
+    use super::*;
+
+    /// P0 回归（2026-11-24）：`render()` 给模型看 225 行；机器解析必须拿全量。
+    #[test]
+    fn raw_stdout_keeps_every_line_while_render_truncates() {
+        let mut out = ShellOutput::default();
+        out.stdout = (0..8_464)
+            .map(|i| format!("lib.a:m{i}.o:0000 T sym_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 截断 = 前 CMD_OUTPUT_LINES 行 + 1 行省略标记（`truncate_lines` 的约定）
+        assert!(
+            out.render().lines().count() <= CMD_OUTPUT_LINES + 4,
+            "render 必须按展示预算截断"
+        );
+        assert_eq!(out.stdout_raw().lines().count(), 8_464, "机器解析不得截断");
+        assert!(out.stdout_raw().contains("sym_8463"), "末尾符号必须还在");
+    }
+
+    /// stderr 同理：编译器诊断可能上百行。
+    #[test]
+    fn raw_stderr_keeps_every_line() {
+        let mut out = ShellOutput::default();
+        out.stderr = (0..500)
+            .map(|i| format!("err {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out.render().lines().count() <= CMD_OUTPUT_LINES + 4);
+        assert_eq!(out.stderr_raw().lines().count(), 500);
+    }
 }
 
 /// 执行外部命令的抽象。**唯一允许 spawn 进程的地方**由实现层负责（ff-cli 注入）。
