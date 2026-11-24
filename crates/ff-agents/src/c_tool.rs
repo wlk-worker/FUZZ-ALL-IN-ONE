@@ -361,7 +361,27 @@ impl Tool for CompileCHarnessTool {
         std::fs::write(&compiled_path, &compiled)
             .map_err(|e| ToolError::new(format!("写 {} 失败：{e}", compiled_path.display())))?;
 
-        let cmd = clang_command(&self.compiler, &self.facts, &compiled_path, &binary_path);
+        // **链接参数兜底**（2026-11-24 实测）：`facts.json` 里可以有 `-lssl`，而提供它的
+        // 前缀不在默认搜索路径上（那次构建的 `-L` 在重建后丢了）→ clang 直接
+        // `cannot find -lssl`，4 个槽位各烧一轮。前缀在 `include_dirs` 里是现成的
+        // （`<prefix>/include` → `<prefix>/lib`），通用推导，不写库名。
+        let mut facts = self.facts.clone();
+        let incs: Vec<String> = facts
+            .include_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let extra = crate::link_resolve::missing_lib_dirs(&facts.link_flags, &incs);
+        if !extra.is_empty() {
+            tracing::warn!(
+                flags = ?extra,
+                "链接参数缺 -L：已按 include_dirs 推出的前缀补齐（否则 -lX 找不到）"
+            );
+            for (i, f) in extra.iter().enumerate() {
+                facts.link_flags.insert(i, f.clone());
+            }
+        }
+        let cmd = clang_command(&self.compiler, &facts, &compiled_path, &binary_path);
         let out = self
             .runner
             .run(&ShellSpec {

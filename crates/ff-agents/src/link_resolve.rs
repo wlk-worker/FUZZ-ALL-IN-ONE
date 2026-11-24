@@ -191,6 +191,99 @@ pub fn resolve(symbols: &[String], link_flags: &[String]) -> Vec<String> {
     extra
 }
 
+/// `-l<name>` 的可搜索目录：`-L` 目录、`<prefix>/lib`（由 `-I<prefix>/include` 推出）、
+/// 以及系统默认库目录。
+///
+/// 为什么需要（2026-11-24 实测）：`facts.json` 里可以有 `-lssl`，但提供它的前缀
+/// 不在默认搜索路径上（该次构建的 `-L` 在重建后丢了），clang 直接
+/// `cannot find -lssl`。前缀在 `include_dirs` 里是现成的（`<prefix>/include`），
+/// 从它推 `<prefix>/lib` 是通用约定，不含任何库名。
+pub fn lib_search_dirs(include_dirs: &[String], link_flags: &[String]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |d: PathBuf| {
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    for f in link_flags {
+        if let Some(d) = f.strip_prefix("-L") {
+            push(PathBuf::from(d.trim_matches('"').trim_matches('\'')));
+        }
+    }
+    for inc in include_dirs {
+        let p = PathBuf::from(inc.trim_matches('"').trim_matches('\''));
+        if p.file_name().and_then(|x| x.to_str()) == Some("include") {
+            if let Some(prefix) = p.parent() {
+                push(prefix.join("lib"));
+            }
+        }
+        // 多级 include（`<prefix>/include/<lib>`）也退一层
+        if let Some(parent) = p.ancestors().find(|a| {
+            a.file_name().and_then(|x| x.to_str()) == Some("include")
+        }) {
+            if let Some(prefix) = parent.parent() {
+                push(prefix.join("lib"));
+            }
+        }
+    }
+    for d in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib",
+        "/usr/local/lib",
+        "/lib/x86_64-linux-gnu",
+    ] {
+        push(PathBuf::from(d));
+    }
+    dirs
+}
+
+/// 为"找不到的 `-lX`"补齐 `-L<dir>`（目录里得有 dev 软链 `libX.so`）。
+///
+/// 只补**能链接**的目录：只有版本化的 `libX.so.N` 时补 `-L` 没用，那种情况交给
+/// `resolve()`（按符号解析、给绝对路径）处理。
+pub fn missing_lib_dirs(link_flags: &[String], include_dirs: &[String]) -> Vec<String> {
+    let wanted: Vec<&str> = link_flags
+        .iter()
+        .filter_map(|f| f.strip_prefix("-l"))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    // "已可解析"只能按**已声明**目录（`-L` + 系统默认）判：include 推出来的
+    // `<prefix>/lib` 对 clang 来说还不存在（没进 `-L`），拿它当"已覆盖"会漏补。
+    let declared = lib_search_dirs(&[], link_flags);
+    let mut extra: Vec<String> = Vec::new();
+    for name in wanted {
+        let dev = format!("lib{name}.so");
+        let already = declared.iter().any(|d| d.join(&dev).is_file());
+        if already {
+            continue;
+        }
+        // 在"没被声明"的前缀目录里找（include 推出来的那批）
+        for inc in include_dirs {
+            let p = PathBuf::from(inc.trim_matches('"').trim_matches('\''));
+            let Some(idx) = p
+                .ancestors()
+                .position(|a| a.file_name().and_then(|x| x.to_str()) == Some("include"))
+            else {
+                continue;
+            };
+            let prefix = p.ancestors().nth(idx).and_then(|a| a.parent());
+            let Some(prefix) = prefix else { continue };
+            let libdir = prefix.join("lib");
+            if libdir.join(&dev).is_file() {
+                let flag = format!("-L{}", libdir.display());
+                if !extra.contains(&flag) {
+                    extra.push(flag);
+                }
+                break;
+            }
+        }
+    }
+    extra
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +338,57 @@ downloader_ssl.c:(.text+0x29): undefined reference to `SSL_new'
     fn no_symbols_no_flags() {
         assert!(resolve(&[], &[]).is_empty());
         assert!(undefined_symbols("all good").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lib_search_dirs_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ff-libdirs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// `-lX` 的可链接目录只能在 `<prefix>/lib` 找到时，必须补 `-L<prefix>/lib`。
+    #[test]
+    fn adds_dash_l_for_prefix_derived_from_include_dirs() {
+        let root = tmpdir("add");
+        let inc = root.join("include");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("libfftestxyz.so"), b"x").unwrap();
+        let include_dirs = vec![inc.display().to_string()];
+        let link_flags = vec!["-lfftestxyz".to_string()];
+        let extra = missing_lib_dirs(&link_flags, &include_dirs);
+        assert_eq!(extra, vec![format!("-L{}", lib.display())]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 已经在默认路径里可链接的 `-l`（例如 libz）不得产生多余参数。
+    #[test]
+    fn leaves_default_dir_libs_alone() {
+        let extra = missing_lib_dirs(&["-lz".to_string()], &[]);
+        assert!(extra.is_empty(), "默认目录可解析就不该补：{extra:?}");
+    }
+
+    /// 只有版本化 `libX.so.N`（没有 dev 软链）时补 `-L` 也没用 → 不补（交给 resolve）。
+    #[test]
+    fn does_not_add_useless_dash_l_for_versioned_only() {
+        let root = tmpdir("veronly");
+        let inc = root.join("include");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("libffonly.so.3"), b"x").unwrap();
+        let extra = missing_lib_dirs(
+            &["-lffonly".to_string()],
+            &[inc.display().to_string()],
+        );
+        assert!(extra.is_empty(), "只有 .so.N 时不该补 -L：{extra:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
