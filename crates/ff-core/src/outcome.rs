@@ -18,6 +18,20 @@ pub enum ProcessKind {
     SpawnFailed,
 }
 
+impl ProcessKind {
+    /// 退出码 → **统一结局码**（见 [`ff_core::exitcode`]）。
+    ///
+    /// 信号致死是 `-信号号`，基础设施失败是固定码；`is_crash` 是唯一判据。
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            ProcessKind::Exited(code) => *code,
+            ProcessKind::Signaled(signal) => crate::exitcode::from_signal(*signal),
+            ProcessKind::TimedOut => crate::exitcode::TIMED_OUT,
+            ProcessKind::SpawnFailed => crate::exitcode::CANNOT_EXEC,
+        }
+    }
+}
+
 impl ProcessOutcome {
     pub fn success(&self) -> bool {
         matches!(self.kind, ProcessKind::Exited(0))
@@ -62,4 +76,20 @@ pub struct FuzzStats {
     pub new_units: u64,
     pub crashes: u32,
     pub timeouts: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_kind_maps_to_unified_exit_code() {
+        assert_eq!(ProcessKind::Exited(0).exit_code(), 0);
+        assert_eq!(ProcessKind::Exited(1).exit_code(), 1);
+        assert_eq!(ProcessKind::Signaled(8).exit_code(), -8); // SIGFPE
+        assert_eq!(ProcessKind::TimedOut.exit_code(), crate::exitcode::TIMED_OUT);
+        assert_eq!(ProcessKind::SpawnFailed.exit_code(), crate::exitcode::CANNOT_EXEC);
+        assert!(crate::exitcode::is_crash(ProcessKind::Signaled(11).exit_code()));
+        assert!(!crate::exitcode::is_crash(ProcessKind::TimedOut.exit_code()));
+    }
 }

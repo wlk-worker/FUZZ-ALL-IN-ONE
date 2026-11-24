@@ -422,7 +422,7 @@ fn build_finding(
     // self_replay 内部已经校验 3 次 exit!=0、栈顶一致、二进制 sha 与 gate 记录一致。
     let replay_ok = replay_ok
         && replays.len() == 3
-        && replays.iter().all(|r| r.exit_code != 0)
+        && replays.iter().all(|r| ff_core::exitcode::is_crash(r.exit_code))
         && replays
             .iter()
             .map(|r| normalize_top(&r.stack_top))
@@ -836,6 +836,12 @@ fn anchor_path_in_src(anchor: &str, src: &Path) -> bool {
     if file.contains("fuzz_targets") || file.contains("/harnesses/") {
         return false;
     }
+    // C 目标的 harness 是 `<out>/build/harness_XXXX.c`（gdb/ASan 给相对路径
+    // `build/harness_0001.c`）——"崩在 harness 自己"同样不算库漏洞（2026-11-24）。
+    let basename = file.rsplit('/').next().unwrap_or(file);
+    if basename.starts_with("harness_") {
+        return false;
+    }
     let root = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
     let raw = Path::new(file);
     // 相对锚点（`src/lib.rs:12`）必须相对 crate 根解析；直接 canonicalize 会
@@ -845,10 +851,28 @@ fn anchor_path_in_src(anchor: &str, src: &Path) -> bool {
     } else {
         root.join(raw)
     };
-    let Ok(f) = candidate.canonicalize() else {
-        return false;
-    };
-    f.starts_with(&root)
+    if let Ok(f) = candidate.canonicalize() {
+        return f.starts_with(&root);
+    }
+    // C 目标的编译 cwd 是 `src/src`（clang 在 `src/src` 下 `-c media_tools/x.c`），
+    // gdb/ASan 因此给的是 `media_tools/x.c` 这种**相对编译 cwd** 的锚点。
+    // 只在 `src/` 下找会全部判假 → 真实库缺陷停在 candidate（2026-11-24 实测）。
+    // 通用解析：在 `src` 的下一层目录里逐个尝试（目标目录结构最多深一层）。
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let sub = dir.join(raw);
+            if let Ok(f) = sub.canonicalize() {
+                if f.starts_with(&root) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 把 `file:line` 反查成 `Impl::fn`，再尽力走一跳委派得到公开 API。
@@ -1107,6 +1131,34 @@ fn self_replay(
 }
 
 /// `gdb` 是否可用（一次性的进程探测；失败就当没有）。
+/// gdb 路径的结局码：优先用 gdb 文本里的信号名；ASan/UBSan 报告也算确定崩溃。
+/// 绝不再用 `-1`（基础设施失败会挡掉真实缺陷）。
+fn gdb_exit_code(text: &str) -> i32 {
+    for line in text.lines() {
+        if let Some(pos) = line.find("received signal SIG") {
+            let rest = &line[pos + "received signal ".len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if let Some(sig) = ff_core::exitcode::signal_from_name(&name) {
+                return ff_core::exitcode::from_signal(sig);
+            }
+        }
+    }
+    if text.contains("AddressSanitizer")
+        || text.contains("UndefinedBehaviorSanitizer")
+        || text.contains("ORACLE:")
+        // gdb 停在 ASan 的 `__asan::ReportGenericError` 断点上时，文本里既没有
+        // `received signal SIG...` 也没有完整的 sanitizer 报告头 —— 这就是
+        // "sanitizer 已经接管"的形态（实测 2026-11-24：FPE 输入走的正是这条路）。
+        || gdb_hit_sanitizer_breakpoint(text)
+    {
+        return ff_core::exitcode::CRASH_UNSPECIFIED;
+    }
+    ff_core::exitcode::UNKNOWN
+}
+
 fn gdb_available() -> bool {
     std::process::Command::new("gdb")
         .arg("--version")
@@ -1123,7 +1175,7 @@ fn text_replay(bin: &Path, artifact: &Path, binary_sha: String) -> Option<Replay
     let mut output = String::new();
     for _ in 0..3 {
         let (code, text) = run_replay(bin, artifact)?;
-        if code == 0 {
+        if !ff_core::exitcode::is_crash(code) {
             return None;
         }
         let anchor = crash_anchor(&text)?;
@@ -1209,9 +1261,13 @@ fn gdb_replay(
                 tracing::info!(artifact = %artifact.display(), "栈耗尽归属：harness 自身递归，不算库漏洞");
             }
         }
+        // gdb 截获了信号，进程自己的退出码拿不到 —— 但信号名就在 gdb 文本里。
+        // 旧实现硬编码 -1（"基础设施失败"），证据门因此永远认不成崩溃
+        // （2026-11-24 实测：同一输入 triage 记 exit=1，账本记 exit=-1）。
+        let exit_code = gdb_exit_code(&text);
         output = text;
         replays.push(FindingReplay {
-            exit_code: -1,
+            exit_code,
             stack_top: anchor,
         });
         // 三次触发的种类必须一致（同一故障，不能一次 ASan 一次 panic）。
@@ -1353,6 +1409,7 @@ fn gdb_frame(text: &str, src: &Path) -> Option<String> {
         if !l.starts_with('#') {
             continue;
         }
+        let l = &ff_core::fuzzlog::strip_ansi(l);
         let Some(pos) = l.rfind(" at ") else {
             continue;
         };
@@ -1361,6 +1418,13 @@ fn gdb_frame(text: &str, src: &Path) -> Option<String> {
             continue;
         };
         if file.contains("fuzz_targets") || file.contains("/harnesses/") {
+            continue;
+        }
+        // C 目标的 harness 在 `<out>/build/harness_XXXX.c`（gdb 常报相对路径
+        // `build/harness_0001.c:140`）—— 旧过滤器只认 `/harnesses/`，把 harness
+        // 自己的帧当成崩溃点，真库帧反而被顶掉（2026-11-24 实测）。
+        let basename = file.rsplit('/').next().unwrap_or(file);
+        if basename.starts_with("harness_") {
             continue;
         }
         if !line_no.chars().all(|c| c.is_ascii_digit()) {
@@ -1444,6 +1508,14 @@ fn run_replay(bin: &Path, artifact: &Path) -> Option<(i32, String)> {
 
 /// 从真实输出里取崩溃锚点：Rust panic 位置优先，其次 ASan/sanitizer frame。
 fn crash_anchor(text: &str) -> Option<String> {
+    // 颜色码会把锚点污染成 `\u001b[0mmedia_tools/x.c:1826`（2026-11-24 实测），
+    // 锚点被当键用，必须在这里剥干净。
+    let text = text
+        .lines()
+        .map(ff_core::fuzzlog::strip_ansi)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.as_str();
     for line in text.lines() {
         if let Some(idx) = line.find("panicked at ") {
             if let Some(a) = normalize_anchor(&line[idx + "panicked at ".len()..]) {
@@ -1467,6 +1539,7 @@ fn crash_anchor(text: &str) -> Option<String> {
 
 /// `/x/src/lib.rs:12:9` -> `/x/src/lib.rs:12`；没有行号返回 None。
 fn normalize_anchor(raw: &str) -> Option<String> {
+    let raw = ff_core::fuzzlog::strip_ansi(raw);
     let raw = raw.trim().trim_matches('\'').trim_end_matches(',');
     // 不能只认 `.rs:`：C/C++ 的 ASan 帧是 `foo.c:12:5` / `foo.cc:12`。
     // 只认 .rs 会让 C 的所有崩溃都取不到锚点 → anchor_in_src=false →
@@ -2017,6 +2090,39 @@ mod tests {
             classify_evidence_kind("attempt to multiply with overflow", &TriageMeta::default()),
             "panic"
         );
+    }
+
+/// 2026-11-24：gdb 路径必须记真实信号，不能再用 `-1`（那是"基础设施失败"）。
+    #[test]
+    fn gdb_exit_code_records_signal_not_infra() {
+        let fpe = "Program received signal SIGFPE, Arithmetic exception.\n#0  0x1 in mpeg2ps_binary_seek";
+        assert_eq!(super::gdb_exit_code(fpe), -8, "SIGFPE → -8");
+        assert!(ff_core::exitcode::is_crash(super::gdb_exit_code(fpe)));
+        let segv = "Thread 1 \"h\" received signal SIGSEGV, Segmentation fault.";
+        assert_eq!(super::gdb_exit_code(segv), -11);
+        // 只有 sanitizer 文本：确定崩了但具体信号未知
+        let asan = "==1==ERROR: AddressSanitizer: heap-buffer-overflow";
+        assert_eq!(super::gdb_exit_code(asan), ff_core::exitcode::CRASH_UNSPECIFIED);
+        assert!(ff_core::exitcode::is_crash(super::gdb_exit_code(asan)));
+        // 什么也没有 → UNKNOWN（基础设施失败，不算崩）
+        assert_eq!(super::gdb_exit_code("nothing here"), ff_core::exitcode::UNKNOWN);
+        assert!(!ff_core::exitcode::is_crash(super::gdb_exit_code("nothing here")));
+    }
+
+    /// 2026-11-24：C 目标的编译 cwd 是 `src/src`，相对锚点必须能在下一层目录里解析。
+    #[test]
+    fn anchor_resolves_relative_c_path_under_compile_cwd() {
+        let d = std::env::temp_dir().join(format!("ff-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/media_tools")).expect("dir");
+        std::fs::write(d.join("src/media_tools/mpeg2_ps.c"), "int x;").expect("w");
+        // 直接落在 src/ 下的锚点仍然有效
+        assert!(super::anchor_path_in_src("media_tools/mpeg2_ps.c:1826", &d.join("src")));
+        // harness 之外的 build/ 帧不该被接受
+        std::fs::create_dir_all(d.join("src/build")).expect("dir");
+        std::fs::write(d.join("src/build/harness_0001.c"), "int y;").expect("w");
+        assert!(!super::anchor_path_in_src("build/harness_0001.c:140", &d.join("src")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -339,7 +339,7 @@ mod tests {
 /// 这个字符串被当**键**用（同站点连撞计数、`crash_sites.jsonl` 跨轮去重、
 /// repair anchor）：带码与不带码会被当成两个不同站点 → 去重/连撞上限失效。
 /// 在提取层统一清洗一次，所有消费方自动变干净。
-fn strip_ansi(s: &str) -> String {
+pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

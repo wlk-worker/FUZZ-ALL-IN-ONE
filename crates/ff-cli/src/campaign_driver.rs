@@ -1572,6 +1572,15 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             )));
         }
 
+        // **每轮重生成人读报告**（2026-11-24 实测）：报告原来只在 campaign 退出时写一次，
+        // r1 的 finding 已入账本而 findings-report.md 还是几个小时前的旧文件。
+        // 报告是"当前累计"的视图，必须跟着每轮走；失败只告警，不影响本轮结论。
+        if let Err(e) = crate::findings_report::run(crate::findings_report::ReportArgs {
+            base: args.base.clone(),
+        }) {
+            tracing::warn!(error = %e, round = n, "findings-report 重新生成失败（不影响本轮）");
+        }
+
         // 进化选择：读 attribution 与各 harness 的固定分母覆盖，选出本轮最优。
         select_elite(&args, n)?;
 

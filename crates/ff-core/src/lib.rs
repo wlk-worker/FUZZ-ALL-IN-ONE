@@ -7,6 +7,7 @@ pub mod blocker;
 pub mod build;
 pub mod budget;
 pub mod fork_plan;
+pub mod exitcode;
 pub mod config;
 pub mod coverage;
 pub mod crash;

@@ -10547,24 +10547,19 @@ impl RoundDispatcher {
                         .map(|text| normalize_c_src(&text) == want)
                         .unwrap_or(false);
                     if same {
-                        tracing::warn!(
+                        // 2026-11-24：补丁与精英等价时**不再丢弃整槽**。丢弃会让本轮少一路
+                        // 算力（实测 K 从 4 掉到 3），而精英原样参赛是合法的对照臂：
+                        // 同墙钟、同判据，只是变体三态记为 `unchanged_from_elite`。
+                        tracing::info!(
                             step = "gate:unchanged_from_elite",
                             id = %id0,
-                            "与精英去掉注释/空白后完全相同 → 跳过 campaign（不保留原 harness）"
+                            "与精英去掉注释/空白后完全相同 → 按对照臂运行（保留该 slot）"
                         );
-                        record_rejected(self.ctx.env.root(), id0, "unchanged_from_elite");
                         if let Ok(mut m) = self.slot_status.lock() {
-                            let tag = if prune_round { "prune_noop" } else { "unchanged_from_elite" };
-                            m.insert(id0.clone(), tag.to_string());
+                            m.insert(id0.clone(), "unchanged_from_elite".to_string());
                         }
                     }
-                    // 剪枝轮里"和精英一样"说明模型没真删，但**不能**因此把唯一 harness 丢掉
-                    //（丢掉 = 整轮 failed）。放行让 campaign 照跑，由"没有进展"降级。
-                    if prune_round {
-                        !false
-                    } else {
-                        !same
-                    }
+                    true
                 });
                 if admitted.len() != before {
                     tracing::info!(
