@@ -1498,7 +1498,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             slice_spent += out.duration;
         }
         slices_run += 1;
-        spent_total += out.duration;
+        // R5（专家复核）：与 elapsed_real_secs 同源，必须计入本片全部运行。
+        spent_total += slice_spent;
 
         let stdout = read_tail(&stdout_log, 128 * 1024).unwrap_or_default();
         let stderr = read_tail(&stderr_log, 128 * 1024).unwrap_or_default();
@@ -1708,7 +1709,10 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         // fork 模式（-ignore_crashes=1000）跑满时间正常退出 → 上限从未生效
         // （2026-11-24 实测：0001 槽两片写了 6 万+ 个 crash-*，上限 64 形同虚设）。
         if let Some(cap) = artifact_cap() {
-            let n = crash_artifacts_in(&spec.artifact_root);
+            // **谓词**（专家复核 R1）：只数 `crash-*` + `leak-*` —— 它们才是
+            // "同一个崩溃反复撞"的证据。`oom-`/`timeout-` 是**合法的资源型探索面**
+            // （上一轮 slot-3 就有 179 个 oom），按文件数额度停掉它等于误伤 DoS 发现。
+            let n = count_crash_flood(&spec.artifact_root);
             if n > cap {
                 tracing::warn!(
                     harness = %spec.id,
@@ -3018,13 +3022,34 @@ mod plateau_v2_tests {
     }
 }
 
-/// 每槽 artifact 上限（`FF_MAX_ARTIFACTS_PER_SLOT`，默认 64，0 = 关闭）。
+/// 崩溃洪泛上限（`FF_MAX_ARTIFACTS_PER_SLOT`，默认 256，0 = 关闭）。
+///
+/// 2026-11-24 专家复核：旧默认 64 是"每片计数"，现在按槽累计且只数 crash-/leak-，
+/// 256 = 4 × 确认上限（50）×余量 —— 既能在洪泛片后立刻停（本轮 0001 首片 33k），
+/// 又不误停"每片 50~60 个不同崩溃"的健康槽。
 fn artifact_cap() -> Option<u64> {
     let cap: u64 = std::env::var("FF_MAX_ARTIFACTS_PER_SLOT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
+        .unwrap_or(256);
     (cap > 0).then_some(cap)
+}
+
+/// "崩溃洪泛"计数（artifact cap 判据）：`crash-*` + `leak-*`。
+///
+/// 2026-11-24 专家复核 R1：`is_crash_evidence` 五类合数会把 `oom-`/`timeout-`
+/// （合法资源型探索）当作"同一崩溃反复撞"停掉；`slow-unit-` 是性能信号，同样不参与。
+fn count_crash_flood(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with("crash-") || n.starts_with("leak-")
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
 }
 
 /// fork 父进程统计行的崩溃累计数：取文本里**最后一条** `oom/timeout/crash: X/Y/Z` 的 Z。
@@ -3121,5 +3146,42 @@ mod acceptance_fixes_bprime {
         std::fs::write(d.join("README.txt"), b"r").unwrap();
         assert_eq!(count_crash_files(&d), 2);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod expert_review_fixes {
+    use super::*;
+
+    /// R1：cap 判据只数 crash-/leak-，oom/timeout/slow 不参与。
+    #[test]
+    fn crash_flood_counts_only_crash_and_leak() {
+        let d = std::env::temp_dir().join(format!("ff-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..5 {
+            std::fs::write(d.join(format!("crash-{i}")), b"x").unwrap();
+            std::fs::write(d.join(format!("oom-{i}")), b"x").unwrap();
+            std::fs::write(d.join(format!("timeout-{i}")), b"x").unwrap();
+            std::fs::write(d.join(format!("slow-unit-{i}")), b"x").unwrap();
+        }
+        for i in 0..3 {
+            std::fs::write(d.join(format!("leak-{i}")), b"x").unwrap();
+        }
+        assert_eq!(count_crash_flood(&d), 8, "crash 5 + leak 3");
+        assert_eq!(crash_artifacts_in(&d), 18, "全类证据 = crash5+oom5+timeout5+leak3，仍用于其它统计");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// cap 三态：未设 / 0=关闭 / 有值。
+    #[test]
+    fn artifact_cap_three_states() {
+        std::env::remove_var("FF_MAX_ARTIFACTS_PER_SLOT");
+        assert_eq!(super::artifact_cap(), Some(256));
+        std::env::set_var("FF_MAX_ARTIFACTS_PER_SLOT", "0");
+        assert_eq!(super::artifact_cap(), None);
+        std::env::set_var("FF_MAX_ARTIFACTS_PER_SLOT", "64");
+        assert_eq!(super::artifact_cap(), Some(64));
+        std::env::remove_var("FF_MAX_ARTIFACTS_PER_SLOT");
     }
 }

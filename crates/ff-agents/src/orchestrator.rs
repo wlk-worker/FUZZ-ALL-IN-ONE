@@ -10121,6 +10121,31 @@ impl RoundDispatcher {
                 "items": items,
             }));
         }
+        // ---- 7) 停槽可见性（专家复核 R2）：cap 触发只写单文件，轮账本要能看到 ----
+        let mut capped: Vec<serde_json::Value> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&state_dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !n.starts_with("artifact_cap_") {
+                    continue;
+                }
+                if let Ok(t) = std::fs::read_to_string(e.path()) {
+                    capped.push(serde_json::json!({ "file": n, "body": t.trim() }));
+                }
+            }
+        }
+        if !capped.is_empty() {
+            tracing::warn!(
+                lanes = capped.len(),
+                "本轮有 lane 因 artifact 洪泛被截断（详见 state/artifact_caps.json）"
+            );
+            let _ = std::fs::write(
+                state_dir.join("artifact_caps.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({ "stopped": capped }))
+                    .unwrap_or_default(),
+            );
+        }
+
         if !suspected.is_empty() {
             let total: usize = suspected
                 .iter()

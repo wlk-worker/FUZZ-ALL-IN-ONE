@@ -65,9 +65,22 @@ pub struct LaneSample {
 
 
 impl LaneSample {
-    /// 每秒执行数（扣掉回放税；分母为 0 时返回 0）。
+    /// 有效秒：**真实 fuzz 时间**（`elapsed_real_secs`，已不含 M4 的 `-runs=0` 回放）。
+    ///
+    /// 2026-11-24 专家复核 R3：旧的 `elapsed_secs - replay_secs` 用**计划时长**做分母，
+    /// 崩退/续跑多的 lane 分母被系统性高估 → 速率低估 → ETR 误判 + 下一轮
+    /// `-max_execs` 被压低（真实探索被截）。旧账本（无 `elapsed_real_secs`）回退旧口径。
+    fn useful_secs(&self) -> u64 {
+        if self.elapsed_real_secs > 0 {
+            self.elapsed_real_secs
+        } else {
+            self.elapsed_secs.saturating_sub(self.replay_secs)
+        }
+    }
+
+    /// 每秒执行数（分母 = 真实 fuzz 秒）。
     pub fn exec_per_sec(&self) -> f64 {
-        let useful = self.elapsed_secs.saturating_sub(self.replay_secs);
+        let useful = self.useful_secs();
         if useful == 0 {
             return 0.0;
         }
@@ -76,7 +89,7 @@ impl LaneSample {
 
     /// 每秒新增边（边际收益的核心量）。
     pub fn edges_per_sec(&self) -> f64 {
-        let useful = self.elapsed_secs.saturating_sub(self.replay_secs);
+        let useful = self.useful_secs();
         if useful == 0 {
             return 0.0;
         }
@@ -252,7 +265,12 @@ pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Alloca
             a.execs += x.execs;
             a.edges += x.edges_new;
             a.artifacts += x.artifacts_new;
-            a.real += x.elapsed_real_secs;
+            // 旧账本没有 elapsed_real_secs（=0）：退回计划时长，保证历史样本仍可用。
+            a.real += if x.elapsed_real_secs > 0 {
+                x.elapsed_real_secs
+            } else {
+                x.elapsed_secs
+            };
             a.entered |= x.entered_fuzz_loop;
             a.replay = a.replay.max(x.replay_secs);
         }
@@ -381,11 +399,13 @@ struct Agg {
 
 impl Agg {
     fn edges_per_sec(&self) -> f64 {
-        let useful = self.real.saturating_sub(self.replay);
-        if useful == 0 || self.edges == 0 {
+        // 2026-11-24 专家复核 R3（新引入）：`real` 是真实 fuzz 秒之和，**已不含**
+        // M4 的 `-runs=0` 回放；再减一次 `replay` 就是双重扣减 —— 崩退多、回放久的
+        // lane 会算出 useful=0 → eta=0 → 被 `NoEdgeYield` 误杀。
+        if self.real == 0 || self.edges == 0 {
             return 0.0;
         }
-        self.edges as f64 / useful as f64
+        self.edges as f64 / self.real as f64
     }
 }
 
@@ -409,7 +429,8 @@ mod tests {
             replay_secs: replay,
             entered_fuzz_loop: true,
             artifacts_new: 0,
-            elapsed_real_secs: secs,
+            // 真实 fuzz 秒 = 片长 − 回放税（旧口径靠减法，新口径直接记）
+            elapsed_real_secs: secs.saturating_sub(replay),
             binary_sha: String::new(),
             fork: 1,
             peak_rss_kb: 0,
@@ -496,6 +517,16 @@ mod tests {
         let only_global: Vec<LaneSample> = samples.into_iter().filter(|s| s.lane == LaneId::Global).collect();
         let a = allocate(1_000, &lanes, &only_global);
         assert_eq!(a.grants.len(), 2, "没样本的 lane 必须给探针机会：{:?}", a.denied);
+    }
+
+    /// R3 回归（2026-11-24 专家复核）：M4 回放发生在 fuzz 进程之外，
+    /// 已不在 `elapsed_real_secs` 里；聚合速率**不得**再减一次。
+    #[test]
+    fn aggregate_rate_does_not_double_deduct_replay() {
+        let mut s = sample(300_000, 3_000, 300, 400, 0, 0);
+        s.elapsed_real_secs = 300;
+        assert!((s.exec_per_sec() - 1000.0).abs() < 1e-9, "{}", s.exec_per_sec());
+        assert!((s.edges_per_sec() - 10.0).abs() < 1e-9);
     }
 
     #[test]
