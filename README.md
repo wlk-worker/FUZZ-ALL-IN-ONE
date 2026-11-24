@@ -1,123 +1,80 @@
 # RustFuzz
 
-在单台个人电脑上跑的 Rust 自动化 fuzzing 系统。
+RustFuzz 是一个面向本地源码的覆盖率引导模糊测试框架，用 Rust 实现。它在单机上编排测试轮次，把 harness（测试入口）的构建、libFuzzer 执行、覆盖率采集和崩溃记录串成一条流水线。轮次状态和报告保存在本地，便于检查运行进度和审阅结果。
 
-流程参考 FuzzAgent（Manager + 子 agent + 文件系统状态机 + 覆盖率驱动的 harness 演化），
-工具链换成 Rust 自己的（cargo-fuzz / libFuzzer），
-并针对 FuzzAgent 已暴露的缺陷（token 空转、单实例 fuzz、覆盖率饱和误判、pty 死锁等）做了修正。
+项目的轮次编排参考了 FuzzAgent。Rust 是默认的目标语言，C/C++ 目标通过 Clang 工具链适配。大语言模型负责提出测试入口、种子和覆盖率引导建议。构建、执行、覆盖率计算和结果分类由本地工具与程序规则完成。
 
-## 设计原则
+## 主要能力
 
-1. **完全非交互**：一条命令跑到底，所有判断内置，产出 `report.md`。
-2. **断电可续**：状态 = 文件系统 + `COMMIT` 标记，任何阶段可中断后 `resume`。
-3. **语言可换**：语言相关逻辑收进 `LanguageAdapter`，Rust 是第一个实现。
-4. **不破坏性删除**：只归档，不删既有产物。
+- **语言适配。** Rust 路径使用 `cargo-fuzz` 和 libFuzzer。C/C++ 路径使用 Clang、libFuzzer 和 AddressSanitizer，具体可用性取决于目标项目的构建方式、依赖和可调用接口。
+- **并行轮次。** 同一轮可以执行多个 harness，并分别记录执行量、覆盖率、崩溃和失败状态。
+- **覆盖率分析。** 覆盖档案按项目、模块、文件、API、函数和分支组织。跨轮比较复用已建立的目标级覆盖率分母，以维持统计口径。
+- **持久化与恢复。** 多轮运行将轮次状态写入工作目录。恢复时根据完成标记、轮次状态和目标源码身份决定可跳过的轮次。
+- **结果审阅。** 轮次报告、覆盖率档案和发现账本保留各自的数据。候选条目及其证据可供人工复核。
 
-## 结构
+## 快速开始
 
-| crate | 职责 |
-|---|---|
-| `ff-core` | 领域类型、状态机、错误分类（零 I/O） |
-| `ff-store` | 磁盘布局、原子提交、resume 索引 |
-| `ff-exec` | 唯一能起子进程的层：编译池、fuzz 池、进程组回收 |
-| `ff-cov` | 覆盖率解析与缺口计算 |
-| `ff-llm` | LLM 客户端（带 Replay/Record 供离线测试） |
-| `ff-agents` | Manager 判定表 + 各专项 agent |
-| `ff-cli` | `run` / `resume` / `status` |
-| `ff-testkit` | 内存 fake，确定性跑 N 轮 |
-
-## 构建
+在 Linux 或 WSL2 中准备 Rust nightly、Cargo 和系统 C 工具链（含链接器），然后在终端运行以下命令。CLI 在 WSL2 上完成了构建验证。
 
 ```bash
-cargo build
-cargo test
+git clone https://github.com/wlk-worker/rustfuzz.git
+cd rustfuzz
+cargo build --locked -p ff-cli
+cargo run --locked -p ff-cli -- --help
 ```
 
-target 目录请指向 /tmp（见 PROGRESS.md 的坑位说明）。
+Cargo 包名与生成的可执行文件名都是 `ff-cli`。使用默认 Cargo 构建目录时，调试版本位于 `target/debug/ff-cli`。
 
-## 状态
+### 离线组件测试
 
-见 `PROGRESS.md`。
-
-## 快速开始（产品入口：`ff campaign`）
-
-前置：nightly + `cargo-fuzz` + `llvm-cov/llvm-profdata`；`source scripts/llm-env.sh` 配好模型。
-目标 crate 放在 `~/targets/<crate>/`（带 `src/` 与 `Cargo.toml`）。
+以下测试覆盖领域契约、磁盘状态、覆盖率处理和内存测试替身。它们可以在无模型凭证的环境中运行，Cargo 依赖缓存齐备时可加 `--offline`。
 
 ```bash
-# 冒烟档（验管道；**挖不到洞**，只验证构建/harness/fuzz/覆盖/报告能否走完）
-# 轮数 ≈ --total-secs / (--fuzz-secs + 240)；600s ≈ 2 轮
-./target/release/ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
-  --base ~/runs/demo --preset smoke --total-secs 600
-
-# 真跑档（默认 k=4 / token 不设上限 / fuzz 墙钟约 2 小时）；
-# 想启用收敛判据必须给 --slices ≥2（判据要"连续两片"，默认 1 片永远 insufficient）
-./target/release/ff-cli campaign --crate arrayvec --src ~/targets/arrayvec \
-  --base ~/runs/demo --preset campaign --slices 3 --total-secs 28800
+cargo test --locked -p ff-core -p ff-store -p ff-cov -p ff-testkit
 ```
 
-`ff campaign` 每轮自动做这些事，不需要手工敲：
+## 如何阅读运行产物
 
-1. 建 `<base>/rN`，把上一轮 `coverage_guidance/` 复制到 `rN/inputs/prev_guidance/`（只读输入）；
-2. 跑 `agent-round`（Manager + harness/executor/coverage，K 路并行）；
-3. **必跑** `ff coverage`（六级覆盖，写 `coverage/denominator.json`）；
-4. 第 1 轮冻结 crate 级分母，之后每轮复用 → 跨轮可比；
-5. 每轮生成 `findings.md`（账本）；
-6. **断点续跑**：已有 `round_report.md` 的轮次直接跳过，从下一个未完成轮继续。
+多轮运行在同一个工作目录下保存跨轮汇总，每轮使用 `rN/` 子目录。失败或降级的轮次可能只生成部分文件。
 
-产物：
+| 相对路径 | 内容 |
+| --- | --- |
+| `report.md` | 跨轮汇总，包括轮次状态、模型用量和覆盖率。 |
+| `findings-report.md` | 供人工审阅的汇总，按证据分类整理发现。 |
+| `rN/round_report.md` | 单轮执行概览，包括 harness 结果、异常和模型用量。 |
+| `rN/round_verdict.json` | 机器可读的轮次判定。 |
+| `rN/campaign_round_complete.json` | 多轮驱动器记录的完成标记，供恢复时读取。 |
+| `rN/attribution.md` | 按并行执行单元记录的运行统计。 |
+| `rN/coverage/` | 覆盖率档案，包括生成后的 `denominator.json`。 |
+| `rN/findings.md` | 当轮发现账本，保留分类和证据摘要。 |
 
-```
-<base>/rN/round_report.md     本轮 tokens / measured / llm_error / 槽位状态 / triage
-<base>/rN/attribution.md      K 路归因（execs / cov / crashes / plateau）
-<base>/rN/coverage/           六级覆盖 + 固定分母
-<base>/rN/findings.md         账本（findings_real / confirmed_injected / candidate / near_misses / unclassified / llm_error）
-<base>/report.md              跨轮汇总
-```
+查看结果时，可从 `report.md` 定位轮次，再用 `round_report.md` 和覆盖率档案确认哪些执行单元获得了有效测量。候选项的影响和归属需要结合账本中的证据审阅。
 
-单轮参数：`--k`（并行路数，8 路≈2.8M 预算）、`--fuzz-secs`（campaign 时长）、`--max-round-tokens`
-（**预算唯一事实源**，同时给编排器与 LLM 客户端）。超预算会显式停，不静默降 K。
+## 仓库结构
 
-架构与论文的 7 个专家位置的对应关系（**别把确定性组件当成 LLM agent**）：
-- **LLM 会话（3）**：Harness（生成/修 harness）、Coverage（读六级覆盖给下一轮指导）、Seed（读 harness 的字节解码协议，批量生成结构化种子；生成后用真实二进制逐个验证，崩掉的删除）。
-- **确定性组件（4）**：Builder（构建与插桩）、Dictionary（字典）、Executor（直接调 campaign_set 跑 fuzz，不跑 LLM 会话）、Crash（3 次重放 + 机械三分类）。
-  这四步的答案在源码/产物里（构建命令、字典 token、执行结果、栈顶），交给模型只会引入幻觉和 token 成本。
-  （ExecutorAgent 的 LLM prompt/白名单已删除；`dispatch("executor")` 直接调 campaign_set。）
+| Crate | 职责 |
+| --- | --- |
+| [`ff-cli`](crates/ff-cli) | 命令行参数、语言选择、多轮运行和报告汇总。 |
+| [`ff-agents`](crates/ff-agents) | 轮次编排、语言工具适配、harness 校验及结果分类。 |
+| [`ff-core`](crates/ff-core) | 领域类型、状态机和跨 crate 接口。 |
+| [`ff-exec`](crates/ff-exec) | 子进程执行、并发调度、超时回收和执行统计。 |
+| [`ff-cov`](crates/ff-cov) | LCOV 和 LLVM 覆盖率解析、覆盖档案和缺口统计。 |
+| [`ff-store`](crates/ff-store) | 文件布局、原子写入、事件日志和恢复索引。 |
+| [`ff-llm`](crates/ff-llm) | OpenAI 兼容模型客户端、调用计数及响应录制和回放。 |
+| [`ff-testkit`](crates/ff-testkit) | 供离线测试使用的确定性内存替身。 |
 
-统一输入协议：所有 harness 用 Rust Fuzzing Authority 的 **`arbitrary::Unstructured`**
-（cargo-fuzz 生态标准，`compile_and_check_harness` 自动注入依赖），不再各自发明字节解码；
-种子按 harness 逐个校验后才灌入 corpus（`seeds/accepted.json`，原子写），避免 A 的合法种子把 B 崩掉。
-注意 `arbitrary_len` 从**末尾**取长度字节，种子生成/文档都按这个方向写。
+- 语言适配的接口与构建系统设计见 [C/C++ 语言适配的架构评估](docs/2026-11-13-c-cpp-extension-architecture.md)。
+- 原子写入、轮次提交与恢复约定见 [文件状态和测试替身设计](docs/acceptance-ff-store.md)。
+- 构建缓存和运行产物的存储说明见 [WSL2 磁盘预算与产物管理](docs/disk-budget-wsl2.md)。
 
-第 2 步 wrapper 协议：agent 只写 `pub fn harness(u: &mut arbitrary::Unstructured)`，
-`compile_and_check_harness` 生成 `fuzz_target!` 入口；gate 判 `V1` 且 `evidence_eligible=true`。
-旧的自写 `fuzz_target!` 仍可编译，但标 `Legacy`、无 P-gate 证据资格。
+## 运行边界
 
-准入闸（P0-A 第 1 步）：`gate/<id>.json` 记录源码/二进制/种子 sha + 协议 + 策略的 key；
-`build_plans` 只接受 `admit_all` 返回的 id；执行器用 `verify_plan` 二次校验。
-结构不合格的槽位进 `quarantined`，不会从账本里静默消失。
-跨轮 corpus 按精英 lineage 回灌（`elite.json` 的 `corpus_path`/`lineage`），不按会变的 slot id。
+RustFuzz 用于测试你拥有或获准测试的源码。目标构建脚本、harness 和本地工具以启动 RustFuzz 的用户权限执行。工作目录用于组织文件，操作系统级隔离由运行环境提供。接入模型服务时，模型请求可能包含源码片段、构建诊断和覆盖率摘要。
 
-已知限制：Web Search 接口未实现（Dictionary/Seed 无外部信息来源，字典只从 crate 源码常量与 panic 站点生成）；
-API 面优先读 rustdoc JSON（`FF_RUSTDOC_JSON`），schema 随 nightly 变动，失败自动回退到行扫描；
-真 crate 的 confirmed finding 仍是 0（0 可解释：看 `round_report.md` 的 measured / harness-error / unclassified / llm_error）。
+## 贡献
 
-## 漏洞报告：`ff report`
+欢迎提交 Issue 或 Pull Request。报告 RustFuzz 自身的问题时，请附上操作系统、工具链版本、仓库提交号、失败阶段和脱敏日志。提交覆盖率、调度或状态恢复的变更时，请说明验证方式。
 
-campaign 结束会自动生成 `<base>/findings-report.md`（也可手动
-`ff report --base <BASE>` 重新生成）。只有一个文件、两栏：
+## 许可证
 
-- **一、确定的漏洞**：账本里 triage 为 confirmed / confirmed-injected；
-- **二、疑似漏洞（需人工判断）**：可复现但没有硬证据的 candidate。
-
-同一源码位置（`file:line`）的多次命中合并成一条，列出全部轮次、输入与复现命令。
-不写 json、不写裁决文件——人直接读这一份。
-
-## 安全与隔离（读之前必须知道）
-
-- fuzz 目标会**执行不可信 crate 的代码**；当前实现只在文件系统层做写路径限制（只能写各自目录），
-  **没有进程级隔离**。不要在持有敏感数据/凭证的机器上直接跑陌生 crate。
-- 建议：容器内运行、限制 CPU/内存/磁盘（cgroup 或 `ulimit -v/-t`）、使用一次性用户、
-  并把 `--base` 放在可丢弃的目录。
-- LLM 的 bash 工具可在源码副本里执行命令；副本隔离（`<base>/src`）保证原树不被写，
-  但不阻止副本内的任意命令执行。
+项目的许可证声明为 `MIT OR Apache-2.0`，见 [Cargo 工作区元数据](Cargo.toml)。当前仓库尚未附带独立的许可证文本。
