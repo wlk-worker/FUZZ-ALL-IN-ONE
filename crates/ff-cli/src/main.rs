@@ -528,7 +528,7 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
     // **同一个 --out 禁止并发**：两个 ff-cli 同时跑一个 run root 会互相覆盖
     // gate/*.json、seeds/accepted.json、corpus_shared/ —— 这些共享文件没有版本号，
     // 后启动的进程会让先启动进程的 gate_key 快照静默失效，
-    // 表现为 verify_plan 全拒 + SpawnFailed + measured=0（2026-11-18 libheif 实测）。
+    // 表现为 verify_plan 全拒 + SpawnFailed + measured=0（2026-11-18 某 C/C++ 媒体库 实测）。
     {
         let lock = base.join(".ff.lock");
         let mut acquired = false;

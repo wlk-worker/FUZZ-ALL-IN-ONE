@@ -1943,7 +1943,7 @@ pub fn read_explore_marker(round_root: &std::path::Path) -> Option<(String, Stri
 /// —— 引号在 `truncation"` 就闭合了，后面两个变成 shell 命令 →
 /// `set -euo pipefail` 下第 40 行直接 exit 127 → 新脚本**从未跑通** →
 /// 复用了更早的 ASan-only `.a`（mtime 早于 build.sh 1 秒）。
-/// 结果：`nm libheif.a | grep -c __ubsan` = **0**，整类 UB 漏洞在 4 轮里完全不可见。
+/// 结果：`nm 某 C/C++ 媒体库.a | grep -c __ubsan` = **0**，整类 UB 漏洞在 4 轮里完全不可见。
 ///
 /// 这条校验与目标无关：任何 C/C++ 构建，`nm` 一问就知道 sanitizer 有没有落地。
 /// 统计静态库/动态库里**已定义**的某前缀符号数量（`nm` 一次成型）。
@@ -2186,7 +2186,7 @@ pub fn verify_build_artifacts(
 /// **能力可达性门**（2026-11-21 评审）：把"缺依赖 → 特性被静默关掉"
 /// 变成**轮次开始时就能看到的事实**，而不是跑完 6 轮才发现零产出。
 ///
-/// 为什么必须有：libheif v11 实测 —— `WITH_LIBDE265=ON` 看着正常，
+/// 为什么必须有：某 C/C++ 媒体库 v11 实测 —— `WITH_LIBDE265=ON` 看着正常，
 /// 但 `LIBDE265_INCLUDE_DIR-NOTFOUND` → 22 个解码器插件一个没编 →
 /// 760 万 execs 全打在容器解析上，零漏洞，而**没有任何一处提示过**。
 ///
@@ -2262,7 +2262,7 @@ pub fn capability_gate_warnings(src: &std::path::Path) -> Vec<String> {
 /// 从构建系统的**配置缓存**里读出"缺什么依赖"。
 ///
 /// 为什么这是通用能力（2026-11-21 评审）：缺依赖时构建系统**不会报错**，
-/// 它会静默把那个特性关掉。libheif 实测：`WITH_LIBDE265=ON` 看起来正常，
+/// 它会静默把那个特性关掉。某 C/C++ 媒体库 实测：`WITH_LIBDE265=ON` 看起来正常，
 /// 但 `CMakeCache.txt` 里是
 ///   `LIBDE265_INCLUDE_DIR:PATH=LIBDE265_INCLUDE_DIR-NOTFOUND`
 ///   `AOM_INCLUDE_DIR:PATH=AOM_INCLUDE_DIR-NOTFOUND`
@@ -2336,7 +2336,7 @@ pub fn missing_dependencies(src: &std::path::Path) -> Vec<String> {
             } else if p.file_name().and_then(|s| s.to_str()) == Some("CMakeCache.txt") {
                 if let Ok(text) = std::fs::read_to_string(&p) {
                     // **先把整个 cache 读成 key→value**（2026-11-21 实测的假告警）：
-                    // libheif 的缓存里有三条"NOTFOUND"其实都是次要变量 ——
+                    // 某 C/C++ 媒体库 的缓存里有三条"NOTFOUND"其实都是次要变量 ——
                     //   AOM_DIR-NOTFOUND          但 AOM_LIBRARY 找到了
                     //   DAV1D_LIBRARY-NOTFOUND    但 DAV1D_INCLUDE_DIR 找到了（走 pkg-config）
                     //   JPEG_LIBRARY_DEBUG-NOTFOUND 但 JPEG_LIBRARY_RELEASE 找到了
@@ -2394,8 +2394,8 @@ pub fn missing_dependencies(src: &std::path::Path) -> Vec<String> {
 
 /// **能力报告**：编完之后，用机械手段说出"这次到底测到了什么、漏了什么"。
 ///
-/// 为什么需要（2026-11-19 实测）：libheif 跑了 11 轮才发现 build.sh
-/// 把 `libheif/plugins/*` 全排除了 —— 没有 HEVC/AV1 解码器，
+/// 为什么需要（2026-11-19 实测）：某 C/C++ 媒体库 跑了 11 轮才发现 build.sh
+/// 把 `某 C/C++ 媒体库/plugins/*` 全排除了 —— 没有 HEVC/AV1 解码器，
 /// 也就是说**主攻击面从未被 fuzz**，而系统全程没有任何提示。
 ///
 /// 换任何目标都会遇到同一类问题：可选特性被静默关闭。
@@ -2501,8 +2501,8 @@ pub fn capability_report(
         .collect();
     // **相对路径匹配（消灭撞名）**（2026-11-20 评审 P0-3）：
     // 原来用 file_stem 比对，实测撞名：
-    //   libheif/plugins/encoder_mask.cc ↔ libheif/encoder_mask.cc  （主库编了）
-    //   libheif/plugins/nalu_utils.cc   ↔ libheif/nalu_utils.cc    （主库编了）
+    //   某 C/C++ 媒体库/plugins/encoder_mask.cc ↔ 某 C/C++ 媒体库/encoder_mask.cc  （主库编了）
+    //   某 C/C++ 媒体库/plugins/nalu_utils.cc   ↔ 某 C/C++ 媒体库/nalu_utils.cc    （主库编了）
     // → `plugin_compiled: true` 是**假的**，而实际插件对象 0 个。
     // 真相在 `compile_commands.json` 里（每个 TU 的源文件绝对路径）。
     let db_files: Vec<String> = std::fs::read_to_string(build.join("compile_commands.json"))
@@ -2517,7 +2517,7 @@ pub fn capability_report(
         .unwrap_or_default();
 
     // **`plugin_compiled` 不能是 `any()`**（2026-11-21 评审 C）：
-    // libheif 实测 24 个插件源里只编了 2 个，而且都不是编解码器：
+    // 某 C/C++ 媒体库 实测 24 个插件源里只编了 2 个，而且都不是编解码器：
     //   plugins/encoder_mask.cc   ← 只注册一个 mask 编码器
     //   plugins/nalu_utils.cc     ← 工具函数，不是插件
     // `any()` 在它们身上就返回 true → `plugin_compiled: true` 是**假信号**，
@@ -2526,10 +2526,10 @@ pub fn capability_report(
     // 改成：只有**编解码器插件**（文件名含 decoder_/encoder_ 或 codec 关键词）
     // 真编进去了才算 true。
     // **解码器与编码器必须分开数**（2026-11-21 评审 D）：
-    // libheif 实测 24 个插件源只编了 2 个，其中 `encoder_mask.cc` 命中
+    // 某 C/C++ 媒体库 实测 24 个插件源只编了 2 个，其中 `encoder_mask.cc` 命中
     // `encoder_` → `plugin_compiled` 还是 true。但**编码器是应用侧调用**
     // （输入是可信的像素数据），**解码器才是解析不可信比特流的那一层** ——
-    // 而 libheif 的 CVE 全在解码器里。所以 fuzzing 价值看解码器。
+    // 而 某 C/C++ 媒体库 的 CVE 全在解码器里。所以 fuzzing 价值看解码器。
     // 拆分时**别把通用关键词弄丢**（2026-11-21 评审）：`codec` 与 `webp`
     // 原本在合并表里，拆成两张时两表都没有了 → `plugins/webp_*.cc` 从此
     // 不被算作编解码面。
@@ -2610,7 +2610,7 @@ pub fn capability_report(
             .collect()
     };
     // **`plugin_compiled` 看解码器**（评审 D）：编码器存在不代表攻击面存在。
-    // 实测 libheif：`encoder_mask.cc` 编进去了，但装饰意义上的"能 fuzz"
+    // 实测 某 C/C++ 媒体库：`encoder_mask.cc` 编进去了，但装饰意义上的"能 fuzz"
     // 完全取决于解码器有没有 —— 解码器 0 个就是 fuzz 不到比特流解析。
     let plugin_compiled = !decoder_plugin_compiled.is_empty();
 
@@ -2743,10 +2743,10 @@ pub fn capability_report(
         {
             // **编解码器插件源存在但一个都没编 → 阻断级**（2026-11-21 评审 B）：
             // 原来用 `missing_deps.len() * 10 >= sources.len()` 判，
-            // 在真实的 libheif 上是 `11 * 10 = 110 >= 158` → **不成立** →
+            // 在真实的 某 C/C++ 媒体库 上是 `11 * 10 = 110 >= 158` → **不成立** →
             // verdict 仍是 `partial`，正好在目标自己身上失效。
             // 改用直接事实：**编解码器插件编进去的不足一半**。
-            // 注意不能用"一个都没编"：libheif 的 `encoder_mask.cc` 文件名含
+            // 注意不能用"一个都没编"：某 C/C++ 媒体库 的 `encoder_mask.cc` 文件名含
             // `encoder_`，会被算作编解码器插件，于是"零个"永远不成立。
             // 实测 24 个编解码器插件源只编了 1 个（mask encoder）→
             // 1*2 = 2 < 24 → 触发。
@@ -2883,11 +2883,11 @@ pub fn ensure_ubsan_flags_changed(build_sh: &std::path::Path) -> bool {
 ///
 /// 为什么通用（2026-11-20 实测）：C/C++ 构建脚本常把每个 `.o` 平铺成
 /// `<build>/<stem>.o` 供下游按 stem 反推源文件。一旦两个不同目录下有同名
-/// 源文件（libheif 的 `libheif/codecs/encoder.cc` 与 `heifio/encoder.cc`），
+/// 源文件（某 C/C++ 媒体库 的 `某 C/C++ 媒体库/codecs/encoder.cc` 与 `heifio/encoder.cc`），
 /// 平铺就撞名 —— 脚本于是 `exit 1`，整个构建失败，覆盖率与 harness 全没。
 ///
 /// 而撞名本身**不是致命错误**：`find_source(stem)` 本来就只能映射到一个
-/// 源文件，保留第一个是正确的语义；被跳过的那个 TU 仍在 `libheif.a` 里，
+/// 源文件，保留第一个是正确的语义；被跳过的那个 TU 仍在 `某 C/C++ 媒体库.a` 里，
 /// 不损失运行时覆盖，只是覆盖率分母少一个 TU。
 ///
 /// 实测（隔离副本干净构建）：
@@ -3091,7 +3091,7 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                 // 直接在行尾 push 会让后两个参数跑到引号**外面** →
                 // 变成 shell 命令 → `set -euo pipefail` 下 exit 127 →
                 // 新脚本从未跑通，campaign 复用更早的 ASan-only 库
-                //（实测 `nm libheif.a | grep -c __ubsan` = 0，4 轮 UB 全不可见）。
+                //（实测 `nm 某 C/C++ 媒体库.a | grep -c __ubsan` = 0，4 轮 UB 全不可见）。
                 let mut extra = String::new();
                 // 策略与 `c_tool::ubsan_hard_fail_flag` 同源（2026-11-22）：
                 // 默认只让 ASan 硬崩；旧行为 `FF_UBSAN_HARD_FAIL=all`。
@@ -3582,7 +3582,7 @@ pub fn plan_direction_specs_with_reach(
         // **guidance 派生的目标同样要过可达性过滤**（2026-11-22 审计）。
         //
         // 原来的注释是"内部函数并不意味着不可达，guidance 里已给出 enter 条件"，
-        // 但实测（libheif r1~r5）：guidance 的 6/6 个目标都是 mangled C++ 内部符号
+        // 但实测（某 C/C++ 媒体库 r1~r5）：guidance 的 6/6 个目标都是 mangled C++ 内部符号
         // （`_Z10do_inflate…`），harness 层根本调不到 → 每轮 site_hits=0 →
         // 方向被 skip_attempted 永久删除 → 方向池 4→2 → K 被迫从 4 降到 3。
         // "免责声明"不是契约：调不到的函数不能当方向（它只能留在正文里当线索）。
@@ -4659,7 +4659,7 @@ impl RoundDispatcher {
         r
     }
 
-    /// 跑一次 build.sh，失败时做**确定性自愈**（2026-11-21 libheif v14 教训）。
+    /// 跑一次 build.sh，失败时做**确定性自愈**（2026-11-21 某 C/C++ 媒体库 v14 教训）。
     ///
     /// 为什么必须有：v14 里 Builder 花了 62 万 token 写出 build.sh，但它把 15 个
     /// `-dev` deb 解到 `build/deps/deps_root/usr` 后只加了 `usr/include`，
@@ -4972,7 +4972,7 @@ impl RoundDispatcher {
         }
         // **UBSan 校正必须无条件先做**（2026-11-19 实测）：
         // 原来 `ensure_ubsan_flags` 只在 facts_retry 路径调用，于是正常路径编出来的
-        // libheif.a 里 `__ubsan` 符号数为 **0** —— 只有 harness 那个 TU 有 UBSan，
+        // 某 C/C++ 媒体库.a 里 `__ubsan` 符号数为 **0** —— 只有 harness 那个 TU 有 UBSan，
         // 库里的有符号溢出/移位/除零完全没被检测。
         if script.is_file() {
             // **先注入锁**（无条件、幂等）：ensure_ubsan_flags 会早退，
@@ -5547,7 +5547,7 @@ impl RoundDispatcher {
         // 里包的 future 连第一次 poll 都没完成 → deadline 计时器根本没注册。
         //
         // 触发条件是 `k < cfg.k`（RepairPending 夹到 1 / 预算夹小 / k>12 夹到 12），
-        // 也就是说：**任何 repair 轮都必挂**。历史上 libheif-v2 的 47 分钟 stall、
+        // 也就是说：**任何 repair 轮都必挂**。历史上 某 C/C++ 媒体库-v2 的 47 分钟 stall、
         // harfbuzz-v2 的 stall 都是它。
         let stage_now = self.stage();
         // **修复轮不再全局把 K 夹到 1**（2026-11-22 架构审计）。
@@ -5840,7 +5840,7 @@ impl RoundDispatcher {
                 }
                 // **失败方向改为"冷却"而不是"永久删除"**（2026-11-22 审计）：
                 // 账本里已经有 `round` 字段，用它判"是不是最近几轮才失败过"。
-                // 永久删除的后果：方向池单调缩水（libheif 实测 4→2→…），
+                // 永久删除的后果：方向池单调缩水（某 C/C++ 媒体库 实测 4→2→…），
                 // 而"上一轮没打中"不等于"这个方向永远不会打中"（种子/参数可能换一批就成）。
                 let cooldown: u64 = std::env::var("FF_DIRECTION_COOLDOWN_ROUNDS")
                     .ok()
@@ -11056,7 +11056,7 @@ impl RoundDispatcher {
                     budget: repair_budget,
                 };
                 // **必须有墙钟超时**：没有它，repair 卡在 LLM 调用上会无限等待
-                // （2026-11-18 libheif 实测：42 分钟无人喊停，且看门狗因心跳新鲜而绕过）。
+                // （2026-11-18 某 C/C++ 媒体库 实测：42 分钟无人喊停，且看门狗因心跳新鲜而绕过）。
                 let repair_result =
                     match tokio::time::timeout(repair_budget, repairer.repair(req)).await {
                         Ok(r) => r,
@@ -11913,7 +11913,7 @@ mod tests {
         assert_eq!(strip_src_ext("z.cxx"), "z");
         assert_eq!(strip_src_ext("mini.c"), "mini");
         assert_eq!(strip_src_ext("plain"), "plain");
-        // 源文件侧：`libheif/alpha.cc` 的 file_stem 是 `alpha`
+        // 源文件侧：`某 C/C++ 媒体库/alpha.cc` 的 file_stem 是 `alpha`
         let src_stem = std::path::Path::new("libheif/alpha.cc")
             .file_stem()
             .and_then(|s| s.to_str())
@@ -11925,7 +11925,7 @@ mod tests {
 
     /// 回归：**有编解码器插件源、但编进去的不足一半 → verdict 必须报出来**。
     ///
-    /// 2026-11-21 评审实测：libheif v11 的 `plugin_sources=24`、
+    /// 2026-11-21 评审实测：某 C/C++ 媒体库 v11 的 `plugin_sources=24`、
     /// `plugin_compiled_count=2`，而那 2 个是
     /// `plugins/encoder_mask.cc` 与 `plugins/nalu_utils.cc` ——
     /// **都不是解码器**。旧判据 `missing_deps.len()*10 >= sources.len()` 是
@@ -11933,7 +11933,7 @@ mod tests {
     /// 正好在目标自己身上失效。
     #[test]
     fn verdict_flags_missing_codec_plugins() {
-        // 模拟 libheif 的真实比例：24 个编解码器插件源，只编了 1 个（mask）
+        // 模拟 某 C/C++ 媒体库 的真实比例：24 个编解码器插件源，只编了 1 个（mask）
         let codec_sources = 24usize;
         let codec_compiled = 1usize;
         assert!(
@@ -11950,7 +11950,7 @@ mod tests {
 
     /// 回归：缺编解码依赖时，能力门必须喊出来。
     ///
-    /// 2026-11-21 libheif v11 实测：`WITH_LIBDE265=ON` 但
+    /// 2026-11-21 某 C/C++ 媒体库 v11 实测：`WITH_LIBDE265=ON` 但
     /// `LIBDE265_INCLUDE_DIR-NOTFOUND` → 22 个解码器插件一个没编 →
     /// 760 万 execs 全打在容器解析上、零漏洞，而**整轮没有任何一处提示**。
     #[test]
@@ -11999,7 +11999,7 @@ mod tests {
 
     /// 回归：**必须从构建配置里读出"缺什么依赖"**。
     ///
-    /// 2026-11-21 实测根因：libheif 的 CMakeCache 里
+    /// 2026-11-21 实测根因：某 C/C++ 媒体库 的 CMakeCache 里
     ///   WITH_LIBDE265:BOOL=ON                  ← 看起来正常
     ///   LIBDE265_INCLUDE_DIR:PATH=...NOTFOUND  ← 其实找不到，静默跳过
     /// → 22 个解码器插件一个没编 → 6 轮 760 万 execs 全打在容器解析上 → 零漏洞。
@@ -12044,7 +12044,7 @@ mod tests {
     }
 
     /// 回归：autotools 的 `checking for X... no` 也要被读到。
-    /// 回归（2026-11-21 实测）：libheif 的三条 NOTFOUND 都是次要变量，
+    /// 回归（2026-11-21 实测）：某 C/C++ 媒体库 的三条 NOTFOUND 都是次要变量，
     /// 不能报成"缺编解码依赖"（每轮都喊，属假告警）。
     /// 回归（2026-11-21 实测 63 万 token）：残留 elite.json 指向本轮 harness 目录时，
     /// 不能做"与精英相同"比较（那是文件跟自己比）。
@@ -12243,8 +12243,8 @@ mod tests {
 
     /// 回归：build.sh 的对象撞名检查必须改成容忍。
     ///
-    /// 2026-11-20 隔离副本干净构建实测：libheif 的
-    /// `libheif/codecs/encoder.cc` 与 `heifio/encoder.cc` 平铺成
+    /// 2026-11-20 隔离副本干净构建实测：某 C/C++ 媒体库 的
+    /// `某 C/C++ 媒体库/codecs/encoder.cc` 与 `heifio/encoder.cc` 平铺成
     /// `build/encoder.o` 撞名 → 脚本 `exit 1` → 整个构建失败、
     /// 覆盖率与 harness 全没。改成"保留第一个 + 跳过"后：
     ///   exit=0，125 objects，`__ubsan: 815`、`ubsan_vptr: 0`
@@ -12280,7 +12280,7 @@ mod tests {
 
     /// 回归：补 UBSan 时必须同时关掉 vptr 检查。
     ///
-    /// 2026-11-20 libheif v9 实测：`-fsanitize=undefined` 对 C++ 源默认启用
+    /// 2026-11-20 某 C/C++ 媒体库 v9 实测：`-fsanitize=undefined` 对 C++ 源默认启用
     /// `vptr`，它引用 `__ubsan_vptr_type_cache` /
     /// `__ubsan_handle_dynamic_type_cache_miss_abort` —— 在
     /// `libclang_rt.ubsan_standalone_cxx` 里，而 harness 只用 C 驱动链接
@@ -12326,7 +12326,7 @@ mod tests {
 
     /// 回归：同一个 id 不能被判成"和自己重复"。
     ///
-    /// 2026-11-20 libheif-v7 R1 全灭的根因之一：`list_harness_ids` 按**文件**
+    /// 2026-11-20 某 C/C++ 媒体库-v7 R1 全灭的根因之一：`list_harness_ids` 按**文件**
     /// 收 id（`harness_0001.c` + `harness_0001.cpp` 各给出一次 "0001"），
     /// 而 `find_harness_source` 永远先命中 `.c` → 两轮读到同一份字节 →
     /// `duplicate_of=0001`（自己和自己）→ 槽位隔离 → executor 无 harness。
@@ -13743,7 +13743,7 @@ mod tests {
     ///
     /// 判据不是"源码里有没有这个名字"，而是"本项目所有 profile 里它 count>0 吗"。
     /// 从没进去过的函数，剩下的分支不是"没走到"而是"进不去" —— 拿它当方向
-    /// 只会白烧一轮（libheif 五轮的 6/6 个 mangled 目标全是这种）。
+    /// 只会白烧一轮（某 C/C++ 媒体库 五轮的 6/6 个 mangled 目标全是这种）。
     #[test]
     fn never_reached_targets_are_dropped_from_guidance() {
         let text = guidance_md(&["push", "pop", "retain"]);

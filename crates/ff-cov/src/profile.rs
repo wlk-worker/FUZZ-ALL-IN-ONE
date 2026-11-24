@@ -526,7 +526,7 @@ pub fn short_name(name: &str) -> String {
 /// 判断某个文件路径是否"属于被测源码树"。
 ///
 /// **不能只做绝对前缀匹配**（2026-11-21 实测）：`crate_marker` 是
-/// `/home/wlk/runs/libheif-v13/src/`，而 debug info 里的路径可能因为
+/// `/home/wlk/runs/某 C/C++ 媒体库-v13/src/`，而 debug info 里的路径可能因为
 /// 构建目录迁移/符号链接/复制而不同（实测：cp -a 之后所有库文件都指向
 /// v12，211 个库文件全被过滤，分母从 212 缩到 1 —— 只剩 harness，
 /// 而**没有任何告警**）。
@@ -539,7 +539,7 @@ fn belongs_to_marker(path: &str, crate_marker: &str) -> bool {
     if path.contains(crate_marker) {
         return true;
     }
-    // ② 相对后缀：`.../libheif/box.cc` vs marker `.../src/`
+    // ② 相对后缀：`.../某 C/C++ 媒体库/box.cc` vs marker `.../src/`
     let tail = crate_marker
         .rsplit_once("/src/")
         .map(|(_, rest)| rest)
@@ -572,7 +572,7 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
     let mut functions = Vec::new();
     let mut branches = Vec::new();
     // 供"过滤丢太多"的告警用：**只数文件**，不能拿函数数来凑。
-    // 2026-11-21 v14 实测：原来取 max(files, functions)，libheif 有 223 个文件、
+    // 2026-11-21 v14 实测：原来取 max(files, functions)，某 C/C++ 媒体库 有 223 个文件、
     // 4225 个函数 → total_files 变成 4225，而 kept 是文件数 191 →
     // 误报"丢弃 96%，分母会塌缩"。假告警比没告警更贵：它会让人去查一个不存在的问题。
     let total_files: usize = {
@@ -744,8 +744,8 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
     });
     // **过滤掉绝大多数文件时必须喊出来**（2026-11-21 实测）：
     // 实测 v13 的 llvm-cov export 有 212 个文件（211 个库 + 1 个 harness），
-    // 但 `crate_marker` 是 `/…/libheif-v13/src/` 而 debug info 指向
-    // `/…/libheif-v12/src/`（构建目录迁移/复制导致）→ 211 个库文件全被过滤，
+    // 但 `crate_marker` 是 `/…/某 C/C++ 媒体库-v13/src/` 而 debug info 指向
+    // `/…/某 C/C++ 媒体库-v12/src/`（构建目录迁移/复制导致）→ 211 个库文件全被过滤，
     // **分母从 212 塌缩到 1，只剩 harness，而且零告警**。
     // 这种状态下游会以为是"库只覆盖了 47%"，实际是"库根本没被统计"。
     //

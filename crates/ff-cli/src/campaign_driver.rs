@@ -3258,10 +3258,10 @@ fn c_build_system_version(src: &Path) -> Option<String> {
     // ② cmake: project(name VERSION 1.3.1) 或 set(PROJECT_VERSION "1.3.1")
     //
     // **必须先看 project(... VERSION) / PROJECT_VERSION，再退回"任意含 version 的行"**
-    // （2026-11-22 实测）：libheif 的 CMakeLists 第一行是
+    // （2026-11-22 实测）：某 C/C++ 媒体库 的 CMakeLists 第一行是
     //   `cmake_minimum_required (VERSION 3.16.3)`
     // 旧实现按顺序扫"含 version 的行"，于是把 **CMake 最低版本 3.16.3**
-    // 当成 crate 版本写进了报告（真实版本是 `project(libheif ... VERSION 1.23.7)`）。
+    // 当成 crate 版本写进了报告（真实版本是 `project(某 C/C++ 媒体库 ... VERSION 1.23.7)`）。
     // 这会让 CVE 比对、上游报告、版本区间全部错位 —— 属于"看起来有值但是错的"。
     if let Ok(text) = std::fs::read_to_string(src.join("CMakeLists.txt")) {
         fn first_version_token(s: &str) -> Option<String> {

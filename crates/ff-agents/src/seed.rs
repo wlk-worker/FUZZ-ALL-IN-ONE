@@ -485,7 +485,7 @@ fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
     //   `SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ...`
     // 既没有 `ERROR: UndefinedBehaviorSanitizer` 前缀，退出码还是 1。
     // 原来两条判据都覆盖不到 → 一个 6/6 次稳定复现的 UB 报告被判成"没崩"
-    // （libheif v8 实测：heif_encoding.cc:53 的 invalid enum load 被丢弃）。
+    // （某 C/C++ 媒体库 v8 实测：codec_enc.cc:53 的 invalid enum load 被丢弃）。
     stderr.contains("runtime error:")
         || stderr.contains("UndefinedBehaviorSanitizer")
         || stderr.contains("ERROR: AddressSanitizer")
@@ -592,7 +592,7 @@ pub async fn accept_seeds(
                     any = true;
                 } else if is_real_crash_exit(o.status, &o.stderr) {
                     // **只有真崩溃才记**（2026-11-19 实测）：
-                    // 原来任何非零退出都落盘，于是 libheif 11 轮堆了 **14,757** 个
+                    // 原来任何非零退出都落盘，于是 某 C/C++ 媒体库 11 轮堆了 **14,757** 个
                     // `crash_reports/seed_*`，抽样重放 exit=0 全都不复现 ——
                     // 绝大多数是超时（kill → 非零）、exit=1、或纯 LSan 泄漏。
                     // 这些噪声埋掉了真信号，也让 findings 永远为 0。
@@ -874,7 +874,7 @@ pub async fn compact_corpus(
         command: format!(
             // 必须与 fuzz 调用一样关 ASLR：ASan 在高熵 ASLR 下有约 15% 概率
             // 启动即 SIGSEGV（exit=139）。fuzz 那边（campaign_set.rs）早加了，
-            // merge 是漏网的（2026-11-18 libheif 实测轮末 merge exit=139）。
+            // merge 是漏网的（2026-11-18 某 C/C++ 媒体库 实测轮末 merge exit=139）。
             "{}'{}' -merge=1 '{}' '{}' 2>&1",
             crate::gate::aslr_off_prefix(),
             bin.display(),

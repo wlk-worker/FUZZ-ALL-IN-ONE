@@ -119,7 +119,7 @@ impl CampaignResult {
     ///
     /// 为什么必须与 `is_zero_mutation` 分开（2026-11-21 实测）：
     /// `amplification = execs / corpus` 与语料大小**单调负相关** ——
-    /// 语料越空得分越高。libheif v11 实测：
+    /// 语料越空得分越高。某 C/C++ 媒体库 v11 实测：
     ///   r3/0004: 2,052,276 execs / 6 条语料 = **342,046×** → 判"有效变异"
     ///   r5/0004:   980,375 execs / 4 条语料 = **245,093×** → 判"有效变异"
     /// 而这两个槽**一个新边都没学到**（cov 恒定：314 / 963），
@@ -139,7 +139,7 @@ impl CampaignResult {
         //   ② 语料几乎没长（< 20 个）—— 健康槽跑 10 万 execs 后通常有几百上千
         //   ③ plateau 已饱和（libFuzzer 自己说没得挖了）
         //
-        // 判据依据（libheif v11 实测）：
+        // 判据依据（某 C/C++ 媒体库 v11 实测）：
         //   r3/0004: 2,052,276 execs / **6** 条语料 / saturated → 死
         //   r5/0004:   980,375 execs / **4** 条语料 / saturated → 死
         //   对照健壮槽 r1/0003: 783,210 execs / 540 条语料 → 活
@@ -213,7 +213,7 @@ pub struct RepairRequest {
     /// 为什么需要：原来这条链上**没有任何截止时间** —— `repairer.repair(req).await`
     /// 是裸 await，`repair_cmd` 只有 max_epochs / max_tokens，而 `campaign_secs`
     /// 约束的是"验证 campaign 跑多久 fuzz"，不是 repair 本身。
-    /// 实际后果（2026-11-18 libheif）：repair 挂死 42 分钟无人喊停，整轮卡住。
+    /// 实际后果（2026-11-18 某 C/C++ 媒体库）：repair 挂死 42 分钟无人喊停，整轮卡住。
     pub budget: std::time::Duration,
 }
 
@@ -438,7 +438,7 @@ pub fn render_attribution(results: &[CampaignResult]) -> String {
 mod tests {
     /// 回归：**"跑了很多 exec 但一条新边都没学到"的槽必须被判死**。
     ///
-    /// 2026-11-21 libheif v11 实测（被 `execs/corpus` 指标误判成"有效"）：
+    /// 2026-11-21 某 C/C++ 媒体库 v11 实测（被 `execs/corpus` 指标误判成"有效"）：
     ///   r3/0004: 2,052,276 execs / 6 条语料 / saturated
     ///   r5/0004:   980,375 execs / 4 条语料 / saturated
     /// 两个槽合计吃掉 3,032,651 execs（**全部 execs 的 39.7%**），零新边。

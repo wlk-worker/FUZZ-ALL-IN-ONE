@@ -905,8 +905,8 @@ fn replay_with_timeout(
     // 原来 `crashed = !success() && code != Some(1)` 一刀切地把 exit=1 排除，
     // 但 **UBSan 在 `-fno-sanitize-recover=all` 下的退出码就是 1** ——
     // 于是一个 6/6 次稳定复现的 UB 报告被判成 `not_reproduced`：
-    //   heif_encoding.cc:53:29: runtime error: load of value 4294967295,
-    //   which is not a valid value for type 'heif_compression_format'
+    //   codec_enc.cc:53:29: runtime error: load of value 4294967295,
+    //   which is not a valid value for type 'codec_format'
     // 这正是"误伤"：真信号被丢掉。必须看 stderr 再定。
     let exit_status;
     loop {
@@ -2060,11 +2060,11 @@ mod tests {
     }
     /// 回归：UBSan 的报错形态必须被认成崩溃证据。
     ///
-    /// 2026-11-20 libheif v8 实测：`-fno-sanitize-recover=all` 下 UBSan
+    /// 2026-11-20 某 C/C++ 媒体库 v8 实测：`-fno-sanitize-recover=all` 下 UBSan
     /// **退出码就是 1**，而原来的判据 `code != Some(1)` 一刀切排除 exit=1
     /// → 一个 6/6 次稳定复现的 UB 报告被判 `not_reproduced`（误伤）：
-    ///   heif_encoding.cc:53:29: runtime error: load of value 4294967295,
-    ///   which is not a valid value for type 'heif_compression_format'
+    ///   codec_enc.cc:53:29: runtime error: load of value 4294967295,
+    ///   which is not a valid value for type 'codec_format'
     /// 回归（2026-11-23 审计 C）：撞 artifact 上限的片必须记饱和（flat_slices）。
     /// 原来上限分支直接 continue/break，plateau 永远不动 → 该槽位永不判饱和。
     /// 回归（2026-11-23 审计）：`list_artifacts` 必须与 `is_crash_evidence` 同口径。

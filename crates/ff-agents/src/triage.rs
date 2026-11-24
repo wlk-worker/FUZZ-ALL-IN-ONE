@@ -205,7 +205,7 @@ impl std::error::Error for TriageError {}
 /// 不改变 Verdict，避免把推断混进"可复现/确定性"这类硬判据。
 /// 从 glibc 的 assert 失败行取 `path:line`，且必须落在被测源码里。
 ///
-/// 形如：`harness_0002: /src/libheif/pixelimage.cc:2729: void X::f(): Assertion `desc' failed.`
+/// 形如：`harness_0002: /src/某 C/C++ 媒体库/pixel_image.cc:2729: void X::f(): Assertion `desc' failed.`
 fn anchor_from_assert(text: &str) -> Option<String> {
     for line in text.lines() {
         if !(line.contains("Assertion") || line.contains("assert")) {
@@ -287,7 +287,7 @@ pub fn triage_with(
     if !fault.class.is_hard_evidence() {
         // **assert/abort 型崩溃也要能定锚**：这类走 Signal（非 hard evidence），
         // 原来直接提前返回 → `CDialect` 算出的 anchor 被丢弃，报告写"无 panic 行"
-        // （2026-11-19 实测：libheif 的 `pixelimage.cc:2729: Assertion 'desc' failed`
+        // （2026-11-19 实测：某 C/C++ 媒体库 的 `pixel_image.cc:2729: Assertion 'desc' failed`
         //  位置就这么丢了；而 findings 的 confirmed 判据要求 anchor 在源码内）。
         //
         // glibc 的 assert 失败行本身带 `file:line`，直接从行里取，
@@ -323,9 +323,9 @@ pub fn triage_with(
             // UBSan 输出 `<file>:<line>:<col>: runtime error: ...`，
             // 既没有 `panicked at` 也没有 `==PID==ERROR:` 前缀 → 原来落到
             // `unclassified`、锚点写"无 panic 行"。
-            // 代价：libheif v11 唯一 3/3 稳定复现的确定性 UB
-            // （`heif_regions.cc:48` 的 memcpy(nullptr,0)）被丢掉；
-            // v8 的 `heif_encoding.cc:53` 也一样。
+            // 代价：某 C/C++ 媒体库 v11 唯一 3/3 稳定复现的确定性 UB
+            // （`regions.cc:48` 的 memcpy(nullptr,0)）被丢掉；
+            // v8 的 `codec_enc.cc:53` 也一样。
             mechanical.anchor = anchor.clone();
             mechanical.ub_kind = ub_kind(&joined).unwrap_or("other-ub").to_string();
             // **锚点落在被测库里 → 晋升 Candidate**（2026-11-21 评审：
@@ -429,14 +429,14 @@ pub fn anchor_from_fatal(text: &str) -> Option<String> {
 /// 从 UBSan 报告里取出 `<file>:<line>:<col>` 作为锚点。
 ///
 /// 为什么需要独立函数（2026-11-21 实测）：UBSan 的输出形态和 ASan/panic 都不同：
-///   `/path/heif_encoding.cc:53:29: runtime error: load of value 65535, ...`
+///   `/path/codec_enc.cc:53:29: runtime error: load of value 65535, ...`
 ///   `SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ...`
 /// 它**没有** `panicked at`、也没有 `==PID==ERROR:` 前缀 → 走不到任何既有分支
 /// → 判 `unclassified`、锚点写"无 panic 行"。
 ///
-/// 实测代价：libheif v11 唯一一个 3/3 稳定复现的确定性 UB
-/// （`heif_regions.cc:48` 的 `memcpy(dst, nullptr, 0)`）就这样被丢掉了；
-/// v8 那个 `heif_encoding.cc:53` 也一样。
+/// 实测代价：某 C/C++ 媒体库 v11 唯一一个 3/3 稳定复现的确定性 UB
+/// （`regions.cc:48` 的 `memcpy(dst, nullptr, 0)`）就这样被丢掉了；
+/// v8 那个 `codec_enc.cc:53` 也一样。
 ///
 /// 只取**落在被测源码树里**的那一行（`owned` 过滤在调用方做）。
 /// UBSan 报告的子类别（**非内存安全** UB 的细分）。
@@ -444,7 +444,7 @@ pub fn anchor_from_fatal(text: &str) -> Option<String> {
 /// 为什么要有（2026-11-21 实测）：`decoder_aom.cc:260` 的
 /// `load of value 70, which is not a valid value for type 'aom_matrix_coefficients_t'`
 /// 被当成"已确认的**内存安全**缺陷"写进报告 —— 过头了。这类负载没有越界、
-/// 没有释放后使用，libheif 随后还会 `heif_nclx_color_profile_set_*` 校验失败返回
+/// 没有释放后使用，某 C/C++ 媒体库 随后还会 `color_profile_set_*` 校验失败返回
 /// `Invalid_input`。单独分级既不丢掉真实 UB，也不谎报内存破坏。
 ///
 /// 返回 `None` 表示不是 UBSan 报告（ASan/SIGSEGV 由别的分支处理）。
@@ -1507,7 +1507,7 @@ mod tests {
     ///
     /// 原来 Signal 类崩溃在 `!is_hard_evidence()` 处提前返回，
     /// CDialect 算出的位置全被丢弃 → 报告写"无 panic 行"
-    /// （2026-11-19 实测：libheif 的 pixelimage.cc:2729 就是这么丢的）。
+    /// （2026-11-19 实测：某 C/C++ 媒体库 的 pixel_image.cc:2729 就是这么丢的）。
     #[test]
     fn assert_anchor_is_recovered_from_glibc_line() {
         let text = "harness_0002: /src/libheif/pixelimage.cc:2729: void X::f(): \

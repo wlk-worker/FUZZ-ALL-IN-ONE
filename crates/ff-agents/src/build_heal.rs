@@ -1,6 +1,6 @@
 //! 构建脚本的**确定性自愈**：私有依赖前缀的头文件搜索路径 + 可选后端编译失败后的自动降级。
 //!
-//! 为什么需要（2026-11-21 libheif v14 实测）：
+//! 为什么需要（2026-11-21 某 C/C++ 媒体库 v14 实测）：
 //!
 //! Builder 用 `apt-get download` + `dpkg-deb -x` 把 15 个 `-dev` 包解到
 //! `build/deps/deps_root/usr`，但 build.sh 只把 `usr/include` 塞进
@@ -8,9 +8,9 @@
 //!
 //! | TU | 报错 | 真实原因 |
 //! |---|---|---|
-//! | `decoder_jpeg.cc` / `encoder_jpeg.cc` | `fatal error: 'jconfig.h' file not found` | 头在多架构子目录 `usr/include/x86_64-linux-gnu/` |
+//! | `decoder_y.cc` / `encoder_jpeg.cc` | `fatal error: 'jconfig.h' file not found` | 头在多架构子目录 `usr/include/x86_64-linux-gnu/` |
 //! | `decoder_openjpeg.cc` / `encoder_openjpeg.cc` | `fatal error: 'openjpeg.h' file not found` | 头在版本化子目录 `usr/include/openjpeg-2.4/`（`.pc`/`Config.cmake` 里的 `prefix=/usr` 指向系统，系统没装） |
-//! | `encoder_svt.cc` | `use of undeclared identifier 'SvtAv1PredStructure'` | 系统 SVT-AV1 0.9 头里没有这个枚举，**版本太旧** |
+//! | `encoder_x.cc` | `use of undeclared identifier 'SvtAv1PredStructure'` | 系统 SVT-AV1 0.9 头里没有这个枚举，**版本太旧** |
 //!
 //! 两类问题都不该让整轮失败，更不该再花 60 万 token 让 Builder 重写一遍脚本：
 //!
@@ -400,10 +400,10 @@ fn failing_tu_keys(log: &str) -> Vec<String> {
     keys
 }
 
-/// `libheif/plugins/decoder_svt.cc` → `decoder_svt`；不是源码文件名就返回 None。
+/// `某 C/C++ 媒体库/plugins/decoder_x.cc` → `decoder_svt`；不是源码文件名就返回 None。
 fn source_stem(tok: &str) -> Option<&str> {
     let base = tok.rsplit('/').next().unwrap_or(tok);
-    // 行号列号粘在文件名后面：`decoder_jpeg.cc:33:10:` -> `decoder_jpeg.cc`
+    // 行号列号粘在文件名后面：`decoder_y.cc:33:10:` -> `decoder_y.cc`
     let base = base.split(':').next().unwrap_or(base);
     let (stem, ext) = base.rsplit_once('.')?;
     if matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp") && !stem.is_empty() {
@@ -860,7 +860,7 @@ pub fn object_stems(build_dir: &Path) -> Vec<String> {
 ///
 /// 为什么必须：`build/<stem>.o` 是 build.sh 自己从 CMake 对象目录拷出来的，
 /// 而那个目录布局是**目标专有的**（harfbuzz/jq 是 `<build>/CMakeFiles/<t>.dir/`，
-/// libheif 是 `<build>/libheif/CMakeFiles/<t>.dir/`）。Builder 写死第一种时，
+/// 某 C/C++ 媒体库 是 `<build>/某 C/C++ 媒体库/CMakeFiles/<t>.dir/`）。Builder 写死第一种时，
 /// 第二种会 `exported 0 object files` → 覆盖率整槽跳过、能力报告报"158 个源
 /// 文件全部没编进去"（两个假信号）。归档成员名是**链接进静态库的那批对象**，
 /// 与"真实构建产出"等价，且与目录布局无关。
@@ -919,7 +919,7 @@ pub fn built_object_stems(build_dir: &Path) -> (Vec<String>, StemSource) {
 /// 为什么必须查：`facts.json` 里的 `libs` 只有自己编的静态库带 ASan；
 /// 通过 `-lfoo` 链进来的 `.so`（libde265 / libaom / libdav1d …）是**闭包**：
 /// 它们内部的越界、UAF、栈破坏，ASan 完全看不到，只能靠段错误碰运气。
-/// libheif 五轮零内存安全缺陷就是这个原因 —— 45.8% 分支覆盖度量的是
+/// 某 C/C++ 媒体库 五轮零内存安全缺陷就是这个原因 —— 45.8% 分支覆盖度量的是
 /// "最不容易出漏洞的那一半代码"。
 ///
 /// 判据（机械、无需源码）：库文件里有没有 `__asan_*` / `__ubsan_*` 符号引用。
@@ -934,7 +934,7 @@ pub fn uninstrumented_libs(
     fn has_sanitizer_symbols(path: &std::path::Path) -> bool {
         // **静态库必须用不带 -D 的 nm**（2026-11-22 实测）：
         // `nm -D` 只列动态符号表，对 `.a` 会"成功但没符号" →
-        // 于是自己编的 libheif.a 被误报成"未插桩"，整条信号被噪声淹没。
+        // 于是自己编的 某 C/C++ 媒体库.a 被误报成"未插桩"，整条信号被噪声淹没。
         let is_archive = path.extension().map(|e| e == "a").unwrap_or(false);
         let mut cmd = std::process::Command::new("nm");
         if !is_archive {
@@ -1057,7 +1057,7 @@ fn system_lib_dirs() -> &'static [PathBuf] {
 
 /// 修 `-L` 目录里**悬空的 `-dev` 软链**，返回做过的事（供调用方告警）。
 ///
-/// 为什么必须（2026-11-21 libheif v14 实测）：Builder 用
+/// 为什么必须（2026-11-21 某 C/C++ 媒体库 v14 实测）：Builder 用
 /// `apt-get download <x>-dev` + `dpkg-deb -x` 解到私有前缀，但**运行时包**
 /// （`libdav1d5` / `libx265-199` 之类）没有一起解 —— 于是 `-dev` 包里那条
 /// `libdav1d.so -> libdav1d.so.5` 是悬空软链：
@@ -1066,7 +1066,7 @@ fn system_lib_dirs() -> &'static [PathBuf] {
 /// /usr/bin/ld: cannot find -ldav1d
 /// ```
 ///
-/// 而 `build/libheif.a` **已经成功编出来了**（静态库不链接），所以整条链路
+/// 而 `build/某 C/C++ 媒体库.a` **已经成功编出来了**（静态库不链接），所以整条链路
 /// 看起来"构建成功"，直到每条 harness 都链不上才发现。系统里其实装着
 /// 同名运行库（`/lib/x86_64-linux-gnu/libdav1d.so.5`），把软链指过去即可。
 ///
@@ -1235,7 +1235,7 @@ pub fn diagnostic_log(output: &str, build_dir: &Path, since: std::time::SystemTi
     for f in files {
         // **只认本轮写过的日志**（2026-11-21 评审 S4）：build.sh 常把 cmake 输出
         // 追加进同一个 `cmake_build.log`。不过滤的话，上一轮残留的
-        // `decoder_jpeg.cc: fatal error` 会让这一轮因为完全无关的原因去关后端。
+        // `decoder_y.cc: fatal error` 会让这一轮因为完全无关的原因去关后端。
         if let Ok(meta) = std::fs::metadata(&f) {
             if let Ok(modified) = meta.modified() {
                 if modified < since {
@@ -1465,9 +1465,9 @@ mod tests {
 
     #[test]
     fn failing_backends_maps_real_libheif_log() {
-        // 摘自媒体真实的 cmake_build.log（2026-11-21 libheif v14）。
+        // 摘自媒体真实的 cmake_build.log（2026-11-21 某 C/C++ 媒体库 v14）。
         // 注意语义分类（评审 B2）：
-        //   - encoder_svt.cc: `undeclared identifier` → **版本不兼容**，必须关后端
+        //   - encoder_x.cc: `undeclared identifier` → **版本不兼容**，必须关后端
         //   - decoder_jpeg / decoder_openjpeg: `file not found` → **路径问题**，
         //     交给 CPATH，**不得**关掉解码器（那是本项目最值钱的攻击面）
         let log = "\
@@ -1718,7 +1718,7 @@ mod tests {
 
     /// 回归：build/*.o 为空时，必须能从静态库成员名推出 TU 清单。
     ///
-    /// 2026-11-21 v14：build.sh 按 `CMakeFiles/heif.dir` 找对象，而 libheif 的
+    /// 2026-11-21 v14：build.sh 按 `CMakeFiles/heif.dir` 找对象，而 某 C/C++ 媒体库 的
     /// 目标在子目录 → 导出 0 个 .o → 覆盖率整槽跳过、能力报告报 158/158 未编。
     #[test]
     fn built_object_stems_falls_back_to_archive() {

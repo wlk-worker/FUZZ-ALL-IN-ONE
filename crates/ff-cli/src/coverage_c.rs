@@ -83,15 +83,15 @@ pub fn object_stems(build_dir: &Path) -> Vec<String> {
 
 /// 从 `build/*.a` 的**归档成员名**反推 TU 清单（`object_stems` 的回退）。
 ///
-/// 为什么必须（2026-11-21 libheif v14 实测）：`build/<stem>.o` 是 build.sh 自己
+/// 为什么必须（2026-11-21 某 C/C++ 媒体库 v14 实测）：`build/<stem>.o` 是 build.sh 自己
 /// 从 CMake 对象目录拷出来的，而那个目录布局**是目标专有的**：
 ///   - harfbuzz/jq：`<build>/CMakeFiles/<target>.dir/`
-///   - libheif：`<build>/libheif/CMakeFiles/<target>.dir/`（目标在子目录）
+///   - 某 C/C++ 媒体库：`<build>/某 C/C++ 媒体库/CMakeFiles/<target>.dir/`（目标在子目录）
 /// Builder 按第一种写死，第二种就 `exported 0 object files` →
 /// `object_stems` 空 → 覆盖率整槽跳过（v14 三轮都这样，一个数都没拿到）。
 ///
 /// 归档成员名是**链接进静态库的那批对象**，与"真实构建产出"完全等价，
-/// 且不需要知道目标布局：`ar t libheif.a` → `box.cc.o` → `box`。
+/// 且不需要知道目标布局：`ar t 某 C/C++ 媒体库.a` → `box.cc.o` → `box`。
 pub fn archive_source_stems(build_dir: &Path) -> Vec<String> {
     ff_agents::build_heal::archive_source_stems(build_dir)
 }
@@ -404,7 +404,7 @@ pub fn facts_include_args(src: &Path) -> Vec<String> {
     if let Some(f) = load_facts(src) {
         if !f.include_dirs.is_empty() {
             // **不能直接把 compile_args() 拿来用**：里面含 `-std=c11` 这类语言标准，
-            // 而覆盖率的 TU 可能全是 C++（libheif 的 96 个 .cc）。
+            // 而覆盖率的 TU 可能全是 C++（某 C/C++ 媒体库 的 96 个 .cc）。
             // 实际后果（2026-11-18 实测）：clang 按扩展名把 .cc 当 C++，
             // `-std=c11` 直接非法 → 第一个 TU 就失败 → 96 个一个都没编成
             // → libcov.a 不存在 → 4 个槽位 coverage 全失败 → 轮次反复重试。
@@ -1330,7 +1330,7 @@ mod tests {
     /// 它会把 `LLVMFuzzerTestOneInput` mangle 成 `_Z22LLVMFuzzerTestOneInputPKhm`，
     /// libFuzzer 的 main 找未修饰符号 → `undefined reference` → 链接必然失败。
     /// 而原来的测试传的是 `clang`（C 驱动），**结构上永远不可能复现这个 bug**
-    /// （2026-11-18 libheif 实测：四路全 skip，fuzz_cov_* 一个都不存在）。
+    /// （2026-11-18 某 C/C++ 媒体库 实测：四路全 skip，fuzz_cov_* 一个都不存在）。
     #[test]
     fn build_script_asserts_xc_and_xnone() {
         // 必须用**真实存在的源文件**：`build_script` 现在会在
@@ -1610,7 +1610,7 @@ mod tests {
 
     /// 回归：build/*.o 为空时，必须能从静态库成员名推出 TU 清单。
     ///
-    /// 2026-11-21 v14：build.sh 按 `CMakeFiles/heif.dir` 找对象，而 libheif 的
+    /// 2026-11-21 v14：build.sh 按 `CMakeFiles/heif.dir` 找对象，而 某 C/C++ 媒体库 的
     /// 目标在子目录 → 导出 0 个 .o → 覆盖率整槽跳过。归档成员才是真相。
     #[test]
     fn archive_source_stems_reads_member_names() {

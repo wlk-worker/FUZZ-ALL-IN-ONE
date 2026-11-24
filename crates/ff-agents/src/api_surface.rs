@@ -36,20 +36,20 @@ pub fn extract(src_root: &Path) -> String {
 /// 反而覆盖了原本可用的行扫描）。
 /// C/C++ 的公共 API 面：**公共头文件里的函数声明名**。
 ///
-/// 为什么必须有（2026-11-21 libheif v14）：`extract()` 只认 Rust 的 `pub fn`
+/// 为什么必须有（2026-11-21 某 C/C++ 媒体库 v14）：`extract()` 只认 Rust 的 `pub fn`
 /// 与 rustdoc，C/C++ 目标上恒为空。空 API 面的后果不是"少一条提示"，而是
 /// `coverage_cmd` 的摘要 `## api` 段恒为空 → 确定性分组 0 →
 /// `guidance_llm_empty`；以及 guidance 校验把所有 LLM 写出的 API 名判成"未验证"。
-/// 这不是 libheif 特有，是整条链路对 C 语言的通用缺口。
+/// 这不是 某 C/C++ 媒体库 特有，是整条链路对 C 语言的通用缺口。
 ///
 /// "公共"的判定：路径里含 `include` / `api` / `public` 目录段（大小写不敏感）。
 /// 只扫头文件，不扫 `.c/.cc`（实现文件里的 static 函数不是 API）。
 /// 公共头文件里声明过的 struct 名（`typedef struct X {…} X;` / `struct X;`）。
 ///
 /// 用途：`fabricated_struct_violation` 的门不能把**公开类型**当成"伪造库内部状态"。
-/// 2026-11-21 实测：`struct heif_image_tiling t;` 被误判 → 整轮 harness 被 gate 隔离
-/// → no_campaign → failed（还烧掉一次 harness 生成）。而 `heif_image_tiling` 就声明在
-/// `libheif/api/libheif/heif_tiling.h` 里，是 `heif_image_handle_get_image_tiling`
+/// 2026-11-21 实测：`struct opaque_struct_t t;` 被误判 → 整轮 harness 被 gate 隔离
+/// → no_campaign → failed（还烧掉一次 harness 生成）。而 `opaque_struct_t` 就声明在
+/// `某 C/C++ 媒体库/api/某 C/C++ 媒体库/tiling.h` 里，是 `handle_get_tiling`
 /// 的 out 参数类型 —— 完全合法。
 pub fn extract_c_structs(src_root: &Path) -> std::collections::BTreeSet<String> {
     let mut names = std::collections::BTreeSet::new();

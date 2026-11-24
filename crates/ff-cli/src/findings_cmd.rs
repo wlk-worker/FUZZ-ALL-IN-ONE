@@ -309,7 +309,7 @@ fn build_finding(
                 "sanitizer" => "sanitizer".to_string(),
                 "oracle" => "oracle-assert".to_string(),
                 // **gdb 只看到信号，看不出是不是 ASan 报的内存错误**（2026-11-19 实测）：
-                // r1 的 libheif 空指针解引用是 ASan 报的 `SEGV on unknown address`，
+                // r1 的 某 C/C++ 媒体库 空指针解引用是 ASan 报的 `SEGV on unknown address`，
                 // 但 gdb 只会说 "received signal SIGSEGV" → 被钉成 `panic`
                 // → 永远进不了硬证据白名单（confirmed 只认 sanitizer/oracle-assert）
                 // → 一个 3/3 可复现的真缺陷停在 `candidate`。
@@ -629,7 +629,7 @@ fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str 
     // **只认带类型的 ASan 错误**（2026-11-19 评审 P0，G3）：
     // 原来只要文本里出现 `AddressSanitizer` 就给 `sanitizer`，
     // 于是 `AddressSanitizer: SEGV on unknown address 0x40`（说不出类型的崩溃）
-    // 也能晋升 confirmed —— 那个 libheif 假阳性就是这么进来的。
+    // 也能晋升 confirmed —— 那个 某 C/C++ 媒体库 假阳性就是这么进来的。
     // 硬证据 = ASan 报告了**具体类别**，不是"ASan 说了句话"。
     const TYPED: &[&str] = &[
         "heap-buffer-overflow",
@@ -648,7 +648,7 @@ fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str 
     // **旧的宽泛 AddressSanitizer 分支已删除**（2026-11-19 评审 P0，G3）：
     // 它只要看到 `AddressSanitizer` 字样就给 `sanitizer`，于是
     // `AddressSanitizer: SEGV on unknown address 0x40`（说不出类型的崩溃）
-    // 也能晋升 confirmed —— libheif 那个假阳性就是这么进来的。
+    // 也能晋升 confirmed —— 某 C/C++ 媒体库 那个假阳性就是这么进来的。
     // 现在只有上面 TYPED 白名单里的**带类型**错误才算硬证据。
     if trusted && lowered.contains("use-after-poison") {
         return "sanitizer";
@@ -1307,7 +1307,7 @@ fn gdb_triggered(text: &str) -> bool {
     //   gdb 12.x：`Thread 1 "harness_0004" received signal SIGSEGV, Segmentation fault.`
     // 只认前者 → 所有 SEGV/SIGABRT/空指针/栈溢出都过不了自证重放
     // → `missing_fields=["replays(3)"]` → near_miss → findings 恒 0。
-    // 实例：r1 那个 3/3 可复现的 libheif 空指针解引用就是这么被丢的。
+    // 实例：r1 那个 3/3 可复现的 某 C/C++ 媒体库 空指针解引用就是这么被丢的。
     for sig in ["SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE", "SIGTRAP"] {
         if text.contains(&format!("Program received signal {sig}")) {
             return true;
@@ -1753,7 +1753,7 @@ mod tests {
     ///
     /// 这条是 0 findings 的直接原因：只认 `Program received signal`，
     /// 而 gdb 12.x 输出 `Thread 1 "x" received signal SIGSEGV`
-    /// → r1 那个 3/3 可复现的 libheif 空指针解引用被判 near_miss 丢掉。
+    /// → r1 那个 3/3 可复现的 某 C/C++ 媒体库 空指针解引用被判 near_miss 丢掉。
     #[test]
     fn gdb_triggered_accepts_both_formats() {
         // gdb ≤ 10

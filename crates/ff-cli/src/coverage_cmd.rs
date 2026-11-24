@@ -48,7 +48,7 @@ pub struct CoverageArgs {
 /// **所有 C/C++ 目标的 pub 名单恒为空** → 摘要的 `## api` 段恒为空
 /// → `gap_candidates` 恒空 → `deterministic_groups=0`
 /// → `guidance_llm_empty` → 每一轮都 degraded。
-/// 这不是 libheif 特有，是整条 guidance 链对 C 语言的通用缺口。
+/// 这不是 某 C/C++ 媒体库 特有，是整条 guidance 链对 C 语言的通用缺口。
 pub fn scan_pub_apis(src_root: &Path) -> Vec<String> {
     let mut names = scan_rust_pub_apis(src_root);
     names.extend(scan_header_apis(src_root));
@@ -368,7 +368,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     // 不固定分母的话，一个"链接更少"的 harness 会拿到更高的百分比（100% 只是分母缩水）。
     if collected.is_empty() {
         // **不能 Err**：coverage 是观测环节，它失败不该让整轮判死并反复重试。
-        // 实际后果（2026-11-18 libheif 实测）：coverage 全失败 → rc=1 →
+        // 实际后果（2026-11-18 某 C/C++ 媒体库 实测）：coverage 全失败 → rc=1 →
         // runner 重跑同一轮 7 次，每次同样失败（确定性），白烧 4 路 fuzz。
         // 正确语义（架构评审）：记 null + degraded，轮次仍算"已执行"，下一轮继续。
         tracing::warn!(

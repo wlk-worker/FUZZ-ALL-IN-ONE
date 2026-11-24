@@ -607,7 +607,7 @@ pub struct VariantSpec {
 /// 但不保留原 harness 到下一轮"，所以 slot 0 也必须产出比精英更深的变体。
 /// 方向退役（2026-11-19 评审 D4）。
 ///
-/// 实测：libheif r5-r11 **七轮**都用同一个 `coverage-gap:_Z11get_decoder...`，
+/// 实测：某 C/C++ 媒体库 r5-r11 **七轮**都用同一个 `coverage-gap:_Z11get_decoder...`，
 /// `site_targets=0 / site_hits=0` 七轮未变，`deepen_gain` 250-450 与
 /// `loss` 270-470 打平——净负，然后同一目标再来一轮。
 ///
@@ -1136,9 +1136,9 @@ pub fn fabricated_struct_violation(src: &str) -> Option<String> {
 
 /// 带"公开类型白名单"的版本：只要该 struct 声明在**公共头文件**里，就不算伪造。
 ///
-/// 2026-11-21 实测：`struct heif_image_tiling t;` 被判"手工伪造库内部 struct" →
+/// 2026-11-21 实测：`struct opaque_struct_t t;` 被判"手工伪造库内部 struct" →
 /// 整轮唯一 harness 被 gate 隔离 → no_campaign → 整轮 failed。而它声明在
-/// `libheif/api/libheif/heif_tiling.h`，是 `heif_image_handle_get_image_tiling`
+/// `某 C/C++ 媒体库/api/某 C/C++ 媒体库/tiling.h`，是 `handle_get_tiling`
 /// 的 out 参数类型。**误伤一个合法 harness，比放过一个可疑 harness 贵得多**。
 pub fn fabricated_struct_violation_with_public(
     src: &str,
@@ -2431,7 +2431,7 @@ void harness(const uint8_t *data, size_t size)
     #[test]
     /// 回归（2026-11-21 实测）：**公共头文件里声明过的 struct 不算伪造**。
     ///
-    /// 场景：`struct heif_image_tiling t;` 是 `heif_image_handle_get_image_tiling`
+    /// 场景：`struct opaque_struct_t t;` 是 `handle_get_tiling`
     /// 的合法 out 参数，却曾被 gate 判"手工伪造库内部 struct"→ 整轮唯一 harness
     /// 被隔离 → no_campaign → failed。
     #[test]

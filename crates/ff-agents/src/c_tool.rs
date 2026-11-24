@@ -107,11 +107,11 @@ pub fn try_facts_from_dir(
 /// （静态库必须在 `-lXXX` 之前，否则库里引用外部库的符号解不开。）
 pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &Path) -> String {
     // **harness TU 永远是 C**：body 由 `c_lang::wrap_body` 包成 C，
-    // 公开头（libheif/heif*.h）也是 C API。
-    // 但 `facts.c_std` 描述的是**库**的编译标准（libheif 的 build.sh 写 "c++20"），
+    // 公开头（某 C/C++ 媒体库/heif*.h）也是 C API。
+    // 但 `facts.c_std` 描述的是**库**的编译标准（某 C/C++ 媒体库 的 build.sh 写 "c++20"），
     // 原样喂给 C 驱动会得到：
     //   error: invalid argument '-std=c++20' not allowed with 'C'
-    // → 每个槽位第一次 invoke 就失败（2026-11-20 libheif-v7 R1 实测 4/4，
+    // → 每个槽位第一次 invoke 就失败（2026-11-20 某 C/C++ 媒体库-v7 R1 实测 4/4，
     //   四路各烧满 20 epoch 重写 harness，约 300 万 token 全废）。
     //
     // 只丢 C++ 标准：`c11` 之类照旧透传（zlib/expat 行为不变）；
@@ -870,7 +870,7 @@ impl BuildScriptTool {
                     continue;
                 }
                 // **`.cc/.cpp/.cxx` 也要查**（2026-11-20 评审 P0-3）：
-                // 原来只认 `.c`，而 libheif 源码树有 303 个 `.cc`、只有 4 个 `.c`
+                // 原来只认 `.c`，而 某 C/C++ 媒体库 源码树有 303 个 `.cc`、只有 4 个 `.c`
                 // （还都在不该编的目录）→ 这道硬门对纯 C++ 项目是**空操作** →
                 // "60 个源文件没编、27 个特性 OFF"全程零告警。
                 let ext = std::path::Path::new(&name)
@@ -1014,7 +1014,7 @@ mod tests {
 
     /// 回归：`facts.c_std` 是 C++ 标准时，**不能**进 C TU 的命令行。
     ///
-    /// 2026-11-20 libheif-v7 R1 全灭：build.sh 把库的标准写成 `"c++20"`，
+    /// 2026-11-20 某 C/C++ 媒体库-v7 R1 全灭：build.sh 把库的标准写成 `"c++20"`，
     /// 原样喂给 clang（C 驱动）编 `.c` → 每个槽位第一次 invoke 就
     ///   error: invalid argument '-std=c++20' not allowed with 'C'
     /// 四路各烧满 20 epoch 重写 harness，约 300 万 token 全废。

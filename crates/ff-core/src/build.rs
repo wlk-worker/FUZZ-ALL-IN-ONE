@@ -115,7 +115,7 @@ impl BuildFacts {
 
     pub fn link_args(&self) -> Vec<String> {
         // **静态库必须排在 `-lXXX` 之前**（2026-11-21 评审 P3）：链接器按出现顺序
-        // 解析未定义符号，`-lz libheif.a` 里 libheif.a 引用 zlib 的符号永远解不开
+        // 解析未定义符号，`-lz 某 C/C++ 媒体库.a` 里 某 C/C++ 媒体库.a 引用 zlib 的符号永远解不开
         // （harness 恰好没拉到那些对象时不暴露，属潜在故障）。
         let mut v: Vec<String> = self.libs.iter().map(|p| p.display().to_string()).collect();
         // **唯一渲染路径**：rpath 与系统库补齐都在 `complete_link_flags` 里，
@@ -124,7 +124,7 @@ impl BuildFacts {
         // **补齐常见系统库**（2026-11-20 实测）：
         // `facts.json` 由 build.sh（LLM 写的）产出，`link_flags` 常常只列
         // `-ldl -lpthread -lm -lstdc++`，而库里的 TU 可能引用 zlib：
-        //   `libheif.a(compression_zlib.cc.o)` → undefined reference to
+        //   `某 C/C++ 媒体库.a(compression_zlib.cc.o)` → undefined reference to
         //   `deflate` / `deflateInit2_` / `inflate` / `inflateEnd` …
         // → **每个 harness 链接都失败**，而这是 LLM 无法预知的。
         //
@@ -366,7 +366,7 @@ mod tests {
     fn link_args_put_libs_before_library_flags() {
         let args = facts().link_args();
         // 不变量：**归档必须在 `-lXXX` 之前**（2026-11-21 评审 P3）。
-        // 链接器按出现顺序解析未定义符号：`-lz libheif.a` 里 libheif.a 引用 zlib 的
+        // 链接器按出现顺序解析未定义符号：`-lz 某 C/C++ 媒体库.a` 里 某 C/C++ 媒体库.a 引用 zlib 的
         // 符号永远解不开。原来断言"归档最后"是错的，只是因为 harness 恰好没拉到
         // 那些对象才没暴露。
         let lib_pos = args.iter().position(|a| a == "/b/libfoo.a").expect("归档必须在");

@@ -146,7 +146,7 @@ impl CDialect {
     /// 为什么必须包含式：原来的 crate_frame 用的是**否定判断**
     /// （"非 harness 且非噪声"），于是任何没被噪声表挡住的帧都当选 ——
     /// glibc 的 `nptl/./nptl/pthread_kill.c:43` 就是这么被当成了"被测源码里的帧"，
-    /// 直接把 assert 失败升级成 library-bug（2026-11-18 libheif 实测）。
+    /// 直接把 assert 失败升级成 library-bug（2026-11-18 某 C/C++ 媒体库 实测）。
     ///
     /// `src_marker` 为 None 时**一律不认库帧**（fail-closed）：
     /// 宁可判 HarnessError 让人复核，也不要凭空指认库。
@@ -160,7 +160,7 @@ impl CDialect {
     fn frame_is_noise(frame: &str) -> bool {
         // 前缀匹配保留（`/usr/lib/` 这类绝对路径）。
         // 但要**额外**挡 glibc 的**相对路径**帧：`nptl/./nptl/pthread_kill.c:43`
-        // 一个前缀都不命中，于是被当成"库帧"（2026-11-18 libheif 实测）。
+        // 一个前缀都不命中，于是被当成"库帧"（2026-11-18 某 C/C++ 媒体库 实测）。
         if NOISE_PREFIXES.iter().any(|p| frame.starts_with(p)) {
             return true;
         }

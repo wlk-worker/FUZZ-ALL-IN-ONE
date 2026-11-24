@@ -34,7 +34,7 @@ impl CampaignRunner for CliCampaignRunner {
             if let Err(e) = gate.verify_plan(&plan) {
                 // 必须留痕：verify_plan 失败会被合成成 SpawnFailed，
                 // 而 round_outcome 只写 state，事后完全看不出原因
-                // （2026-11-18 libheif 实测：3 个槽静默失败，排了很久才定位到 gate key 失效）。
+                // （2026-11-18 某 C/C++ 媒体库 实测：3 个槽静默失败，排了很久才定位到 gate key 失效）。
                 tracing::warn!(harness = %plan.id, error = %e, "二次准入失败（gate key/二进制已失效）");
                 gate_rejected.push(failed_result(&plan.id, format!("gate-key-mismatch: {e}")));
                 continue;
@@ -160,7 +160,7 @@ impl CampaignRunner for CliCampaignRunner {
         // 之前是纯死代码，零生产调用点，39.7% 的预算一分都救不回来）。
         //
         // 判据：跑了大量 execs 但语料几乎没长、且不是在 improving。
-        // 实测：libheif v11 的 r3/0004（205 万 execs / 6 条语料）与
+        // 实测：某 C/C++ 媒体库 v11 的 r3/0004（205 万 execs / 6 条语料）与
         // r5/0004（98 万 / 4 条）都中招，合计 3,032,651 execs
         // = 全部 execs 的 39.7%，零新边 —— 它们早退在"取 encoder 失败"。
         for r in results.iter_mut() {

@@ -378,7 +378,7 @@ mod first_site_tests {
 
     #[test]
     fn extracts_ubsan_and_asan_sites() {
-        // UBSan（libheif 实测形态）
+        // UBSan（某 C/C++ 媒体库 实测形态）
         let u = "/src/libheif/api/libheif/heif_regions.cc:48:20: runtime error: null pointer passed as argument 2\n SUMMARY: UndefinedBehaviorSanitizer";
         assert_eq!(
             first_site(u).as_deref(),
