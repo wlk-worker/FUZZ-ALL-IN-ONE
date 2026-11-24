@@ -599,12 +599,77 @@ pub async fn prepare(
         // 必须把编译器输出打出来：只报"插桩构建失败"时，2026-11-14 的实测
         // 花了很久才反推出「链接行缺 -lz」这一条。
         tracing::warn!(harness = %id, status = out.status, "覆盖率跳过：插桩构建失败");
-        // 取最后 10 行，但保持原始顺序（倒着读日志很难对）。
         let tail: Vec<&str> = out.stderr.lines().rev().take(10).collect();
         for line in tail.iter().rev() {
             tracing::warn!("  构建输出: {line}");
         }
-        return None;
+
+        // **和 harness 链接同源地补系统库**（2026-11-24 实测）：
+        // 目标库启用了 OpenSSL，但 facts.json 里没有 `-lssl -lcrypto`，于是覆盖率
+        // 链接报 ~900 条 `undefined reference to SSL_*`，整轮 coverage 记 null →
+        // 每轮 `coverage_degraded_zero_guidance` → 停链（r1/r2/r3 共 7 轮全死在这）。
+        // harness 链接侧走 `ff_agents::link_resolve`，覆盖率这里以前没有这条路。
+        let syms = ff_agents::link_resolve::undefined_symbols(&out.stderr);
+        let mut retried_ok = false;
+        if !syms.is_empty() {
+            let extra = ff_agents::link_resolve::resolve(&syms, &link_flags);
+            if extra.is_empty() {
+                tracing::warn!(
+                    harness = %id,
+                    symbols = syms.len(),
+                    "覆盖率链接失败：这些符号没有任何库提供（不是缺 -l 能解决的）"
+                );
+            } else {
+                tracing::warn!(
+                    harness = %id,
+                    symbols = syms.len(),
+                    added = ?extra,
+                    "覆盖率链接缺外部库 → 补参数后重试一次"
+                );
+                let mut flags2 = link_flags.clone();
+                flags2.extend(extra.iter().cloned());
+                let script2 = match &plan {
+                    Some(units) => {
+                        build_script_from_plan(src, id, compiler, &inc, units, &flags2)
+                    }
+                    None => build_script(src, id, compiler, &inc, &stems, &flags2),
+                };
+                if let Some(script2) = script2 {
+                    // 脚本内容必须先落盘（同首轮：整段脚本会超 argv 上限）
+                    let path2 = cov_dir.join(format!("build_cov_{id}.retry.sh"));
+                    if let Err(e) = std::fs::write(&path2, &script2) {
+                        tracing::warn!(harness = %id, error = %e, "覆盖率重试脚本写入失败");
+                        return None;
+                    }
+                    match runner
+                        .run(&ShellSpec {
+                            command: format!("bash {}", shq(&path2.display().to_string())),
+                            cwd: src.to_path_buf(),
+                            timeout: std::time::Duration::from_secs(1800),
+                        })
+                        .await
+                    {
+                        Ok(o2) => {
+                            retried_ok = o2.success();
+                            if !retried_ok {
+                                let tail2: Vec<&str> =
+                                    o2.stderr.lines().rev().take(10).collect();
+                                for line in tail2.iter().rev() {
+                                    tracing::warn!("  重试输出: {line}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(harness = %id, error = %e, "覆盖率重试执行失败");
+                        }
+                    }
+                }
+            }
+        }
+        if !retried_ok {
+            return None;
+        }
+        tracing::info!(harness = %id, "覆盖率：补链接库后构建成功");
     }
 
     tracing::info!(harness = %id, "覆盖率：插桩构建完成，开始回放 corpus 并合并 profdata");
@@ -841,9 +906,29 @@ fn render_cov_script(
     // 分母会变成"被引用子集"，新 harness 打到新代码时那些分支会被算成"分母外"。
     // `-x c` … `-x none` 是必须的：compiler 可能是 clang++，而 harness 是 C 文件，
     // clang++ 会 mangle `LLVMFuzzerTestOneInput` → libFuzzer 的 main 找不到它。
+    // **harness 运行时必须一起链**（2026-11-24 实测）：覆盖率链接此前只编
+    // `harness_<id>.c`，而 harness 调用了 `ffz_mirror_record`（崩溃前落盘）
+    // → 链接报 `undefined reference to ffz_mirror_record` → 整轮 coverage 记 null。
+    // 与 `c_tool::clang_command` 同源：mirror 永远带，guard 跟随开关，oracle 用 -include。
+    let mut runtime_srcs: Vec<String> = Vec::new();
+    if let Some(m) = ff_agents::c_tool::mirror_runtime_source() {
+        runtime_srcs.push(format!("-x c '{}' -x none", m.display()));
+    }
+    if ff_agents::c_tool::guard_input_enabled() {
+        if let Some(g) = ff_agents::c_tool::guard_runtime_source() {
+            runtime_srcs.push(format!("-DLLVMFuzzerTestOneInput=ff_harness_body -x c '{}' -x none", g.display()));
+        }
+    }
+    let mut oracle_arg = String::new();
+    if ff_agents::c_tool::oracle_enabled() {
+        if let Some(h) = ff_agents::c_tool::oracle_header_source() {
+            oracle_arg = format!("-include '{}'", h.display());
+        }
+    }
+    let runtime = runtime_srcs.join(" ");
     s.push_str(&format!(
-        "'{}' {flags} {san_flags} {inc} -o '{}' -x c '{}/harness_{id}.c' -x none \
-         -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
+        "'{}' {flags} {san_flags} {inc} {oracle_arg} -o '{}' -x c '{}/harness_{id}.c' -x none \
+         {runtime} -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
         compiler.display(),
         p.bin.display(),
         src.join("build").display(),

@@ -89,10 +89,16 @@ fn defined_symbols(text: &str) -> Vec<String> {
                 return None;
             }
             let ty = toks[toks.len() - 2];
-            let name = toks[toks.len() - 1];
+            let raw = toks[toks.len() - 1];
             if ty == "U" || ty == "w" || ty == "v" {
                 return None;
             }
+            // **剥掉符号版本后缀**（2026-11-24 实测）：动态库导出的名字带版本，
+            // 例如 `SSL_ctrl@@OPENSSL_3.0.0`、`deflate@ZLIB_1.2.0`。
+            // 不剥就永远匹配不上未定义的 `SSL_ctrl` → 解析器返回空 →
+            // 覆盖率链接 58 个符号全部"没有任何库提供"，整轮 coverage 记 null。
+            let name = raw.split("@@").next().unwrap_or(raw);
+            let name = name.split('@').next().unwrap_or(name);
             Some(name.to_string())
         })
         .collect()
@@ -197,6 +203,19 @@ downloader_ssl.c:(.text+0x29): undefined reference to `SSL_new'
 /usr/bin/ld: harness.c:(.text): undefined reference to `ffz_mirror_record'
 /usr/bin/ld: harness.c:(.text): undefined reference to `LLVMFuzzerTestOneInput'
 ";
+
+    /// 回归（2026-11-24）：动态库导出符号带版本后缀，必须剥掉再比较。
+    #[test]
+    fn defined_symbols_strips_version_suffix() {
+        let nm = "00000000000382f0 T SSL_ctrl@@OPENSSL_3.0.0\n\
+                  0000000000001234 T deflate@ZLIB_1.2.0\n\
+                  0000000000000000 T plain_symbol\n";
+        let got = defined_symbols(nm);
+        assert!(got.contains(&"SSL_ctrl".to_string()), "{got:?}");
+        assert!(got.contains(&"deflate".to_string()), "{got:?}");
+        assert!(got.contains(&"plain_symbol".to_string()), "{got:?}");
+        assert!(!got.iter().any(|s| s.contains('@')), "不得保留版本后缀：{got:?}");
+    }
 
     #[test]
     fn extracts_external_symbols_only() {
