@@ -374,19 +374,33 @@ impl Tool for CompileCHarnessTool {
                 }
             }
         }
-        let incs: Vec<String> = facts
+        // 前缀来源 = facts.include_dirs ∪ compile database 的 -I 目录。
+        // 只靠 facts 会漏（2026-11-24 实测）：依赖装在第三方前缀时，facts 往往
+        // 只抄了项目自己的头目录，而目标 TU 的编译命令里有 `-I<prefix>/include`。
+        let build_dir = self.sb.src_root().join(BUILD_DIR);
+        let mut incs: Vec<String> = facts
             .include_dirs
             .iter()
             .map(|p| p.display().to_string())
             .collect();
+        for d in compile_db_include_dirs(&build_dir) {
+            if !incs.contains(&d) {
+                incs.push(d);
+            }
+        }
         let extra = crate::link_resolve::missing_lib_dirs(&facts.link_flags, &incs);
         if !extra.is_empty() {
             tracing::warn!(
                 flags = ?extra,
-                "链接参数缺 -L：已按 include_dirs 推出的前缀补齐（否则 -lX 找不到）"
+                "链接参数缺 -L：已按 include 前缀补齐（否则 -lX 找不到）"
             );
             for (i, f) in extra.iter().enumerate() {
                 facts.link_flags.insert(i, f.clone());
+            }
+            // 写回单一事实源：coverage/triage 等其它链接点读同一份 facts，
+            // 只修内存副本 = 下一处还得再摔一次（与 append_link_flags 同一哲学）。
+            if let Err(e) = append_link_flags(&build_dir, &extra) {
+                tracing::warn!(error = %e, "-L 补齐写回 facts.json 失败（本次编译仍生效）");
             }
         }
         let cmd = clang_command(&self.compiler, &facts, &compiled_path, &binary_path);
@@ -1815,6 +1829,112 @@ mod acceptance_fixes_defines_align {
         .unwrap();
         let added = align_facts_defines(&d);
         assert_eq!(added, vec![("SUBDEF".to_string(), "2".to_string())]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// 从 compile database 抽全部 `-I` 目录（并集，保持首次出现顺序）。
+///
+/// 为什么要它（2026-11-24 实测第二次翻车）：依赖前缀（`<prefix>/lib` 里有
+/// `libssl.so` 的那个 prefix）经常**不在** `facts.include_dirs` 里——facts 只抄了
+/// 项目自己的头目录；但目标 TU 的真实编译命令里有 `-I<prefix>/include`。
+/// compile database 是构建自己记的账，从这里推前缀是通用的，不写任何库名。
+fn compile_db_include_dirs(build_dir: &std::path::Path) -> Vec<String> {
+    let Some(path) = find_compile_db(build_dir) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |tok: &str, next: Option<&str>, out: &mut Vec<String>| {
+        // 顺序重要：裸 `-I`（分写形态）也会被 strip_prefix 命中（余串为空），
+        // 必须先判等再看前缀，否则 `-I path` 永远走不到分写分支。
+        if tok == "-I" {
+            if let Some(d) = next {
+                if !d.is_empty() && !out.contains(&d.to_string()) {
+                    out.push(d.to_string());
+                }
+            }
+        } else if let Some(d) = tok.strip_prefix("-I") {
+            if !d.is_empty() && !out.contains(&d.to_string()) {
+                out.push(d.to_string());
+            }
+        }
+    };
+    for e in &entries {
+        if let Some(args) = e.get("arguments").and_then(|a| a.as_array()) {
+            let strs: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
+            for (i, s) in strs.iter().enumerate() {
+                push(s, strs.get(i + 1).copied(), &mut out);
+            }
+        } else if let Some(cmd) = e.get("command").and_then(|c| c.as_str()) {
+            let toks: Vec<&str> = cmd.split_whitespace().collect();
+            for (i, s) in toks.iter().enumerate() {
+                push(s, toks.get(i + 1).copied(), &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod acceptance_fixes_db_include_dirs {
+    use super::*;
+
+    /// 2026-11-24 回归：依赖前缀只出现在 compile db 的 -I 里时，也要能推出 -L。
+    #[test]
+    fn derives_dash_l_from_compile_db_include_prefix() {
+        let d = std::env::temp_dir().join(format!("ff-dbinc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let inc = d.join("include");
+        let lib = d.join("lib");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("libffssltest.so"), b"x").unwrap();
+        let build = d.join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(
+            build.join("compile_commands.json"),
+            format!(
+                r#"[{{"arguments":["clang","-I{}","-c","a.c"]}}]"#,
+                inc.display()
+            ),
+        )
+        .unwrap();
+        let dirs = compile_db_include_dirs(&build);
+        assert_eq!(dirs, vec![inc.display().to_string()]);
+        // facts 里没有这个前缀，只靠 db 推出来
+        let extra = crate::link_resolve::missing_lib_dirs(&["-lffssltest".to_string()], &dirs);
+        assert_eq!(extra, vec![format!("-L{}", lib.display())]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// command 字符串形态与 `-I path` 分写形态也要认。
+    #[test]
+    fn parses_command_string_and_split_form() {
+        let d = std::env::temp_dir().join(format!("ff-dbinc2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("compile_commands.json"),
+            r#"[{"command":"clang -I/a/inc -I /b/inc -c x.c"},{"arguments":["clang","-I","/c/inc","y.c"]}]"#,
+        )
+        .unwrap();
+        let dirs = compile_db_include_dirs(&d);
+        assert_eq!(dirs, vec!["/a/inc".to_string(), "/b/inc".to_string(), "/c/inc".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_db_no_dirs() {
+        let d = std::env::temp_dir().join(format!("ff-dbinc3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(compile_db_include_dirs(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
