@@ -1460,12 +1460,69 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             let ft_after = features.unwrap_or(0);
             let slice_execs = execs.saturating_sub(execs_before_slice);
             let ok_exit = matches!(out.kind, ProcessKind::Exited(0));
+            let covered_new = cov_after.saturating_sub(cov_before.unwrap_or(cov_after));
             slice_stats.push(SliceStat {
-                covered_new: cov_after.saturating_sub(cov_before.unwrap_or(cov_after)),
+                covered_new,
                 execs: slice_execs,
                 features_new: ft_after.saturating_sub(ft_before.unwrap_or(ft_after)),
                 valid: ok_exit && coverage.is_some() && slice_execs > 0,
             });
+
+            // **ADR-0001 Phase 0：观测点**（2026-11-24）。每片落一条样本，
+            // 供后续反馈控制（按边际边/秒分配墙钟、ETR 判收敛）使用。
+            // 以前这些量只在内存里算完就丢，导致"该不该继续投这条 lane"
+            // 只能靠人看日志 —— 这是 180s 封顶与固定切片这类常量的来源。
+            let lane = if spec.independent_corpus {
+                ff_core::policy::LaneId::Sp { harness: spec.id.clone() }
+            } else {
+                ff_core::policy::LaneId::Global
+            };
+            let round = spec
+                .artifact_root
+                .ancestors()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                .find_map(|n| n.strip_prefix('r').and_then(|d| d.parse::<u32>().ok()))
+                .unwrap_or(0);
+            let sample = ff_core::policy::LaneSample {
+                round,
+                lane,
+                slice,
+                planned_secs: slice_duration.as_secs(),
+                elapsed_secs: slice_duration.as_secs(),
+                execs: slice_execs,
+                edges_new: covered_new,
+                features_new: ft_after.saturating_sub(ft_before.unwrap_or(ft_after)),
+                corpus_files: count_files(&spec.corpus).unwrap_or(0),
+                counters_total: ff_core::policy::counters_total(&combined),
+                covered: cov_after,
+                replay_secs: 0,
+                entered_fuzz_loop: slice_execs > 0,
+            };
+            if let Ok(line) = serde_json::to_string(&sample) {
+                let state = spec
+                    .log_dir
+                    .ancestors()
+                    .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("state"))
+                    .map(|p| p.to_path_buf())
+                    .or_else(|| {
+                        // log_dir = <round>/fuzzers/fuzzer_XXXX/logs → 上溯到轮根
+                        spec.log_dir
+                            .ancestors()
+                            .nth(4)
+                            .map(|p| p.join("state"))
+                    });
+                if let Some(dir) = state {
+                    let _ = std::fs::create_dir_all(&dir);
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("lane_samples.jsonl"))
+                    {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+            }
         }
         if let Some(v) = last_stat(&combined, "peak_rss_mb") {
             peak_rss_kb = peak_rss_kb.max(v.saturating_mul(1024));

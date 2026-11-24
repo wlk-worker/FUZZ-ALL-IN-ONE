@@ -1382,6 +1382,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         } else {
             vec![]
         };
+        // **把 coverage 超时导出给子进程**（ADR-0001 Phase 1）：
+        // driver 侧按 TU 数推导出 1800s，但以前只写日志，agent-round 拿到的是
+        // 自己那套 480s/300s 默认值 → 命令还在跑，派活侧先判死（7/7 轮实测）。
+        let cov_secs = coverage_timeout(&out, &work_src).as_secs().to_string();
+        std::env::set_var("FF_COVERAGE_TIMEOUT_SECS", &cov_secs);
         let frozen_env: Vec<(&str, String)> = frozen_denominator
             .iter()
             .map(|d| ("FF_FROZEN_DENOMINATOR", d.display().to_string()))

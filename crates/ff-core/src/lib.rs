@@ -17,6 +17,7 @@ pub mod harness;
 pub mod ids;
 pub mod lex;
 pub mod outcome;
+pub mod policy;
 pub mod profile;
 pub mod signals;
 pub mod sp;
