@@ -366,6 +366,14 @@ impl Tool for CompileCHarnessTool {
         // `cannot find -lssl`，4 个槽位各烧一轮。前缀在 `include_dirs` 里是现成的
         // （`<prefix>/include` → `<prefix>/lib`），通用推导，不写库名。
         let mut facts = self.facts.clone();
+        // 防御性对齐：facts.json 可能是宏补齐之前写的（stale），编译前再合一次。
+        if let Some(db) = compile_db_defines(&self.sb.src_root().join(BUILD_DIR)) {
+            for (name, value) in db {
+                if !facts.defines.iter().any(|(n, _)| *n == name) {
+                    facts.defines.push((name, value));
+                }
+            }
+        }
         let incs: Vec<String> = facts
             .include_dirs
             .iter()
@@ -860,6 +868,17 @@ impl Tool for BuildScriptTool {
         // 库照常链接成功，但 Apple MakerNote 这块攻击面根本不在库里。
         if let Err(msg) = self.check_source_coverage() {
             return Err(ToolError::new(msg));
+        }
+
+        // **宏一致性**（2026-11-24 验收复核 R1）：库 TU 的 `-D` 并集补进 facts。
+        // NDEBUG 这类宏会改变目标头文件里 assert 的展开 —— harness TU 必须与库同构，
+        // 否则同一宏两份代码，崩溃判定与 triage 分类都不可信。
+        let aligned = align_facts_defines(&self.sb.src_root().join(BUILD_DIR));
+        if !aligned.is_empty() {
+            tracing::warn!(
+                added = ?aligned.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+                "facts.defines 与 compile_commands.json 对齐：补齐库 TU 实际使用的宏"
+            );
         }
 
         Ok(format!(
@@ -1648,5 +1667,154 @@ mod tests {
             "第二次必须是链接完整性探测：{:?}",
             seen[1]
         );
+    }
+}
+
+/// 在 `build/` 下找 compile database（与覆盖率侧同一套候选：本层 → 子目录一层）。
+fn find_compile_db(build_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let direct = build_dir.join("compile_commands.json");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rd = std::fs::read_dir(build_dir).ok()?;
+    let mut subs: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    subs.sort();
+    for d in subs {
+        let p = d.join("compile_commands.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 读 compile database 并抽出库 TU 的 `-D` 并集；没有 db / 解析失败 → `None`（不猜）。
+fn compile_db_defines(build_dir: &std::path::Path) -> Option<Vec<(String, String)>> {
+    let path = find_compile_db(build_dir)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let d = ff_core::build::defines_from_compile_db(&text);
+    (!d.is_empty()).then_some(d)
+}
+
+/// 把库 TU 的 `-D` 并集补进 `facts.json` 的 `defines`（幂等，按名去重，不覆盖已有值）。
+///
+/// 返回**新补进**的宏（空 = 无 db / 无变化）。宏一致性是判定可信度的前提：
+/// `NDEBUG` 之类的宏会让目标头文件里的 assert 展开成完全不同的代码
+/// （2026-11-24 验收复核 R1，安全线实测），harness TU 必须与库 TU 同构。
+fn align_facts_defines(build_dir: &std::path::Path) -> Vec<(String, String)> {
+    let Some(db) = compile_db_defines(build_dir) else {
+        return Vec::new();
+    };
+    let path = build_dir.join("facts.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    // defines 缺字段时补空数组（严格 schema 由 try_facts_from_dir 把关，这里只做加法）
+    if v.get("defines").is_none() {
+        v["defines"] = serde_json::json!([]);
+    }
+    let Some(arr) = v.get_mut("defines").and_then(|x| x.as_array_mut()) else {
+        return Vec::new();
+    };
+    let mut have: std::collections::BTreeSet<String> = arr
+        .iter()
+        .filter_map(|x| x.as_array().and_then(|a| a.get(0)).and_then(|n| n.as_str()).map(String::from))
+        .collect();
+    let mut added = Vec::new();
+    for (name, value) in db {
+        if have.insert(name.clone()) {
+            arr.push(serde_json::json!([name, value]));
+            added.push((name, value));
+        }
+    }
+    if added.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = serde_json::to_string_pretty(&v) else {
+        return Vec::new();
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, out).is_err() {
+        return Vec::new();
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Vec::new();
+    }
+    added
+}
+
+#[cfg(test)]
+mod acceptance_fixes_defines_align {
+    use super::*;
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ff-align-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// R1 回归：库 TU 用了 NDEBUG 而 facts 没抄 → 必须补进 defines 且写回磁盘。
+    #[test]
+    fn aligns_missing_defines_into_facts() {
+        let d = tmp("align");
+        std::fs::write(
+            d.join("compile_commands.json"),
+            r#"[{"arguments":["clang","-DNDEBUG","-DFOO=1","-DGPAC_HAVE_CONFIG_H","a.c"]}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("facts.json"),
+            r#"{"libs":["/x/liba.a"],"include_dirs":[],"defines":[["GPAC_HAVE_CONFIG_H",""]],"c_std":null,"link_flags":[],"compiler":null,"manifest_sha256":""}"#,
+        )
+        .unwrap();
+        let added = align_facts_defines(&d);
+        assert!(added.iter().any(|(n, _)| n == "NDEBUG"), "{added:?}");
+        assert!(added.iter().any(|(n, v)| n == "FOO" && v == "1"), "{added:?}");
+        // 已有条目不重复补
+        assert!(!added.iter().any(|(n, _)| n == "GPAC_HAVE_CONFIG_H"), "{added:?}");
+        let text = std::fs::read_to_string(d.join("facts.json")).unwrap();
+        assert!(text.contains("NDEBUG"));
+        // 幂等：再跑一次没有新增
+        assert!(align_facts_defines(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 没有 compile database 时不做任何事（不猜）。
+    #[test]
+    fn no_db_no_change() {
+        let d = tmp("nodb");
+        std::fs::write(
+            d.join("facts.json"),
+            r#"{"libs":["/x/liba.a"],"include_dirs":[],"defines":[],"c_std":null,"link_flags":[],"compiler":null,"manifest_sha256":""}"#,
+        )
+        .unwrap();
+        assert!(align_facts_defines(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// db 在子目录一层（cmake-build/ 之类）也要找到。
+    #[test]
+    fn finds_db_one_level_down() {
+        let d = tmp("sub");
+        let sub = d.join("cmake-build");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("compile_commands.json"),
+            r#"[{"command":"clang -DSUBDEF=2 a.c"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("facts.json"),
+            r#"{"libs":["/x/liba.a"],"include_dirs":[],"defines":[],"c_std":null,"link_flags":[],"compiler":null,"manifest_sha256":""}"#,
+        )
+        .unwrap();
+        let added = align_facts_defines(&d);
+        assert_eq!(added, vec![("SUBDEF".to_string(), "2".to_string())]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

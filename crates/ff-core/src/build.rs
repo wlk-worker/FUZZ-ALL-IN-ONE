@@ -446,3 +446,92 @@ mod tests {
             .contains("-fsanitize=address"));
     }
 }
+
+/// 从 compile database 文本里抽出全部 TU 用到的 `-D` 宏（并集，按名去重）。
+///
+/// 为什么必须有（2026-11-24 验收复核，安全线实测）：库的 394 个 TU 全部带
+/// `-DNDEBUG` 等宏，而 `facts.json` 的 `defines` 只有 Builder 抄进去的一个。
+/// 目标自己的 `setup.h` 里 `gf_assert` 在有/无 `NDEBUG` 时展开成**两份不同代码**
+/// （空 vs `assert()`→SIGABRT）——harness TU 和库 TU 因此不是同一个程序，
+/// 崩溃判定与 triage 分类都会被污染。
+///
+/// 通用规则：并集来自目标自己的构建记录，不含任何库名；条目可以是
+/// `arguments` 数组或 `command` 字符串（两种 compile database 形态都合法）。
+/// 同名不同值时取**第一次出现**的值（确定性；病态输入不猜多数）。
+pub fn defines_from_compile_db(text: &str) -> Vec<(String, String)> {
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(text) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut take = |tok: &str, out: &mut Vec<(String, String)>, seen: &mut std::collections::BTreeSet<String>| {
+        let Some(d) = tok.strip_prefix("-D") else { return };
+        if d.is_empty() {
+            return;
+        }
+        let (name, value) = match d.split_once('=') {
+            Some((n, v)) => (n.to_string(), v.to_string()),
+            None => (d.to_string(), String::new()),
+        };
+        if name.is_empty() {
+            return; // 裸 `-D` / `-D=1`：没有宏名，不进并集
+        }
+        if seen.insert(name.clone()) {
+            out.push((name, value));
+        }
+    };
+    for e in &entries {
+        if let Some(args) = e.get("arguments").and_then(|a| a.as_array()) {
+            for a in args {
+                if let Some(s) = a.as_str() {
+                    take(s, &mut out, &mut seen);
+                }
+            }
+        } else if let Some(cmd) = e.get("command").and_then(|c| c.as_str()) {
+            for tok in cmd.split_whitespace() {
+                take(tok, &mut out, &mut seen);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod defines_from_compile_db_tests {
+    use super::*;
+
+    /// 2026-11-24 回归：库 TU 的 -D 并集必须全部可抽出（arguments 与 command 两种形态）。
+    #[test]
+    fn unions_defines_from_both_entry_shapes() {
+        let db = r#"[
+            {"arguments": ["clang", "-DPIC", "-DNDEBUG", "-DFOO=1", "-c", "a.c"]},
+            {"command": "clang -DNDEBUG -DBAR -c b.c"}
+        ]"#;
+        let d = defines_from_compile_db(db);
+        assert!(d.contains(&("PIC".to_string(), String::new())), "{d:?}");
+        assert!(d.contains(&("NDEBUG".to_string(), String::new())), "{d:?}");
+        assert!(d.contains(&("FOO".to_string(), "1".to_string())), "{d:?}");
+        assert!(d.contains(&("BAR".to_string(), String::new())), "{d:?}");
+        // NDEBUG 出现两次，只留一份
+        assert_eq!(d.iter().filter(|(n, _)| n == "NDEBUG").count(), 1);
+    }
+
+    #[test]
+    fn malformed_or_empty_db_yields_nothing() {
+        assert!(defines_from_compile_db("not json").is_empty());
+        assert!(defines_from_compile_db("[]").is_empty());
+        // 裸 "-D" 与空名不进结果
+        assert!(defines_from_compile_db(r#"[{"arguments":["clang","-D","-D=1","x.c"]}]"#).is_empty());
+    }
+
+    #[test]
+    fn same_name_keeps_first_value_deterministically() {
+        let db = r#"[
+            {"arguments": ["clang", "-DX=1", "a.c"]},
+            {"arguments": ["clang", "-DX=2", "b.c"]}
+        ]"#;
+        let d = defines_from_compile_db(db);
+        assert_eq!(d, vec![("X".to_string(), "1".to_string())]);
+    }
+}

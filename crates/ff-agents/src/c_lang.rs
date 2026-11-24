@@ -160,7 +160,10 @@ void harness(const uint8_t *data, size_t size) {
 
 不要写 main、不要写 LLVMFuzzerTestOneInput（入口由工具生成）。
 不要在 harness 里做会掩盖崩溃的 catch_unwind / signal handler。
-每次调用结束后要释放本次分配的堆内存——否则 LeakSanitizer 会把正常输入报成崩溃。"#
+每次调用结束后要释放本次分配的堆内存——否则 LeakSanitizer 会把正常输入报成崩溃。
+本 TU 与目标库用**同一组宏**编译（工具自动对齐，保证二进制语义一致）：
+若某个宏把函数变成 #error（例如目标禁用某些不安全函数），按编译器给出的提示
+改用替代函数；**不要 #undef 那个宏**——那会让 harness 与库编出两份不同代码。"#
 }
 
 /// C/C++ 语言实现。
