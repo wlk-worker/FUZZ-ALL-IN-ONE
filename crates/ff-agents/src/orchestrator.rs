@@ -9896,15 +9896,33 @@ impl RoundDispatcher {
     /// - SP 层沿用 `build_plans` 的每路独立 corpus，只改 duration/max_execs/fork；
     /// - 全局层结果**不并入 K 路归因**（否则同一 harness 出两行），单独落
     ///   `global_layer.json` 账本。
-    /// 读 `<root>/state/lane_samples.jsonl`（每片一条），失败返回空。
-    fn load_lane_samples(&self, root: &std::path::Path) -> Vec<ff_core::policy::LaneSample> {
-        let path = root.join("state/lane_samples.jsonl");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Vec::new();
-        };
-        text.lines()
-            .filter_map(|l| serde_json::from_str::<ff_core::policy::LaneSample>(l).ok())
-            .collect()
+    /// 读样本台账（每片一条）：**先本轮，再上一轮**。返回 `(样本, 来源文件)`。
+    ///
+    /// 为什么必须读上一轮（2026-11-24 验收复核 B2）：写方在**本轮切片跑完之后**才写
+    /// `<round>/state/lane_samples.jsonl`，而分配发生在 `run_double_layer` 入口 →
+    /// 全新一轮里恒为空 → `use_alloc` 恒 false → `allocate()` 的结果从来没生效过。
+    /// 返回来源路径是为了让 `budget_decision.json` 能回答"按哪一轮的观测做的"。
+    fn load_lane_samples(
+        &self,
+        root: &std::path::Path,
+    ) -> (Vec<ff_core::policy::LaneSample>, Option<std::path::PathBuf>) {
+        let mut probed: Vec<std::path::PathBuf> = vec![root.join("state/lane_samples.jsonl")];
+        if let Some(prev) = prev_round_dir(root) {
+            probed.push(prev.join("state/lane_samples.jsonl"));
+        }
+        for path in probed {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let samples: Vec<ff_core::policy::LaneSample> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<ff_core::policy::LaneSample>(l).ok())
+                .collect();
+            if !samples.is_empty() {
+                return (samples, Some(path));
+            }
+        }
+        (Vec::new(), None)
     }
 
     async fn run_double_layer(
@@ -9943,14 +9961,33 @@ impl RoundDispatcher {
                     .map(|p| ff_core::policy::LaneId::Sp { harness: p.id.clone() }),
             )
             .collect();
-        let samples = self.load_lane_samples(root);
+        let (samples, samples_from) = self.load_lane_samples(root);
         let wall_total = budget
             .global_secs
             .saturating_add(budget.sp_secs.saturating_mul(budget.sp_count as u64));
-        let alloc = ff_core::policy::allocate(wall_total, &lanes, &samples);
+        let mut alloc = ff_core::policy::allocate(wall_total, &lanes, &samples);
+        // 串行墙钟上限：全局 + max(SP)。分配生效后高产出 lane 可能吃掉近全部预算，
+        // 不收进来就会超过轮截止 → 整轮被砍（2026-11-24 验收复核 B2）。
+        let serial_wall = budget.global_secs.saturating_add(budget.sp_secs).max(1);
+        if ff_core::policy::cap_serial_wall(&mut alloc, serial_wall) {
+            tracing::warn!(
+                serial_wall,
+                "反馈分配超出串行墙钟，已收缩 grants（否则整轮会被截止时间砍掉）"
+            );
+        }
+        // 落 `<round>/state/budget_decision.json`，并记下样本来源：
+        // 审计必须能回答"这次分配到底是按哪个轮次的观测做的"。
+        let decision = serde_json::json!({
+            "samples_from": samples_from.as_ref().map(|p| p.display().to_string()),
+            "sample_count": samples.len(),
+            "serial_wall_secs": serial_wall,
+            "allocation": &alloc,
+        });
+        let state_dir = root.join("state");
+        let _ = std::fs::create_dir_all(&state_dir);
         let _ = std::fs::write(
-            root.join("budget_decision.json"),
-            serde_json::to_vec_pretty(&alloc).unwrap_or_default(),
+            state_dir.join("budget_decision.json"),
+            serde_json::to_vec_pretty(&decision).unwrap_or_default(),
         );
         for (lane, why) in &alloc.denied {
             tracing::warn!(lane = %lane.label(), reason = ?why, "反馈分配：拒绝该 lane（不再吃满预算）");
@@ -11011,19 +11048,24 @@ impl RoundDispatcher {
             .count();
         // triage / repair 的共用上下文（repair 依赖 triage 报告，必须先建好）。
         // **跨轮站点台账**（ADR-0001 / r3 审计 P0-1）：每次 triage 把
-        // `(kind, 库帧锚点)` 追加到 `state/crash_sites.jsonl`。
+        // `(kind, verdict, 锚点)` 追加到 `state/crash_sites.jsonl`。
         // 它是"novel site"的唯一事实源：报告去重、以及后续"这一轮是否真的
         // 出新洞"都按它判，而不是按 artifact 数量。
+        //
+        // **2026-11-24 验收复核修复（B4）**：
+        // 1. 原来只有 `measured == 0` 那个退化分支调用它 → 正常轮一条不写；
+        // 2. 原来 `site.contains("build/harness_")` 直接 return → 锚点解析失败的真实
+        //    库崩溃被**静默抹掉**。现在**永不丢行**，只打 `site_quality` 标签，
+        //    让下游（报告/去重）自己决定信不信，而不是在采集阶段就把事实删掉。
         let sites_path = root.join("state").join("crash_sites.jsonl");
-        let record_site = |kind: &str, site: &str, harness: &str| {
-            if site.is_empty() || site.contains("build/harness_") {
-                return;
-            }
+        let record_site = |kind: &str, verdict: &str, site: &str, harness: &str| {
             let rec = serde_json::json!({
                 "round": self.round_number(),
                 "harness": harness,
                 "kind": kind,
+                "verdict": verdict,
                 "site": site,
+                "site_quality": site_quality(site),
                 "unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             });
             if let Some(dir) = sites_path.parent() {
@@ -11038,7 +11080,6 @@ impl RoundDispatcher {
                 let _ = writeln!(f, "{}", rec);
             }
         };
-        let _ = &record_site; // 供下面每槽 triage 后调用
 
         let repair_dir = root.join("crash_reports");
         std::fs::create_dir_all(&repair_dir).map_err(|e| format!("建 crash_reports 失败: {e}"))?;
@@ -11070,11 +11111,10 @@ impl RoundDispatcher {
                         .await
                     {
                         Ok(t) => {
-                            let site = t.anchor.clone();
-                            let kind = t.ub_kind.clone();
                             record_site(
-                                if kind.is_empty() { "crash" } else { &kind },
-                                &site,
+                                if t.ub_kind.is_empty() { "crash" } else { &t.ub_kind },
+                                t.verdict.label(),
+                                &t.anchor,
                                 id,
                             );
                         }
@@ -11295,7 +11335,13 @@ impl RoundDispatcher {
                         )
                         .await
                     {
-                        Ok(_) => {
+                        Ok(t) => {
+                            record_site(
+                                if t.ub_kind.is_empty() { "crash" } else { &t.ub_kind },
+                                t.verdict.label(),
+                                &t.anchor,
+                                &r.id,
+                            );
                             repairs += 1;
                             continue;
                         }
@@ -11333,7 +11379,13 @@ impl RoundDispatcher {
                     )
                     .await
                 {
-                    Ok(_) => {
+                    Ok(t) => {
+                        record_site(
+                            if t.ub_kind.is_empty() { "crash" } else { &t.ub_kind },
+                            t.verdict.label(),
+                            &t.anchor,
+                            &r.id,
+                        );
                         repairs += 1;
                         break;
                     }
@@ -15888,5 +15940,115 @@ JSON_EXPORT int json_object_object_add(struct json_object *obj, const char *key,
         assert!(got.contains("json_object_get"), "{got:?}");
         assert!(!got.contains("not_a_header"), "只扫 .h/.hpp：{got:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `<base>/r<N>` → `<base>/r<N-1>`；解析不出轮号就返回 `None`（**不猜**）。
+///
+/// 只认 `r<数字>` 这种轮目录命名（driver 的约定）；其他布局一律放弃跨轮反馈，
+/// 而不是去猜"哪个目录是上一轮"。
+fn prev_round_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = root.file_name()?.to_str()?;
+    let n: u32 = name.strip_prefix('r')?.parse().ok()?;
+    if n <= 1 {
+        return None;
+    }
+    Some(root.parent()?.join(format!("r{}", n - 1)))
+}
+
+#[cfg(test)]
+mod acceptance_fixes_2026_11_24 {
+    use super::*;
+
+    /// B2 回归：上一轮轮目录必须是 `r<N-1>`，不许靠猜。
+    #[test]
+    fn prev_round_dir_parses_round_number() {
+        let p = std::path::Path::new("/home/u/runs/target/r7");
+        assert_eq!(
+            prev_round_dir(p).unwrap(),
+            std::path::PathBuf::from("/home/u/runs/target/r6")
+        );
+        let p = std::path::Path::new("/home/u/runs/target/r2");
+        assert_eq!(
+            prev_round_dir(p).unwrap(),
+            std::path::PathBuf::from("/home/u/runs/target/r1")
+        );
+    }
+
+    /// 首轮没有上一轮；非 `r<数字>` 目录一律放弃跨轮反馈（不猜）。
+    #[test]
+    fn prev_round_dir_refuses_to_guess() {
+        for s in [
+            "/home/u/runs/target/r1",
+            "/home/u/runs/target/r0",
+            "/home/u/runs/target/round7",
+            "/home/u/runs/target/rx",
+            "/home/u/runs/target",
+            "/",
+        ] {
+            assert!(
+                prev_round_dir(std::path::Path::new(s)).is_none(),
+                "{s} 不该解析出上一轮"
+            );
+        }
+    }
+}
+
+/// 锚点可信度分档：**只分档，不丢弃**（丢弃 = 真实崩溃被静默抹掉）。
+///
+/// - `library`：`文件:行` 形态，可定位到目标/依赖源码；
+/// - `harness_frame`：锚点落在 harness 自己身上（DWARF 相对路径解析失败的典型产物）；
+/// - `unresolved`：占位串（`无 panic 行；exit=77` 之类），不可去重。
+pub fn site_quality(site: &str) -> &'static str {
+    if site.contains("build/harness_")
+        || site.contains("/harnesses/")
+        || site.starts_with("harness_")
+    {
+        return "harness_frame";
+    }
+    match site.rsplit_once(':') {
+        Some((file, line)) if !file.is_empty() && !line.is_empty()
+            && line.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            "library"
+        }
+        _ => "unresolved",
+    }
+}
+
+#[cfg(test)]
+mod acceptance_fixes_site_quality {
+    use super::*;
+
+    #[test]
+    fn library_sites_are_library() {
+        for s in [
+            "/home/wlk/runs/x/src/src/quickjs/quickjs.c:18065",
+            "/src/libheif/box.cc:88",
+            "quickjs.c:18065",
+            "/src/a.ts:12:34",
+        ] {
+            assert_eq!(site_quality(s), "library", "{s}");
+        }
+    }
+
+    /// DWARF 相对路径解析失败时锚点会落到 harness 帧：**必须仍被记录**，只降档。
+    #[test]
+    fn harness_frames_are_tagged_not_dropped() {
+        for s in [
+            "build/harness_0004.c:116",
+            "/base/harnesses/harness_0001.c:29",
+            "harness_0002.c:7",
+        ] {
+            assert_eq!(site_quality(s), "harness_frame", "{s}");
+        }
+    }
+
+    /// 占位串不是站点：不能产生可去重的 site key。
+    #[test]
+    fn placeholder_anchors_are_unresolved() {
+        for s in ["", "无 panic 行；exit=77", "exit=1", "三次重放不一致"] {
+            assert_eq!(site_quality(s), "unresolved", "{s}");
+        }
     }
 }

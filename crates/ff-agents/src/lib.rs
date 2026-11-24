@@ -26,6 +26,7 @@ pub mod findings;
 pub mod focus;
 pub mod gate;
 pub mod lang;
+pub mod link_gate;
 pub mod link_resolve;
 pub mod c_crash;
 pub mod c_lang;

@@ -303,6 +303,47 @@ pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Alloca
     Allocation { budget, grants, denied }
 }
 
+/// 把 grants 收进**串行墙钟**：全局层串行、SP 各路并行，真实墙钟是
+/// `global + max(sp)`，不是 grants 求和（求和那个是"总 fuzz 秒数"预算口径）。
+///
+/// 为什么必须有（2026-11-24 验收复核 B2）：分配一旦真的生效（读上轮样本之后），
+/// 高产出 lane 可能拿到接近全部 `campaign_budget_s` → 串行墙钟超过
+/// `FF_ROUND_DEADLINE_SECS` → 整轮被看门狗砍掉，把一次好轮变成 0 产出。
+///
+/// 收的顺序：先压全局层（它是串行独占的那一半），SP 只在全局压到底还不够时跟着压。
+/// 返回是否发生了收缩（调用方据此 warn，不许静默）。
+pub fn cap_serial_wall(alloc: &mut Allocation, serial_wall: u64) -> bool {
+    if serial_wall == 0 || alloc.grants.is_empty() {
+        return false;
+    }
+    let global = alloc
+        .grants
+        .iter()
+        .filter(|g| matches!(g.lane, LaneId::Global))
+        .map(|g| g.wall)
+        .max()
+        .unwrap_or(0);
+    let sp = alloc
+        .grants
+        .iter()
+        .filter(|g| matches!(g.lane, LaneId::Sp { .. }))
+        .map(|g| g.wall)
+        .max()
+        .unwrap_or(0);
+    if global.saturating_add(sp) <= serial_wall {
+        return false;
+    }
+    let target_global = serial_wall.saturating_sub(sp).max(MIN_USEFUL_WINDOW_SECS);
+    let target_sp = serial_wall.saturating_sub(target_global).max(MIN_USEFUL_WINDOW_SECS);
+    for g in alloc.grants.iter_mut() {
+        match g.lane {
+            LaneId::Global => g.wall = g.wall.min(target_global),
+            LaneId::Sp { .. } => g.wall = g.wall.min(target_sp),
+        }
+    }
+    true
+}
+
 /// 一条 lane 的整轮聚合（allocate 内部用）。
 #[derive(Debug, Default, Clone, Copy)]
 struct Agg {
@@ -470,5 +511,70 @@ mod tests {
         assert_eq!(wall_from_round(28_260, 180, 4), 7_200);
         // k=8 → per_sp 3510 → wall 3690
         assert_eq!(wall_from_round(28_260, 180, 8), 3_690);
+    }
+}
+
+#[cfg(test)]
+mod acceptance_fixes_2026_11_24 {
+    use super::*;
+
+    fn grant(lane: LaneId, wall: u64) -> Grant {
+        Grant { lane, wall, expect_edges: 0.0 }
+    }
+
+    fn alloc_of(grants: Vec<Grant>) -> Allocation {
+        Allocation { budget: grants.iter().map(|g| g.wall).sum(), grants, denied: Vec::new() }
+    }
+
+    /// B2 回归：全局层拿到接近全部预算时，串行墙钟会超过轮截止 → 必须先压全局。
+    #[test]
+    fn cap_serial_wall_clamps_global_first() {
+        let mut a = alloc_of(vec![
+            grant(LaneId::Global, 24_000),
+            grant(LaneId::Sp { harness: "0001".into() }, 1_000),
+            grant(LaneId::Sp { harness: "0002".into() }, 1_000),
+        ]);
+        let serial = 12_366;
+        assert!(cap_serial_wall(&mut a, serial), "必须报告发生过收缩");
+        let g = a.grants.iter().find(|g| matches!(g.lane, LaneId::Global)).unwrap().wall;
+        let sp = a
+            .grants
+            .iter()
+            .filter(|g| matches!(g.lane, LaneId::Sp { .. }))
+            .map(|g| g.wall)
+            .max()
+            .unwrap();
+        assert_eq!(g, serial - 1_000, "全局层应被压到 serial - max(sp)");
+        assert!(g + sp <= serial, "收缩后串行墙钟必须装得下：{g} + {sp} > {serial}");
+        assert_eq!(sp, 1_000, "SP 没超标就不该被压");
+    }
+
+    /// 装得下时一个字都不许改。
+    #[test]
+    fn cap_serial_wall_noop_when_it_fits() {
+        let mut a = alloc_of(vec![
+            grant(LaneId::Global, 7_068),
+            grant(LaneId::Sp { harness: "0001".into() }, 5_298),
+        ]);
+        let before = a.clone();
+        assert!(!cap_serial_wall(&mut a, 12_366));
+        assert_eq!(a, before);
+    }
+
+    /// 压到底也不能把 lane 缩到无用的窗口以下（否则等于静默删 lane）。
+    #[test]
+    fn cap_serial_wall_keeps_min_useful_window() {
+        let mut a = alloc_of(vec![
+            grant(LaneId::Global, 30_000),
+            grant(LaneId::Sp { harness: "0001".into() }, 30_000),
+        ]);
+        assert!(cap_serial_wall(&mut a, 100));
+        for g in &a.grants {
+            assert!(
+                g.wall >= MIN_USEFUL_WINDOW_SECS,
+                "grant 被压到 {:?} 低于最小窗口",
+                g.wall
+            );
+        }
     }
 }

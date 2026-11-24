@@ -469,32 +469,35 @@ fn tu_count_in_db(path: &Path) -> Option<usize> {
 /// 推出 **78.5 小时** —— 也就是说"每轮 fuzz 上限 2 小时"从来没有被任何机制执行过
 /// （2026-11-24 两位专家独立指出同一处）。
 ///
-/// 新公式依据 `ff-core/src/budget.rs::plan_budget` 的墙钟恒等式：
-///   wall = min(fuzz_secs/4, 180) + (fuzz_secs − global)/k
-/// 再加非 fuzz 开销（harness 4 路 ~10min + coverage 下限 1800s + triage ~10min + 余量）
-/// = 3600s。k 取 max(1) 防除零。
+/// **2026-11-24 验收复核修复（B1）**：这里原先用 `(fuzz_secs/4).min(180)` 推墙钟，
+/// 而真正干活的 `plan_budget` 已经去掉 180 封顶 → 同一轮三个数（导出截止 9,900 /
+/// 计划串行墙钟 12,366 / 派活超时 14,166），SP 层被砍约 47%。现在**只从
+/// `plan_budget` 反推**：`fuzz_wall = plan.global_secs + plan.sp_secs`
+/// （全局串行、SP 各路并行 → 串行和），再加非 fuzz 开销。
 fn round_timeout(args: &CampaignArgs) -> std::time::Duration {
-    if let Ok(s) = std::env::var("FF_ROUND_TIMEOUT_SECS") {
-        if let Ok(n) = s.parse::<u64>() {
-            if n > 0 {
-                return std::time::Duration::from_secs(n);
-            }
-        }
-    }
-    std::time::Duration::from_secs(round_timeout_secs(args.fuzz_secs, args.k))
+    std::time::Duration::from_secs(round_deadline_secs(args.fuzz_secs, args.k))
 }
 
-/// 纯函数版（可单测）：`wall + 3600`，下限 90 分钟。
+/// 环境覆盖：显式设了 `FF_ROUND_TIMEOUT_SECS` 就**全程**用它。
+///
+/// 只改父进程 kill 超时、不改导出的子进程额度，等于又造一份副本
+/// （复核实测：父进程 X、子进程 Y 才是最难查的那种不一致）。
+fn round_timeout_override() -> Option<u64> {
+    std::env::var("FF_ROUND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// 纯函数版（可单测）：由 `plan_budget` 的**同一份计划**推导，下限 90 分钟。
 fn round_timeout_secs(fuzz_secs: u64, k: u32) -> u64 {
-    let k = k.max(1) as u64;
-    let global = (fuzz_secs / 4).min(180).max(1);
-    let per_sp = fuzz_secs.saturating_sub(global) / k;
-    let wall = ff_core::policy::wall_from_round(fuzz_secs, global, k as u32);
-    let _ = per_sp;
+    let plan = ff_core::budget::plan_budget(fuzz_secs, 1, k);
+    // 串行墙钟：全局层跑完才跑 SP，SP 的 k 路并行 → 只加一份 sp_secs。
+    let fuzz_wall = plan.global_secs.saturating_add(plan.sp_secs).max(1);
     // **单一事实源**（ADR-0001 Phase 1）：轮截止 = fuzz 墙钟 + 非 fuzz 开销 + 余量，
     // 由 `WallBudget` 一处算；driver 只把这个数导出给子进程（见 run 里的 set_var）。
     let budget = ff_core::policy::WallBudget {
-        fuzz_wall: wall,
+        fuzz_wall,
         overhead: 600,
         coverage: 1_800,
         margin: ff_core::policy::ROUND_MARGIN_SECS,
@@ -504,8 +507,10 @@ fn round_timeout_secs(fuzz_secs: u64, k: u32) -> u64 {
 
 /// 把"本轮截止"导出给子进程：agent-round 的派活超时与阶段额度都读它，
 /// 不再各写一套 `+1800` / `+480`（ADR-0001 I1/I2）。
+///
+/// 与 `round_timeout()` 走同一个函数（含环境覆盖），保证父进程 kill 与子进程额度同源。
 pub fn round_deadline_secs(fuzz_secs: u64, k: u32) -> u64 {
-    round_timeout_secs(fuzz_secs, k)
+    round_timeout_override().unwrap_or_else(|| round_timeout_secs(fuzz_secs, k))
 }
 
 /// 让子进程自己当进程组组长（`pgid == pid`）。
@@ -4363,9 +4368,28 @@ mod tests {
     }
 
     #[test]
-    fn round_timeout_tracks_wall_clock_not_2k_plus_2() {
-        // k=4, fuzz=28260 → wall=7200；WallBudget: 7200 + 600 + 1800 + 300 = 9,900s
-        assert_eq!(super::round_timeout_secs(28_260, 4), 9_900);
+    fn round_timeout_covers_the_planned_wall_clock() {
+        // **B1 回归**：截止必须装得下 `plan_budget` 给出的计划串行墙钟。
+        // 2026-11-24 之前这里写死 9,900s，而计划墙钟是 12,366s → SP 层被砍约 47%。
+        for (fuzz, k) in [(28_260u64, 4u32), (28_260, 8), (11_200, 4), (3_600, 2)] {
+            let plan = ff_core::budget::plan_budget(fuzz, 1, k);
+            let wall = plan.global_secs + plan.sp_secs;
+            let deadline = super::round_timeout_secs(fuzz, k);
+            assert!(
+                deadline >= wall,
+                "fuzz={fuzz} k={k}: 截止 {deadline}s 装不下计划墙钟 {wall}s（B1 复现）"
+            );
+            // 派活超时（父进程让 executor 干活的硬超时）也必须 ≤ 轮截止
+            let dispatch = ff_agents::orchestrator::executor_dispatch_secs(
+                Some(&plan),
+                fuzz,
+                4,
+            );
+            assert!(
+                dispatch <= deadline,
+                "fuzz={fuzz} k={k}: 派活 {dispatch}s 超过轮截止 {deadline}s"
+            );
+        }
         // 旧公式会给出 28260*10+2700 = 285300s（79h）——必须远离这个量级
         assert!(super::round_timeout_secs(28_260, 4) < 285_300 / 10);
         // 小预算也保底 90 分钟（harness+coverage 要留够）

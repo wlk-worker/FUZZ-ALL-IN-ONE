@@ -396,16 +396,74 @@ impl Tool for CompileCHarnessTool {
             )));
         }
 
-        // **H1 门禁**（2026-11-24 实测 P0）：编译成功 ≠ 目标库被链进来。
+        // **H1 门禁**（2026-11-24 实测 P0，当天验收复核重做）：编译成功 ≠ 目标库被链进来。
         // 静态库按需语义会把"没被引用的成员"全部丢弃；那一轮的 harness 只调依赖引擎的
         // API，`nm --defined-only` 里目标符号 0 个 → 整轮 fuzz 一行目标代码都没执行。
-        if let Some(need) = link_floor() {
-            let hits = target_symbol_hits(&self.sb, &self.runner, &binary_path, &self.facts).await;
-            if let Some((got, total)) = hits {
-                if got < need {
+        //
+        // 旧判据是"二进制命中归档导出符号 ≥ 100"。**验收复核实测判别力为 0**：目标归档
+        // 内联引擎 → 引擎符号也进"目标集" → 病态 harness 命中 1,972 全部 PASS。
+        // 新判据看**可达性**：harness 直接引用的目标符号里，至少要有一个被目标自己的
+        // 其它源码文件调用过（判据实现见 `crate::link_gate`）。
+        if link_gate_enabled() {
+            let archive = archive_symbols(&self.sb, &self.runner, &self.facts).await;
+            if !archive.is_empty() {
+                let target: std::collections::BTreeSet<String> =
+                    archive.keys().cloned().collect();
+                let mut refs = crate::link_gate::referenced_symbols(&body, &target);
+                if let Some(bin) = binary_symbols(&self.sb, &self.runner, &binary_path).await {
+                    if !bin.is_empty() {
+                        refs.retain(|r| bin.contains(r));
+                    }
+                }
+                if refs.is_empty() {
                     return Err(ToolError::new(format!(
-                        "H1 门禁：harness 没有链进目标库（目标库 {total} 个导出符号，二进制只命中 {got} 个，要求 ≥ {need}）。                         说明 harness 只用了依赖/引擎的 API；静态库成员被链接器按需丢弃，\
-                         这一轮 fuzz 不会执行目标代码。请改用目标库的真实入口。"
+                        "H1 门禁：harness 没有调用目标库的任何导出符号（目标库导出 {} 个）。\
+                         说明它只用了依赖/引擎的 API；静态库成员会被链接器按需丢弃，\
+                         这一轮 fuzz 不会执行目标代码。请改用目标库的真实入口。",
+                        archive.len()
+                    )));
+                }
+                let listing = call_site_listing(&self.sb, &self.runner, &refs).await;
+                let sites = crate::link_gate::parse_call_sites(&listing, &refs);
+                let empty = std::collections::BTreeSet::new();
+                let reachable: Vec<String> = refs
+                    .iter()
+                    .filter(|s| {
+                        crate::link_gate::is_reachable(
+                            archive.get(*s).map(|m| m.as_str()),
+                            sites.get(*s).unwrap_or(&empty),
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let dead: Vec<String> = refs
+                    .iter()
+                    .filter(|s| !reachable.iter().any(|r| r == *s))
+                    .cloned()
+                    .collect();
+                let archive_members = archive
+                    .values()
+                    .map(|m| crate::link_gate::member_stem(m))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                let family = crate::link_gate::dominant_family(archive.keys().map(|k| k.as_str()));
+                let judgement = crate::link_gate::judge(
+                    archive_members,
+                    &reachable,
+                    &archive,
+                    family.as_deref(),
+                );
+                audit_link(&self.sb, &refs, &dead, &judgement);
+                if !judgement.pass {
+                    return Err(ToolError::new(format!(
+                        "H1 门禁（{}）：harness 没有触及目标自己的代码。\
+                         可达符号 {} 个、分布在 {} 个归档成员上；不可达：{}。\
+                         常见原因：只调用了被打包进来的依赖/引擎 API，或只用了目标从不走的内部函数。\
+                         请让 harness 走目标自己的入口（跨模块或目标自身模块的函数）。",
+                        judgement.reason,
+                        reachable.len(),
+                        judgement.members,
+                        dead.join(", ")
                     )));
                 }
             }
@@ -419,63 +477,135 @@ impl Tool for CompileCHarnessTool {
     }
 }
 
-/// H1 门禁阈值：二进制至少命中多少个"目标库导出符号"。
+/// H1 门禁开关：默认开；`FF_TARGET_LINK_FLOOR=0`（或 off/false/no）关闭。
 ///
-/// 为什么是 100（2026-11-24 实测）：实测两类的量级差 3 个数量级 ——
-/// 只链引擎的 harness 命中 0 个；真正走目标入口的命中 4,442 个。
-/// 阈值可用 `FF_TARGET_LINK_FLOOR` 覆盖，`0` = 关闭该门禁。
-fn link_floor() -> Option<usize> {
-    std::env::var("FF_TARGET_LINK_FLOOR")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|n| if n == 0 { None } else { Some(n) })
-        .unwrap_or(Some(100))
+/// 变量名沿用旧名（文档与脚本里已经在用），但语义从"阈值"改成"开关"：
+/// 阈值那套判别力为 0 已被 2026-11-24 验收复核证伪，见 [`crate::link_gate`]。
+fn link_gate_enabled() -> bool {
+    match std::env::var("FF_TARGET_LINK_FLOOR") {
+        Ok(v) => !matches!(v.trim(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
 }
 
-/// 统计二进制命中的目标库导出符号数：返回 `(命中, 目标库导出符号总数)`。
-async fn target_symbol_hits(
+/// 目标库归档的 `符号 -> 定义成员`（`nm -A --defined-only -g`）。
+///
+/// `nm` 失败 / 没有归档（动态库目标）→ 空表：**不阻断**，门禁自行跳过。
+async fn archive_symbols(
     sb: &FileSandbox,
     runner: &Arc<dyn CommandRunner>,
-    binary: &std::path::Path,
     facts: &BuildFacts,
-) -> Option<(usize, usize)> {
-    let libs = facts.libs.clone();
-    if libs.is_empty() {
-        return None; // 动态库/无归档：无从判定，不阻断
-    }
-    let mut target: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for lib in &libs {
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for lib in &facts.libs {
         let spec = crate::tool::ShellSpec {
-            command: format!("nm --defined-only '{}' 2>/dev/null | awk '{{print $NF}}'", lib.display()),
+            command: format!(
+                "nm -A --defined-only -g {} 2>/dev/null",
+                crate::build_heal::sh_quote(&lib.display().to_string())
+            ),
             cwd: sb.src_root().to_path_buf(),
             timeout: std::time::Duration::from_secs(180),
         };
         if let Ok(o) = runner.run(&spec).await {
-            for line in o.render().lines() {
-                let sym = line.trim();
-                if !sym.is_empty() && !sym.starts_with('.') {
-                    target.insert(sym.to_string());
-                }
-            }
+            out.extend(crate::link_gate::parse_archive_symbols(&o.render()));
         }
     }
-    if target.is_empty() {
-        return None;
-    }
+    out
+}
+
+/// 二进制里出现的符号集（定义 + 未定义都算"被引用"）；`nm` 失败 → `None`。
+async fn binary_symbols(
+    sb: &FileSandbox,
+    runner: &Arc<dyn CommandRunner>,
+    binary: &std::path::Path,
+) -> Option<std::collections::BTreeSet<String>> {
     let spec = crate::tool::ShellSpec {
-        command: format!("nm '{}' 2>/dev/null | awk '{{print $NF}}'", binary.display()),
+        command: format!(
+            "nm {} 2>/dev/null | awk '{{print $NF}}'",
+            crate::build_heal::sh_quote(&binary.display().to_string())
+        ),
         cwd: sb.src_root().to_path_buf(),
         timeout: std::time::Duration::from_secs(180),
     };
-    let bin = runner.run(&spec).await.ok()?;
-    let hits = bin
-        .render()
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| target.contains(*l))
-        .count();
-    Some((hits, target.len()))
+    let o = runner.run(&spec).await.ok()?;
+    let mut out = std::collections::BTreeSet::new();
+    for line in o.render().lines() {
+        let sym = line.trim();
+        if sym.is_empty() || sym.ends_with(':') || sym.starts_with('.') {
+            continue;
+        }
+        out.insert(normalize_symbol(sym));
+    }
+    Some(out)
 }
+
+/// 去掉 `nm -D` 那类版本后缀（`SSL_ctrl@@OPENSSL_3.0.0`）与前导下划线。
+fn normalize_symbol(sym: &str) -> String {
+    let s = sym.split("@@").next().unwrap_or(sym);
+    let s = s.split('@').next().unwrap_or(s);
+    s.trim_start_matches('_').to_string()
+}
+
+/// 引用符号在目标源码里的出现（一次 grep；跳过第三方/引擎/构建目录）。
+async fn call_site_listing(
+    sb: &FileSandbox,
+    runner: &Arc<dyn CommandRunner>,
+    syms: &[String],
+) -> String {
+    if syms.is_empty() {
+        return String::new();
+    }
+    let alt = syms.join("|");
+    let excludes: Vec<String> = crate::link_gate::SKIP_DIRS
+        .iter()
+        .map(|d| format!("--exclude-dir={d}"))
+        .collect();
+    let cmd = format!(
+        "grep -rnE {} --include='*.c' --include='*.cc' --include='*.cpp' --include='*.cxx' \
+         --include='*.m' --include='*.mm' '({alt})[ \\t]*\\(' {} 2>/dev/null | head -4000",
+        excludes.join(" "),
+        crate::build_heal::sh_quote(&sb.src_root().display().to_string())
+    );
+    match runner
+        .run(&crate::tool::ShellSpec {
+            command: cmd,
+            cwd: sb.src_root().to_path_buf(),
+            timeout: std::time::Duration::from_secs(180),
+        })
+        .await
+    {
+        Ok(o) => o.render(),
+        Err(_) => String::new(),
+    }
+}
+
+/// 本次门禁判定落到 `build/link_audit.jsonl`：**跳过了也要留痕**（可被事后审计）。
+fn audit_link(
+    sb: &FileSandbox,
+    refs: &[String],
+    dead: &[String],
+    judgement: &crate::link_gate::Judgement,
+) {
+    let dir = sb.src_root().join(BUILD_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let rec = serde_json::json!({
+        "refs": refs,
+        "reachable": refs.len().saturating_sub(dead.len()),
+        "unreachable": dead,
+        "pass": judgement.pass,
+        "reason": judgement.reason,
+        "members": judgement.members,
+    });
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("link_audit.jsonl"))
+    {
+        let _ = writeln!(f, "{}", rec);
+    }
+}
+
 
 /// `run_and_check_build_script`：跑插桩构建脚本，并验证「真的插桩了」。
 pub struct BuildScriptTool {
@@ -714,77 +844,6 @@ impl BuildScriptTool {
     ///
     /// 判据是**链接成功**，不是「符号看起来齐」：只要有一个库内符号没人定义、
     /// 外部依赖也没覆盖，链接就会失败并打印出来。
-    /// **H1 门禁（通用）**：harness 二进制必须真的引用目标库的符号。
-    ///
-    /// 2026-11-24 实测的 P0：四个 harness 只 include 依赖引擎的头、只调引擎 API，
-    /// 链接器按需语义把目标静态库的成员全部丢弃 —— 整轮 fuzz 一行目标代码都没执行，
-    /// 计数器规模也只有引擎的量级（38,549 vs 目标的 274,117）。
-    ///
-    /// 判据不写库名：取 `facts.libs` 里归档定义的符号集，与二进制的定义/未定义
-    /// 符号取交集；交集为 0 说明"目标库没被链进来"，直接判失败（不许静默跑一轮）。
-    async fn check_target_linkage(
-        &self,
-        binary: &std::path::Path,
-        libs: &[std::path::PathBuf],
-    ) -> Result<(), String> {
-        if libs.is_empty() {
-            return Ok(()); // 没有静态库形态（动态库目标）：无从判定，不阻断
-        }
-        // 目标库导出的符号（每个 .a 只扫一次；失败就跳过该库，不阻断）
-        let mut target: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for lib in libs {
-            let out = self
-                .runner
-                .run(&crate::tool::ShellSpec {
-                    command: format!(
-                        "nm --defined-only '{}' 2>/dev/null | awk '{{print $NF}}' | sort -u",
-                        lib.display()
-                    ),
-                    cwd: self.sb.src_root().to_path_buf(),
-                    timeout: std::time::Duration::from_secs(120),
-                })
-                .await;
-            if let Ok(o) = out {
-                for line in o.render().lines() {
-                    let sym = line.trim();
-                    if !sym.is_empty() && !sym.starts_with('.') {
-                        target.insert(sym.to_string());
-                    }
-                }
-            }
-        }
-        if target.is_empty() {
-            return Ok(());
-        }
-        let bin_out = self
-            .runner
-            .run(&crate::tool::ShellSpec {
-                command: format!(
-                    "nm '{}' 2>/dev/null | awk '{{print $NF}}' | sort -u",
-                    binary.display()
-                ),
-                cwd: self.sb.src_root().to_path_buf(),
-                timeout: std::time::Duration::from_secs(120),
-            })
-            .await
-            .map_err(|e| format!("H1 门禁：无法读取二进制符号（{e}）"))?;
-        let hits = bin_out
-            .render()
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| target.contains(*l))
-            .count();
-        if hits == 0 {
-            return Err(format!(
-                "H1 门禁：harness 二进制没有引用任何目标库符号（目标库 {} 个导出符号，交集 0）。\
-                 说明 harness 只用了依赖/引擎的 API，目标静态库的成员被链接器按需丢弃，\
-                 这一轮的 fuzz 不会执行目标代码。请让 harness 走目标的真实入口。",
-                target.len()
-            ));
-        }
-        Ok(())
-    }
-
     async fn probe_link(&self, libs: &[std::path::PathBuf]) -> Result<(), String> {
         // 现读 facts：Builder 刚写完它，链接参数与编译器都从这里来。
         let facts = facts_from_dir(self.sb.src_root(), None);
