@@ -10039,12 +10039,20 @@ impl RoundDispatcher {
         );
         // **真推导**（2026-11-23 审计）：执行器派活超时是"真正会砍 campaign 的那个数"，
         // 看门狗窗口要比它更大才有意义（否则看门狗先杀，派活超时永远轮不到）。
-        let budget_secs = executor_dispatch_secs(
-            self.cfg.budget.as_ref(),
-            self.cfg.campaign_budget_s,
-            self.cfg.slices,
-        )
-        .saturating_add(coverage_budget_secs(300));
+        // **ADR-0001 Phase 1**：driver 导出的本轮截止是唯一事实源；
+        // 没有导出（例如直接跑 `agent-round`）才退回本地推导。
+        let budget_secs = std::env::var("FF_ROUND_DEADLINE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| {
+                executor_dispatch_secs(
+                    self.cfg.budget.as_ref(),
+                    self.cfg.campaign_budget_s,
+                    self.cfg.slices,
+                )
+                .saturating_add(coverage_budget_secs(300))
+            });
         if let Err(e) = write_allowance(&allowance_path, budget_secs, "campaign") {
             // 写不进去 = 看门狗按默认 600s 判，长 campaign 会被误杀：必须可见
             tracing::warn!(error = %e, "campaign 阶段额度写入失败（看门狗仍按默认阈值）");

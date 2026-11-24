@@ -112,6 +112,12 @@ pub fn counters_total(stderr: &str) -> u64 {
     0
 }
 
+/// 派活侧余量（harness/编译/triage 的粗估），供 `executor_dispatch_secs` 使用。
+pub const DISPATCH_MARGIN_SECS: u64 = 1_800;
+
+/// 轮级安全余量（估计错误的显式缓冲），供 `WallBudget::round_deadline` 使用。
+pub const ROUND_MARGIN_SECS: u64 = 300;
+
 /// 本轮墙钟预算：**唯一允许出现"秒"的推导入口**。
 ///
 /// 现状只做加总与自检；Phase 1 会让 `campaign_driver::round_timeout` 与

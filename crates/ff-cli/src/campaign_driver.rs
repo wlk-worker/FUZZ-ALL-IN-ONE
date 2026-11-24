@@ -489,7 +489,23 @@ fn round_timeout_secs(fuzz_secs: u64, k: u32) -> u64 {
     let k = k.max(1) as u64;
     let global = (fuzz_secs / 4).min(180).max(1);
     let per_sp = fuzz_secs.saturating_sub(global) / k;
-    global.saturating_add(per_sp).saturating_add(3600).max(90 * 60)
+    let wall = ff_core::policy::wall_from_round(fuzz_secs, global, k as u32);
+    let _ = per_sp;
+    // **单一事实源**（ADR-0001 Phase 1）：轮截止 = fuzz 墙钟 + 非 fuzz 开销 + 余量，
+    // 由 `WallBudget` 一处算；driver 只把这个数导出给子进程（见 run 里的 set_var）。
+    let budget = ff_core::policy::WallBudget {
+        fuzz_wall: wall,
+        overhead: 600,
+        coverage: 1_800,
+        margin: ff_core::policy::ROUND_MARGIN_SECS,
+    };
+    budget.round_deadline().max(90 * 60)
+}
+
+/// 把"本轮截止"导出给子进程：agent-round 的派活超时与阶段额度都读它，
+/// 不再各写一套 `+1800` / `+480`（ADR-0001 I1/I2）。
+pub fn round_deadline_secs(fuzz_secs: u64, k: u32) -> u64 {
+    round_timeout_secs(fuzz_secs, k)
 }
 
 /// 让子进程自己当进程组组长（`pgid == pid`）。
@@ -1386,6 +1402,11 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // driver 侧按 TU 数推导出 1800s，但以前只写日志，agent-round 拿到的是
         // 自己那套 480s/300s 默认值 → 命令还在跑，派活侧先判死（7/7 轮实测）。
         let cov_secs = coverage_timeout(&out, &work_src).as_secs().to_string();
+        // 同一个来源导出给子进程：派活超时/阶段额度都读它，不再各写 +1800 / +480。
+        std::env::set_var(
+            "FF_ROUND_DEADLINE_SECS",
+            round_deadline_secs(args.fuzz_secs, args.k).to_string(),
+        );
         std::env::set_var("FF_COVERAGE_TIMEOUT_SECS", &cov_secs);
         let frozen_env: Vec<(&str, String)> = frozen_denominator
             .iter()
@@ -3731,7 +3752,11 @@ fn unplateaued_slots(out: &Path) -> Option<String> {
     let mut bad: Vec<String> = Vec::new();
     for (id, verdict) in map {
         let s = verdict.as_str().unwrap_or("unmeasured");
-        if !s.starts_with("saturated") {
+        // **只有"还在长"才算未收敛**（2026-11-24，ADR-0001 Phase 3）：
+        // `insufficient(...)` 是**样本量不足**（例如片太短、或 exec/s 太低），
+        // 它与"这轮质量不合格"是两件事。旧实现把两者一起判 `plateau_unreached`，
+        // 于是 C 目标（`FF_REQUIRE_PLATEAU=1` 默认开）**结构上不可能写出 complete**。
+        if s.starts_with("improving") {
             bad.push(format!("{id}={s}"));
         }
     }
@@ -4305,9 +4330,37 @@ mod tests {
     /// 旧公式 `fuzz×(2k+2)+45min` 在 k=4、fuzz=28260 时给出 78.5 小时，
     /// 等于"每轮 fuzz 上限"没有任何机制执行。
     #[test]
+    /// 回归（2026-11-24，Phase 3）：`insufficient` 不能被当成"未收敛"。
+    /// 它是样本不足（片太短/exec/s 太低），与"这轮质量不合格"是两件事；
+    /// 旧实现把两者一起判 `plateau_unreached`，导致 C 目标结构上不可能 complete。
+    #[test]
+    fn insufficient_slot_is_not_plateau_unreached() {
+        let d = std::env::temp_dir().join(format!("ff_plat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::write(
+            d.join("state/plateau.json"),
+            r#"{"0001":"saturated(zero-growth)","0002":"insufficient(one-slice)","0003":"improving(new-edges)"}"#.as_bytes(),
+        )
+        .unwrap();
+        let bad = super::unplateaued_slots(&d).expect("0003 还在长，必须报未收敛");
+        assert!(bad.contains("0003"), "{bad}");
+        assert!(!bad.contains("0002"), "insufficient 不得算未收敛：{bad}");
+        assert!(!bad.contains("0001"), "{bad}");
+        // 全是 saturated / insufficient → 不算未收敛
+        std::fs::write(
+            d.join("state/plateau.json"),
+            r#"{"0001":"saturated(x)","0002":"insufficient(y)"}"#.as_bytes(),
+        )
+        .unwrap();
+        assert!(super::unplateaued_slots(&d).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn round_timeout_tracks_wall_clock_not_2k_plus_2() {
-        // k=4, fuzz=28260 → wall = 180 + 7020 = 7200 → +3600 = 10800s = 3h
-        assert_eq!(super::round_timeout_secs(28_260, 4), 10_800);
+        // k=4, fuzz=28260 → wall=7200；WallBudget: 7200 + 600 + 1800 + 300 = 9,900s
+        assert_eq!(super::round_timeout_secs(28_260, 4), 9_900);
         // 旧公式会给出 28260*10+2700 = 285300s（79h）——必须远离这个量级
         assert!(super::round_timeout_secs(28_260, 4) < 285_300 / 10);
         // 小预算也保底 90 分钟（harness+coverage 要留够）
