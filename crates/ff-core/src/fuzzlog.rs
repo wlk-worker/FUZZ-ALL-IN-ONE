@@ -333,6 +333,36 @@ mod tests {
 /// 通用实现：先找 `runtime error:` / `ERROR: AddressSanitizer` 行，
 /// 再从中抽出最后一个 `路径:行` 形状的 token（路径可含 `/` `-` `_` `.`）。
 /// 抽不到返回 `None`（调用方按"未知"处理，不要因此停掉任何东西）。
+/// 剥掉 ANSI 颜色控制序列（`ESC[31m`、`ESC[0m` 等，含 CSI 与其它 ESC 序列）。
+///
+/// 2026-11-24 实测：带颜色的 ASan 报告让站点被记成 `\u001b[0mmedia_tools/x.c:1826`。
+/// 这个字符串被当**键**用（同站点连撞计数、`crash_sites.jsonl` 跨轮去重、
+/// repair anchor）：带码与不带码会被当成两个不同站点 → 去重/连撞上限失效。
+/// 在提取层统一清洗一次，所有消费方自动变干净。
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                // CSI：吞到终止字节（0x40..=0x7E）
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if ('@'..='~').contains(&c2) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // 其它 ESC 序列：吞掉后一个字符
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn first_site(text: &str) -> Option<String> {
     // 抽 token 里的第一个 `路径:数字` 片段（`file:line`），
     // 支持 `file:line:col:` 与 `#0 ... in fn file:line:col` 两种形态。
@@ -358,13 +388,15 @@ pub fn first_site(text: &str) -> Option<String> {
         None
     }
     for line in text.lines() {
-        let marker = line.contains("runtime error:")
-            || line.contains("ERROR: AddressSanitizer")
-            || line.trim_start().starts_with("#0 ");
+        // 先剥颜色码再判定与抽取：否则站点键里会粘 `\u001b[0m`（见 strip_ansi 注释）。
+        let clean = strip_ansi(line);
+        let marker = clean.contains("runtime error:")
+            || clean.contains("ERROR: AddressSanitizer")
+            || clean.trim_start().starts_with("#0 ");
         if !marker {
             continue;
         }
-        if let Some(site) = site_in_line(line) {
+        if let Some(site) = site_in_line(&clean) {
             return Some(site);
         }
     }
@@ -375,6 +407,23 @@ pub fn first_site(text: &str) -> Option<String> {
 #[cfg(test)]
 mod first_site_tests {
     use super::*;
+
+/// 2026-11-24 回归：带 ANSI 颜色的报告必须与无颜色版本抽出**同一个**站点。
+    #[test]
+    fn strips_ansi_escapes_from_sites() {
+        // UBSan 形态：颜色码粘在站点前面，行内含 "runtime error:"
+        let colored =
+            "\u{1b}[0mmedia_tools/mpeg2_ps.c:1826:48: \u{1b}[0mruntime error: division by zero\n";
+        assert_eq!(first_site(colored).as_deref(), Some("media_tools/mpeg2_ps.c:1826"));
+        let plain = "media_tools/mpeg2_ps.c:1826:48: runtime error: division by zero\n";
+        assert_eq!(first_site(colored), first_site(plain), "颜色码不得改变站点键");
+        // ASan 彩色行：ERROR: 前有颜色码也要能识别
+        let asan = "\u{1b}[1m\u{1b}[31m==12==ERROR: AddressSanitizer: FPE on unknown address\u{1b}[0m\n    #0 0x1 in mpeg2ps_binary_seek /src/media_tools/mpeg2_ps.c:1826:48\n";
+        assert_eq!(
+            first_site(asan).as_deref(),
+            Some("/src/media_tools/mpeg2_ps.c:1826")
+        );
+    }
 
     #[test]
     fn extracts_ubsan_and_asan_sites() {
