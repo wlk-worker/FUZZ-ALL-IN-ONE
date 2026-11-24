@@ -1429,7 +1429,11 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         // 这里在同一片内重跑，把"没花完的时间"继续用掉（上限 3 次续跑，防同一确定性
         // crash 无限重放）；语料/归因口径完全不变（还是这一片、这一份 corpus）。
         let mut remaining = slice_duration;
+        // 本片累计耗时（含崩退重启的每一轮）：样本里的 elapsed_real_secs 必须是它，
+        // 不是最后一次运行的 `out.duration`（2026-11-24 实测：0001 首片记成 0）。
+        let mut slice_spent = Duration::ZERO;
         let mut out = run_command(&cmd_with_duration(&cmd, &slice_spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
+        slice_spent += out.duration;
         let mut restarts = 0u32;
         // 续跑策略（2026-11-22 评审）：固定 3 次会把 148s 的片啃成 ~37s（ETR 0.18），
         // "每片第 1 次执行就崩"的形态更是只用掉 0.6%。改成：
@@ -1491,6 +1495,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 "本片崩溃早退：把剩余时间还给同一片（不换片、不换 corpus）"
             );
             out = run_command(&cmd_with_duration(&cmd, &slice_spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
+            slice_spent += out.duration;
         }
         slices_run += 1;
         spent_total += out.duration;
@@ -1611,7 +1616,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 // **实测耗时**，不是计划时长（2026-11-24 实测）：崩退/续跑会让它
                 // 远小于 slice_duration，用计划值会把"出洞多、崩得多、早退多"的槽
                 // 的边际率系统性低估。
-                elapsed_real_secs: out.duration.as_secs(),
+                elapsed_real_secs: slice_spent.as_secs(),
                 binary_sha: spec.identity.clone(),
                 fork: eff_fork,
                 peak_rss_kb,
@@ -1696,6 +1701,33 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                     }
                     break;
                 }
+            }
+        }
+
+        // **artifact 上限（片末对账）**：旧检查挂在"进程非 0 退出"分支上，
+        // fork 模式（-ignore_crashes=1000）跑满时间正常退出 → 上限从未生效
+        // （2026-11-24 实测：0001 槽两片写了 6 万+ 个 crash-*，上限 64 形同虚设）。
+        if let Some(cap) = artifact_cap() {
+            let n = crash_artifacts_in(&spec.artifact_root);
+            if n > cap {
+                tracing::warn!(
+                    harness = %spec.id,
+                    slice,
+                    artifacts = n,
+                    cap,
+                    "artifact 超上限（大概率在反复撞同一个崩溃）→ 停止该 lane"
+                );
+                if let Some(state) = spec.log_dir.ancestors().nth(3).map(|p| p.join("state")) {
+                    let _ = std::fs::create_dir_all(&state);
+                    let _ = std::fs::write(
+                        state.join(format!("artifact_cap_{}.json", spec.id)),
+                        format!(
+                            "{{\"harness\":\"{}\",\"slice\":{},\"artifacts\":{},\"cap\":{}}}\n",
+                            spec.id, slice, n, cap
+                        ),
+                    );
+                }
+                break;
             }
         }
 
@@ -2984,6 +3016,15 @@ mod plateau_v2_tests {
         let v = judge_plateau(&[s(100, 1_000_000, 10), bad, bad]);
         assert!(matches!(v, PlateauVerdict::Insufficient(_)), "实际 {v:?}");
     }
+}
+
+/// 每槽 artifact 上限（`FF_MAX_ARTIFACTS_PER_SLOT`，默认 64，0 = 关闭）。
+fn artifact_cap() -> Option<u64> {
+    let cap: u64 = std::env::var("FF_MAX_ARTIFACTS_PER_SLOT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    (cap > 0).then_some(cap)
 }
 
 /// fork 父进程统计行的崩溃累计数：取文本里**最后一条** `oom/timeout/crash: X/Y/Z` 的 Z。
