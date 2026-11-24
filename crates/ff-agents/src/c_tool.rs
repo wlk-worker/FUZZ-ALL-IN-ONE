@@ -396,12 +396,85 @@ impl Tool for CompileCHarnessTool {
             )));
         }
 
+        // **H1 门禁**（2026-11-24 实测 P0）：编译成功 ≠ 目标库被链进来。
+        // 静态库按需语义会把"没被引用的成员"全部丢弃；那一轮的 harness 只调依赖引擎的
+        // API，`nm --defined-only` 里目标符号 0 个 → 整轮 fuzz 一行目标代码都没执行。
+        if let Some(need) = link_floor() {
+            let hits = target_symbol_hits(&self.sb, &self.runner, &binary_path, &self.facts).await;
+            if let Some((got, total)) = hits {
+                if got < need {
+                    return Err(ToolError::new(format!(
+                        "H1 门禁：harness 没有链进目标库（目标库 {total} 个导出符号，二进制只命中 {got} 个，要求 ≥ {need}）。                         说明 harness 只用了依赖/引擎的 API；静态库成员被链接器按需丢弃，\
+                         这一轮 fuzz 不会执行目标代码。请改用目标库的真实入口。"
+                    )));
+                }
+            }
+        }
+
         Ok(format!(
             "编译成功：{}\n{}",
             binary_path.display(),
             out.render()
         ))
     }
+}
+
+/// H1 门禁阈值：二进制至少命中多少个"目标库导出符号"。
+///
+/// 为什么是 100（2026-11-24 实测）：实测两类的量级差 3 个数量级 ——
+/// 只链引擎的 harness 命中 0 个；真正走目标入口的命中 4,442 个。
+/// 阈值可用 `FF_TARGET_LINK_FLOOR` 覆盖，`0` = 关闭该门禁。
+fn link_floor() -> Option<usize> {
+    std::env::var("FF_TARGET_LINK_FLOOR")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| if n == 0 { None } else { Some(n) })
+        .unwrap_or(Some(100))
+}
+
+/// 统计二进制命中的目标库导出符号数：返回 `(命中, 目标库导出符号总数)`。
+async fn target_symbol_hits(
+    sb: &FileSandbox,
+    runner: &Arc<dyn CommandRunner>,
+    binary: &std::path::Path,
+    facts: &BuildFacts,
+) -> Option<(usize, usize)> {
+    let libs = facts.libs.clone();
+    if libs.is_empty() {
+        return None; // 动态库/无归档：无从判定，不阻断
+    }
+    let mut target: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for lib in &libs {
+        let spec = crate::tool::ShellSpec {
+            command: format!("nm --defined-only '{}' 2>/dev/null | awk '{{print $NF}}'", lib.display()),
+            cwd: sb.src_root().to_path_buf(),
+            timeout: std::time::Duration::from_secs(180),
+        };
+        if let Ok(o) = runner.run(&spec).await {
+            for line in o.render().lines() {
+                let sym = line.trim();
+                if !sym.is_empty() && !sym.starts_with('.') {
+                    target.insert(sym.to_string());
+                }
+            }
+        }
+    }
+    if target.is_empty() {
+        return None;
+    }
+    let spec = crate::tool::ShellSpec {
+        command: format!("nm '{}' 2>/dev/null | awk '{{print $NF}}'", binary.display()),
+        cwd: sb.src_root().to_path_buf(),
+        timeout: std::time::Duration::from_secs(180),
+    };
+    let bin = runner.run(&spec).await.ok()?;
+    let hits = bin
+        .render()
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| target.contains(*l))
+        .count();
+    Some((hits, target.len()))
 }
 
 /// `run_and_check_build_script`：跑插桩构建脚本，并验证「真的插桩了」。
