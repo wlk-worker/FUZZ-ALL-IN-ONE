@@ -51,6 +51,16 @@ pub struct LaneSample {
     /// 实测耗时（不是计划时长；崩退/续跑会让它远小于 planned）。
     #[serde(default)]
     pub elapsed_real_secs: u64,
+    /// harness 源码 sha256（前 16 位）。**跨轮身份键**：lane 名（"0001"）每轮指向
+    /// 不同代码，只有 sha 相同的历史样本才能用于本轮的拒绝/加权判定（2026-11-24 B'）。
+    #[serde(default)]
+    pub binary_sha: String,
+    /// 本片实际 fork worker 数（0/1 = 单进程）。审计与"审计席归一化"用。
+    #[serde(default)]
+    pub fork: u32,
+    /// 本片实测峰值 RSS（KB），下一轮 fork 调速器的输入。
+    #[serde(default)]
+    pub peak_rss_kb: u64,
 }
 
 
@@ -294,10 +304,24 @@ pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Alloca
         }
         grants.push(Grant { lane: lane.clone(), wall, expect_edges: *w * (share as f64) });
     }
+    // **公平护栏**（2026-11-24 安全线 S9）：权重无上限 + 等比收缩会压破地板 →
+    // 一个高边率 lane 能把挑战者饿到 120s，选择压消失。三条一起：
+    // ① 硬地板 = max(MIN_USEFUL_WINDOW, fair/4)；② 收缩后重新夹回地板；
+    // ③ max/min ≤ 4（超出的削平，宁可少花预算也不内定赢家）。
+    let floor = (budget / n / 4).max(MIN_USEFUL_WINDOW_SECS).min(budget / n);
+    for g in grants.iter_mut() {
+        g.wall = g.wall.max(floor);
+    }
     let sum: u64 = grants.iter().map(|g| g.wall).sum();
     if sum > budget && sum > 0 {
         for g in grants.iter_mut() {
-            g.wall = (g.wall as u128 * budget as u128 / sum as u128) as u64;
+            g.wall = ((g.wall as u128 * budget as u128 / sum as u128) as u64).max(floor);
+        }
+    }
+    if let Some(min_wall) = grants.iter().map(|g| g.wall).min() {
+        let cap = min_wall.saturating_mul(4);
+        for g in grants.iter_mut() {
+            g.wall = g.wall.min(cap);
         }
     }
     Allocation { budget, grants, denied }
@@ -386,6 +410,9 @@ mod tests {
             entered_fuzz_loop: true,
             artifacts_new: 0,
             elapsed_real_secs: secs,
+            binary_sha: String::new(),
+            fork: 1,
+            peak_rss_kb: 0,
         }
     }
 
@@ -402,6 +429,9 @@ mod tests {
             entered_fuzz_loop: entered,
             artifacts_new: 0,
             elapsed_real_secs: secs,
+            binary_sha: String::new(),
+            fork: 1,
+            peak_rss_kb: 0,
         };
         // 实测：global 3,475 exec/s、60s 拿到 3,074 边；sp-0001 464 exec/s；
         // sp-0002 0 execs（LSan 在回放阶段就杀进程）
@@ -444,6 +474,9 @@ mod tests {
             execs, edges_new: edges, features_new: 0, corpus_files: 0,
             counters_total: 38_549, covered: 38_089, replay_secs: 0,
             entered_fuzz_loop: true, artifacts_new: arts, elapsed_real_secs: 1755,
+            binary_sha: String::new(),
+            fork: 1,
+            peak_rss_kb: 0,
         };
         let samples = vec![
             mk(global.clone(), 600_000, 3_000, 0),
@@ -576,5 +609,57 @@ mod acceptance_fixes_2026_11_24 {
                 g.wall
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod acceptance_fixes_fairness {
+    use super::*;
+
+    fn sample(lane: &str, edges: u64, secs: u64) -> LaneSample {
+        LaneSample {
+            round: 1,
+            lane: LaneId::Sp { harness: lane.into() },
+            slice: 0,
+            planned_secs: secs,
+            elapsed_secs: secs,
+            execs: 100_000,
+            edges_new: edges,
+            features_new: edges,
+            corpus_files: 10,
+            counters_total: 1_000_000,
+            covered: edges,
+            replay_secs: 0,
+            entered_fuzz_loop: true,
+            artifacts_new: 0,
+            elapsed_real_secs: secs,
+            binary_sha: String::new(),
+            fork: 1,
+            peak_rss_kb: 0,
+        }
+    }
+
+    /// S9 回归：一个数量级更强的 lane 不许把挑战者饿死。
+    #[test]
+    fn allocate_keeps_challengers_alive() {
+        let lanes = vec![
+            LaneId::Sp { harness: "0001".into() },
+            LaneId::Sp { harness: "0002".into() },
+            LaneId::Sp { harness: "0003".into() },
+            LaneId::Sp { harness: "0004".into() },
+        ];
+        let samples = vec![
+            sample("0001", 100_000, 1_000), // eta=100/s，碾压级
+            sample("0002", 1_000, 1_000),
+            sample("0003", 1_000, 1_000),
+            sample("0004", 1_000, 1_000),
+        ];
+        let a = allocate(10_000, &lanes, &samples);
+        assert!(a.denied.is_empty(), "健康 lane 不得被拒: {:?}", a.denied);
+        let walls: Vec<u64> = a.grants.iter().map(|g| g.wall).collect();
+        let min = *walls.iter().min().unwrap();
+        let max = *walls.iter().max().unwrap();
+        assert!(min >= 625, "挑战者地板 fair/4=625，实际 {walls:?}");
+        assert!(max <= min * 4, "比值超过 4:1（内定赢家）: {walls:?}");
     }
 }

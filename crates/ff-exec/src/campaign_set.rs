@@ -51,6 +51,15 @@ pub struct CampaignSpec {
     pub independent_corpus: bool,
     /// 可选 execs 上限（写成 `-runs=N`）；None = 只按 `-max_total_time` 收口。
     pub max_execs: Option<u64>,
+    /// 显式下发的 `-rss_limit_mb`（P-3）。None = 回退 `FF_FUZZ_RSS_MB`。
+    /// **必须由编排层按实测 RSS 推导后填入**：默认不传时聚合内存先耗尽，
+    /// 内核 OOM killer 直接 SIGKILL，来不及写 `oom-` artifact = 崩溃输入永久丢失。
+    pub rss_limit_mb: Option<u64>,
+    /// harness 源码 sha256（前 16 位）——跨轮身份键，写进 `LaneSample.binary_sha`。
+    pub identity: String,
+    /// 每 lane 的内存预算（MB）。Some 时本 lane 的 fork 数由**实测 RSS**逐片推导：
+    /// 首片 N=1 探测，之后 N = clamp(预算/实测RSS, 1, fork)。None = 用 `fork` 固定值。
+    pub auto_fork_budget_mb: Option<u64>,
 }
 
 impl CampaignSpec {
@@ -77,6 +86,9 @@ impl CampaignSpec {
             fork: 0,
             independent_corpus: true,
             max_execs: None,
+            rss_limit_mb: None,
+            identity: String::new(),
+            auto_fork_budget_mb: None,
         }
     }
 
@@ -102,16 +114,37 @@ impl CampaignSpec {
         self
     }
 
-    /// 显式独立 corpus（SP 路径）：清掉 fork 请求。
+    /// 显式独立 corpus（SP 路径）。
+    ///
+    /// **B'（2026-11-24）**：不再清掉 fork 请求 —— fork 数与"语料是否独立"无关，
+    /// 而是由内存调速器（`ff_core::fork_plan`）逐 lane 推导。旧行为是
+    /// `-fork` 被 `!independent_corpus` 硬挡住，导致 B' 静默退化成 4 路单进程。
     pub fn independent(mut self) -> Self {
         self.independent_corpus = true;
-        self.fork = 0;
         self
     }
 
     /// 可选 execs 上限（SP 的短预算）。
     pub fn max_execs(mut self, n: u64) -> Self {
         self.max_execs = Some(n);
+        self
+    }
+
+    /// 显式 `-rss_limit_mb`（P-3 红线：不传 = 内核 OOM 杀进程且丢证据）。
+    pub fn rss_limit_mb(mut self, mb: u64) -> Self {
+        self.rss_limit_mb = Some(mb.max(256));
+        self
+    }
+
+    /// 跨轮身份键（harness 源码哈希）。
+    pub fn identity(mut self, sha: impl Into<String>) -> Self {
+        self.identity = sha.into();
+        self
+    }
+
+    /// 每 lane 内存预算：开则 fork 数由实测 RSS 逐片推导（B' 默认路径）。
+    pub fn auto_fork_budget_mb(mut self, mb: u64) -> Self {
+        self.auto_fork_budget_mb = Some(mb.max(256));
         self
     }
 }
@@ -1169,7 +1202,10 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     if max_len > 0 {
         args.push(format!("-max_len={max_len}"));
     }
-    let rss_mb = env_u64("FF_FUZZ_RSS_MB", 0);
+    // **P-3 红线**：优先用编排层按实测 RSS 推导出的上限（1.5×实测），
+    // 让 libFuzzer 自己在内核介入前停下来并写 `oom-` artifact；否则聚合内存
+    // 先耗尽 → 内核 SIGKILL 随机杀 worker → 崩溃输入永久丢失、无法审计。
+    let rss_mb = spec.rss_limit_mb.unwrap_or_else(|| env_u64("FF_FUZZ_RSS_MB", 0));
     if rss_mb > 0 {
         args.push(format!("-rss_limit_mb={rss_mb}"));
     }
@@ -1205,8 +1241,10 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     if std::env::var("FF_STDERR_QUIET").map(|v| v != "0").unwrap_or(false) {
         args.push("-close_fd_mask=2".to_string());
     }
-    // fork 只在全局共享 corpus 层、且 N>1 时出现；SP/独立 corpus 一律没有。
-    if !spec.independent_corpus && spec.fork > 1 {
+    // **B'（2026-11-24）**：fork 与"是否共享 corpus"解耦 —— 任何 lane 只要 N>1
+    // 就下发 `-fork`。旧条件 `!spec.independent_corpus` 会让 B' 静默退化成单进程
+    // （安全线 S1：无告警、照常判 measured）。
+    if spec.fork > 1 {
         args.push(format!("-fork={}", spec.fork));
         // 全局层共享 corpus 一旦命中 crash 就整体退出，720s 预算直接作废
         // （tiff-1 实测 r3 只跑 26s、r4 只有 615 execs）。fork 模式下让父进程继续，
@@ -1329,12 +1367,39 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         .unwrap_or(usize::MAX);
     condense_hot_corpus(&spec.corpus, hot_cap);
 
+    // **P-7 守恒对账**（2026-11-24 验收 M5）：fork 父进程累计报告的崩溃次数
+    // 与磁盘上真实出现的 `crash-*` 文件数对不上 = 证据正在丢失，必须熔断。
+    let mut reported_crashes_total: u64 = 0;
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
         let artifacts_before_slice = crash_artifacts_in(&spec.artifact_root);
         // 本片起点：`coverage`/`features` 此时还是上一片的末值。
         let cov_before = coverage;
         let ft_before = features;
+        // **B' fork 调速**（2026-11-24）：给了内存预算时首片 N=1 探测实测 RSS，
+        // 之后按 预算/实测RSS 推导 —— 本机 15GB 装不下"4 路 × fork=8"（32 进程≈15.7GB），
+        // 硬开必触发内核 OOM 且丢证据。
+        let mut eff_fork = spec.fork;
+        let mut eff_rss_mb = spec.rss_limit_mb;
+        if let Some(budget_mb) = spec.auto_fork_budget_mb {
+            let cap = spec.fork.max(1).min(8);
+            if peak_rss_kb == 0 {
+                eff_fork = 1; // 探测片：只开 1 个进程量饭量
+            } else {
+                let seen_mb = (peak_rss_kb / 1024).max(1);
+                eff_fork = ((budget_mb / seen_mb).max(1) as u32).min(cap);
+            }
+            let base_mb = if peak_rss_kb > 0 {
+                (peak_rss_kb / 1024).max(1)
+            } else {
+                600
+            };
+            // P-3：留 1.5× 余量，让 libFuzzer 先于内核自尽并写出 `oom-` artifact。
+            eff_rss_mb = Some((base_mb * 3 / 2).max(512));
+        }
+        let mut slice_spec = spec.clone();
+        slice_spec.fork = eff_fork;
+        slice_spec.rss_limit_mb = eff_rss_mb;
         let stdout_log = log_dir.join(format!("slice_{slice}.stdout.log"));
         let stderr_log = log_dir.join(format!("slice_{slice}.stderr.log"));
         let bin = spec.binary.to_string_lossy().to_string();
@@ -1354,7 +1419,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         };
         // libFuzzer 参数（含 corpus 位置参数、artifact 前缀、-max_total_time…）
         // 必须在这里拼好；续跑只改时长（见下面的 cmd_with_duration）。
-        for arg in fuzz_argv(&spec) {
+        // 用本片的 `slice_spec`（fork/rss 已按实测调速），不是全局 spec。
+        for arg in fuzz_argv(&slice_spec) {
             cmd = cmd.arg(arg);
         }
         // **崩溃早退要把时间还给这一片**（2026-11-21 实测）：libFuzzer 非 fork 模式
@@ -1363,7 +1429,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         // 这里在同一片内重跑，把"没花完的时间"继续用掉（上限 3 次续跑，防同一确定性
         // crash 无限重放）；语料/归因口径完全不变（还是这一片、这一份 corpus）。
         let mut remaining = slice_duration;
-        let mut out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
+        let mut out = run_command(&cmd_with_duration(&cmd, &slice_spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
         let mut restarts = 0u32;
         // 续跑策略（2026-11-22 评审）：固定 3 次会把 148s 的片啃成 ~37s（ETR 0.18），
         // "每片第 1 次执行就崩"的形态更是只用掉 0.6%。改成：
@@ -1424,7 +1490,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 remaining_secs = remaining.as_secs(),
                 "本片崩溃早退：把剩余时间还给同一片（不换片、不换 corpus）"
             );
-            out = run_command(&cmd_with_duration(&cmd, &spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
+            out = run_command(&cmd_with_duration(&cmd, &slice_spec, remaining), Some(&stdout_log), Some(&stderr_log)).await?;
         }
         slices_run += 1;
         spent_total += out.duration;
@@ -1453,6 +1519,48 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         if let Some(v) = last_metric(&combined, "ft:") {
             features = Some(v);
         }
+        // 本片峰值 RSS 先落账（下面 sample 要写它；末尾那条 max 更新保持幂等）。
+        if let Some(v) = last_stat(&combined, "peak_rss_mb") {
+            peak_rss_kb = peak_rss_kb.max(v.saturating_mul(1024));
+        }
+        // **M4（2026-11-24 验收实测）**：fork 模式下父进程报的 `cov:` 是"job 累积计数"，
+        // 不是覆盖并集（实测同一 corpus：单进程 3,559 vs fork=8 21,277，虚高 6×；
+        // 生产账本里真覆盖 3,852 却记了 26,359）。决策（边率/plateau/ETR/分配）绝不能
+        // 吃这个数 —— fork 片的覆盖一律用**单进程 `-runs=0` 回放**测真实并集，
+        // 顺带把这次回放的耗时记进 `replay_secs`（M3：回放税从此不再恒 0）。
+        let mut replay_secs = 0u64;
+        if eff_fork > 1 {
+            let mut mcmd = if let Some(sa) = setarch_path() {
+                let mut c = CommandSpec::new(sa.to_string(), &spec.cwd)
+                    .timeout(Duration::from_secs(600));
+                c = c.arg("-R".to_string());
+                c.arg(spec.binary.to_string_lossy().into_owned())
+            } else {
+                CommandSpec::new(spec.binary.to_string_lossy().into_owned(), &spec.cwd)
+                    .timeout(Duration::from_secs(600))
+            };
+            mcmd = mcmd.arg("-runs=0".to_string());
+            mcmd = mcmd.arg(spec.corpus.to_string_lossy().into_owned());
+            let mlog = log_dir.join(format!("slice_{slice}.measure.log"));
+            let mstdout = log_dir.join(format!("slice_{slice}.measure.stdout.log"));
+            match run_command(&mcmd, Some(&mstdout), Some(&mlog)).await {
+                Ok(mout) => {
+                    replay_secs = mout.duration.as_secs();
+                    let mtext = read_tail(&mlog, 256 * 1024).unwrap_or_default();
+                    if let Some(v) = last_metric(&mtext, "cov:") {
+                        coverage = Some(v);
+                    }
+                    if let Some(v) = last_metric(&mtext, "ft:") {
+                        features = Some(v);
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    slice,
+                    error = %e,
+                    "fork 覆盖并集测量失败：本片沿用父进程自报值（该数不可跨 lane 比）"
+                ),
+            }
+        }
 
         // 判据 v2 的观测量：只看本片新增边与 fuzz execs。
         let mut etr_converged = false;
@@ -1461,11 +1569,11 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             let ft_after = features.unwrap_or(0);
             let slice_execs = execs.saturating_sub(execs_before_slice);
             let ok_exit = matches!(out.kind, ProcessKind::Exited(0));
-            let covered_new = cov_after.saturating_sub(cov_before.unwrap_or(cov_after));
+            let covered_new = cov_after.saturating_sub(cov_before.unwrap_or(0));
             slice_stats.push(SliceStat {
                 covered_new,
                 execs: slice_execs,
-                features_new: ft_after.saturating_sub(ft_before.unwrap_or(ft_after)),
+                features_new: ft_after.saturating_sub(ft_before.unwrap_or(0)),
                 valid: ok_exit && coverage.is_some() && slice_execs > 0,
             });
 
@@ -1492,11 +1600,11 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 elapsed_secs: slice_duration.as_secs(),
                 execs: slice_execs,
                 edges_new: covered_new,
-                features_new: ft_after.saturating_sub(ft_before.unwrap_or(ft_after)),
+                features_new: ft_after.saturating_sub(ft_before.unwrap_or(0)),
                 corpus_files: count_files(&spec.corpus).unwrap_or(0),
                 counters_total: ff_core::policy::counters_total(&combined),
                 covered: cov_after,
-                replay_secs: 0,
+                replay_secs,
                 entered_fuzz_loop: slice_execs > 0,
                 artifacts_new: crash_artifacts_in(&spec.artifact_root)
                     .saturating_sub(artifacts_before_slice),
@@ -1504,6 +1612,9 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 // 远小于 slice_duration，用计划值会把"出洞多、崩得多、早退多"的槽
                 // 的边际率系统性低估。
                 elapsed_real_secs: out.duration.as_secs(),
+                binary_sha: spec.identity.clone(),
+                fork: eff_fork,
+                peak_rss_kb,
             };
             // **ETR 早停**（ADR-0001 Phase 2/3）：剩余未覆盖边 / 边际边率 ≤ 阈值
             // 时，继续投钱买不到东西 → 关该 lane，把墙钟还给别的 lane 或提前结束本轮。
@@ -1556,6 +1667,36 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         }
         if let Some(v) = last_stat(&combined, "peak_rss_mb") {
             peak_rss_kb = peak_rss_kb.max(v.saturating_mul(1024));
+        }
+
+        // **P-7 熔断**（2026-11-24 验收 M5 红线）：fork 父进程报崩溃、磁盘上却没有任何
+        // `crash-*` 样本 —— 证据正在丢失。停这一路（其余 lane 不受影响）并落盘告警。
+        if eff_fork > 1 {
+            if let Some(n) = last_fork_crash_count(&combined) {
+                reported_crashes_total = reported_crashes_total.saturating_add(n);
+                let disk = count_crash_files(&spec.artifact_root);
+                if reported_crashes_total >= 3 && disk == 0 {
+                    tracing::error!(
+                        harness = %spec.id,
+                        slice,
+                        reported = reported_crashes_total,
+                        disk,
+                        "守恒律违反：fork 父进程报告了崩溃但磁盘上没有任何 crash-* 样本 → 停止该 lane"
+                    );
+                    if let Some(state) = spec.log_dir.ancestors().nth(3).map(|p| p.join("state"))
+                    {
+                        let _ = std::fs::create_dir_all(&state);
+                        let _ = std::fs::write(
+                            state.join(format!("artifact_conservation_{}.json", spec.id)),
+                            format!(
+                                "{{\"harness\":\"{}\",\"slice\":{},\"reported\":{},\"disk\":{}}}\n",
+                                spec.id, slice, reported_crashes_total, disk
+                            ),
+                        );
+                    }
+                    break;
+                }
+            }
         }
 
         match out.kind {
@@ -2049,6 +2190,9 @@ mod tests {
             fork: 0,
             independent_corpus: true,
             max_execs: None,
+            rss_limit_mb: None,
+            identity: String::new(),
+            auto_fork_budget_mb: None,
         };
         std::env::remove_var("FF_STDERR_QUIET");
         let a = super::fuzz_argv(&spec);
@@ -2620,29 +2764,29 @@ exit 0
 
     /// 只有全局共享 corpus 层才允许 -fork；N>1 才追加。
     #[test]
-    fn fork_only_for_shared_global_layer_and_only_when_n_gt_one() {
+    fn fork_is_decided_by_n_alone_after_bprime() {
         let base = CampaignSpec::new(
             "0001",
             "/bin/fuzz",
             "/work/fuzz",
-            "/work/global/corpus",
-            "/work/global/crashes",
+            "/work/lane/corpus",
+            "/work/lane/crashes",
         )
         .duration(Duration::from_secs(30));
 
-        // 默认独立 corpus：即使 fork 被误设也不追加。
-        let mut misconfigured = base.clone();
-        misconfigured.fork = 8;
-        assert!(
-            !fuzz_argv(&misconfigured).iter().any(|a| a.starts_with("-fork")),
-            "独立 corpus 绝不 fork"
-        );
+        // B'（2026-11-24）：fork 与"语料是否共享"解耦 —— 独立 corpus 的 lane 只要
+        // N>1 就必须拿到 `-fork`（旧实现这里静默退化，是 B' 的 blocker）。
+        let mut forked = base.clone();
+        forked.fork = 8;
+        let argv = fuzz_argv(&forked);
+        assert!(argv.contains(&"-fork=8".to_string()), "独立 corpus 也必须 fork: {argv:?}");
+        assert!(argv.contains(&"-ignore_crashes=1000".to_string()), "{argv:?}");
+        assert_eq!(argv.last().map(String::as_str), Some("/work/lane/corpus"));
 
-        // 显式全局层 + N=8：追加且排在 corpus 前。
-        let global = base.clone().shared_global(8);
-        let argv = fuzz_argv(&global);
-        assert!(argv.contains(&"-fork=8".to_string()), "{argv:?}");
-        assert_eq!(argv.last().map(String::as_str), Some("/work/global/corpus"));
+        // N≤1 时绝不追加（单进程路径保持原样）。
+        let mut single = base.clone();
+        single.fork = 1;
+        assert!(!fuzz_argv(&single).iter().any(|a| a.starts_with("-fork")));
 
         // N=1 / N=0 是关闭，不是 -fork=1。
         for n in [0u32, 1] {
@@ -2682,7 +2826,7 @@ exit 0
 
     /// 显式独立 corpus 的 builder 必须清掉 fork，防止上游把全局模式复制给 SP。
     #[test]
-    fn independent_builder_clears_fork() {
+    fn independent_builder_keeps_fork() {
         let spec = CampaignSpec::new(
             "0004",
             "/bin/fuzz",
@@ -2692,9 +2836,10 @@ exit 0
         )
         .shared_global(8)
         .independent();
-        assert_eq!(spec.fork, 0);
+        // B'：independent() 只声明语料独立，不再清零 fork 请求，argv 也必须带上。
+        assert_eq!(spec.fork, 8);
         assert!(spec.independent_corpus);
-        assert!(!fuzz_argv(&spec).iter().any(|a| a.starts_with("-fork")));
+        assert!(fuzz_argv(&spec).iter().any(|a| a == "-fork=8"));
     }
     /// 全局 fork 层必须忽略已知 crash 继续跑；SP 层绝不能带 ignore_*。
     #[test]
@@ -2838,5 +2983,102 @@ mod plateau_v2_tests {
         bad.valid = false;
         let v = judge_plateau(&[s(100, 1_000_000, 10), bad, bad]);
         assert!(matches!(v, PlateauVerdict::Insufficient(_)), "实际 {v:?}");
+    }
+}
+
+/// fork 父进程统计行的崩溃累计数：取文本里**最后一条** `oom/timeout/crash: X/Y/Z` 的 Z。
+///
+/// 2026-11-24（验收线 M5）实测：60s 的 fork=8 试验里父进程报 `crash: 9`，
+/// `-artifact_prefix` 目录里 0 个文件 —— 账和货对不上（机制未查明）。
+/// 在"误伤零容忍"下按最坏处理：累计报告 ≥3 次而磁盘上从未出现任何 `crash-*`
+/// 即判守恒破，熔断该 lane 并落盘告警（其余 lane 不受影响）。
+pub fn last_fork_crash_count(text: &str) -> Option<u64> {
+    text.lines().rev().find_map(|line| {
+        let idx = line.find("oom/timeout/crash:")?;
+        let rest = &line[idx + "oom/timeout/crash:".len()..];
+        let z = rest.trim().split('/').nth(2)?;
+        z.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+/// 磁盘上 `crash-*` 文件数（守恒对账用；`oom-`/`timeout-`/`leak-` 不计入）。
+pub fn count_crash_files(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("crash-")
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod acceptance_fixes_bprime {
+    use super::*;
+
+    fn spec(fork: u32) -> CampaignSpec {
+        CampaignSpec {
+            id: "0001".into(),
+            binary: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/tmp"),
+            corpus: PathBuf::from("/tmp/corpus"),
+            artifact_root: PathBuf::from("/tmp/crashes"),
+            log_dir: PathBuf::new(),
+            duration: Duration::from_secs(10),
+            slices: 2,
+            dictionary: None,
+            fork,
+            independent_corpus: true,
+            max_execs: None,
+            rss_limit_mb: None,
+            identity: "abc".into(),
+            auto_fork_budget_mb: None,
+        }
+    }
+
+    /// S1 回归：独立 corpus 的 lane 也必须拿到 `-fork`（旧代码在这里静默退化）。
+    #[test]
+    fn independent_corpus_lane_gets_fork() {
+        let a = fuzz_argv(&spec(4));
+        assert!(a.iter().any(|x| x == "-fork=4"), "{a:?}");
+        assert!(a.iter().any(|x| x == "-ignore_crashes=1000"), "{a:?}");
+    }
+
+    /// P-3 回归：spec 推导出的 rss 上限必须真正出现在命令行里。
+    #[test]
+    fn rss_limit_is_pushed_down() {
+        let a = fuzz_argv(&spec(4).rss_limit_mb(768));
+        assert!(a.iter().any(|x| x == "-rss_limit_mb=768"), "{a:?}");
+    }
+
+    #[test]
+    fn independent_builder_keeps_fork() {
+        let s = spec(4).independent();
+        assert_eq!(s.fork, 4, "independent() 不得再清零 fork");
+        assert!(s.independent_corpus);
+    }
+
+    #[test]
+    fn fork_crash_count_parses_last_line() {
+        let text = "oom/timeout/crash: 0/0/1\n...\noom/timeout/crash: 0/1/9\n#done\n";
+        assert_eq!(last_fork_crash_count(text), Some(9));
+        assert_eq!(last_fork_crash_count("no stats here"), None);
+    }
+
+    #[test]
+    fn crash_file_counter_ignores_other_kinds() {
+        let d = std::env::temp_dir().join(format!("ff-crashcount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("crash-aaa"), b"x").unwrap();
+        std::fs::write(d.join("crash-bbb"), b"y").unwrap();
+        std::fs::write(d.join("oom-ccc"), b"z").unwrap();
+        std::fs::write(d.join("README.txt"), b"r").unwrap();
+        assert_eq!(count_crash_files(&d), 2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

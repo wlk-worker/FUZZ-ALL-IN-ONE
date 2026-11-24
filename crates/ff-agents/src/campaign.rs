@@ -30,6 +30,12 @@ pub struct CampaignPlan {
     pub independent_corpus: bool,
     /// 可选 execs 上限（SP 的短预算）；None = 只按 duration 收口。
     pub max_execs: Option<u64>,
+    /// harness 源码 sha256（前 16 位）——跨轮身份键（分配器只认同身份的历史样本）。
+    pub identity: String,
+    /// 显式 `-rss_limit_mb`（P-3 红线：不传则内核 OOM 杀进程且丢证据）。
+    pub rss_limit_mb: Option<u64>,
+    /// 每 lane 内存预算（MB）：Some 时 fork 数由实测 RSS 逐片推导（B'）。
+    pub auto_fork_budget_mb: Option<u64>,
 }
 
 /// 一路的结局。

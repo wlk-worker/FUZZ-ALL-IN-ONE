@@ -7729,10 +7729,14 @@ impl RoundDispatcher {
                 slices: self.cfg.slices,
                 dictionary: dict.is_file().then_some(dict),
                 gate_key: gate_key.clone(),
-                // 默认就是今天的单层行为：每路独立 corpus、不 fork。
+                // 默认单层行为：每路独立 corpus。fork/内存预算/身份由
+                // `run_single_layer` 在起跑前按实测内存与上轮样本填入（B'）。
                 fork: 0,
                 independent_corpus: true,
                 max_execs: None,
+                identity: String::new(),
+                rss_limit_mb: None,
+                auto_fork_budget_mb: None,
             });
         }
         plans
@@ -9922,74 +9926,62 @@ impl RoundDispatcher {
         (Vec::new(), None)
     }
 
-    async fn run_double_layer(
+    /// **单层执行（B'，2026-11-24 用户裁决 + 专家团复核）**。
+    ///
+    /// 删掉全局层：它让 slot 0 拿到 61.8k worker-秒、挑战者只有 5.3k（12:1），
+    /// `select_elite` 用这种资源差下的总量选冠军 = 赛前内定，与"每轮重新赛跑"的
+    /// 进化制度矛盾。现在 k 路**同墙钟**、各自带 fork（数量按实测内存推导），
+    /// 精英奖励改为下轮 fork 加成（≤1.5×），不再奖励墙钟。
+    async fn run_single_layer(
         &self,
         runner: &dyn CampaignRunner,
         budget: &BudgetPlan,
         plans: &[CampaignPlan],
     ) -> Result<Vec<CampaignResult>, String> {
-        let Some(base) = plans.first() else {
-            return Ok(Vec::new());
-        };
-        let root = self.ctx.env.root();
-        let work = root.join("fuzzers").join("global");
-        let corpus = work.join("corpus");
-        std::fs::create_dir_all(&corpus).map_err(|e| format!("建全局 corpus 失败: {e}"))?;
-        // 用共享语料池灌全局 corpus；SP 的独立 corpus 绝不读这份。
-        let seeded = crate::seed::merge_corpus(&crate::seed::shared_corpus_dir(root), &corpus);
-        tracing::info!(
-            seeded,
-            fork = budget.global_fork,
-            secs = budget.global_secs,
-            "双层执行：全局层（共享 corpus）"
-        );
-        // 切片 = 把该层总秒数切开，**不增加**总预算；片间 plateau 命中就提前停。
-        // 历史写死 1，导致 `--slices` 在 fuzz_secs>=60 的双层路径上完全无效。
-        let slices = self.cfg.slices.max(1);
-
-        // **ADR-0001 Phase 2 接线**（2026-11-24）：用**上一轮实测样本**做一次反馈分配，
-        // 把"零产出 lane"直接拒绝、把墙钟按边际边率重新分配。
-        // 以前这里只有静态切分（全局层永远 min(round/4,180)），于是
-        // `fuzzer_0002` 那种"LSan 在回放阶段就杀进程"的死槽照样吃满 4×1755s。
-        let lanes: Vec<ff_core::policy::LaneId> = std::iter::once(ff_core::policy::LaneId::Global)
-            .chain(
-                plans
-                    .iter()
-                    .map(|p| ff_core::policy::LaneId::Sp { harness: p.id.clone() }),
-            )
-            .collect();
-        let (samples, samples_from) = self.load_lane_samples(root);
-        let wall_total = budget
-            .global_secs
-            .saturating_add(budget.sp_secs.saturating_mul(budget.sp_count as u64));
-        let mut alloc = ff_core::policy::allocate(wall_total, &lanes, &samples);
-        // 串行墙钟上限：全局 + max(SP)。分配生效后高产出 lane 可能吃掉近全部预算，
-        // 不收进来就会超过轮截止 → 整轮被砍（2026-11-24 验收复核 B2）。
-        let serial_wall = budget.global_secs.saturating_add(budget.sp_secs).max(1);
-        if ff_core::policy::cap_serial_wall(&mut alloc, serial_wall) {
-            tracing::warn!(
-                serial_wall,
-                "反馈分配超出串行墙钟，已收缩 grants（否则整轮会被截止时间砍掉）"
-            );
+        if plans.is_empty() {
+            return Err("没有任何 lane 可跑（k=0 或全部被拒）：拒绝静默返回空结果".to_string());
         }
-        // 落 `<round>/state/budget_decision.json`，并记下样本来源：
-        // 审计必须能回答"这次分配到底是按哪个轮次的观测做的"。
-        let decision = serde_json::json!({
-            "samples_from": samples_from.as_ref().map(|p| p.display().to_string()),
-            "sample_count": samples.len(),
-            "serial_wall_secs": serial_wall,
-            "allocation": &alloc,
-        });
+        if !budget.sp_enabled() {
+            return Err(format!(
+                "本轮 fuzz 预算 {}s 不足以开任何 lane（下限 SP_MIN_SECS）：请调大 --fuzz-secs",
+                budget.round_secs
+            ));
+        }
+        let root = self.ctx.env.root();
         let state_dir = root.join("state");
         let _ = std::fs::create_dir_all(&state_dir);
-        let _ = std::fs::write(
-            state_dir.join("budget_decision.json"),
-            serde_json::to_vec_pretty(&decision).unwrap_or_default(),
+        let slices = self.cfg.slices.max(1);
+
+        // ---- 1) 跨轮样本：只认 binary_sha 相同的（新 harness 不背旧账） ----
+        let (prev_samples, samples_from) = self.load_lane_samples(root);
+        let identity: std::collections::BTreeMap<String, String> = plans
+            .iter()
+            .map(|p| (p.id.clone(), harness_identity(root, &p.id)))
+            .collect();
+        let samples: Vec<ff_core::policy::LaneSample> = prev_samples
+            .into_iter()
+            .filter(|s| match &s.lane {
+                ff_core::policy::LaneId::Sp { harness } => identity
+                    .get(harness)
+                    .map(|cur| !cur.is_empty() && *cur == s.binary_sha)
+                    .unwrap_or(false),
+                ff_core::policy::LaneId::Global => false,
+            })
+            .collect();
+        tracing::info!(
+            kept = samples.len(),
+            source = samples_from.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            "上一轮样本：按 harness 身份（sha）过滤后可用于本轮准入判定"
         );
-        for (lane, why) in &alloc.denied {
-            tracing::warn!(lane = %lane.label(), reason = ?why, "反馈分配：拒绝该 lane（不再吃满预算）");
-        }
-        let denied_sp: std::collections::BTreeSet<String> = alloc
+
+        // ---- 2) 拒绝死 lane（allocate 只做准入；墙钟由"同条件"规则给定） ----
+        let lanes: Vec<ff_core::policy::LaneId> = plans
+            .iter()
+            .map(|p| ff_core::policy::LaneId::Sp { harness: p.id.clone() })
+            .collect();
+        let wall_total = budget.sp_secs.saturating_mul(plans.len() as u64);
+        let alloc = ff_core::policy::allocate(wall_total, &lanes, &samples);
+        let denied: std::collections::BTreeSet<String> = alloc
             .denied
             .iter()
             .filter_map(|(l, _)| match l {
@@ -9997,130 +9989,161 @@ impl RoundDispatcher {
                 _ => None,
             })
             .collect();
-        // **有实测样本才让分配接管时长**（首轮没有数据 → 沿用静态切分，
-        // 否则探针权重会把全局层从 180s 压到公平份额，等于凭空改首轮行为）。
-        let use_alloc = !samples.is_empty() && !alloc.grants.is_empty();
-        let grant_wall = |lane: &ff_core::policy::LaneId, fallback: u64| -> u64 {
-            if use_alloc {
-                alloc
-                    .grants
-                    .iter()
-                    .find(|g| &g.lane == lane)
-                    .map(|g| g.wall)
-                    .unwrap_or(fallback)
-            } else {
-                fallback
-            }
-        };
-        let global_wall = grant_wall(&ff_core::policy::LaneId::Global, budget.global_secs);
-        let global_slice_secs = (global_wall / u64::from(slices)).max(1);
-        let global = CampaignPlan {
-            id: base.id.clone(),
-            binary: base.binary.clone(),
-            cwd: base.cwd.clone(),
-            corpus: corpus.clone(),
-            artifacts: work.join("crashes"),
-            log_dir: work.join("logs"),
-            duration_secs: global_slice_secs,
-            slices,
-            dictionary: base.dictionary.clone(),
-            gate_key: base.gate_key.clone(),
-            fork: budget.global_fork,
-            independent_corpus: false,
-            max_execs: None,
-        };
-        let global_results = runner.run_set(vec![global]).await?;
-        let ledger = serde_json::json!({
-            "layer": "global",
-            "fork": budget.global_fork,
-            "secs": global_wall,
-            "corpus": corpus.display().to_string(),
-            "results": global_results
-                .iter()
-                .map(|r| serde_json::json!({
-                    "id": r.id,
-                    "state": format!("{:?}", r.state),
-                    "execs": r.execs,
-                    "coverage": r.coverage,
-                    "features": r.features,
-                    "corpus_files": r.corpus_files,
-                    "crashes": r.crashes.len(),
-                    // 证据不得静默消失：拒绝原因必须进账本。2026-11-14 的 global 层
-                    // 只留下 SpawnFailed，真实原因（early-crash-in-harness）丢了。
-                    "gate_reason": r.gate_reason,
-                }))
-                .collect::<Vec<_>>(),
-        });
-        let _ = std::fs::write(
-            root.join("global_layer.json"),
-            serde_json::to_vec_pretty(&ledger).unwrap_or_default(),
-        );
-        // 预算太小、分不出任何一个 SP 的 1 秒时，计划会显式关闭 SP 层：
-        // 此时全局层就是唯一一层，直接返回它的结果，绝不凭空跑 0 秒 SP。
-        if !budget.sp_enabled() {
-            return Ok(global_results);
+        for (lane, why) in &alloc.denied {
+            tracing::warn!(lane = %lane.label(), reason = ?why, "反馈分配：拒绝该 lane（不再吃满预算）");
         }
-        // SP 层：每路独立 corpus + 短预算 + 可选 execs 上限；永不 fork。
+
+        // ---- 3) fork 调速：按实测 RSS 分配 worker（本机 15GB 是硬顶） ----
+        let measured: Vec<Option<u64>> = plans
+            .iter()
+            .map(|p| {
+                samples
+                    .iter()
+                    .filter(|s| {
+                        matches!(&s.lane, ff_core::policy::LaneId::Sp { harness } if harness == &p.id)
+                    })
+                    .map(|s| s.peak_rss_kb / 1024)
+                    .filter(|mb| *mb > 0)
+                    .max()
+            })
+            .collect();
+        let mem_avail = mem_available_mb();
+        let live = plans.iter().filter(|p| !denied.contains(&p.id)).count().max(1) as u64;
+        // 75% 给 fuzz 进程，其余留给 OS / ASan 影子内存 / 编排进程
+        let per_lane_budget = (mem_avail / 4 * 3 / live).max(256);
+        let has_elite = root
+            .parent()
+            .map(|p| p.join("elite.json").is_file())
+            .unwrap_or(false);
+        let elite_bonus: Vec<bool> = plans
+            .iter()
+            .enumerate()
+            .map(|(i, _)| has_elite && i == 0)
+            .collect();
+        let forks = ff_core::fork_plan::plan_lane_forks(&measured, mem_avail, 600, 8, &elite_bonus);
+        tracing::info!(
+            k = plans.len(),
+            live,
+            mem_available_mb = mem_avail,
+            per_lane_budget_mb = per_lane_budget,
+            fork_plan = ?forks,
+            elite = has_elite,
+            "单层执行：k 路同墙钟 + 各自 fork（B'）"
+        );
+
+        // ---- 4) 组 lane：墙钟人人相等，fork 上限来自调速器 ----
+        let mut effective: Vec<serde_json::Value> = Vec::new();
         let sp_plans: Vec<CampaignPlan> = plans
             .iter()
-            .filter(|plan| !denied_sp.contains(&plan.id))
-            .map(|plan| {
+            .enumerate()
+            .filter(|(_, p)| !denied.contains(&p.id))
+            .map(|(i, plan)| {
                 let mut sp = plan.clone();
-                let lane = ff_core::policy::LaneId::Sp { harness: plan.id.clone() };
-                let wall = grant_wall(&lane, budget.sp_secs);
-                sp.duration_secs = (wall / u64::from(slices)).max(1);
+                sp.duration_secs = (budget.sp_secs / u64::from(slices)).max(1);
                 sp.slices = slices;
-                sp.fork = 0;
                 sp.independent_corpus = true;
-                // `sp_max_execs` 以前是**死旋钮**（这里恒置 None，计划里算好的上限被丢弃），
-                // 而计划里的值来自写死的 `SP_EXECS_PER_SEC=2000`（实测约 1,000，差 2×）。
-                // 现在改成**按实测 exec/s 推导**：
-                //   cap = planned_secs × 观测到的 exec/s × 1.5（安全系数）
-                // 没有样本（首轮）时不下发 `-runs`（无上限），绝不用猜的数字剪掉真实探索。
+                sp.identity = identity.get(&plan.id).cloned().unwrap_or_default();
+                sp.fork = forks.get(i).copied().unwrap_or(1).max(1);
+                sp.auto_fork_budget_mb = Some(per_lane_budget);
+                sp.rss_limit_mb = measured
+                    .get(i)
+                    .and_then(|m| *m)
+                    .map(|mb| (mb * 3 / 2).max(512));
+                let lane = ff_core::policy::LaneId::Sp { harness: plan.id.clone() };
                 let observed_eps = samples
                     .iter()
                     .rev()
-                    .find(|sm| sm.lane == lane)
-                    .map(|sm| sm.exec_per_sec())
+                    .find(|s| s.lane == lane)
+                    .map(|s| s.exec_per_sec())
                     .filter(|v| *v > 1.0);
-                sp.max_execs = match observed_eps {
-                    Some(eps) => {
-                        let cap = (sp.duration_secs as f64 * eps * 1.5) as u64;
-                        (cap > 0).then_some(cap)
-                    }
-                    None => None,
-                };
+                sp.max_execs = observed_eps
+                    .map(|eps| (sp.duration_secs as f64 * eps * 1.5) as u64)
+                    .filter(|n| *n > 0);
+                effective.push(serde_json::json!({
+                    "lane": plan.id.clone(),
+                    "wall_secs": budget.sp_secs,
+                    "slice_secs": sp.duration_secs,
+                    "fork_cap": sp.fork,
+                    "fork_source": "fork_plan(measured_rss_or_probe)",
+                    "identity": sp.identity.clone(),
+                    "auto_fork_budget_mb": per_lane_budget,
+                    "rss_limit_mb": sp.rss_limit_mb,
+                    "max_execs": sp.max_execs,
+                }));
                 sp
             })
             .collect();
-        if sp_plans.is_empty() {
-            return Ok(Vec::new());
-        }
-        tracing::info!(
-            k = sp_plans.len(),
-            secs = budget.sp_secs,
-            alloc_used = use_alloc,
-            max_execs = sp_plans.first().and_then(|p| p.max_execs).unwrap_or(0),
-            "双层执行：SP 层（独立 corpus）"
+
+        // ---- 5) 决策账本：**写真正生效的值**（M2：以前写的是没执行的提议） ----
+        let decision = serde_json::json!({
+            "mode": "single_layer_equal_wall",
+            "samples_from": samples_from.as_ref().map(|p| p.display().to_string()),
+            "sample_count": samples.len(),
+            "mem_available_mb": mem_avail,
+            "per_lane_budget_mb": per_lane_budget,
+            "elite_bonus_applied": has_elite,
+            "fork_plan": forks,
+            "denied": alloc
+                .denied
+                .iter()
+                .map(|(l, r)| serde_json::json!({ "lane": l.label(), "reason": format!("{r:?}") }))
+                .collect::<Vec<_>>(),
+            "lanes": effective,
+        });
+        let _ = std::fs::write(
+            state_dir.join("budget_decision.json"),
+            serde_json::to_vec_pretty(&decision).unwrap_or_default(),
         );
-        let mut sp_results = runner.run_set(sp_plans).await?;
-        // 全局层的 crash 也要进账：并入同一二进制（base.id）的槽位结果，
-        // 供归因与补 triage 使用；按文件名（内容哈希）去重。
-        if let Some(g) = global_results.first() {
-            if let Some(target) = sp_results.iter_mut().find(|r| r.id == base.id) {
-                for c in &g.crashes {
-                    if !target
-                        .crashes
-                        .iter()
-                        .any(|x| x.file_name() == c.file_name())
-                    {
-                        target.crashes.push(c.clone());
-                    }
-                }
+
+        let results = runner.run_set(sp_plans).await?;
+
+        // ---- 6) 疑似证据可见性（S4）：不再零读者 ----
+        let mut suspected: Vec<serde_json::Value> = Vec::new();
+        for plan in plans.iter().filter(|p| !denied.contains(&p.id)) {
+            let p = plan.artifacts.join("suspected_crashes.json");
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let items = v
+                .get("items")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                continue;
             }
+            suspected.push(serde_json::json!({
+                "lane": plan.id,
+                "file": p.display().to_string(),
+                "items": items,
+            }));
         }
-        Ok(sp_results)
+        if !suspected.is_empty() {
+            let total: usize = suspected
+                .iter()
+                .map(|s| s.get("items").and_then(|a| a.as_array()).map(|a| a.len()).unwrap_or(0))
+                .sum();
+            tracing::warn!(
+                total,
+                lanes = suspected.len(),
+                "疑似（未确认）证据：已汇总到 state/suspected_summary.json（进报告，不静默销毁）"
+            );
+            let _ = std::fs::write(
+                state_dir.join("suspected_summary.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "total": total,
+                    "lanes": suspected,
+                }))
+                .unwrap_or_default(),
+            );
+        }
+
+        Ok(results)
     }
+
 
     async fn run_campaign_set(&self) -> Result<String, String> {
         // 阶段预算守卫：函数返回（含 Err）即删除，避免预算泄漏到下个阶段。
@@ -10954,7 +10977,7 @@ impl RoundDispatcher {
             .store(k as u32, std::sync::atomic::Ordering::Relaxed);
         let mut results = match self.cfg.budget.filter(|b| b.is_enabled()) {
             Some(budget) => {
-                self.run_double_layer(runner.as_ref(), &budget, &plans)
+                self.run_single_layer(runner.as_ref(), &budget, &plans)
                     .await?
             }
             None => runner.run_set(plans.clone()).await?,
@@ -11663,6 +11686,32 @@ fn collect_guidance_provenance(root: &Path) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// 可用内存（MB）：读 `/proc/meminfo` 的 `MemAvailable`；读不到给保守值 2048。
+fn mem_available_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .map(|kb| kb / 1024)
+        .unwrap_or(2048)
+}
+
+/// harness 源码身份：`<round>/harnesses/harness_<id>.c` 的 sha256 前 16 位。
+///
+/// 跨轮分配只认身份相同的历史样本：lane 名（"0001"）每轮都指向新写的代码，
+/// 拿旧二进制的成绩给新 harness 报价会误杀（安全线 S7 / 架构线 P8）。
+fn harness_identity(root: &std::path::Path, id: &str) -> String {
+    let p = root.join("harnesses").join(format!("harness_{id}.c"));
+    match std::fs::read(&p) {
+        Ok(bytes) => sha256(&bytes).chars().take(16).collect(),
+        Err(_) => String::new(),
+    }
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -14749,8 +14798,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn double_layer_budget_runs_global_then_sp() {
-        let fx = fixture("dual-layer", 1);
+    async fn single_layer_all_lanes_equal_wall_and_forked() {
+        let fx = fixture("single-layer", 1);
         let campaign = Arc::new(FakeCampaign::new("/src/array_string.rs:374:21"));
         let disp = RoundDispatcher::new(
             fx.cfg.clone(),
@@ -14778,40 +14827,37 @@ mod tests {
             fork: 0,
             independent_corpus: true,
             max_execs: None,
+            identity: String::new(),
+            rss_limit_mb: None,
+            auto_fork_budget_mb: None,
         }];
         let budget = plan_budget(600, 1, 1);
         assert!(budget.is_enabled() && budget.sp_enabled());
 
         let results = disp
-            .run_double_layer(campaign.as_ref(), &budget, &plans)
+            .run_single_layer(campaign.as_ref(), &budget, &plans)
             .await
-            .expect("double layer");
+            .expect("single layer");
 
-        assert_eq!(results.len(), 1, "只有 SP 层进 K 路归因");
+        assert_eq!(results.len(), 1, "一路进归因");
         let seen = campaign.plans.lock().expect("plans");
-        assert_eq!(seen.len(), 2, "先全局层、后 SP 层，各一次 run_set");
-        assert_eq!(seen[0].len(), 1, "全局层只跑一个目标");
-        let global = &seen[0][0];
-        assert_eq!(global.fork, budget.global_fork);
-        assert!(!global.independent_corpus, "全局层是共享 corpus");
-        assert_eq!(global.duration_secs, budget.global_secs);
+        assert_eq!(seen.len(), 1, "B'：只有一次 run_set（全局层已删除）");
+        let sp = &seen[0][0];
+        assert!(sp.independent_corpus, "每路独占自己的 corpus");
+        assert!(sp.fork >= 1, "B'：lane 自带 fork（数量由内存调速器给出）");
+        assert_eq!(sp.corpus, plans[0].corpus, "用回自己的独立 corpus");
+        assert_eq!(sp.duration_secs, (budget.sp_secs / u64::from(fx.cfg.slices)).max(1));
+        assert!(sp.auto_fork_budget_mb.is_some(), "必须下发内存预算给执行层调速");
         assert!(
-            global.corpus.ends_with("fuzzers/global/corpus"),
-            "全局 corpus 必须独立目录: {:?}",
-            global.corpus
+            !root.join("global_layer.json").exists(),
+            "B'：不再写全局层账本"
         );
-        assert_eq!(seen[1].len(), 1, "SP 层每个变体一路");
-        let sp = &seen[1][0];
-        assert_eq!(sp.fork, 0, "SP 绝不 fork");
-        assert!(sp.independent_corpus);
-        assert_eq!(sp.duration_secs, budget.sp_secs);
-        assert_eq!(sp.max_execs, None);
-        assert_eq!(sp.corpus, plans[0].corpus, "SP 用回自己的独立 corpus");
-        assert!(
-            root.join("global_layer.json").is_file(),
-            "全局层必须单独落账本，不能污染 K 路归因"
-        );
+        let dec = std::fs::read_to_string(root.join("state/budget_decision.json"))
+            .expect("决策账本必须落盘");
+        assert!(dec.contains("single_layer_equal_wall"), "{dec}");
+        assert!(dec.contains("fork_plan"), "{dec}");
     }
+
     fn write_site_profile(out: &Path, id: &str, file: &str, line: u64, col: u64, count: u64) {
         let dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
         std::fs::create_dir_all(&dir).expect("cov dir");

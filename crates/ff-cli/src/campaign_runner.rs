@@ -128,6 +128,10 @@ impl CampaignRunner for CliCampaignRunner {
                 spec.fork = p.fork;
                 spec.independent_corpus = p.independent_corpus;
                 spec.max_execs = p.max_execs;
+                // B'（2026-11-24）：身份键 / rss 上限 / 内存预算原样透传执行层。
+                spec.identity = p.identity.clone();
+                spec.rss_limit_mb = p.rss_limit_mb;
+                spec.auto_fork_budget_mb = p.auto_fork_budget_mb;
                 spec
             })
             .collect();

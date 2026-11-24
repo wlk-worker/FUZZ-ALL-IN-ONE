@@ -222,14 +222,9 @@ impl BudgetPlan {
             .saturating_mul(rounds)
             .le(&self.total_fuzz_secs)
             || self.total_fuzz_secs == 0;
-        // 轮内两层之和不超过本轮预算；SP 切片绝不 fork。
-        self.slice_secs_sum() <= self.round_secs
-            && total_bound
-            && self.sp_slices().iter().all(|s| s.fork == 0)
-            && self
-                .global_slice()
-                .map(|s| s.fork == self.global_fork)
-                .unwrap_or(self.global_fork == 0)
+        // B'：切片秒数之和不超本轮预算。（旧不变量"SP 绝不 fork"已随全局层删除
+        // 退役：fork 现在由 `fork_plan` 按实测内存逐 lane 决定。）
+        self.slice_secs_sum() <= self.round_secs && total_bound
     }
 }
 
@@ -241,9 +236,8 @@ pub fn affordable_sp_count(round_secs: u64, k_effective: u32) -> u32 {
     if k_effective == 0 {
         return 0;
     }
-    let global_target = (round_secs / 4).max(1);
-    let sp_total = round_secs.saturating_sub(global_target);
-    let by_time = sp_total / SP_MIN_SECS;
+    // B'（2026-11-24 用户裁决）：全局层已删除，不再为它预留 round/4。
+    let by_time = round_secs / SP_MIN_SECS;
     u32::try_from(by_time).unwrap_or(u32::MAX).min(k_effective)
 }
 
@@ -269,15 +263,13 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
         };
     }
 
-    // 全局层**只拿 round/4**（不再封顶 180s）；其余全给 SP。旧公式让全局层吃掉
-    // 3/5，而它是串行墙钟、SP 是并行——SP 每路只剩 20s。`180` 是 2026-11-11
-    // （fc229c7）为"12 路 SP 不被饿死"拍的格局常量，与 k=4、2 小时墙钟已脱钩：
-    // 实测 180s 的全局层买到 38,089 条边（占计数器 98.8%），而 SP 层 70 万 execs
-    // 只涨 1,383 条 —— 按墙钟切分与按产出切分方向相反。
-    // 余数仍归全局层（见下方 global_secs 计算）；有实测样本后由 `policy::allocate`
-    // 接管（ADR-0001 Phase 2）。
-    let global_target = (round_secs / 4).max(1);
-    let sp_total = round_secs.saturating_sub(global_target);
+    // **B'（2026-11-24 用户裁决，专家团复核）：全局层已删除。**
+    // 旧设计把 round/4 留给"1 个二进制 + fork"的全局层，造成 12:1 的资源特权，
+    // 使 select_elite 的总量比较变成赛前内定。现在全部预算给 k 路**同墙钟**的
+    // 独立 lane（公平竞争），多核吞吐由各 lane 自带的 fork 提供（数量由
+    // `fork_plan` 按实测内存推导），精英奖励改为"下轮 fork 加成 ≤1.5×"，
+    // 不再奖励墙钟。`global_secs/global_fork` 字段保留为 0（兼容旧序列化）。
+    //
     // 先按"每路至少 SP_MIN_SECS"压分支数：zune-jpeg 在 600s/12 路下每路只有
     // 37s，而它的 init 要 594s——结果 11/11 槽 zero-mutation。宁可少开几路，
     // 也不要让每一路都变成"跑不完初始化"的空转。
@@ -285,34 +277,32 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
     let per_sp = if sp_count == 0 {
         0
     } else {
-        sp_total / u64::from(sp_count)
+        round_secs / u64::from(sp_count)
     };
 
-    // 连一路都负担不起：显式关掉 SP 层，把预算还给全局层。
+    // 连一路都负担不起（round_secs < SP_MIN_SECS）：显式全关，调用方报错处理，
+    // 不再把预算塞给已删除的全局层。
     if per_sp == 0 {
         return BudgetPlan {
             total_fuzz_secs,
             rounds_left,
             k_effective,
             round_secs,
-            global_secs: round_secs,
-            global_fork: global_fork(),
+            global_secs: 0,
+            global_fork: 0,
             sp_secs: 0,
             sp_max_execs: 0,
             sp_count: 0,
         };
     }
 
-    let sp_used = per_sp.saturating_mul(u64::from(sp_count));
-    // 余数全部归全局层：两层之和恰好等于本轮预算（不会超，也不浪费）。
-    let global_secs = round_secs.saturating_sub(sp_used);
     BudgetPlan {
         total_fuzz_secs,
         rounds_left,
         k_effective,
         round_secs,
-        global_secs,
-        global_fork: if global_secs > 0 { global_fork() } else { 0 },
+        global_secs: 0,
+        global_fork: 0,
         sp_secs: per_sp,
         sp_max_execs: per_sp
             .saturating_mul(SP_EXECS_PER_SEC)
@@ -375,10 +365,10 @@ mod tests {
             );
             previous = plan.sp_secs;
         }
-        // k=0 时没有 SP 层，全局层独享预算。
+        // k=0 时没有任何 lane（B'：全局层已删除，预算不再回流给它）。
         let none = plan_budget(3_600, 2, 0);
         assert_eq!(none.sp_count, 0);
-        assert_eq!(none.global_secs, none.round_secs);
+        assert_eq!(none.global_secs, 0);
         assert_invariants(&none);
     }
 
@@ -404,33 +394,29 @@ mod tests {
         }
     }
 
+    /// B' 回归：全部预算进等长的 k 路，不再有全局层特权。
     #[test]
-    fn fork_is_only_on_the_global_layer() {
+    fn all_budget_goes_to_equal_lanes() {
         let plan = plan_budget(3_600, 2, 8);
-        assert_eq!(plan.global_fork, GLOBAL_FORK);
-        let global = plan.global_slice().expect("全局切片");
-        assert_eq!(global.layer, BudgetLayer::Global);
-        assert_eq!(global.fork, GLOBAL_FORK);
-        // SP 层每个切片都必须独立、无 fork、带 execs 上限。
+        assert_eq!(plan.round_secs, 1_800);
+        assert_eq!(plan.global_secs, 0, "全局层已删除");
+        assert!(plan.global_slice().is_none());
         let sp = plan.sp_slices();
         assert_eq!(sp.len(), 8);
         assert!(sp.iter().all(|s| s.layer == BudgetLayer::Sp));
-        assert!(sp.iter().all(|s| s.fork == 0), "SP 绝不允许 -fork");
+        assert!(sp.iter().all(|s| s.secs == plan.sp_secs), "同墙钟=公平竞争");
         assert!(sp.iter().all(|s| s.max_execs.unwrap_or(0) > 0));
-        assert_eq!(
-            plan.slices().first().map(|s| s.layer),
-            Some(BudgetLayer::Global),
-            "切片顺序必须先是全局层"
-        );
+        // 墙钟口径：并行执行，本轮 fuzz 墙钟 = 单路时长（不是求和）
+        assert_eq!(plan.sp_secs, 1_800 / 8);
     }
 
     #[test]
     fn sp_layer_is_skipped_when_each_sp_cannot_get_a_second() {
-        // 本轮 10 秒，SP 池子 4 秒；k=64 时每个 SP 分不到 1 秒 -> 显式关闭。
+        // 本轮 10 秒 < SP_MIN_SECS：一路都负担不起 -> 显式全关（B'：不再回灌全局层）。
         let plan = plan_budget(10, 1, 64);
         assert!(!plan.sp_enabled());
         assert_eq!(plan.sp_count, 0);
-        assert_eq!(plan.global_secs, plan.round_secs);
+        assert_eq!(plan.global_secs, 0);
         assert_invariants(&plan);
     }
 
@@ -451,17 +437,15 @@ mod tests {
         assert_eq!(plan_budget(3_600, 3, 8), plan_budget(3_600, 3, 8));
     }
 
+    /// B' 回归：1200s/12 路 = 每路 100s，没有任何预留。
     #[test]
-    fn global_layer_takes_round_quarter_so_sp_slices_get_real_time() {
+    fn every_lane_gets_full_share_without_global_reserve() {
         let plan = plan_budget(1_200, 1, 12);
         assert_eq!(plan.round_secs, 1_200);
-        // 2026-11-24：不再封顶 180s，全局层固定 round/4（这里 300s）
-        assert_eq!(plan.global_secs, 300, "global={}", plan.global_secs);
-        assert!(plan.sp_secs >= 40, "per_sp={}", plan.sp_secs);
-        assert_eq!(
-            plan.global_secs + plan.sp_secs * u64::from(plan.sp_count),
-            plan.round_secs
-        );
+        assert_eq!(plan.global_secs, 0);
+        assert_eq!(plan.sp_count, 12);
+        assert_eq!(plan.sp_secs, 100, "旧设计这里只有 75s（被全局层吃掉 25%）");
+        assert_eq!(plan.sp_secs * u64::from(plan.sp_count), plan.round_secs);
         assert_invariants(&plan);
     }
 }
