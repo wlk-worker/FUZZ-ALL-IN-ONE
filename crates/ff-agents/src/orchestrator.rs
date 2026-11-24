@@ -9896,6 +9896,17 @@ impl RoundDispatcher {
     /// - SP 层沿用 `build_plans` 的每路独立 corpus，只改 duration/max_execs/fork；
     /// - 全局层结果**不并入 K 路归因**（否则同一 harness 出两行），单独落
     ///   `global_layer.json` 账本。
+    /// 读 `<root>/state/lane_samples.jsonl`（每片一条），失败返回空。
+    fn load_lane_samples(&self, root: &std::path::Path) -> Vec<ff_core::policy::LaneSample> {
+        let path = root.join("state/lane_samples.jsonl");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<ff_core::policy::LaneSample>(l).ok())
+            .collect()
+    }
+
     async fn run_double_layer(
         &self,
         runner: &dyn CampaignRunner,
@@ -9920,6 +9931,38 @@ impl RoundDispatcher {
         // 切片 = 把该层总秒数切开，**不增加**总预算；片间 plateau 命中就提前停。
         // 历史写死 1，导致 `--slices` 在 fuzz_secs>=60 的双层路径上完全无效。
         let slices = self.cfg.slices.max(1);
+
+        // **ADR-0001 Phase 2 接线**（2026-11-24）：用**上一轮实测样本**做一次反馈分配，
+        // 把"零产出 lane"直接拒绝、把墙钟按边际边率重新分配。
+        // 以前这里只有静态切分（全局层永远 min(round/4,180)），于是
+        // `fuzzer_0002` 那种"LSan 在回放阶段就杀进程"的死槽照样吃满 4×1755s。
+        let lanes: Vec<ff_core::policy::LaneId> = std::iter::once(ff_core::policy::LaneId::Global)
+            .chain(
+                plans
+                    .iter()
+                    .map(|p| ff_core::policy::LaneId::Sp { harness: p.id.clone() }),
+            )
+            .collect();
+        let samples = self.load_lane_samples(root);
+        let wall_total = budget
+            .global_secs
+            .saturating_add(budget.sp_secs.saturating_mul(budget.sp_count as u64));
+        let alloc = ff_core::policy::allocate(wall_total, &lanes, &samples);
+        let _ = std::fs::write(
+            root.join("budget_decision.json"),
+            serde_json::to_vec_pretty(&alloc).unwrap_or_default(),
+        );
+        for (lane, why) in &alloc.denied {
+            tracing::warn!(lane = %lane.label(), reason = ?why, "反馈分配：拒绝该 lane（不再吃满预算）");
+        }
+        let denied_sp: std::collections::BTreeSet<String> = alloc
+            .denied
+            .iter()
+            .filter_map(|(l, _)| match l {
+                ff_core::policy::LaneId::Sp { harness } => Some(harness.clone()),
+                _ => None,
+            })
+            .collect();
         let global_slice_secs = (budget.global_secs / u64::from(slices)).max(1);
         let global = CampaignPlan {
             id: base.id.clone(),
@@ -9970,6 +10013,7 @@ impl RoundDispatcher {
         // SP 层：每路独立 corpus + 短预算 + 可选 execs 上限；永不 fork。
         let sp_plans: Vec<CampaignPlan> = plans
             .iter()
+            .filter(|plan| !denied_sp.contains(&plan.id))
             .map(|plan| {
                 let mut sp = plan.clone();
                 sp.duration_secs = (budget.sp_secs / u64::from(slices)).max(1);
