@@ -77,6 +77,9 @@ pub const SP_SHARE_NUM: u64 = 2;
 pub const SP_SHARE_DEN: u64 = 5;
 
 /// 把 SP 秒预算换算成 execs 上限时的保守 exec/s 估计。
+/// **仅用于计划侧估算**，不是实测值：实测约 1,000 exec/s（GPAC）。
+/// 生产路径已改为按 `LaneSample::exec_per_sec()` 推导（见 orchestrator 的
+/// `sp.max_execs`），这里只保留给 `BudgetPlan.sp_max_execs` 的初值/测试用。
 pub const SP_EXECS_PER_SEC: u64 = 2_000;
 
 /// 单个 SP 的 execs 上限硬顶：短预算再长也不该把 SP 跑成第二个全局层。
@@ -238,7 +241,7 @@ pub fn affordable_sp_count(round_secs: u64, k_effective: u32) -> u32 {
     if k_effective == 0 {
         return 0;
     }
-    let global_target = (round_secs / 4).min(180).max(1);
+    let global_target = (round_secs / 4).max(1);
     let sp_total = round_secs.saturating_sub(global_target);
     let by_time = sp_total / SP_MIN_SECS;
     u32::try_from(by_time).unwrap_or(u32::MAX).min(k_effective)
@@ -266,10 +269,14 @@ pub fn plan_budget(total_fuzz_secs: u64, rounds_left: u32, k_effective: u32) -> 
         };
     }
 
-    // 全局层只拿 round/4（封顶 180s）；其余全给 SP。旧公式让全局层吃掉 3/5 的
-    // 轮预算，而全局层是**串行墙钟**、SP 是 12 路并行——结果是 SP 每路只剩 20s，
-    // 一轮 11 分钟里 fuzz 只占 6%。余数仍归全局层（见下方 global_secs 计算）。
-    let global_target = (round_secs / 4).min(180).max(1);
+    // 全局层**只拿 round/4**（不再封顶 180s）；其余全给 SP。旧公式让全局层吃掉
+    // 3/5，而它是串行墙钟、SP 是并行——SP 每路只剩 20s。`180` 是 2026-11-11
+    // （fc229c7）为"12 路 SP 不被饿死"拍的格局常量，与 k=4、2 小时墙钟已脱钩：
+    // 实测 180s 的全局层买到 38,089 条边（占计数器 98.8%），而 SP 层 70 万 execs
+    // 只涨 1,383 条 —— 按墙钟切分与按产出切分方向相反。
+    // 余数仍归全局层（见下方 global_secs 计算）；有实测样本后由 `policy::allocate`
+    // 接管（ADR-0001 Phase 2）。
+    let global_target = (round_secs / 4).max(1);
     let sp_total = round_secs.saturating_sub(global_target);
     // 先按"每路至少 SP_MIN_SECS"压分支数：zune-jpeg 在 600s/12 路下每路只有
     // 37s，而它的 init 要 594s——结果 11/11 槽 zero-mutation。宁可少开几路，
@@ -445,10 +452,11 @@ mod tests {
     }
 
     #[test]
-    fn global_layer_is_capped_so_sp_slices_get_real_time() {
+    fn global_layer_takes_round_quarter_so_sp_slices_get_real_time() {
         let plan = plan_budget(1_200, 1, 12);
         assert_eq!(plan.round_secs, 1_200);
-        assert!(plan.global_secs <= 180, "global={}", plan.global_secs);
+        // 2026-11-24：不再封顶 180s，全局层固定 round/4（这里 300s）
+        assert_eq!(plan.global_secs, 300, "global={}", plan.global_secs);
         assert!(plan.sp_secs >= 40, "per_sp={}", plan.sp_secs);
         assert_eq!(
             plan.global_secs + plan.sp_secs * u64::from(plan.sp_count),

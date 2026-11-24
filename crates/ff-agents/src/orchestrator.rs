@@ -10038,16 +10038,23 @@ impl RoundDispatcher {
                 sp.slices = slices;
                 sp.fork = 0;
                 sp.independent_corpus = true;
-                // `sp_max_execs` 以前是**死旋钮**（这里恒置 None，计划里算好的上限被丢弃）。
-                // 现在改成显式开关：`FF_SP_MAX_EXECS=1` 时才真的下发 `-runs=N`。
-                // 默认关，因为它的标定 2000 exec/s 与实测（~1000）差 2×，贸然开会让
-                // 槽位提前退出。想用就自己开，并知道这个偏差。
-                sp.max_execs = if std::env::var("FF_SP_MAX_EXECS").map(|v| v != "0").unwrap_or(false)
-                    && budget.sp_max_execs > 0
-                {
-                    Some(budget.sp_max_execs)
-                } else {
-                    None
+                // `sp_max_execs` 以前是**死旋钮**（这里恒置 None，计划里算好的上限被丢弃），
+                // 而计划里的值来自写死的 `SP_EXECS_PER_SEC=2000`（实测约 1,000，差 2×）。
+                // 现在改成**按实测 exec/s 推导**：
+                //   cap = planned_secs × 观测到的 exec/s × 1.5（安全系数）
+                // 没有样本（首轮）时不下发 `-runs`（无上限），绝不用猜的数字剪掉真实探索。
+                let observed_eps = samples
+                    .iter()
+                    .rev()
+                    .find(|sm| sm.lane == lane)
+                    .map(|sm| sm.exec_per_sec())
+                    .filter(|v| *v > 1.0);
+                sp.max_execs = match observed_eps {
+                    Some(eps) => {
+                        let cap = (sp.duration_secs as f64 * eps * 1.5) as u64;
+                        (cap > 0).then_some(cap)
+                    }
+                    None => None,
                 };
                 sp
             })
