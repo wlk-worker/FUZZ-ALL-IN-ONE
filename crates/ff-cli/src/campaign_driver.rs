@@ -4335,7 +4335,12 @@ mod tests {
     /// 旧实现把两者一起判 `plateau_unreached`，导致 C 目标结构上不可能 complete。
     #[test]
     fn insufficient_slot_is_not_plateau_unreached() {
-        let d = std::env::temp_dir().join(format!("ff_plat_{}", std::process::id()));
+        // 唯一目录：同进程内其它测试也用 pid 命名会互删（2026-11-24 实测并行冲突）
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("ff_plat_{}_{uniq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("state")).unwrap();
         std::fs::write(

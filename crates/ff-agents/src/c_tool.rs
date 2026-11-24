@@ -641,6 +641,77 @@ impl BuildScriptTool {
     ///
     /// 判据是**链接成功**，不是「符号看起来齐」：只要有一个库内符号没人定义、
     /// 外部依赖也没覆盖，链接就会失败并打印出来。
+    /// **H1 门禁（通用）**：harness 二进制必须真的引用目标库的符号。
+    ///
+    /// 2026-11-24 实测的 P0：四个 harness 只 include 依赖引擎的头、只调引擎 API，
+    /// 链接器按需语义把目标静态库的成员全部丢弃 —— 整轮 fuzz 一行目标代码都没执行，
+    /// 计数器规模也只有引擎的量级（38,549 vs 目标的 274,117）。
+    ///
+    /// 判据不写库名：取 `facts.libs` 里归档定义的符号集，与二进制的定义/未定义
+    /// 符号取交集；交集为 0 说明"目标库没被链进来"，直接判失败（不许静默跑一轮）。
+    async fn check_target_linkage(
+        &self,
+        binary: &std::path::Path,
+        libs: &[std::path::PathBuf],
+    ) -> Result<(), String> {
+        if libs.is_empty() {
+            return Ok(()); // 没有静态库形态（动态库目标）：无从判定，不阻断
+        }
+        // 目标库导出的符号（每个 .a 只扫一次；失败就跳过该库，不阻断）
+        let mut target: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for lib in libs {
+            let out = self
+                .runner
+                .run(&crate::tool::ShellSpec {
+                    command: format!(
+                        "nm --defined-only '{}' 2>/dev/null | awk '{{print $NF}}' | sort -u",
+                        lib.display()
+                    ),
+                    cwd: self.sb.src_root().to_path_buf(),
+                    timeout: std::time::Duration::from_secs(120),
+                })
+                .await;
+            if let Ok(o) = out {
+                for line in o.render().lines() {
+                    let sym = line.trim();
+                    if !sym.is_empty() && !sym.starts_with('.') {
+                        target.insert(sym.to_string());
+                    }
+                }
+            }
+        }
+        if target.is_empty() {
+            return Ok(());
+        }
+        let bin_out = self
+            .runner
+            .run(&crate::tool::ShellSpec {
+                command: format!(
+                    "nm '{}' 2>/dev/null | awk '{{print $NF}}' | sort -u",
+                    binary.display()
+                ),
+                cwd: self.sb.src_root().to_path_buf(),
+                timeout: std::time::Duration::from_secs(120),
+            })
+            .await
+            .map_err(|e| format!("H1 门禁：无法读取二进制符号（{e}）"))?;
+        let hits = bin_out
+            .render()
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| target.contains(*l))
+            .count();
+        if hits == 0 {
+            return Err(format!(
+                "H1 门禁：harness 二进制没有引用任何目标库符号（目标库 {} 个导出符号，交集 0）。\
+                 说明 harness 只用了依赖/引擎的 API，目标静态库的成员被链接器按需丢弃，\
+                 这一轮的 fuzz 不会执行目标代码。请让 harness 走目标的真实入口。",
+                target.len()
+            ));
+        }
+        Ok(())
+    }
+
     async fn probe_link(&self, libs: &[std::path::PathBuf]) -> Result<(), String> {
         // 现读 facts：Builder 刚写完它，链接参数与编译器都从这里来。
         let facts = facts_from_dir(self.sb.src_root(), None);

@@ -45,7 +45,14 @@ pub struct LaneSample {
     pub replay_secs: u64,
     /// 是否真的进过 fuzz 循环（false = 结构死槽，如 LSan 在回放阶段就杀进程）。
     pub entered_fuzz_loop: bool,
+    /// 本片新增 artifact 数（crash + leak + timeout + oom）。
+    #[serde(default)]
+    pub artifacts_new: u64,
+    /// 实测耗时（不是计划时长；崩退/续跑会让它远小于 planned）。
+    #[serde(default)]
+    pub elapsed_real_secs: u64,
 }
+
 
 impl LaneSample {
     /// 每秒执行数（扣掉回放税；分母为 0 时返回 0）。
@@ -72,6 +79,22 @@ impl LaneSample {
             return 0.0;
         }
         self.edges_new as f64 / self.execs as f64
+    }
+
+    /// 出洞能力：每百万 exec 新增的 artifact 数。
+    ///
+    /// 为什么需要（2026-11-24 实测）：0001 是 6.96M execs / 0 crash，
+    /// 0004 是 12.3k execs / 12 crash —— execs 只反映"拒绝路径跑得多快"。
+    pub fn artifacts_per_million(&self) -> f64 {
+        if self.execs == 0 {
+            return 0.0;
+        }
+        self.artifacts_new as f64 * 1e6 / self.execs as f64
+    }
+
+    /// "有产出但慢"（用实测耗时，不用计划时长）。
+    pub fn productive_but_slow(&self) -> bool {
+        self.elapsed_real_secs > 0 && self.artifacts_new > 0
     }
 
     /// 还剩多少条边没覆盖（计数器总数 − 已覆盖）。
@@ -207,31 +230,48 @@ pub const MIN_USEFUL_WINDOW_SECS: u64 = 120;
 /// 全局层拿多少取决于它自己的边际边率，而不是一个和 k/墙钟无关的数字。
 pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Allocation {
     let mut denied: Vec<(LaneId, DenyReason)> = Vec::new();
-    let sample_of = |lane: &LaneId| samples.iter().rev().find(|s| &s.lane == lane).cloned();
 
-    let mut live: Vec<(LaneId, f64, u64)> = Vec::new(); // (lane, weight, replay)
+    // **按整轮聚合，不能只看最后一片**（2026-11-24 实测）：低 execs 但出洞的槽
+    // （0004：12.3k execs / 12 crash）最后一片可能正好在 crash-restart 里打转，
+    // 单片判死会把唯一出洞的槽关掉。
+    let agg = |lane: &LaneId| -> Option<Agg> {
+        let mut a = Agg::default();
+        let mut seen = false;
+        for x in samples.iter().filter(|x| &x.lane == lane) {
+            seen = true;
+            a.execs += x.execs;
+            a.edges += x.edges_new;
+            a.artifacts += x.artifacts_new;
+            a.real += x.elapsed_real_secs;
+            a.entered |= x.entered_fuzz_loop;
+            a.replay = a.replay.max(x.replay_secs);
+        }
+        seen.then_some(a)
+    };
+
+    let mut live: Vec<(LaneId, f64, u64, u64)> = Vec::new(); // (lane, weight, replay, artifacts)
     for lane in lanes {
-        match sample_of(lane) {
-            Some(s) => {
-                if !s.entered_fuzz_loop || s.execs == 0 {
+        match agg(lane) {
+            Some(a) => {
+                if !a.entered || a.execs == 0 {
                     denied.push((lane.clone(), DenyReason::NeverEnteredFuzzLoop));
                     continue;
                 }
-                let eta = s.edges_per_sec();
-                if eta <= 0.0 {
+                let eta = a.edges_per_sec();
+                // 有 artifact 的 lane 永不被判"零产出"
+                if eta <= 0.0 && a.artifacts == 0 {
                     denied.push((lane.clone(), DenyReason::NoEdgeYield));
                     continue;
                 }
-                live.push((lane.clone(), eta, s.replay_secs));
+                let w = if eta > 0.0 { eta } else { 1.0 };
+                live.push((lane.clone(), w, a.replay, a.artifacts));
             }
-            // 没样本 = 探针：给公平份额（否则新 lane 永远拿不到第一次机会）
-            None => live.push((lane.clone(), 1.0, 0)),
+            None => live.push((lane.clone(), 1.0, 0, 0)), // 探针
         }
     }
-    // 税后公平份额检查
     let n = live.len().max(1) as u64;
     let fair = budget / n;
-    live.retain(|(lane, _, replay)| {
+    live.retain(|(lane, _, replay, _)| {
         if replay.saturating_add(MIN_USEFUL_WINDOW_SECS) > fair {
             denied.push((lane.clone(), DenyReason::ReplayTaxExceeds));
             false
@@ -242,16 +282,18 @@ pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Alloca
     if live.is_empty() {
         return Allocation { budget, grants: Vec::new(), denied };
     }
-    // 按权重分配（权重 = 边际边率；探针权重 1.0）
-    let total_w: f64 = live.iter().map(|(_, w, _)| *w).sum();
-    let usable = budget.saturating_sub(live.iter().map(|(_, _, r)| *r).sum::<u64>());
+    let total_w: f64 = live.iter().map(|(_, w, _, _)| *w).sum();
+    let usable = budget.saturating_sub(live.iter().map(|(_, _, r, _)| *r).sum::<u64>());
     let mut grants = Vec::new();
-    for (lane, w, replay) in &live {
+    for (lane, w, replay, artifacts) in &live {
         let share = if total_w > 0.0 { (usable as f64) * (w / total_w) } else { 0.0 };
-        let wall = (share as u64).saturating_add(*replay).max(MIN_USEFUL_WINDOW_SECS);
+        let mut wall = (share as u64).saturating_add(*replay).max(MIN_USEFUL_WINDOW_SECS);
+        // 出洞保底：有 artifact 的 lane 至少拿公平份额一半
+        if *artifacts > 0 {
+            wall = wall.max(fair / 2);
+        }
         grants.push(Grant { lane: lane.clone(), wall, expect_edges: *w * (share as f64) });
     }
-    // 总额夹回预算（按比例缩；保证 Σwall ≤ budget）
     let sum: u64 = grants.iter().map(|g| g.wall).sum();
     if sum > budget && sum > 0 {
         for g in grants.iter_mut() {
@@ -259,6 +301,27 @@ pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Alloca
         }
     }
     Allocation { budget, grants, denied }
+}
+
+/// 一条 lane 的整轮聚合（allocate 内部用）。
+#[derive(Debug, Default, Clone, Copy)]
+struct Agg {
+    execs: u64,
+    edges: u64,
+    artifacts: u64,
+    real: u64,
+    replay: u64,
+    entered: bool,
+}
+
+impl Agg {
+    fn edges_per_sec(&self) -> f64 {
+        let useful = self.real.saturating_sub(self.replay);
+        if useful == 0 || self.edges == 0 {
+            return 0.0;
+        }
+        self.edges as f64 / useful as f64
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +343,8 @@ mod tests {
             covered,
             replay_secs: replay,
             entered_fuzz_loop: true,
+            artifacts_new: 0,
+            elapsed_real_secs: secs,
         }
     }
 
@@ -294,6 +359,8 @@ mod tests {
             execs, edges_new: edges, features_new: 0, corpus_files: 0,
             counters_total: 38_549, covered: 38_089, replay_secs: 0,
             entered_fuzz_loop: entered,
+            artifacts_new: 0,
+            elapsed_real_secs: secs,
         };
         // 实测：global 3,475 exec/s、60s 拿到 3,074 边；sp-0001 464 exec/s；
         // sp-0002 0 execs（LSan 在回放阶段就杀进程）
@@ -322,6 +389,30 @@ mod tests {
         assert!(g.wall > s.wall, "边际边率高 48 倍的 lane 必须拿更多：global={} sp={}", g.wall, s.wall);
         let sum: u64 = a.grants.iter().map(|g| g.wall).sum();
         assert!(sum <= 7_200, "Σwall 不得超预算：{sum}");
+    }
+
+    #[test]
+    fn allocate_keeps_low_exec_but_productive_lane() {
+        // 2026-11-24 实测形态：0004 = 12.3k execs / 12 artifact / 1,755s 每片
+        // 若只看"最后一片 edges_new==0"，它会被判零产出关掉 —— 必须被保住。
+        let global = LaneId::Global;
+        let slow = LaneId::Sp { harness: "0004".into() };
+        let mk = |lane: LaneId, execs: u64, edges: u64, arts: u64| LaneSample {
+            round: 3, lane, slice: 0,
+            planned_secs: 1755, elapsed_secs: 1755,
+            execs, edges_new: edges, features_new: 0, corpus_files: 0,
+            counters_total: 38_549, covered: 38_089, replay_secs: 0,
+            entered_fuzz_loop: true, artifacts_new: arts, elapsed_real_secs: 1755,
+        };
+        let samples = vec![
+            mk(global.clone(), 600_000, 3_000, 0),
+            mk(slow.clone(), 12_305, 0, 12), // 最后一片零边、但有 12 个 artifact
+        ];
+        let a = allocate(7_200, &[global.clone(), slow.clone()], &samples);
+        assert!(a.denied.is_empty(), "有 artifact 的慢槽不得被拒：{:?}", a.denied);
+        let g = a.grants.iter().find(|g| g.lane == slow).expect("slow lane 必须有额度");
+        assert!(g.wall >= MIN_USEFUL_WINDOW_SECS, "保底窗口：{}", g.wall);
+        assert!(g.wall >= 7_200 / 2 / 2, "至少拿公平份额一半：{}", g.wall);
     }
 
     #[test]

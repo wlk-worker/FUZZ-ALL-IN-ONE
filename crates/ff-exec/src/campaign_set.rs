@@ -1498,6 +1498,12 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 covered: cov_after,
                 replay_secs: 0,
                 entered_fuzz_loop: slice_execs > 0,
+                artifacts_new: crash_artifacts_in(&spec.artifact_root)
+                    .saturating_sub(artifacts_before_slice),
+                // **实测耗时**，不是计划时长（2026-11-24 实测）：崩退/续跑会让它
+                // 远小于 slice_duration，用计划值会把"出洞多、崩得多、早退多"的槽
+                // 的边际率系统性低估。
+                elapsed_real_secs: out.duration.as_secs(),
             };
             // **ETR 早停**（ADR-0001 Phase 2/3）：剩余未覆盖边 / 边际边率 ≤ 阈值
             // 时，继续投钱买不到东西 → 关该 lane，把墙钟还给别的 lane 或提前结束本轮。
