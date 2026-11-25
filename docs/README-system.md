@@ -503,8 +503,10 @@ None       => 报错（--preset 必填，见 resolve_preset）
 | `FF_SEED_POOL_MAX` / `FF_SEED_POOL_ADD` | 2000 / 50 | 种子池上限 / 每轮新增上限 | `seed.rs:770-780` |
 | `FF_SEED_ACCEPT` | `batch` | `batch|exit0`；batch = 每 harness 一次 `-merge=1` 验收 | `seed.rs:965-972`、`:979` |
 | `FF_CORPUS_CAP` | 不设（无上限） | 语料条数上限（按体积升序保留） | `seed.rs:841-846` |
-| `FF_CORPUS_COMPACT` | 开（`!= "0"`） | 轮末 `-merge=1` 压缩语料 | `seed.rs:849-855` |
-| `FF_CORPUS_COMPACT_SECS` | 120 | 压缩超时 | `seed.rs:884-888` |
+| `FF_CORPUS_COMPACT` | 开（`!= "0"`） | 轮首（共享池）/ 轮末（每路，增量门控）`-merge=1` 压缩 | `seed.rs`（`compact_corpus_resumable`） |
+| `FF_CORPUS_COMPACT_SECS` | 不设（= 预算上限 900s） | **压缩预算的硬上限**（不再是"单次超时"）。默认预算 = round_wall × 5%，夹在 [60s, 900s] | `seed.rs::compact_budget` |
+| `FF_MERGE_INPUT_TIMEOUT_SECS` | 不设（交给 libFuzzer 默认） | merge 的 `-timeout`（与 campaign 同口径，避免"merge 认为可用、campaign 认为 OOM"） | `seed.rs` |
+| `FF_FUZZ_RSS_MB` | 不设 | 同值也会传给 merge 的 `-rss_limit_mb` | `seed.rs` |
 | `FF_ELITE_HARNESS` | 无 | 上一轮精英源码路径（driver 注入；slot 0 原样保留） | `campaign_driver.rs:1054-1070`、`orchestrator.rs:5642-5646` |
 | `FF_ELITE_MAX_LINES` | 1000（≥100） | 精英超过这么多行就放弃"继承"，改为重新生成入口 | `orchestrator.rs:5688-5697` |
 | `FF_POOL_SIZE` | 3 | 精英池容量 `m` | `campaign_driver.rs:2012-2018` |
@@ -531,6 +533,27 @@ None       => 报错（--preset 必填，见 resolve_preset）
 > 剩余未展开但已确认存在的旋钮：`FF_LLM_*`（已列）、`FF_UBSAN_HARD_FAIL`（已列）、`FF_IGNORE_CRASHES`（已列）、`FF_SESSION_STALL_SECS`（已列）。`FF_REAL_RUSTDOC_JSON` 仅测试钩子（`api_surface.rs:550-553`），生产不读。
 
 ---
+
+
+### 4.2.6.1 语料压缩契约（2026-11-25）
+
+`-merge=1` 是唯一被实测支持的去重判据（体积型剪枝会毁深路径，见 `campaign_set.rs` 注释），
+但它的代价是 `份数 × 每份回放耗时`，**不是一次固定 120s 就能干完的事**：
+
+- **预算**：每轮压缩预算 = `round_wall × 5%`（`compact_budget`），夹在 `[60s, 900s]`；
+- **估算**：`files × ms_per_file`（实测值，落在 `state/corpus_compact.json`，跨轮复用；
+  首次用 50ms/份的保守默认），乘 2.5 安全系数得到单次超时；
+- **可续跑**：merge 带 `-merge_control_file`。超时/被杀 → `Partial`，**保留 `.selection`
+  与 control，不动 corpus**；下一次调用从断点继续。源集合指纹（份数 + 排序文件名哈希）
+  变化时旧 control 作废，重头开始；
+- **不重试超时**：对确定性超时重试 = 精确浪费预算；只有退出码 139（并发一次性 SIGSEGV）
+  才允许重试；
+- **两阶段替换**：旧文件先 `rename` 到 `corpus.old/`，成功才删；任一步失败回滚——
+  不许出现"先删光再移入"的丢语料窗口；
+- **次数**：轮首共享池 1 遍 + 轮末每路 1 遍（增量 ≥ `max(256, 池的 10%)` 才压）；
+  **轮首不再每路各压一遍**（复制的是刚压过的池，边际收益 < 成本）；
+- **可观测**：`state/corpus_compact.json`（`ms_per_file` + 最后一次的
+  phase/before/est/timeout/selected/secs/outcome）与轮报告 `corpus_compact=...` 行。
 
 ## 5. 正常跑应该用什么参数
 

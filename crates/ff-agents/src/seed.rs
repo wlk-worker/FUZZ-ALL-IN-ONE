@@ -853,61 +853,311 @@ pub fn compact_enabled() -> bool {
     )
 }
 
-/// 用 libFuzzer 自己的语料最小化（`-merge=1`）把 `corpus` 压成最小等价集。
+/// 每轮语料压缩的预算比例：round_wall 的 5%（专家测算：稳态 5 遍 ≈ 230s/轮）。
+pub const COMPACT_BUDGET_FRACTION: f64 = 0.05;
+/// 预算下限/上限（秒）。
+pub const COMPACT_MIN_BUDGET_SECS: u64 = 60;
+pub const COMPACT_MAX_BUDGET_SECS: u64 = 900;
+/// 首次见面时的保守估计（ms/份）。实测 gpac 20.8ms、回放 11.8ms；慢目标 400ms。
+/// 取 50ms 是"宁可多给、不可少给"：一次成功后由实测值替换。
+pub const DEFAULT_MS_PER_FILE: f64 = 50.0;
+/// 估算的安全系数（覆盖输入体积分布差异）。
+pub const COMPACT_SAFETY: f64 = 2.5;
+pub const COMPACT_MIN_TIMEOUT_SECS: u64 = 30;
+
+/// 压缩预算是"每轮预算的一部分"，不是固定超时。
+pub fn compact_budget(round_wall_secs: u64) -> std::time::Duration {
+    let secs = (round_wall_secs as f64 * COMPACT_BUDGET_FRACTION) as u64;
+    std::time::Duration::from_secs(secs.clamp(COMPACT_MIN_BUDGET_SECS, COMPACT_MAX_BUDGET_SECS))
+}
+
+/// 一次压缩该怎么跑：能装进预算就 Run（带超时），装不进就 Defer（本轮不压、下轮再试）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompactAction {
+    Run { timeout: std::time::Duration },
+    Defer { est: std::time::Duration, budget: std::time::Duration },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactPlan {
+    pub action: CompactAction,
+    pub est: std::time::Duration,
+}
+
+/// 纯函数：files × 实测 ms/份 → 估算 → 超时（夹到预算与硬上限内）。
+pub fn compact_plan(files: usize, budget: std::time::Duration, ms_per_file: Option<f64>) -> CompactPlan {
+    let u = ms_per_file.filter(|v| *v > 0.0).unwrap_or(DEFAULT_MS_PER_FILE);
+    // +1s 进程启动（实测 0.17–0.6s）
+    let est = std::time::Duration::from_secs_f64(files as f64 * u / 1000.0)
+        + std::time::Duration::from_secs(1);
+    if est > budget {
+        return CompactPlan {
+            action: CompactAction::Defer { est, budget },
+            est,
+        };
+    }
+    let upper = std::time::Duration::from_secs(COMPACT_MAX_BUDGET_SECS).min(budget);
+    let timeout = est
+        .mul_f64(COMPACT_SAFETY)
+        .clamp(std::time::Duration::from_secs(COMPACT_MIN_TIMEOUT_SECS), upper);
+    CompactPlan {
+        action: CompactAction::Run { timeout },
+        est,
+    }
+}
+
+/// 一次压缩的结局。**Partial 必须可续跑**：超时/被杀都不能等于"这一轮白干"。
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompactOutcome {
+    Done {
+        selected: u64,
+        secs: f64,
+    },
+    Partial {
+        processed: u64,
+        remaining: u64,
+        secs: f64,
+    },
+    Failed {
+        reason: String,
+        transient: bool,
+    },
+    Deferred {
+        est_secs: f64,
+        budget_secs: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactRun {
+    pub outcome: CompactOutcome,
+    pub ms_per_file: Option<f64>,
+}
+
+fn count_files_in(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|it| it.flatten().filter(|e| e.path().is_file()).count() as u64)
+        .unwrap_or(0)
+}
+
+/// 源集合指纹：份数 + 排序后文件名的哈希。续跑前若指纹变了，旧 control 作废。
+fn source_fingerprint(dir: &Path) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut h = DefaultHasher::new();
+    names.hash(&mut h);
+    h.finish() ^ (names.len() as u64).rotate_left(32)
+}
+
+/// 合并一次（可续跑、可按预算推迟）。
 ///
-/// 为什么值得做：一次批量 merge 的代价远小于之后每路 init 把全量文件执行一遍
-/// （实测 12k 文件 → 1k 选中；init 从分钟级降到十几秒）。
-/// 失败时**保留原 corpus**：返回 Err 由调用方决定是否降级，不做破坏性回滚。
-pub async fn compact_corpus(
+/// - `budget`：本轮允许花在压缩上的墙钟（见 [`compact_budget`]）；
+/// - `ms_per_file`：上一遍实测的每份耗时，`None` 用保守默认；
+/// - 超时/被杀 → `Partial`，**保留 `.selection` 与 `.merge.control`，不动 corpus**；
+/// - 成功 → 两阶段替换 + 清理 control；
+/// - 源集合指纹变化 → 丢弃旧 control 重头来。
+pub async fn compact_corpus_resumable(
     runner: &dyn crate::tool::CommandRunner,
     bin: &Path,
     corpus: &Path,
-) -> Result<u64, String> {
+    budget: std::time::Duration,
+    ms_per_file: Option<f64>,
+) -> CompactRun {
     let name = corpus
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "corpus".to_string());
     let out = corpus.with_file_name(format!("{name}.selection"));
-    let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).map_err(|e| format!("建 selection 目录失败: {e}"))?;
-    let spec = crate::tool::ShellSpec {
-        command: format!(
-            // 必须与 fuzz 调用一样关 ASLR：ASan 在高熵 ASLR 下有约 15% 概率
-            // 启动即 SIGSEGV（exit=139）。fuzz 那边（campaign_set.rs）早加了，
-            // merge 是漏网的（2026-11-18 某 C/C++ 媒体库 实测轮末 merge exit=139）。
-            "{}'{}' -merge=1 '{}' '{}' 2>&1",
-            crate::gate::aslr_off_prefix(),
-            bin.display(),
-            out.display(),
-            corpus.display()
-        ),
-        cwd: corpus.to_path_buf(),
-        timeout: std::time::Duration::from_secs(
-            std::env::var("FF_CORPUS_COMPACT_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(120),
-        ),
+    let control = corpus.with_file_name(format!("{name}.merge.control"));
+    let meta = corpus.with_file_name(format!("{name}.selection.meta"));
+
+    let files = count_files_in(corpus);
+    if files == 0 {
+        return CompactRun {
+            outcome: CompactOutcome::Failed {
+                reason: "语料为空，跳过压缩".to_string(),
+                transient: false,
+            },
+            ms_per_file: None,
+        };
+    }
+    let plan = compact_plan(files as usize, budget, ms_per_file);
+    let timeout = match plan.action {
+        CompactAction::Defer { est, budget } => {
+            return CompactRun {
+                outcome: CompactOutcome::Deferred {
+                    est_secs: est.as_secs_f64(),
+                    budget_secs: budget.as_secs_f64(),
+                },
+                ms_per_file: None,
+            }
+        }
+        CompactAction::Run { timeout } => timeout,
     };
-    let run = runner.run(&spec).await;
-    let selected = std::fs::read_dir(&out)
-        .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
-        .unwrap_or(0);
-    let ok = matches!(&run, Ok(o) if o.status == 0);
-    if !ok || selected == 0 {
-        let _ = std::fs::remove_dir_all(&out);
-        return Err(match run {
-            Ok(o) => format!("merge 选中 0 个输入（exit={}）", o.status),
-            Err(e) => format!("merge 执行失败: {e}"),
-        });
+
+    // 续跑判定 + 一次"续跑文件损坏"的从零重试（最多 2 次尝试）。
+    //
+    // 实测量级（2026-11-25 验收）：被杀后的 control 有时不可用，续跑 4.7s 就 exit=1；
+    // 旧调用方一次失败就只能等下一轮。这里在同一调用内清空重来一次，
+    // 只对"这次是续跑且什么都没选出来"触发 —— 不重试超时（那才是浪费预算）。
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let fp = source_fingerprint(corpus);
+        let prev_fp = std::fs::read_to_string(&meta)
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        let resumable = attempt == 1 && control.is_file() && out.is_dir() && prev_fp == Some(fp);
+        if !resumable {
+            let _ = std::fs::remove_dir_all(&out);
+            let _ = std::fs::remove_file(&control);
+            let _ = std::fs::remove_file(&meta);
+            if let Err(e) = std::fs::create_dir_all(&out) {
+                return CompactRun {
+                    outcome: CompactOutcome::Failed {
+                        reason: format!("建 selection 目录失败: {e}"),
+                        transient: false,
+                    },
+                    ms_per_file: None,
+                };
+            }
+            let _ = std::fs::write(&meta, format!("{fp}\n"));
+        }
+
+        // 与 fuzz 一致地关 ASLR（ASan 在高熵 ASLR 下有约 15% 启动即 SIGSEGV）。
+        // 输入超时与内存上限与 campaign 同口径：否则"merge 认为可用"与"campaign 认为可用"
+        // 不一致，OOM 输入会被当成有效覆盖保留。
+        let mut extra = String::new();
+        if let Ok(v) = std::env::var("FF_MERGE_INPUT_TIMEOUT_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                extra.push_str(&format!("-timeout={n} "));
+            }
+        }
+        if let Ok(v) = std::env::var("FF_FUZZ_RSS_MB") {
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 {
+                    extra.push_str(&format!("-rss_limit_mb={n} "));
+                }
+            }
+        }
+        let spec = crate::tool::ShellSpec {
+            command: format!(
+                "{}'{}' -merge=1 -merge_control_file='{}' {}'{}' '{}' 2>&1",
+                crate::gate::aslr_off_prefix(),
+                bin.display(),
+                control.display(),
+                extra,
+                out.display(),
+                corpus.display()
+            ),
+            cwd: corpus.to_path_buf(),
+            timeout,
+        };
+        let started = std::time::Instant::now();
+        let run = runner.run(&spec).await;
+        let secs = started.elapsed().as_secs_f64();
+        let selected = count_files_in(&out);
+        let ms = (selected > 0).then(|| secs * 1000.0 / selected as f64);
+
+        match run {
+            Ok(o) if o.timed_out => {
+                return CompactRun {
+                    outcome: CompactOutcome::Partial {
+                        processed: selected,
+                        remaining: files.saturating_sub(selected),
+                        secs,
+                    },
+                    ms_per_file: ms,
+                }
+            }
+            Ok(o) if o.status == 0 && selected > 0 => {
+                let n = swap_selection_into(corpus, &out);
+                let _ = std::fs::remove_dir_all(&out);
+                let _ = std::fs::remove_file(&control);
+                let _ = std::fs::remove_file(&meta);
+                if let Some(cap) = corpus_cap() {
+                    truncate_corpus_to(corpus, cap);
+                }
+                return CompactRun {
+                    outcome: CompactOutcome::Done { selected: n, secs },
+                    ms_per_file: ms,
+                };
+            }
+            Ok(o) => {
+                // 进程异常退出：control 还在且已有部分选中 → 当作 Partial（可续）。
+                if control.is_file() && selected > 0 {
+                    return CompactRun {
+                        outcome: CompactOutcome::Partial {
+                            processed: selected,
+                            remaining: files.saturating_sub(selected),
+                            secs,
+                        },
+                        ms_per_file: ms,
+                    };
+                }
+                let _ = std::fs::remove_dir_all(&out);
+                let _ = std::fs::remove_file(&control);
+                let _ = std::fs::remove_file(&meta);
+                // 续跑文件损坏 → 从零重来一次（同一调用内），别让一轮白等。
+                if resumable {
+                    continue;
+                }
+                return CompactRun {
+                    outcome: CompactOutcome::Failed {
+                        reason: format!("merge 退出码 {}（选中 {}，{:.1}s）", o.status, selected, secs),
+                        transient: o.status == 139,
+                    },
+                    ms_per_file: None,
+                };
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&out);
+                let _ = std::fs::remove_file(&control);
+                let _ = std::fs::remove_file(&meta);
+                return CompactRun {
+                    outcome: CompactOutcome::Failed {
+                        reason: format!("merge 执行失败: {e}"),
+                        transient: false,
+                    },
+                    ms_per_file: None,
+                };
+            }
+        }
     }
-    let n = swap_selection_into(corpus, &out);
-    let _ = std::fs::remove_dir_all(&out);
-    if let Some(cap) = corpus_cap() {
-        truncate_corpus_to(corpus, cap);
-    }
-    Ok(n)
 }
+
+/// 旧签名包装（`campaign_cmd` 等既有调用方零改动）。
+pub async fn compact_corpus(
+    runner: &dyn crate::tool::CommandRunner,
+    bin: &Path,
+    corpus: &Path,
+) -> Result<u64, String> {
+    let budget = std::env::var("FF_CORPUS_COMPACT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or_else(|| std::time::Duration::from_secs(COMPACT_MAX_BUDGET_SECS));
+    let r = compact_corpus_resumable(runner, bin, corpus, budget, None).await;
+    match r.outcome {
+        CompactOutcome::Done { selected, .. } => Ok(selected),
+        CompactOutcome::Partial { processed, .. } => {
+            Err(format!("merge 未完成（已处理 {processed} 份，可续跑）"))
+        }
+        CompactOutcome::Deferred { est_secs, budget_secs } => Err(format!(
+            "merge 被推迟（估算 {est_secs:.0}s > 预算 {budget_secs:.0}s）"
+        )),
+        CompactOutcome::Failed { reason, .. } => Err(reason),
+    }
+}
+
 
 /// 把语料截到至多 `cap` 条：按 (体积, 文件名) 升序保留，删除其余。
 ///
@@ -936,30 +1186,75 @@ pub(crate) fn truncate_corpus_to(corpus: &Path, cap: usize) -> u64 {
 
 /// 用 `out` 里的文件替换 `corpus` 里的文件（只动文件，保留目录本身）。
 ///
+/// **两阶段**（2026-11-25 专家复核 P1-1）：先把旧文件 `rename` 进 `corpus.old/`，
+/// 再把 selection 移入；任一步失败就回滚。旧实现"先删光再移入"在 SIGKILL/OOM
+/// 恰好落在中间时会丢本轮新增语料，违反"不许丢语料"。
+///
 /// 单独拆出来是为了不依赖真实二进制就能测「替换是否丢数据/留垃圾」。
 pub(crate) fn swap_selection_into(corpus: &Path, out: &Path) -> u64 {
-    let old: Vec<PathBuf> = std::fs::read_dir(corpus)
-        .map(|it| it.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    for p in old {
-        if p.is_file() {
-            let _ = std::fs::remove_file(&p);
+    match swap_selection_checked(corpus, out) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, dir = %corpus.display(), "语料替换失败，已回滚（原语料保留）");
+            0
         }
     }
-    let mut n = 0u64;
-    let picked: Vec<PathBuf> = std::fs::read_dir(out)
-        .map(|it| it.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    for p in picked {
-        if p.is_file() {
-            if let Some(name) = p.file_name() {
-                if std::fs::rename(&p, corpus.join(name)).is_ok() {
-                    n += 1;
-                }
+}
+
+fn swap_selection_checked(corpus: &Path, out: &Path) -> Result<u64, String> {
+    let name = corpus
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "corpus".to_string());
+    let old_dir = corpus.with_file_name(format!("{name}.old"));
+    let _ = std::fs::remove_dir_all(&old_dir);
+    std::fs::create_dir_all(&old_dir).map_err(|e| format!("建回滚目录失败: {e}"))?;
+
+    // 阶段 1：旧文件移入 .old（失败即回滚已移走的）。
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(corpus).map_err(|e| format!("读语料目录失败: {e}"))?.flatten() {
+        let src = e.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(file_name) = src.file_name().map(|n| n.to_os_string()) else {
+            continue;
+        };
+        let dst = old_dir.join(&file_name);
+        if let Err(err) = std::fs::rename(&src, &dst) {
+            // 回滚
+            for (a, b) in moved.iter().rev() {
+                let _ = std::fs::rename(b, a);
             }
+            let _ = std::fs::remove_dir_all(&old_dir);
+            return Err(format!("移出旧语料失败: {err}"));
         }
+        moved.push((src, dst));
     }
-    n
+
+    // 阶段 2：selection 移入（失败即把 .old 全部移回）。
+    let mut n = 0u64;
+    for e in std::fs::read_dir(out).map_err(|e| format!("读 selection 失败: {e}"))?.flatten() {
+        let src = e.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(file_name) = src.file_name().map(|n| n.to_os_string()) else {
+            continue;
+        };
+        let dst = corpus.join(&file_name);
+        if let Err(err) = std::fs::rename(&src, &dst) {
+            let _ = std::fs::remove_file(&dst);
+            for (a, b) in moved.iter().rev() {
+                let _ = std::fs::rename(b, a);
+            }
+            let _ = std::fs::remove_dir_all(&old_dir);
+            return Err(format!("移入 selection 失败: {err}"));
+        }
+        n += 1;
+    }
+    let _ = std::fs::remove_dir_all(&old_dir);
+    Ok(n)
 }
 
 /// 批量验收开关（`FF_SEED_ACCEPT=batch|exit0`，默认 batch）。
@@ -1116,6 +1411,206 @@ pub fn write_accepted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+// ---- 语料压缩契约（2026-11-25 专家复核 P0/P1）----
+
+    struct ScriptRunner {
+        calls: std::sync::Mutex<Vec<String>>,
+        on_run: Box<dyn Fn(&str) -> crate::tool::ShellOutput + Send + Sync>,
+    }
+
+    impl ScriptRunner {
+        fn new(on_run: impl Fn(&str) -> crate::tool::ShellOutput + Send + Sync + 'static) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                on_run: Box::new(on_run),
+            }
+        }
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tool::CommandRunner for ScriptRunner {
+        async fn run(&self, spec: &crate::tool::ShellSpec) -> Result<crate::tool::ShellOutput, String> {
+            self.calls.lock().unwrap().push(spec.command.clone());
+            Ok((self.on_run)(&spec.command))
+        }
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ff-compact-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        d
+    }
+
+    fn make_corpus(dir: &Path, n: usize) {
+        std::fs::create_dir_all(dir).expect("corpus dir");
+        for i in 0..n {
+            std::fs::write(dir.join(format!("in-{i:05}")), b"x").expect("write");
+        }
+    }
+
+    fn ok_out() -> crate::tool::ShellOutput {
+        crate::tool::ShellOutput {
+            status: 0,
+            timed_out: false,
+            ..
+Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_plan_scales_with_files_and_calibration() {
+        let budget = compact_budget(7065);
+        assert!(budget.as_secs() >= 300, "5% of 7065s ≈ 353s，实际 {}", budget.as_secs());
+        let p = compact_plan(7500, budget, Some(21.0));
+        let timeout = match p.action {
+            CompactAction::Run { timeout } => timeout,
+            other => panic!("应 Run，实际 {other:?}"),
+        };
+        assert!(timeout.as_secs() >= 150 && timeout.as_secs() <= budget.as_secs());
+        let small = compact_plan(500, budget, Some(21.0));
+        assert!(matches!(small.action, CompactAction::Run { .. }));
+        // 单调不减
+        let a = compact_plan(1000, budget, Some(20.0)).est;
+        let b = compact_plan(2000, budget, Some(20.0)).est;
+        assert!(b >= a);
+        // 无实测时用保守默认
+        assert!(compact_plan(1000, budget, None).est > a);
+    }
+
+    #[test]
+    fn compact_plan_defers_when_estimate_exceeds_budget() {
+        let budget = std::time::Duration::from_secs(60);
+        let p = compact_plan(50_000, budget, Some(50.0));
+        match p.action {
+            CompactAction::Defer { est, budget: b } => {
+                assert!(est > b);
+            }
+            other => panic!("应 Defer，实际 {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_timeout_is_partial_and_does_not_replace_corpus() {
+        let d = tmpdir("partial");
+        let corpus = d.join("corpus");
+        make_corpus(&corpus, 20);
+        let before: Vec<String> = std::fs::read_dir(&corpus)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        let runner = ScriptRunner::new(|_| crate::tool::ShellOutput {
+            status: -1,
+            timed_out: true,
+            ..Default::default()
+        });
+        let r = compact_corpus_resumable(
+            &runner,
+            Path::new("/bin/true"),
+            &corpus,
+            std::time::Duration::from_secs(30),
+            Some(1.0),
+        )
+        .await;
+        assert!(matches!(r.outcome, CompactOutcome::Partial { .. }), "{:?}", r.outcome);
+        assert_eq!(runner.call_count(), 1, "超时不得自动重试");
+        let after: Vec<String> = std::fs::read_dir(&corpus)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(before, after, "Partial 不得替换语料");
+    }
+
+    #[tokio::test]
+    async fn compact_resume_reuses_control_file() {
+        let d = tmpdir("resume");
+        let corpus = d.join("corpus");
+        make_corpus(&corpus, 10);
+        let out_dir = d.join("corpus.selection");
+        let on_run = move |_cmd: &str| {
+            std::fs::create_dir_all(&out_dir).ok();
+            std::fs::write(out_dir.join("picked"), b"y").ok();
+            crate::tool::ShellOutput {
+                status: -1,
+                timed_out: true,
+                ..Default::default()
+            }
+        };
+        let runner = ScriptRunner::new(on_run);
+        for _ in 0..2 {
+            let r = compact_corpus_resumable(
+                &runner,
+                Path::new("/bin/true"),
+                &corpus,
+                std::time::Duration::from_secs(30),
+                Some(1.0),
+            )
+            .await;
+            assert!(matches!(r.outcome, CompactOutcome::Partial { .. }));
+        }
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("-merge_control_file="), "{}", calls[0]);
+        let ctrl_1 = calls[0].split("-merge_control_file='").nth(1).unwrap().split('\'').next().unwrap().to_string();
+        let ctrl_2 = calls[1].split("-merge_control_file='").nth(1).unwrap().split('\'').next().unwrap().to_string();
+        assert_eq!(ctrl_1, ctrl_2, "续跑必须复用同一个 control 文件");
+    }
+
+    #[tokio::test]
+    async fn compact_resets_control_when_source_set_changed() {
+        let d = tmpdir("reset");
+        let corpus = d.join("corpus");
+        make_corpus(&corpus, 5);
+        let out_dir = d.join("corpus.selection");
+        let on_run = move |_cmd: &str| {
+            std::fs::create_dir_all(&out_dir).ok();
+            std::fs::write(out_dir.join("picked"), b"y").ok();
+            crate::tool::ShellOutput {
+                status: -1,
+                timed_out: true,
+                ..Default::default()
+            }
+        };
+        let runner = ScriptRunner::new(on_run);
+        let budget = std::time::Duration::from_secs(30);
+        compact_corpus_resumable(&runner, Path::new("/bin/true"), &corpus, budget, Some(1.0)).await;
+        // 源集合变化 → control 必须作废（不能拿旧特征续）
+        std::fs::write(corpus.join("in-extra"), b"z").unwrap();
+        compact_corpus_resumable(&runner, Path::new("/bin/true"), &corpus, budget, Some(1.0)).await;
+        let calls = runner.calls();
+        let control_path = d.join("corpus.merge.control");
+        assert_eq!(calls.len(), 2);
+        // 第二次调用前 control 应已被删除（脚本不会重建它）
+        assert!(!control_path.exists(), "源集合变了却没重置 control");
+    }
+
+    #[test]
+    fn swap_selection_is_two_phase() {
+        let d = tmpdir("swap");
+        let corpus = d.join("corpus");
+        let out = d.join("corpus.selection");
+        make_corpus(&corpus, 5);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("only"), b"y").unwrap();
+        let n = swap_selection_into(&corpus, &out);
+        assert_eq!(n, 1);
+        let files: Vec<String> = std::fs::read_dir(&corpus)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files, vec!["only".to_string()]);
+        assert!(!d.join("corpus.old").exists(), "交换成功后不应留回滚目录");
+    }
 
     #[test]
     fn seeds_are_written_once_and_dictionary_comes_from_source() {

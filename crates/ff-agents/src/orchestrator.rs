@@ -554,6 +554,8 @@ pub struct RoundReport {
     pub round_status: String,
     /// 判定原因（decide_round 的唯一理由标签，审计用）。
     pub round_reason: String,
+    /// 本轮语料压缩结局摘要（`phase=outcome`），没有压缩时为空。
+    pub corpus_compact: String,
     /// 按 agent 汇总的 tokens 与未归属差额（账要平）
     pub tokens_attributed: u64,
     pub tokens_unattributed: u64,
@@ -624,6 +626,14 @@ impl RoundReport {
         }
         out.push_str(&format!("round_status={}\n", self.round_status));
         out.push_str(&format!("round_reason={}\n", self.round_reason));
+        out.push_str(&format!(
+            "corpus_compact={}\n",
+            if self.corpus_compact.is_empty() {
+                "<none>"
+            } else {
+                &self.corpus_compact
+            }
+        ));
         out.push_str(&format!("tokens_attributed={}\n", self.tokens_attributed));
         out.push_str(&format!(
             "tokens_unattributed={}\n",
@@ -1044,6 +1054,8 @@ pub struct RoundDispatcher {
     campaign_attempts: std::sync::atomic::AtomicU32,
     /// 本轮准入摘要（id, `stage(reason)`），进 round_report 的 `gate:` 行。
     gate_summary: Mutex<Vec<(String, String)>>,
+    /// 本轮语料压缩结局（`phase=outcome` 摘要），进 round_report 的 `corpus_compact=` 行。
+    compact_notes: Mutex<Vec<String>>,
     /// 执行期探针与 gate 结论相反的次数。
     gate_conflicts: std::sync::atomic::AtomicUsize,
     /// coverage 会话超时/失败时置真（本轮沿用上一轮 guidance，不阻塞下一轮）。
@@ -4573,6 +4585,7 @@ impl RoundDispatcher {
             measured_zero: std::sync::atomic::AtomicBool::new(false),
             campaign_attempts: std::sync::atomic::AtomicU32::new(0),
             gate_summary: Mutex::new(Vec::new()),
+            compact_notes: Mutex::new(Vec::new()),
             gate_conflicts: std::sync::atomic::AtomicUsize::new(0),
             coverage_degraded: std::sync::atomic::AtomicBool::new(false),
             coverage_retries: std::sync::atomic::AtomicU32::new(0),
@@ -5383,6 +5396,11 @@ impl RoundDispatcher {
             guidance_consumed: Self::check_guidance_consumption(self.ctx.env.root()),
             round_status: verdict.status.to_string(),
             round_reason: verdict.reason.to_string(),
+            corpus_compact: self
+                .compact_notes
+                .lock()
+                .map(|v| v.join(";"))
+                .unwrap_or_default(),
             tokens,
             tokens_budget_used,
             budget_limit: self.cfg.max_round_tokens,
@@ -9926,6 +9944,105 @@ impl RoundDispatcher {
         (Vec::new(), None)
     }
 
+    /// 一次语料压缩：预算自适应 + 可续跑 + 落盘校准值。
+    ///
+    /// 2026-11-25 专家复核：固定 120s 超时对 7k 份语料是**结构性必败**（实测 152.6s），
+    /// 而"失败 → 池变大 → 更超时"是闭环。这里把压缩当作"本轮预算内的一件可续工作"：
+    /// 超时记 Partial，下一轮用 `-merge_control_file` 续跑，永不出现"0 进度"。
+    async fn compact_corpus_at(&self, phase: &str, harness: Option<&str>, bin: &Path, dir: &Path) {
+        if !crate::seed::compact_enabled() {
+            return;
+        }
+        let count = |p: &Path| -> u64 {
+            std::fs::read_dir(p)
+                .map(|it| it.flatten().filter(|e| e.path().is_file()).count() as u64)
+                .unwrap_or(0)
+        };
+        let before = count(dir);
+        if before < 64 {
+            return;
+        }
+        let state_dir = self.ctx.env.root().join("state");
+        let state_path = state_dir.join("corpus_compact.json");
+        let prev: serde_json::Value = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let ms = prev.get("ms_per_file").and_then(|v| v.as_f64());
+        let round_wall = self
+            .cfg
+            .campaign_budget_s
+            .saturating_mul(u64::from(self.cfg.slices.max(1)));
+        let budget = crate::seed::compact_budget(round_wall);
+        let plan = crate::seed::compact_plan(before as usize, budget, ms);
+        let (est_s, timeout_s) = match plan.action {
+            crate::seed::CompactAction::Run { timeout } => (plan.est.as_secs_f64(), timeout.as_secs()),
+            crate::seed::CompactAction::Defer { est, .. } => (est.as_secs_f64(), 0),
+        };
+        let run = crate::seed::compact_corpus_resumable(
+            self.ctx.toolbox.runner.as_ref(),
+            bin,
+            dir,
+            budget,
+            ms,
+        )
+        .await;
+        let (label, selected, secs): (String, u64, f64) = match &run.outcome {
+            crate::seed::CompactOutcome::Done { selected, secs } => {
+                ("done".to_string(), *selected, *secs)
+            }
+            crate::seed::CompactOutcome::Partial {
+                processed,
+                remaining,
+                secs,
+            } => (format!("partial(processed={processed},remaining={remaining})"), 0, *secs),
+            crate::seed::CompactOutcome::Deferred {
+                est_secs,
+                budget_secs,
+            } => (
+                format!("deferred(est={est_secs:.0}s>budget={budget_secs:.0}s)"),
+                0,
+                0.0,
+            ),
+            crate::seed::CompactOutcome::Failed { reason, transient } => (
+                format!("failed({reason};transient={transient})"),
+                0,
+                0.0,
+            ),
+        };
+        tracing::info!(
+            phase,
+            harness = harness.unwrap_or("-"),
+            before,
+            est_secs = est_s,
+            timeout_secs = timeout_s,
+            budget_secs = budget.as_secs(),
+            selected,
+            secs,
+            outcome = %label,
+            "语料压缩"
+        );
+        let body = serde_json::json!({
+            "ms_per_file": run.ms_per_file.or(ms),
+            "last": {
+                "phase": phase,
+                "harness": harness,
+                "before": before,
+                "est_secs": est_s,
+                "timeout_secs": timeout_s,
+                "budget_secs": budget.as_secs(),
+                "selected": selected,
+                "secs": secs,
+                "outcome": label,
+            }
+        });
+        let _ = std::fs::create_dir_all(&state_dir);
+        let _ = std::fs::write(&state_path, serde_json::to_vec_pretty(&body).unwrap_or_default());
+        if let Ok(mut m) = self.compact_notes.lock() {
+            m.push(format!("{phase}={label}"));
+        }
+    }
+
     /// **单层执行（B'，2026-11-24 用户裁决 + 专家团复核）**。
     ///
     /// 删掉全局层：它让 slot 0 拿到 61.8k worker-秒、挑战者只有 5.3k（12:1），
@@ -10906,77 +11023,16 @@ impl RoundDispatcher {
                 });
                 match bin {
                     Some(bin) => {
-                        match crate::seed::compact_corpus(
-                            self.ctx.toolbox.runner.as_ref(),
-                            &bin,
-                            &shared_dir,
-                        )
-                        .await
-                        {
-                            Ok(n) => tracing::info!(
-                                before,
-                                selected = n,
-                                "轮首：共享语料池已最小化"
-                            ),
-                            Err(e) => {
-                                tracing::warn!(error = %e, before, "轮首：共享语料池最小化失败，沿用原样")
-                            }
-                        }
+                        self.compact_corpus_at("round_start_pool", None, &bin, &shared_dir)
+                            .await;
                     }
                     None => tracing::warn!(before, "没有可用的已编译 harness，跳过共享池压缩"),
                 }
             }
         }
-        let mut plans = self.build_plans(&admitted);
+        let plans = self.build_plans(&admitted);
         if plans.is_empty() {
             return Err("准入后仍没有可跑的 harness".to_string());
-        }
-        // 物化完成后立刻用 libFuzzer 自己的 cmin 压一遍：一次批量 merge 换掉
-        // 之后每路 init 把上万个文件执行一遍的成本（实测 12k → 1k 选中）。
-        for plan in plans.iter_mut().filter(|_| crate::seed::compact_enabled()) {
-            let bin = self
-                .ctx
-                .env
-                .root()
-                .join("fuzzers")
-                .join(format!("fuzzer_{}", plan.id))
-                .join(format!("harness_{}", plan.id));
-            if !bin.is_file() {
-                continue;
-            }
-            let files = std::fs::read_dir(&plan.corpus)
-                .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
-                .unwrap_or(0);
-            // 少于 64 个文件时 merge 的收益抵不上启动开销。
-            if files < 64 {
-                continue;
-            }
-            // 重试一次：并发下的一次性 SIGSEGV（多个 ASan 进程同时起）不是真失败。
-            // 2026-11-14 libexif 实测：3 个 merge 同毫秒并发，2 个 exit=139，
-            // 而单独重跑三个 harness 全是 exit=0 —— 与环境有关，不是 harness 缺陷。
-            let mut merged = crate::seed::compact_corpus(
-                self.ctx.toolbox.runner.as_ref(),
-                &bin,
-                &plan.corpus,
-            )
-            .await;
-            if merged.is_err() {
-                tracing::warn!(harness = %plan.id, "语料 merge 失败，重试一次（一次性 SIGSEGV 多为并发环境）");
-                merged = crate::seed::compact_corpus(
-                    self.ctx.toolbox.runner.as_ref(),
-                    &bin,
-                    &plan.corpus,
-                )
-                .await;
-            }
-            match merged {
-                Ok(n) => {
-                    tracing::info!(harness = %plan.id, selected = n, "语料已最小化（batch merge）")
-                }
-                Err(e) => {
-                    tracing::warn!(harness = %plan.id, error = %e, "语料最小化失败（已重试），保留原样")
-                }
-            }
         }
         // 轮前语料快照：轮末用它 diff 出「本轮真正新增」的输入。
         let mut corpus_snapshot: std::collections::BTreeMap<
@@ -11037,23 +11093,24 @@ impl RoundDispatcher {
         // 时它涨到 25 万条，而 SP 层每路只有 37 秒——只够 init 2.2 万条，
         // `execs / corpus = 1.00`，整轮零变异。压缩后并入的是最小等价集，
         // 增长变成"真正带来新覆盖的几百条"。
+        // 轮末：只有"本轮增量值得"才压（`max(256, 池的 10%)`）——每路一遍、可续跑、按预算。
+        // 增量太小时压缩的收益抵不上启动与回放成本；池本来就小则不必每轮再压。
         if crate::seed::compact_enabled() {
+            let pool_size = corpus_file_count(&crate::seed::shared_corpus_dir(seed_root));
+            let gate = std::cmp::max(256, pool_size / 10);
             for plan in &plans {
-                if corpus_file_count(&plan.corpus) < 64 {
+                let files = corpus_file_count(&plan.corpus);
+                if files < gate {
+                    tracing::debug!(
+                        harness = %plan.id,
+                        files,
+                        gate,
+                        "轮末语料增量不足，跳过压缩"
+                    );
                     continue;
                 }
-                match crate::seed::compact_corpus(
-                    self.ctx.toolbox.runner.as_ref(),
-                    &plan.binary,
-                    &plan.corpus,
-                )
-                .await
-                {
-                    Ok(n) => tracing::info!(harness = %plan.id, selected = n, "轮末语料已最小化"),
-                    Err(e) => {
-                        tracing::warn!(harness = %plan.id, error = %e, "轮末语料最小化失败，原样并入")
-                    }
-                }
+                self.compact_corpus_at("round_end_lane", Some(&plan.id), &plan.binary, &plan.corpus)
+                    .await;
             }
         }
         // 所有 harness 的语料并入共享池：下一轮所有 harness 从同一份增长语料起步。
@@ -12604,6 +12661,7 @@ mod tests {
             ],
             round_status: "failed".into(),
             round_reason: "zero_measured".into(),
+            corpus_compact: "round_start_pool=done;round_end_lane=partial(processed=120,remaining=40)".into(),
             k_launched: 4,
             k_variants: 3,
             k_admitted: 2,
@@ -12644,6 +12702,10 @@ mod tests {
         assert!(s.contains("slot_status: 0002=empty_mutation"), "{s}");
         assert!(s.contains("round_status=failed"), "{s}");
         assert!(s.contains("round_reason=zero_measured"), "{s}");
+        assert!(
+            s.contains("corpus_compact=round_start_pool=done"),
+            "语料压缩结局必须进轮报告（否则又变成只写不读的状态文件）: {s}"
+        );
     }
 
     /// 按工具表 + 任务文本判断"我在跟谁说话"。
