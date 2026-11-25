@@ -442,10 +442,23 @@ impl Tool for CompileCHarnessTool {
             .map_err(|e| ToolError::new(format!("编译命令无法执行：{e}")))?;
 
         if !out.success() {
-            return Err(ToolError::new(format!(
-                "编译失败。\n{}",
-                out.render()
-            )));
+            // **先分类再回话**（2026-11-25）：vim r1 的 3 路 harness 各烧了 30–40 万 token
+            // 在猜"main 冲突 / 缺符号 / 库坏"——因为这里只回一段裸输出（还只留前 225 行）。
+            // 重复定义与缺库是可机械判定的，直接把类别说清楚，别再让模型从头猜。
+            let raw = out.stderr_raw().to_string();
+            match crate::archive_gate::classify_link_failure(&raw) {
+                crate::archive_gate::LinkFailure::DuplicateDefinition { .. }
+                | crate::archive_gate::LinkFailure::MissingLibrary(_) => {
+                    return Err(ToolError::new(format!(
+                        "编译/链接失败。\n{}\n\n--- 原始输出 ---\n{}",
+                        crate::archive_gate::classify_link_failure(&raw).headline(),
+                        raw
+                    )));
+                }
+                _ => {
+                    return Err(ToolError::new(format!("编译失败。\n{}", out.render())));
+                }
+            }
         }
 
         // 新鲜度：编译返回 0 不代表真的重建了（C 侧尤其常见「链的是上一次的 .a」）。
@@ -875,9 +888,16 @@ impl Tool for BuildScriptTool {
 
         // 只有拿到 nm 才能给出可信的证明；拿不到就明确说明，不假装通过。
         if self.nm.is_some() {
+            // **插桩证明不能写死**（2026-11-25）：原来 `asan_symbols_in_binary: 1` 是常量，
+            // 注释写"由链接参数保证"——等于让这条证明永远为绿。这里真的去库里数
+            // `__asan` 符号（与上面的 `__sanitizer_cov` 同一条路径，拿不到 nm 就跳过）。
+            let mut asan_total = 0u64;
+            for lib in &libs {
+                asan_total += self.count_symbols(lib, "__asan").await;
+            }
             let proof = InstrumentationProof {
                 cov_symbols_in_lib: cov_total,
-                asan_symbols_in_binary: 1, // 由 compile_and_check_harness 的链接参数保证
+                asan_symbols_in_binary: asan_total,
                 coverage_units: 1,
             };
             if let Err(f) = proof.verify() {

@@ -2119,7 +2119,21 @@ fn dwarf_version_max(lib: &std::path::Path) -> Option<u32> {
     if max == 0 { None } else { Some(max) }
 }
 
-
+/// 挑"主库"：`facts.libs` 的顺序优先 —— 保证**校验对象 = harness 链接对象**。
+///
+/// 2026-11-25 实测（gpac-v1）：facts 指向 137 MB/`__ubsan=0` 的那份，而按
+/// `(mtime,size)` 自选会挑到 347 MB/`__ubsan=1285` 的另一份 → 门禁 PASS，
+/// 但 harness 链的是没有 UBSan 的库。
+pub fn pick_primary(
+    libs: &[std::path::PathBuf],
+    facts_libs: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    facts_libs
+        .iter()
+        .find(|f| libs.iter().any(|l| l == *f))
+        .cloned()
+        .or_else(|| libs.first().cloned())
+}
 /// 归档指纹（大小 + mtime 秒）：用来判"这次重编到底改没改产物"。
 ///
 /// 构建系统若把编译参数固化进配置缓存（configure 产物 / `config.mk`），
@@ -2217,7 +2231,7 @@ pub fn verify_build_artifacts(
     // ②b **产物必须是本次构建**（2026-11-23 某 C 多媒体库实测）：
     // 脚本被改过但对象没重建时，.a 的 mtime 会晚于脚本（脚本先写、后构建），
     // 于是"库比脚本旧"查不出来；但产物里会缺 UBSan/DWARF4。这里补两条硬断言。
-    let primary = libs.first().cloned();
+    let primary = pick_primary(&libs, &facts_libs);
     if let Some(lib) = primary.as_ref() {
         if want_ubsan {
             match count_defined_symbol(lib, "__ubsan") {
@@ -16973,4 +16987,107 @@ fn is_doc_like(name: &str) -> bool {
         || low.starts_with("version")
         || low.ends_with(".md")
         || low.ends_with(".txt")
+}
+
+/// 归档体检 / 主库选择 / 指纹的回归（2026-11-25）。
+///
+/// 这三段原来**零测试覆盖**：`pick_primary` 是"校验对象 = 链接对象"的判据，
+/// `ubsan_stamp` 是"重编是不是空转"的判据，`scan_archive` 是"归档能不能链接"的判据。
+#[cfg(test)]
+mod archive_wiring_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn pick_primary_prefers_facts_order_not_size_or_mtime() {
+        let facts = vec![PathBuf::from("/b/old_small.a")];
+        let libs = vec![
+            PathBuf::from("/b/new_big.a"),
+            PathBuf::from("/b/old_small.a"),
+        ];
+        assert_eq!(
+            pick_primary(&libs, &facts),
+            Some(PathBuf::from("/b/old_small.a")),
+            "facts.libs 里有的那个才是校验对象（否则门禁 PASS 但链接的是另一份）"
+        );
+    }
+
+    #[test]
+    fn pick_primary_falls_back_to_first_when_facts_missing() {
+        let libs = vec![PathBuf::from("/b/x.a"), PathBuf::from("/b/y.a")];
+        assert_eq!(pick_primary(&libs, &[]), Some(PathBuf::from("/b/x.a")));
+        assert_eq!(pick_primary(&[], &[]), None);
+    }
+
+    #[test]
+    fn ubsan_stamp_reads_the_first_facts_lib() {
+        let d = std::env::temp_dir().join(format!("ffstamp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("build")).unwrap();
+        // facts 缺 / 空 libs → 拿不到指纹（调用方据此"不判空转"）
+        assert_eq!(ubsan_stamp(&d), None);
+        let lib = d.join("build/libx.a");
+        std::fs::write(&lib, b"not a real archive").unwrap();
+        std::fs::write(
+            d.join("build/facts.json"),
+            format!("{{\"libs\":[\"{}\"]}}", lib.display()),
+        )
+        .unwrap();
+        let stamp = ubsan_stamp(&d).expect("应拿到指纹");
+        assert_eq!(stamp.0, 18, "指纹第一项是文件大小");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 真打一个归档：两个成员定义同一个强符号 → `scan_archive` 必须报出来。
+    /// 没有 cc/ar 的机器上跳过（判据仍然成立，只是无法构造夹具）。
+    #[test]
+    fn scan_archive_reports_duplicate_strong_symbols_in_real_archive() {
+        let d = std::env::temp_dir().join(format!("ffarch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cc = if std::process::Command::new("cc").arg("--version").output().is_ok() {
+            "cc"
+        } else if std::process::Command::new("gcc").arg("--version").output().is_ok() {
+            "gcc"
+        } else {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        };
+        std::fs::write(d.join("a.c"), "int dup_sym = 1;\nint only_a = 2;\n").unwrap();
+        std::fs::write(d.join("b.c"), "int dup_sym = 3;\n").unwrap();
+        for f in ["a", "b"] {
+            let st = std::process::Command::new(cc)
+                .arg("-c")
+                .arg(d.join(format!("{f}.c")))
+                .arg("-o")
+                .arg(d.join(format!("{f}.o")))
+                .status();
+            if !matches!(st, Ok(s) if s.success()) {
+                let _ = std::fs::remove_dir_all(&d);
+                return;
+            }
+        }
+        let lib = d.join("libdup.a");
+        let st = std::process::Command::new("ar")
+            .arg("rcs")
+            .arg(&lib)
+            .arg(d.join("a.o"))
+            .arg(d.join("b.o"))
+            .status();
+        if !matches!(st, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let dups = crate::archive_gate::scan_archive(&lib).expect("nm 应可用");
+        assert!(
+            dups.iter().any(|d| d.symbol == "dup_sym"),
+            "同一强符号出现在两个成员里必须被报出来：{dups:?}"
+        );
+        assert!(
+            !dups.iter().any(|d| d.symbol == "only_a"),
+            "只出现一次的符号不能误报：{dups:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
