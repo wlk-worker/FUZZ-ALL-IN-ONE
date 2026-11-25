@@ -262,6 +262,21 @@ pub struct CovUnit {
     pub argv: Vec<String>,
 }
 
+/// `arg` 是否是本 TU 的源文件（绝对路径或与 `src_file` 的 basename 相同）。
+fn is_the_source(arg: &str, src_file: &str) -> bool {
+    let a = arg.trim_matches('"');
+    if a == src_file {
+        return true;
+    }
+    let src = std::path::Path::new(src_file);
+    let src_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    std::path::Path::new(a)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == src_name)
+        .unwrap_or(false)
+}
+
 /// 从 db 里抽 stem → (workdir, source, argv)。
 ///
 /// 只保留**真实构建也产出过的** stem（`object_stems` 给的集合），
@@ -364,6 +379,14 @@ pub fn plan_from_compile_db(
                 continue;
             }
             if a.starts_with("-fprofile-instr-generate") || a.starts_with("-fcoverage-mapping") {
+                continue;
+            }
+            // **丢弃裸位置参数**（2026-11-25 实测 P0）：个别条目把工作目录
+            // （`/path/src/src`）当位置参数带上；`-c` + 单个 `-o` 下 clang 把它当
+            // "多个输出文件" → `cannot specify -o when generating multiple output files`
+            // → `set -eu` 中止整份插桩脚本（gpac 的 raster3d.c / os_file.c 两条）。
+            // 只保留：以 `-` 开头的参数，以及**该 TU 的源文件本身**。
+            if !a.starts_with('-') && !is_the_source(&a, &src_file) {
                 continue;
             }
             cleaned.push(a);
@@ -801,6 +824,20 @@ fn cov_compile_jobs() -> u32 {
 /// （一份有 TU 守恒告警、一份有零编译行硬失败）。现在骨架只有一份：
 /// `set -eu` → deps 的 CPATH → 库级缓存/串行锁 → 编译行 → `ar` → 链接行。
 /// 调用方只负责"给出编译行 + 指纹 + sanitizer 集合"。
+/// 覆盖率链接需要一起编进来的运行时源（mirror 常带、guard 跟随开关）。
+fn runtime_source_paths() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(m) = ff_agents::c_tool::mirror_runtime_source() {
+        v.push(m);
+    }
+    if ff_agents::c_tool::guard_input_enabled() {
+        if let Some(g) = ff_agents::c_tool::guard_runtime_source() {
+            v.push(g);
+        }
+    }
+    v
+}
+
 fn render_cov_script(
     src: &Path,
     id: &str,
@@ -941,28 +978,75 @@ fn render_cov_script(
     // `harness_<id>.c`，而 harness 调用了 `ffz_mirror_record`（崩溃前落盘）
     // → 链接报 `undefined reference to ffz_mirror_record` → 整轮 coverage 记 null。
     // 与 `c_tool::clang_command` 同源：mirror 永远带，guard 跟随开关，oracle 用 -include。
-    let mut runtime_srcs: Vec<String> = Vec::new();
-    if let Some(m) = ff_agents::c_tool::mirror_runtime_source() {
-        runtime_srcs.push(format!("-x c '{}' -x none", m.display()));
-    }
-    if ff_agents::c_tool::guard_input_enabled() {
-        if let Some(g) = ff_agents::c_tool::guard_runtime_source() {
-            runtime_srcs.push(format!("-DLLVMFuzzerTestOneInput=ff_harness_body -x c '{}' -x none", g.display()));
-        }
-    }
+    // 运行时源列表（编译行由下面的 `runtime_source_paths()` 逐份生成）
+
     let mut oracle_arg = String::new();
     if ff_agents::c_tool::oracle_enabled() {
         if let Some(h) = ff_agents::c_tool::oracle_header_source() {
             oracle_arg = format!("-include '{}'", h.display());
         }
     }
-    let runtime = runtime_srcs.join(" ");
+    // **多源文件必须逐份 `-c` 再链接**（2026-11-25 实测 P0）：
+    // 自从运行时源（mirror/guard）加进来后，这一行把 3 个 `.c` 直接塞给 clang +
+    // 单个 `-o` → `clang: error: cannot specify -o when generating multiple output files`
+    // → `set -eu` 中止 → 覆盖率连续 7 轮记 null（精英按裸 edges 选 → 方向坍缩的根因）。
+    //
+    // 编译期不带 `-fsanitize=fuzzer`（那是链接期/main 的事），链接期用完整 san 集合。
+    // `san_flags` 形如 `-fsanitize=address,fuzzer,undefined`：先剥前缀再按逗号过滤，
+    // 否则会拼出 `-fsanitize=-fsanitize=fuzzer`（实测）。
+    let san_list = san_flags
+        .strip_prefix("-fsanitize=")
+        .unwrap_or(san_flags)
+        .split(',')
+        .filter(|s| !s.is_empty() && *s != "fuzzer")
+        .collect::<Vec<_>>()
+        .join(",");
+    let san_compile = if san_list.is_empty() {
+        String::new()
+    } else {
+        format!("-fsanitize={san_list}")
+    };
+    let covdir_bin = p.bin.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let harness_obj = covdir_bin.join(format!("harness_{id}.o"));
+    let mut link_objs: Vec<String> = vec![harness_obj.display().to_string()];
     s.push_str(&format!(
-        "'{}' {flags} {san_flags} {inc} {oracle_arg} -o '{}' -x c '{}/harness_{id}.c' -x none \
-         {runtime} -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
+        "'{}' {flags} {san_compile} {inc} {oracle_arg} -c -x c '{}/harness_{id}.c' -x none -o '{}'\n",
+        compiler.display(),
+        src.join("build").display(),
+        harness_obj.display(),
+        flags = cov_flags(),
+        inc = include_args.join(" "),
+    ));
+    // 运行时源（mirror 常带、guard 跟随开关）：逐份编译，对象进链接行
+    let mut rt_index = 0usize;
+    for src_path in runtime_source_paths() {
+        let obj = covdir_bin.join(format!("ffz_runtime_{rt_index}.o"));
+        rt_index += 1;
+        let extra = if src_path
+            .file_name()
+            .map(|n| n.to_string_lossy().contains("guard"))
+            .unwrap_or(false)
+        {
+            "-DLLVMFuzzerTestOneInput=ff_harness_body"
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "'{}' {flags} {san_compile} {inc} {extra} -c -x c '{}' -x none -o '{}'\n",
+            compiler.display(),
+            src_path.display(),
+            obj.display(),
+            flags = cov_flags(),
+            inc = include_args.join(" "),
+        ));
+        link_objs.push(obj.display().to_string());
+    }
+    let objs = link_objs.join(" ");
+    s.push_str(&format!(
+        "'{}' {flags} {san_flags} {inc} {oracle_arg} -o '{}' {objs} \
+         -Wl,--whole-archive '{}' -Wl,--no-whole-archive {links}\n",
         compiler.display(),
         p.bin.display(),
-        src.join("build").display(),
         p.lib.display(),
         flags = cov_flags(),
         inc = include_args.join(" "),
@@ -1276,6 +1360,37 @@ mod tests {
     /// 实测形态：`clang /path/src/src -I… -o gpac`（无 `-c`）→ 追加 `-o x.o` 后
     /// clang 报 "cannot specify -o when generating multiple output files" →
     /// `set -eu` 中止整个插桩脚本 → 每个 harness 的 coverage 都失败（status=123）。
+/// P0-1 回归（2026-11-25）：TU 的裸目录位置参数必须丢弃，否则 clang 报
+    /// "cannot specify -o when generating multiple output files" 并中止整份脚本。
+    #[test]
+    fn plan_drops_bare_workdir_positional() {
+        let d = std::env::temp_dir().join(format!("ff_db_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.c"), "int a;").unwrap();
+        let db = d.join("compile_commands.json");
+        let body = serde_json::json!([{
+            "directory": d.join("src").display().to_string(),
+            "file": "a.c",
+            "arguments": [
+                "clang",
+                d.join("src").display().to_string(), // 裸目录（实测 gpac 有两条这样）
+                "-I", d.join("src").display().to_string(),
+                "-c", "a.c", "-o", "a.o"
+            ]
+        }]);
+        std::fs::write(&db, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+        let stems = vec!["a".to_string()];
+        let plan = super::plan_from_compile_db(&db, &stems).expect("plan");
+        let argv = &plan[0].argv;
+        assert!(
+            !argv.iter().any(|a| a == &d.join("src").display().to_string()),
+            "裸目录参数必须被丢弃：{argv:?}"
+        );
+        assert!(argv.iter().any(|a| a == "-c"), "必须保留 -c");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn plan_skips_link_steps_in_compile_db() {
         let d = std::env::temp_dir().join(format!("ff_db_{}", std::process::id()));
@@ -1751,7 +1866,17 @@ mod tests {
             .lines()
             .find(|l| l.contains("-fsanitize=fuzzer"))
             .expect("必须有链接命令行");
-        let h = link.find("harness_0001.c").expect("链接行要有 harness 源");
+        // 2026-11-25：harness 与运行时源**先 `-c` 编成对象**再链接
+        // （直接多源 + 单个 `-o` 会让 clang 报 "cannot specify -o when generating
+        // multiple output files"，整份插桩脚本中止）。
+        let compile = s
+            .lines()
+            .find(|l| l.contains("harness_0001.c") && l.contains(" -c "))
+            .expect("harness 必须有独立的 -c 编译行");
+        assert!(!link.contains("harness_0001.c"), "链接行不得再直接吃源文件：{link}");
+        let h = link
+            .find("harness_0001.o")
+            .expect("链接行要有 harness 对象");
         let l = link.find("libcov.a").expect("链接行要有静态库");
         // 分母口径：整库链接。没有 whole-archive，静态库只拉被引用的对象，
         // 分母就退化成"子集并集"，跨轮不可比（2026-11-15 json-c 实测）。
