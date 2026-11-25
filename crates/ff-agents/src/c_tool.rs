@@ -446,13 +446,16 @@ impl Tool for CompileCHarnessTool {
             // 在猜"main 冲突 / 缺符号 / 库坏"——因为这里只回一段裸输出（还只留前 225 行）。
             // 重复定义与缺库是可机械判定的，直接把类别说清楚，别再让模型从头猜。
             let raw = out.stderr_raw().to_string();
-            match crate::archive_gate::classify_link_failure(&raw) {
+            let cls = crate::archive_gate::classify_link_failure(&raw);
+            match &cls {
                 crate::archive_gate::LinkFailure::DuplicateDefinition { .. }
                 | crate::archive_gate::LinkFailure::MissingLibrary(_) => {
+                    // 分类用全量、回话只给裁过的：vim 现场 9,705 行 / 2.11 MB，
+                    // 全量回灌 ≈ 50 万 token/条（评审 B4）。
                     return Err(ToolError::new(format!(
-                        "编译/链接失败。\n{}\n\n--- 原始输出 ---\n{}",
-                        crate::archive_gate::classify_link_failure(&raw).headline(),
-                        raw
+                        "编译/链接失败。\n{}\n\n--- 原始输出（已裁，完整见构建日志） ---\n{}",
+                        cls.headline(),
+                        crate::archive_gate::capped(&raw, 40, 20)
                     )));
                 }
                 _ => {
@@ -1008,18 +1011,18 @@ impl BuildScriptTool {
         if out.success() {
             return Ok(());
         }
-        // **先分类，再归因**（2026-11-25 vim 实测）：探测失败的 stderr 里往往**两种错误混在一起**
-        // （9,411 行 `multiple definition` + 20 行 `undefined reference`），而旧实现只留前
         // 225 行、且优先按 undefined 归因 → 报"构建脚本漏编源文件"，把真因（归档里混了
-        // 重复成员）藏掉。这里按**原始 stderr**（不截断）分类，且重复定义优先。
+        // 重复成员）藏掉。这里按**原始 stderr**（不截断）分类，且重复定义优先；
+        // 但**回话只给裁过的**（vim 现场 2.11 MB ≈ 50 万 token，评审 B4）。
         let stderr = out.stderr_raw().to_string();
+        let cut = crate::archive_gate::capped(&stderr, 40, 20);
         match crate::archive_gate::classify_link_failure(&stderr) {
             crate::archive_gate::LinkFailure::DuplicateDefinition { count, sample } => {
                 return Err(format!(
                     "库不自洽：{} 个符号被多个成员重复定义（例如 {}）。\n\
                      归档里混进了非库单元（测试/入口程序/同一批源码的副本）——\
                      请让 build.sh 只把被库依赖的 TU 打进归档；不要把测试或可执行文件的\
-                     目标文件打进去，也不要靠 harness 侧绕开库。\n{stderr}",
+                     目标文件打进去，也不要靠 harness 侧绕开库。\n{cut}",
                     count,
                     sample.join(", ")
                 ));
@@ -1027,7 +1030,7 @@ impl BuildScriptTool {
             crate::archive_gate::LinkFailure::MissingLibrary(libs) => {
                 return Err(format!(
                     "链接器找不到库：{}。若开发包没装，属于**环境准备**（需要人工），\
-                     不要用空桩或 `#include` 源码绕过。\n{stderr}",
+                     不要用空桩或 `#include` 源码绕过。\n{cut}",
                     libs.join(", ")
                 ));
             }
