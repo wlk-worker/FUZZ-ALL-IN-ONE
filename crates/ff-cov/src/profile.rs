@@ -560,7 +560,14 @@ fn belongs_to_marker(path: &str, crate_marker: &str) -> bool {
 
 pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, FuzzForgeError> {
     if text.trim().is_empty() {
-        return Err(FuzzForgeError::Coverage("llvm-cov export 为空".to_string()));
+        // **空输出最常见的真因是 OOM，不是"没有覆盖"**（2026-11-25 实测）：
+        // `llvm-cov export` 在 398 TU / 16.7 万分支的二进制上峰值 RSS **9.9 GB**，
+        // 被 OOM killer 杀掉后 stdout 就是空的，旧消息只写"为空"，
+        // 让人去查覆盖率逻辑而不是查内存。
+        return Err(FuzzForgeError::Coverage(
+            "llvm-cov export 输出为空（多为 OOM：该步实测峰值 ~10 GB/400 TU；先看 dmesg | grep -i oom）"
+                .to_string(),
+        ));
     }
     let root: Value = serde_json::from_str(text)
         .map_err(|e| FuzzForgeError::Coverage(format!("llvm-cov export 不是合法 JSON: {e}")))?;

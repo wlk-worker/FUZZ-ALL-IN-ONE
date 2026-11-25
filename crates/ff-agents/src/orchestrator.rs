@@ -603,11 +603,22 @@ pub struct RoundReport {
     pub finished_at: Option<SystemTime>,
 }
 
-/// 把"每路 harness 的调用集合"聚成方向：Jaccard ≥ 0.9 视为同一方向。
+/// 两路"方向"重合度的阈值：≥ 此值视为同一个方向（连续量，不是布尔）。
+pub(crate) const DIRECTION_SAME: f64 = 0.9;
+
+/// 把"每路 harness 的调用集合"聚成方向。
 ///
 /// 2026-11-25 专家复核：`distinct_directions` 原来数的是**标签**（direction fingerprint），
 /// 于是 r2 四路"标签不同、代码是同一精英 + 三段 append"照样数出 4——方向坍缩不可见。
-/// 这里按**实际代码区域**数，并返回最大两两重合度用于告警。
+/// 这里按**实际调用集合**数，并返回最大两两重合度用于告警。
+///
+/// 重合度用**包含度** `|A∩B| / min(|A|,|B|)`，不是 Jaccard。
+/// 2026-11-25 P0-2（专家用真实 r2 四份 harness 复算）：
+/// - r2 两两 Jaccard = 0.750–0.895，全在 0.9 以下 → 旧口径判"4 个方向"，
+///   而那正是"同一精英 + 三段 append"（并集重合 ≥98%）——假阴性；
+/// - 包含度在 r2 上全 = 1.000，在 r1（真四方向）上 max = 0.714 → 0.9 能干净分开。
+/// 语义上也更贴：append 型继承让**小集合整体落在**大集合里，`min` 才看得见这件事，
+/// Jaccard 会被大集合的分母稀释。
 pub(crate) fn cluster_directions(
     sets: &[std::collections::BTreeSet<String>],
 ) -> (usize, f64) {
@@ -616,32 +627,38 @@ pub(crate) fn cluster_directions(
     if non_empty.is_empty() {
         return (0, 0.0);
     }
-    let jaccard = |a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>| -> f64 {
+    let containment = |a: &std::collections::BTreeSet<String>,
+                       b: &std::collections::BTreeSet<String>|
+     -> f64 {
         let inter = a.intersection(b).count() as f64;
-        let union = a.union(b).count() as f64;
-        if union == 0.0 {
+        let small = a.len().min(b.len()) as f64;
+        if small == 0.0 {
             0.0
         } else {
-            inter / union
+            inter / small
         }
     };
-    // 贪心聚类：与任一簇代表重合 ≥0.9 就并进去。
-    let mut reps: Vec<&std::collections::BTreeSet<String>> = Vec::new();
+    // 贪心聚类：与**最像的那个簇**重合 ≥ 阈值就并进去，并把并集写回代表
+    // （代表取并集，否则"与簇内第三份高度相像"的样本会被漏掉）。
+    let mut reps: Vec<std::collections::BTreeSet<String>> = Vec::new();
     let mut max_overlap: f64 = 0.0;
     for s in &non_empty {
-        let mut merged = false;
-        for r in &reps {
-            let j = jaccard(s, r);
-            if j > max_overlap {
-                max_overlap = j;
-            }
-            if j >= 0.9 {
-                merged = true;
-                break;
+        let mut best: Option<(usize, f64)> = None;
+        for (i, r) in reps.iter().enumerate() {
+            let sim = containment(s, r);
+            if best.map(|(_, b)| sim > b).unwrap_or(true) {
+                best = Some((i, sim));
             }
         }
-        if !merged {
-            reps.push(s);
+        let best_sim = best.map(|(_, b)| b).unwrap_or(0.0);
+        if best_sim > max_overlap {
+            max_overlap = best_sim;
+        }
+        match best {
+            Some((i, sim)) if sim >= DIRECTION_SAME => {
+                reps[i].extend(s.iter().cloned());
+            }
+            _ => reps.push((**s).clone()),
         }
     }
     (reps.len(), max_overlap)
@@ -5592,8 +5609,7 @@ impl RoundDispatcher {
 
 ## 硬约束（system「硬性要求」1–4 继续有效，这里只补它没写的）
 1. 编译到通过：收尾必须让 `compile_and_check_harness(\"{id}\")` 成功，否则本路记 compile_fail。
-2. 别搬文件：沙箱只放行 `SRC/` 与本轮产物目录，`bash cp` 上一轮目录会被拒。精英源码（如有）
-   **已由编排器放好**在 `harnesses/harness_{id}.{ext}`——直接 `open` 改这一个文件，不要复制任何东西。
+2. 别搬文件：沙箱只放行 `SRC/` 与本轮产物目录，`bash cp` 上一轮目录会被拒。{base}
 3. 回报：`exit` 的 reason 写清两件事：①你实际打到的 API 组 ②本 harness 需要的输入形状（文本/结构化/原始字节）。
 
 ## 全局任务（编排器书写；按上面的读法折算成本路）
@@ -6239,6 +6255,11 @@ impl RoundDispatcher {
                     "本槽为探索槽：从零写、不预置精英、不受 append-only 约束"
                 );
             }
+            // P0-3（2026-11-25 专家复核）：**唯一一处**决定"本路是否继承精英"。
+            // 三处提示词（`SLOT_TASK_HEAD` 的 `{base}` 段、下面的 `direction_note`
+            // 精英保留段、`elite_note` 从零写段）全部由它派生 —— 否则同一路会同时
+            // 收到"精英已放好，直接改"和"必须从零写"两条相反指令。
+            let seed_elite = elite_path.is_some() && slot == 0 && !is_explore_slot;
             if slot == 0 && elite_path.is_some() {
                 if let Ok(mut g) = self.elite_slot.lock() {
                     if g.is_none() {
@@ -6277,7 +6298,7 @@ impl RoundDispatcher {
                     }
                     ok
                 });
-            let direction_label = if slot == 0 && elite_path.is_some() {
+            let direction_label = if seed_elite {
                 "elite".to_string()
             } else {
                 spec.direction
@@ -6294,7 +6315,11 @@ impl RoundDispatcher {
             } else {
                 String::new()
             };
-            let direction_note = if elite_path.is_some() {
+            // 2026-11-25 P0-3：这里的门是 `seed_elite`，不是 `elite_path.is_some()`。
+            // 旧门让**每个**非探索槽都收到"起点已由编排器放好 + 已有行一行不许删"，
+            // 与 `elite_note` 的"必须从零写"直接相反（r3 现场 harness_0001 与
+            // harness_0003 哈希相同：很可能就是模型选了其中一条指令）。
+            let direction_note = if seed_elite {
                 // 有 direction 的 slot 0 是"加深变体"，不是复制体（见 elite_deepen_spec）。
                 let (dir, requirement) = if slot == 0 && spec.direction.is_none() {
                     (
@@ -6435,10 +6460,29 @@ impl RoundDispatcher {
             //
             // 旧顺序是 `{task}\n\n[本路] …`：Manager 的"3 路并行"叙述在最前面，
             // 本路的边界压在最后，agent 先读到的是"你产出 3 个 harness"。
+            // P0-3：本路起点规则，与 `seed_elite` **同源**。head 里只放这一行，
+            // 避免「精英保留（已有行一行不许删）」与「必须从零写」各说一套。
+            let base_rule = if seed_elite {
+                format!(
+                    "精英源码**已由编排器放好**在 `harnesses/harness_{id}.{lang_ext}`——\
+                     直接 `open` 这一个文件改，不要复制任何东西。"
+                )
+            } else if is_explore_slot {
+                format!(
+                    "本路是探索槽，`harnesses/harness_{id}.{lang_ext}` 需要**从零写**\
+                     （没有精英文件；按下方探索段执行）。"
+                )
+            } else {
+                format!(
+                    "本路**没有**精英文件：`harnesses/harness_{id}.{lang_ext}` 需要你\
+                     **从零写**（见下方「本轮你这一路不继承精英」）。"
+                )
+            };
             let scope = Self::SLOT_TASK_HEAD
                 .replace("{slot}", &(slot + 1).to_string())
                 .replace("{k}", &k.to_string())
                 .replace("{others}", &k.saturating_sub(1).to_string())
+                .replace("{base}", &base_rule)
                 .replace("{id}", &id)
                 .replace("{ext}", lang_ext);
             let mut dir_block = if direction_note.is_empty() || is_explore_slot {
@@ -6450,8 +6494,8 @@ impl RoundDispatcher {
             // 旧实现把精英预置给**每一个**非探索槽，再叠加 append-only 约束 →
             // 四路 harness = 同一基座 + 三段 append（r2 实测并集重合 ≥98%、
             // 覆盖全落在 quickjs、目标自身代码 0 次）。
-            let seed_elite = elite_path.is_some() && slot == 0 && !is_explore_slot;
-            let elite_note = if elite_path.is_some() && !seed_elite {
+            // `seed_elite` 已在上面（P0-3）定义一次，这里只消费它。
+            let elite_note = if elite_path.is_some() && !seed_elite && !is_explore_slot {
                 "\n## 本轮你这一路不继承精英\n上一轮的精英只交给第 1 路。你这一路必须**从零写一个新 harness**：\n- 选一个与上面「本路方向」一致的公开入口族（不要与精英同族）；\n- 不要复制、也不要尝试读取上一轮文件（沙箱外，会被拒）；\n- append-only / 行保持约束**不适用于**你这一路。\n"
             } else {
                 ""
@@ -10146,64 +10190,208 @@ impl RoundDispatcher {
         }
     }
 
-    /// 收集"模块归属"信号并落 `state/modules.json`（vendored / internal / owned）。
+    /// 收集"模块归属"证据并落 `state/modules.json`（vendored / internal / owned）。
     ///
     /// 2026-11-25 架构复核：引擎面会吸走所有方向，要按分区做配额与"禁止跨分区比较"，
     /// 先得**通用地**认出内嵌引擎。判据见 `ff_cov::ownership`（≥2 条独立信号才判 vendored）。
-    /// 这里只做廉价的 I/O 收集：upstream URL / 版权 holder / git 单次导入。
+    ///
+    /// 2026-11-25 P1-1（专家在真实 gpac 树上复算）：上一版把 15/17 个**自有**模块判成
+    /// `vendored`，真正的 quickjs 只 1 条信号 → `internal`。三个根因：
+    /// - S2 的"项目 holder"取自根 `COPYING` 第一行 → LGPL 模板里的 `Free Software
+    ///   Foundation`，于是每个模块都"不一致"。改为**全项目频次最高**的 holder；
+    /// - S3 把 `This file is part of` 当 upstream 锚 → 那是 GPAC 每个文件都有的句式。
+    ///   改为只认**仓库 URL**，并把 README/COPYING 等非源码文件也纳入扫描
+    ///   （quickjs 的锚就在 `GPAC_README.md` 里）；
+    /// - S1/S4 原来硬编码 `false`。改为走一次 include 图：别的模块 include 本模块头
+    ///   就不算孤立；`include/` 下的公开头引用过本模块头就算公开可达。
     fn write_module_ownership(&self) {
         let src = self.ctx.src.clone();
         let module_root = src.join("src");
-        let root = if module_root.is_dir() { module_root } else { src.clone() };
-        // 根 COPYING/LICENSE 的版权 holder
-        let root_holder = ["COPYING", "LICENSE", "COPYING.txt", "LICENSE.txt"]
-            .iter()
-            .find_map(|n| std::fs::read_to_string(src.join(n)).ok())
-            .and_then(|t| crate::evolve::copyright_holder(&t));
-        let mut out: Vec<serde_json::Value> = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            return;
+        let root = if module_root.is_dir() {
+            module_root
+        } else {
+            src.clone()
         };
-        for e in rd.flatten() {
-            let dir = e.path();
-            if !dir.is_dir() {
+        let include_dir = {
+            let d = src.join("include");
+            if d.is_dir() {
+                Some(d)
+            } else {
+                let d = root.join("include");
+                d.is_dir().then_some(d)
+            }
+        };
+
+        // ① 递归收集文件（跳过 build/.git/隐藏目录），带"所属模块"。
+        const MAX_FILES: usize = 6000;
+        let mut files: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
+        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if files.len() >= MAX_FILES || depth > 6 {
                 continue;
             }
-            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if name.starts_with('.') || name == "build" {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if p.is_dir() {
+                    if name.starts_with('.') || name == "build" || name == "node_modules" {
+                        continue;
+                    }
+                    stack.push((p, depth + 1));
+                    continue;
+                }
+                let is_src = is_source_path(&p);
+                if !is_src && !is_doc_like(&name) {
+                    continue;
+                }
+                // 模块 = 相对 root 的第一层目录；直接在 root 下的文件不算模块。
+                let Ok(rel) = p.strip_prefix(&root) else {
+                    continue;
+                };
+                let mut it = rel.components();
+                let Some(first) = it.next() else { continue };
+                if it.next().is_none() {
+                    continue; // 无子目录
+                }
+                let module = first.as_os_str().to_string_lossy().into_owned();
+                let is_header = is_src && is_header_path(&p);
+                files.push((p, module, is_header));
+            }
+        }
+
+        // ② 全项目 holder 频次（只看源码文件的前 4KB），取最高频当"项目 holder"。
+        let mut holder_freq: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut holder_of: Vec<Option<String>> = vec![None; files.len()];
+        for (i, (p, _, _)) in files.iter().enumerate() {
+            if !is_source_path(p) {
                 continue;
             }
-            // 取样：最多 40 个源文件，只读前 4KB
-            let mut upstream_anchor = false;
-            let mut copyright_mismatch = false;
-            let mut scanned = 0;
-            if let Ok(files) = std::fs::read_dir(&dir) {
-                for f in files.flatten().take(40) {
-                    let p = f.path();
-                    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
-                    if !matches!(ext, "c" | "cc" | "cpp" | "h" | "hh" | "hpp") {
-                        continue;
-                    }
-                    let Ok(text) = std::fs::read_to_string(&p) else {
-                        continue;
-                    };
-                    let head: String = text.chars().take(4096).collect();
-                    scanned += 1;
-                    if head.contains("github.com/") || head.contains("gitlab.com/")
-                        || head.contains("This file is part of")
-                    {
-                        upstream_anchor = true;
-                    }
-                    if let Some(holder) = crate::evolve::copyright_holder(&head) {
-                        if let Some(root_h) = root_holder.as_deref() {
-                            if !holder.eq_ignore_ascii_case(root_h) {
-                                copyright_mismatch = true;
-                            }
-                        }
-                    }
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            let head: String = text.chars().take(4096).collect();
+            // 归一化（去年份/标记）后计数：同一年份区间不同不是"不同 holder"。
+            if let Some(h) = crate::evolve::copyright_holder(&head) {
+                let h = ff_cov::ownership::normalize_holder(&h);
+                if !h.is_empty() {
+                    *holder_freq.entry(h.clone()).or_insert(0) += 1;
+                    holder_of[i] = Some(h);
                 }
             }
-            // S6：git 历史里只有一次导入（无 git 就跳过，不判真）
+        }
+        let project_holder = holder_freq
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(h, _)| h.clone());
+
+        // ③ include 图：header basename → 所属模块；谁 include 了谁。
+        let mut header_owner: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for (p, module, is_header) in &files {
+            if !*is_header {
+                continue;
+            }
+            if let Some(base) = p.file_name().and_then(|n| n.to_str()) {
+                header_owner
+                    .entry(base.to_ascii_lowercase())
+                    .or_insert_with(|| module.clone());
+            }
+        }
+        let mut inbound: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut public_referenced: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for (p, module, _) in &files {
+            if !is_source_path(p) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            let from_public = include_dir
+                .as_ref()
+                .map(|d| p.starts_with(d))
+                .unwrap_or(false);
+            for line in text.lines() {
+                let t = line.trim_start();
+                let Some(rest) = t.strip_prefix("#include") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let rest = if let Some(r) = rest.strip_prefix('"') {
+                    r
+                } else if let Some(r) = rest.strip_prefix('<') {
+                    r
+                } else {
+                    continue;
+                };
+                let Some(end) = rest.find(|c| c == '"' || c == '>') else {
+                    continue;
+                };
+                let name = rest[..end].to_ascii_lowercase();
+                let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+                let Some(owner) = header_owner.get(&base) else {
+                    continue;
+                };
+                if owner == module {
+                    continue;
+                }
+                *inbound.entry(owner.clone()).or_insert(0) += 1;
+                if from_public {
+                    public_referenced.insert(owner.clone());
+                }
+            }
+        }
+
+        // ④ 逐模块汇总证据。
+        let mut per_module: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, (_, module, _)) in files.iter().enumerate() {
+            per_module.entry(module.clone()).or_default().push(i);
+        }
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for (module, idxs) in &per_module {
+            let mut holders: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for i in idxs {
+                if let Some(h) = holder_of[*i].as_ref() {
+                    *holders.entry(h.clone()).or_insert(0) += 1;
+                }
+            }
+            let own_headers = idxs.iter().filter(|i| files[**i].2).count();
+            // ⑤ S3：仓库 URL —— **只看模块自带文档**（README/COPYING/CHANGELOG/*.md/*.txt）。
+            //
+            // 2026-11-25 实测：把源码注释也算进去，`crypto`/`utils` 因为引用了外部
+            // 协议的 URL 命中，配合被污染的 holder 判据一起把自有模块判成 vendored。
+            // 内嵌库的 provenance 通常写在 README 里（quickjs 的就在 `GPAC_README.md`），
+            // 而"借用某段代码"的 URL 在 .c 注释里 —— 两者混在一起就失去区分度。
+            let mut upstream_url = false;
+            let mut scanned = 0usize;
+            for i in idxs.iter().take(80) {
+                let path = &files[*i].0;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if !is_doc_like(name) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let head: String = text.chars().take(16384).collect();
+                scanned += 1;
+                if ff_cov::ownership::looks_like_repo_url(&head) {
+                    upstream_url = true;
+                    break;
+                }
+            }
+            // ⑥ S6：git 里只有一次导入（无 git 就跳过，不判真）。
+            let dir = root.join(module);
             let single_import = std::path::Path::new(&format!("{}/.git", src.display())).is_dir()
                 && std::process::Command::new("git")
                     .arg("log")
@@ -10213,35 +10401,52 @@ impl RoundDispatcher {
                     .current_dir(&src)
                     .output()
                     .ok()
-                    .map(|o| {
-                        let n = String::from_utf8_lossy(&o.stdout).lines().count();
-                        n == 1
-                    })
+                    .map(|o| String::from_utf8_lossy(&o.stdout).lines().count() == 1)
                     .unwrap_or(false);
-            let signals = ff_cov::ownership::ModuleSignals {
-                isolated_symbols: false,
-                copyright_mismatch,
-                upstream_anchor,
-                public_header_unreachable: false,
+            let evidence = ff_cov::ownership::ModuleEvidence {
+                holders: holders.iter().map(|(h, n)| (h.clone(), *n)).collect(),
+                project_holder: project_holder.clone(),
+                upstream_url,
+                own_headers,
+                // 没有公开头目录时无法判断可达性 → 不给信号（按"可达"处理）。
+                public_referenced: include_dir.is_none() || public_referenced.contains(module),
+                inbound_from_other_modules: inbound.get(module).copied().unwrap_or(0),
                 facts_hint: false,
                 single_import,
             };
+            let signals = evidence.signals();
             out.push(serde_json::json!({
-                "module": name,
+                "module": module,
                 "files_scanned": scanned,
+                "own_headers": own_headers,
+                "inbound_includes": evidence.inbound_from_other_modules,
+                "holders": evidence.holders,
+                // 诊断字段：不计入 score（见 `ModuleSignals::score` 的说明）。
+                "isolated_in_graph": evidence.graph_isolated(),
+                "headers_unreferenced": evidence.headers_unreferenced(),
                 "score": signals.score(),
                 "ownership": format!("{:?}", signals.ownership()).to_lowercase(),
                 "signals": signals.hits(),
             }));
         }
+        // 稳定顺序：按模块名排，避免 read_dir 顺序影响 diff。
+        out.sort_by(|a, b| {
+            a["module"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["module"].as_str().unwrap_or(""))
+        });
+
         if out.is_empty() {
             return;
         }
         let state = self.ctx.env.root().join("state");
         let _ = std::fs::create_dir_all(&state);
+        let vendored = out.iter().filter(|m| m["ownership"] == "vendored").count();
         let body = serde_json::json!({
             "root": root.display().to_string(),
-            "root_holder": root_holder,
+            "project_holder": project_holder,
+            "public_header_root": include_dir.map(|d| d.display().to_string()),
             "modules": out,
         });
         let _ = std::fs::write(
@@ -10250,6 +10455,7 @@ impl RoundDispatcher {
         );
         tracing::info!(
             modules = body["modules"].as_array().map(|a| a.len()).unwrap_or(0),
+            vendored = vendored,
             "模块归属已写入 state/modules.json（vendored/internal/owned）"
         );
     }
@@ -16491,4 +16697,95 @@ mod acceptance_fixes_api_sampling {
         let picked = sample_api_names(&set(["a", "b_1", "c_2"]), 10);
         assert_eq!(picked.len(), 3);
     }
+}
+
+
+/// 方向聚类的口径回归（2026-11-25 P0-2）。
+///
+/// 用真实 r2/r1 的复算结果做断言：append 型坍缩必须判 1 个方向，
+/// 真四方向必须判 4 个。旧口径（Jaccard）在 r2 上给 4，正是被漏掉的假阴性。
+#[cfg(test)]
+mod direction_cluster_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// r2 形态：四路都是同一精英的调用集合 + 少量 append。
+    /// Jaccard 0.75–0.895（旧口径判 4 个方向），包含度全 = 1.0。
+    #[test]
+    fn append_only_lanes_are_one_direction() {
+        let base: Vec<String> = (0..40).map(|i| format!("api_{i}")).collect();
+        let elite: BTreeSet<String> = base.iter().cloned().collect();
+        let l1: BTreeSet<String> = base.iter().cloned().chain(set(&["x1"]).into_iter()).collect();
+        let l2: BTreeSet<String> = base.iter().cloned().chain(set(&["x2", "x3"]).into_iter()).collect();
+        let l3: BTreeSet<String> = base
+            .iter()
+            .cloned()
+            .chain(set(&["x4", "x5", "x6", "x7"]).into_iter())
+            .collect();
+        let (n, max) = cluster_directions(&[elite, l1, l2, l3]);
+        assert_eq!(n, 1, "同一精英 + append 必须判成 1 个方向（max={max}）");
+        assert!(max >= DIRECTION_SAME, "重合度应达阈值：{max}");
+    }
+
+    /// r1 形态：四路真方向，最大两两包含度 0.714 → 4 个方向。
+    #[test]
+    fn genuinely_distinct_lanes_stay_distinct() {
+        let a: BTreeSet<String> = (0..14).map(|i| format!("a_{i}")).collect();
+        // 与 a 共享 10 条（包含度 10/14 = 0.714）
+        let b: BTreeSet<String> = (0..10)
+            .map(|i| format!("a_{i}"))
+            .chain((0..8).map(|i| format!("b_{i}")))
+            .collect();
+        let c: BTreeSet<String> = (0..12).map(|i| format!("c_{i}")).collect();
+        let d: BTreeSet<String> = (0..9).map(|i| format!("d_{i}")).collect();
+        let (n, max) = cluster_directions(&[a, b, c, d]);
+        assert_eq!(n, 4, "真四方向不应被合并（max={max}）");
+        assert!(max < DIRECTION_SAME, "最大重合度应低于阈值：{max}");
+    }
+
+    /// 空集合不参与聚类；全空返回 (0, 0)。
+    #[test]
+    fn empty_sets_are_ignored() {
+        assert_eq!(cluster_directions(&[]), (0, 0.0));
+        let empty = BTreeSet::new();
+        let one = set(&["a"]);
+        assert_eq!(cluster_directions(&[empty.clone(), one]), (1, 0.0));
+    }
+}
+
+/// 归属采集用：这些扩展名算"源码/头文件"。
+fn is_source_path(p: &std::path::Path) -> bool {
+    matches!(
+        p.extension().and_then(|x| x.to_str()).unwrap_or(""),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp"
+    )
+}
+
+/// 归属采集用：这些扩展名算"头文件"。
+fn is_header_path(p: &std::path::Path) -> bool {
+    matches!(
+        p.extension().and_then(|x| x.to_str()).unwrap_or(""),
+        "h" | "hh" | "hpp"
+    )
+}
+
+/// 归属采集用：模块自带的说明/许可证文件。
+///
+/// 内嵌引擎的 upstream 锚经常只在 `README`/`COPYING` 里（quickjs 就是：源码头部
+/// 只有 `This file is part of` 这种项目通用句式，仓库 URL 在 `GPAC_README.md`）。
+fn is_doc_like(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("readme")
+        || low.starts_with("copying")
+        || low.starts_with("license")
+        || low.starts_with("licence")
+        || low.starts_with("changelog")
+        || low.starts_with("notice")
+        || low.starts_with("version")
+        || low.ends_with(".md")
+        || low.ends_with(".txt")
 }

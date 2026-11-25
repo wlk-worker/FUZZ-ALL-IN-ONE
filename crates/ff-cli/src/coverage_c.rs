@@ -13,8 +13,13 @@
 use std::path::{Path, PathBuf};
 
 /// 覆盖率插桩的编译参数。
+///
+/// `-gline-tables-only` **不省 `llvm-cov export` 的内存**（2026-11-25 实测：398 TU 的
+/// 二进制 `-g` 时峰值 8.87 GB、只留行表 9.89 GB，两者同一量级 —— 内存由**分支站点数**
+/// 决定，不是 DWARF）。保留它是为了产物更小：二进制 259 MB → 212 MB、`cov/*.o` 少一半，
+/// 单轮磁盘占用按 GB 计。文件/行/列来自 `-fcoverage-mapping` 的 covmap 段，够用。
 const COV_CFLAGS: &[&str] = &[
-    "-g",
+    "-gline-tables-only",
     "-O1",
     "-fprofile-instr-generate",
     "-fcoverage-mapping",
@@ -277,6 +282,65 @@ fn is_the_source(arg: &str, src_file: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 该选项是否**要求下一个 argv 元素作为取值**（分离式写法）。
+///
+/// 2026-11-25 P0-1：清理 argv 时必须知道 arity，否则"丢裸位置参数"会把 `-I`/`-D`
+/// 的值当成垃圾丢掉，留下悬空选项（clang 随后把真实参数当 include 路径）。
+/// 这里只列**分离形式**的选项；融合形式（`-I/path`、`-DFOO=1`、`--sysroot=/x`）
+/// 本来就是一个 token，不进本表。未知选项一律按"不取值"处理——GNU 长选项
+/// 几乎都用 `=` 带值，误判成取值反而会吃掉后面的真实参数。
+fn option_takes_value(opt: &str) -> bool {
+    matches!(
+        opt,
+        "-I"
+            | "-D"
+            | "-U"
+            | "-include"
+            | "-imacros"
+            | "-isystem"
+            | "-iquote"
+            | "-idirafter"
+            | "-iprefix"
+            | "-iwithprefix"
+            | "-iwithprefixbefore"
+            | "-isysroot"
+            | "-iframework"
+            | "-F"
+            | "-x"
+            | "-arch"
+            | "-target"
+            | "-mllvm"
+            | "-Xclang"
+            | "-Xpreprocessor"
+            | "-Xassembler"
+            | "-Xlinker"
+            | "-T"
+            | "-u"
+            | "-z"
+            | "-e"
+            | "-L"
+            | "-l"
+            | "-B"
+            | "-b"
+            | "-V"
+            | "-G"
+            | "-A"
+            | "-aux-info"
+            | "-dumpbase"
+            | "-dumpdir"
+            | "-specs"
+            | "-wrapper"
+            | "--sysroot"
+            | "--target"
+            | "--param"
+            | "--include"
+            | "--imacros"
+            | "--gcc-toolchain"
+            | "--prefix"
+            | "--specs"
+            | "--stdlib"
+    )
+}
 /// 从 db 里抽 stem → (workdir, source, argv)。
 ///
 /// 只保留**真实构建也产出过的** stem（`object_stems` 给的集合），
@@ -292,6 +356,7 @@ pub fn plan_from_compile_db(
     // 否则覆盖率分母会静默缩水 —— 这正是 capability_report 想防的同一类事。
     let mut dropped_due_to_missing_o = 0usize;
     let mut dropped_not_compile_step = 0usize;
+    let mut dropped_positional = 0usize;
     for e in arr {
         let workdir = e
             .get("directory")
@@ -349,47 +414,66 @@ pub fn plan_from_compile_db(
             dropped_due_to_missing_o += 1;
             continue;
         }
-        // 丢弃：编译器本身（我们自己指定）、-o 及其值、依赖生成、旧覆盖率 flags
+        // 丢弃：编译器本身、`-o` 及其值、依赖生成、旧覆盖率 flags；但**必须保留每个
+        // 选项自己的取值**。
+        //
+        // 2026-11-25 P0-1（专家复核）：旧实现是"裸位置参数 != 本 TU 源文件 → 丢"，
+        // 于是双段选项的值（`-I <dir>` / `-D NAME` / `-include <hdr>` / `-isystem <dir>`）
+        // 被一起丢掉，留下悬空的 `-I` —— 融合式 `-I/path` 侥幸没事，分离式写法会让
+        // clang 把下一个参数当成 include 路径，整批 TU 报"自己的头文件找不到"。
+        // 现在按**选项 arity** 走状态机：带值选项与它的值成对保留。
         let mut cleaned: Vec<String> = Vec::new();
-        let mut skip_next = false;
-        for a in argv.drain(..) {
-            if skip_next {
-                skip_next = false;
+        let mut idx = 0usize;
+        while idx < argv.len() {
+            let a = argv[idx].clone();
+            // ① 连值一起丢弃：`-o` / `-MF` / `-MT` / `-MQ` / `-MJ`
+            if matches!(a.as_str(), "-o" | "-MT" | "-MF" | "-MQ" | "-MJ") {
+                idx += 2;
                 continue;
             }
-            // **融合形式也要处理**（评审 P2）：`-ofoo` / `-MFfoo` 不会命中 `a == "-o"`。
-            if a == "-o" || a == "-MT" || a == "-MF" || a == "-MQ" || a == "-MJ" {
-                skip_next = true;
-                continue;
-            }
+            // ② 融合形式丢弃：`-ofoo` / `-MFfoo` / `-MTfoo` / `-MQfoo` / `-MJfoo`
             if a.starts_with("-o") && a.len() > 2 {
-                continue; // -ofoo（融合）
-            }
-            if a.starts_with("-MF") || a.starts_with("-MT") || a.starts_with("-MQ") || a.starts_with("-MJ") {
-                continue; // 融合的依赖生成参数
-            }
-            // **`-MD` 是无参 flag**（评审 P2）：原来把它当带参 → 会把下一个真实参数吃掉
-            if a == "-MD" || a == "-MMD" {
+                idx += 1;
                 continue;
             }
-            // **`-c` 绝不能丢**（2026-11-20 评审 P0）：db 原行带 `-c`，
-            // 丢掉它 clang 会进入链接模式 → 第一个 TU 就
-            // `undefined reference to std::ios_base::Init()` → 4 槽位全 skip。
-            if matches!(a.as_str(), "-M" | "-MM") {
+            if ["-MF", "-MT", "-MQ", "-MJ"].iter().any(|p| a.starts_with(p)) {
+                idx += 1;
                 continue;
             }
-            if a.starts_with("-fprofile-instr-generate") || a.starts_with("-fcoverage-mapping") {
+            // ③ 无参 flag：`-MD`/`-MMD`（原来当带参 → 吃掉下一个真实参数）、
+            //    依赖模式 `-M`/`-MM`、旧覆盖率 flags
+            if matches!(a.as_str(), "-MD" | "-MMD" | "-M" | "-MM")
+                || a.starts_with("-fprofile-instr-generate")
+                || a.starts_with("-fcoverage-mapping")
+            {
+                idx += 1;
                 continue;
             }
-            // **丢弃裸位置参数**（2026-11-25 实测 P0）：个别条目把工作目录
-            // （`/path/src/src`）当位置参数带上；`-c` + 单个 `-o` 下 clang 把它当
-            // "多个输出文件" → `cannot specify -o when generating multiple output files`
-            // → `set -eu` 中止整份插桩脚本（gpac 的 raster3d.c / os_file.c 两条）。
-            // 只保留：以 `-` 开头的参数，以及**该 TU 的源文件本身**。
-            if !a.starts_with('-') && !is_the_source(&a, &src_file) {
+            // ④ 带值选项：选项与值成对保留（否则 `-I` 会吞掉后面的真实参数）
+            if a.starts_with('-') && !a.contains('=') && option_takes_value(&a) {
+                cleaned.push(a);
+                if let Some(v) = argv.get(idx + 1) {
+                    cleaned.push(v.clone());
+                }
+                idx += 2;
                 continue;
             }
-            cleaned.push(a);
+            // ⑤ 其余选项原样保留（**`-c` 绝不能丢**：2026-11-20 评审 P0，
+            //    丢掉它 clang 进入链接模式 → `undefined reference` → 4 槽位全 skip）
+            if a.starts_with('-') {
+                cleaned.push(a);
+                idx += 1;
+                continue;
+            }
+            // ⑥ 裸位置参数：只保留**本 TU 的源文件**。个别条目把工作目录
+            //    （`/path/src/src`）当位置参数带上，`-c` + 单个 `-o` 下 clang 判
+            //    "多个输出文件" → `set -eu` 中止整份插桩脚本。
+            if is_the_source(&a, &src_file) {
+                cleaned.push(a);
+            } else {
+                dropped_positional += 1;
+            }
+            idx += 1;
         }
         // 去掉开头的编译器 driver（评审 P2：按 basename 精确识别，
         // 兼容 `cc`/`c++`/`zig cc`/`xcrun`）
@@ -421,7 +505,130 @@ pub fn plan_from_compile_db(
             "覆盖率：db 里有 {dropped_due_to_missing_o} 个 TU 在 build/*.o 中不存在（应是被 WITH_*=OFF 关掉）——它们不进分母"
         );
     }
+    if dropped_positional > 0 {
+        tracing::debug!(
+            dropped = dropped_positional,
+            "覆盖率：丢弃了不属于任何选项的裸位置参数（工作目录等）"
+        );
+    }
     Some(out)
+}
+
+/// 把"构建里确实编了、但 `compile_commands.json` 里没有"的 TU 补进计划（best-effort）。
+///
+/// 2026-11-25 P1-2（专家在真实 gpac 树上复算）：`src/quickjs` 磁盘上有 6 个 `.o`，
+/// db 只覆盖 2 个 TU —— `cutils.c` / `dtoa.c` / `libregexp.c` / `libunicode.c` 由
+/// 子目录构建产出，CMake 没把它们写进 db。缺了这 4 个 TU，`dtoa.c:102` 这类崩溃站点
+/// **永远没有分母**（覆盖率里它不存在，于是"打到没打到"不可判）。
+///
+/// 判据只用"同目录下躺着 `<stem>.o`"这一条：那就是真实构建编过它的证据。
+/// 命令行是**克隆同目录最近的一条 db 记录**、只换源文件与 workdir —— 同目录的
+/// include/宏通常一致；克隆不到同目录时退到"路径公共前缀最长"的那条。
+///
+/// 返回 `(补充的单元, 这些单元里需要"编译失败不中止整份脚本"的 stem 列表)`。
+pub fn merge_extra_tus(src: &Path, units: &[CovUnit]) -> (Vec<CovUnit>, Vec<String>) {
+    const MAX_EXTRA: usize = 64;
+    use std::collections::BTreeSet;
+    let have: BTreeSet<String> = units.iter().map(|u| u.stem.clone()).collect();
+    let mut found: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(src.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 || found.len() >= MAX_EXTRA {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if name == "build" || name == "cov" || name.starts_with('.') {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".o") else {
+                continue;
+            };
+            let stem = normalize_stem(stem);
+            if have.contains(stem) {
+                continue;
+            }
+            for ext in ["c", "cc", "cpp", "cxx"] {
+                let s = p.with_file_name(format!("{stem}.{ext}"));
+                if s.is_file() {
+                    found.push((p.clone(), s));
+                    break;
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+
+    let mut out: Vec<CovUnit> = Vec::new();
+    let mut synth: Vec<String> = Vec::new();
+    for (_obj, source) in found {
+        let Some(stem) = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| normalize_stem(s).to_string())
+        else {
+            continue;
+        };
+        if have.contains(&stem) || synth.contains(&stem) {
+            continue;
+        }
+        let Some(tpl) = pick_template(units, &source) else {
+            continue;
+        };
+        let src_s = source.display().to_string();
+        let tpl_s = tpl.source.display().to_string();
+        let mut argv: Vec<String> = tpl
+            .argv
+            .iter()
+            .map(|a| {
+                if is_the_source(a, &tpl_s) {
+                    src_s.clone()
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        if !argv.iter().any(|a| a == &src_s) {
+            argv.push(src_s.clone());
+        }
+        out.push(CovUnit {
+            stem: stem.clone(),
+            workdir: source.parent().unwrap_or(src).to_path_buf(),
+            source,
+            argv,
+        });
+        synth.push(stem);
+        if out.len() >= MAX_EXTRA {
+            break;
+        }
+    }
+    (out, synth)
+}
+
+/// 给合成 TU 挑一条模板命令行：同目录优先，其次路径公共前缀最长。
+fn pick_template<'a>(units: &'a [CovUnit], source: &Path) -> Option<&'a CovUnit> {
+    if let Some(want) = source.parent() {
+        if let Some(u) = units.iter().find(|u| u.source.parent() == Some(want)) {
+            return Some(u);
+        }
+    }
+    units.iter().max_by_key(|u| common_prefix_len(&u.source, source))
+}
+
+fn common_prefix_len(a: &Path, b: &Path) -> usize {
+    a.components()
+        .zip(b.components())
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 /// 从一组 argv 里收集 `-fsanitize=` 里的集合（链接行要用）。
@@ -573,8 +780,36 @@ pub async fn prepare(
         }
         units
     });
+    // **db 漏掉的 TU 补进来**（2026-11-25 P1-2）：有些构建在子目录里编了 TU 却没写进
+    // db（gpac 的 `src/quickjs/cutils.c`/`dtoa.c`/`libregexp.c`/`libunicode.c`），
+    // 不补就"这些文件里的崩溃站点永远没有分母"。
+    let mut synth_stems: Vec<String> = Vec::new();
+    let plan = plan.map(|mut units| {
+        let (extra, synth) = merge_extra_tus(src, &units);
+        if !extra.is_empty() {
+            tracing::warn!(
+                harness = %id,
+                extra = extra.len(),
+                stems = ?synth,
+                "覆盖率：compile_commands 漏了这些 TU，按同目录命令行克隆补齐（编译失败只记日志，不中止）"
+            );
+            units.extend(extra);
+        }
+        synth_stems = synth;
+        units
+    });
     let build = match &plan {
-        Some(units) => build_script_from_plan(src, id, compiler, &inc, units, &link_flags)?,
+        Some(units) => {
+            build_script_from_plan_with_synth(
+                src,
+                id,
+                compiler,
+                &inc,
+                units,
+                &link_flags,
+                &synth_stems,
+            )?
+        }
         None => {
             if db_found.is_none() {
                 tracing::warn!(
@@ -1009,30 +1244,37 @@ fn render_cov_script(
     let covdir_bin = p.bin.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let harness_obj = covdir_bin.join(format!("harness_{id}.o"));
     let mut link_objs: Vec<String> = vec![harness_obj.display().to_string()];
+    // **guard 打开时 harness 的入口必须改名**（2026-11-25 实测 P0）。
+    //
+    // `c_tool::clang_command` 把 harness 与 `ffz_guard.c` 放进**同一条编译命令**并加
+    // `-DLLVMFuzzerTestOneInput=ff_harness_body`：harness 的入口变 `ff_harness_body`，
+    // guard 提供真正的 `LLVMFuzzerTestOneInput`。覆盖率这里是两步编译，旧实现把
+    // `-D` 加到了 **guard 自己**身上（按文件名含 "guard" 判断）——方向正好相反：
+    //   guard 的入口也被改名 → 链接期 "multiple definition of LLVMFuzzerTestOneInput"
+    //   同时 "undefined reference to ff_harness_body"
+    // → 每个 harness 的插桩构建都挂在链接上（r2 全程 coverage=null 的第二个根因）。
+    let body_define = if ff_agents::c_tool::guard_input_enabled() {
+        "-DLLVMFuzzerTestOneInput=ff_harness_body"
+    } else {
+        ""
+    };
     s.push_str(&format!(
-        "'{}' {flags} {san_compile} {inc} {oracle_arg} -c -x c '{}/harness_{id}.c' -x none -o '{}'\n",
+        "'{}' {flags} {san_compile} {inc} {oracle_arg} {body_define} -c -x c '{}/harness_{id}.c' -x none -o '{}'\n",
         compiler.display(),
         src.join("build").display(),
         harness_obj.display(),
         flags = cov_flags(),
         inc = include_args.join(" "),
     ));
-    // 运行时源（mirror 常带、guard 跟随开关）：逐份编译，对象进链接行
+    // 运行时源（mirror 常带、guard 跟随开关）：逐份编译，对象进链接行。
+    // **`-DLLVMFuzzerTestOneInput=ff_harness_body` 只加在 harness 上**（见上）；
+    // guard 自己必须保留真入口 `LLVMFuzzerTestOneInput`。
     let mut rt_index = 0usize;
     for src_path in runtime_source_paths() {
         let obj = covdir_bin.join(format!("ffz_runtime_{rt_index}.o"));
         rt_index += 1;
-        let extra = if src_path
-            .file_name()
-            .map(|n| n.to_string_lossy().contains("guard"))
-            .unwrap_or(false)
-        {
-            "-DLLVMFuzzerTestOneInput=ff_harness_body"
-        } else {
-            ""
-        };
         s.push_str(&format!(
-            "'{}' {flags} {san_compile} {inc} {extra} -c -x c '{}' -x none -o '{}'\n",
+            "'{}' {flags} {san_compile} {inc} -c -x c '{}' -x none -o '{}'\n",
             compiler.display(),
             src_path.display(),
             obj.display(),
@@ -1059,6 +1301,7 @@ fn render_cov_script(
 /// 与 `build_script()` 的区别只在参数来源：这里每个 TU 都带它自己那套
 /// `-D/-I/-std/-fPIC/-fvisibility`，所以 `#if ENABLE_PLUGIN_LOADING` 这类
 /// 私有宏不会丢（那正是 `undefined reference to error_dlopen` 的根因）。
+/// 6 参数入口：`synth_stems` 视为空（老调用方/测试不用关心合成 TU）。
 pub fn build_script_from_plan(
     src: &Path,
     id: &str,
@@ -1067,16 +1310,34 @@ pub fn build_script_from_plan(
     units: &[CovUnit],
     link_flags: &[String],
 ) -> Option<String> {
+    build_script_from_plan_with_synth(src, id, compiler, include_args, units, link_flags, &[])
+}
+
+/// 同上，但把"合成 TU"的 stem 列表传进来：它们的编译失败只记日志、不中止整份脚本。
+pub fn build_script_from_plan_with_synth(
+    src: &Path,
+    id: &str,
+    compiler: &Path,
+    include_args: &[String],
+    units: &[CovUnit],
+    link_flags: &[String],
+    synth_stems: &[String],
+) -> Option<String> {
     if units.is_empty() {
         return None;
     }
     let cov_dir = src.join("build").join("cov");
     let flags = cov_flags();
-    // **计划指纹**：marker 里存它，参数一变就强制重建
+    // **计划指纹**：marker 里存它，参数一变就强制重建。
+    // 必须把**编译参数本身**也算进去（2026-11-25 实测）：只哈希 argv 时，
+    // 改 `COV_CFLAGS`（例如 `-g` → `-gline-tables-only`）不会触发重建，
+    // 会静默复用旧的 `cov/*.o` 与 `libcov.a` —— 正好是"改了没生效"的形态。
     let fp = {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
+        flags.hash(&mut h);
+        compiler.hash(&mut h);
         for u in units {
             u.stem.hash(&mut h);
             u.workdir.hash(&mut h);
@@ -1086,16 +1347,31 @@ pub fn build_script_from_plan(
     };
     // 清空 `cov/*.o` 由 `render_cov_script` 在拿到锁之后统一做（唯一渲染器）。
     let mut lines: Vec<String> = Vec::new();
+    // 合成 TU 的失败日志：db 里的 TU 编译失败仍然让整份脚本中止（那是真回归），
+    // 只有"克隆命令行补出来的 TU"允许失败 —— 它的命令行是猜的，不能因为猜错
+    // 就让整轮 coverage 归零（那正是 2026-11-21~25 连挂 7 轮的形态）。
+    let synth_log = cov_dir.join(format!("build_cov_{id}.synth.log"));
     for u in units {
         // 逐参数引用：路径/宏值含空格时不会被 shell 再切一次
         let args = u.argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ");
-        lines.push(format!(
-            "( cd '{}' && '{}' {args} {flags} -o '{}/{}.o' )\n",
+        let cmd = format!(
+            "( cd '{}' && '{}' {args} {flags} -o '{}/{}.o' )",
             u.workdir.display(),
             compiler.display(),
             cov_dir.display(),
             u.stem,
-        ));
+        );
+        if synth_stems.iter().any(|s| s == &u.stem) {
+            lines.push(format!(
+                "{cmd} || {{ echo \"SYNTH_FAIL {}\" >> '{}'; echo \"coverage: 合成 TU {} 编译失败（命令行为克隆推测，见 {}）\" >&2; }}\n",
+                u.stem,
+                synth_log.display(),
+                u.stem,
+                synth_log.display(),
+            ));
+        } else {
+            lines.push(format!("{cmd}\n"));
+        }
     }
     // 链接行的 sanitizer 集合从 argv 收集（fuzzer-no-link → fuzzer）
     let mut san: Vec<String> = collect_sanitizers(units).into_iter().collect();
@@ -1360,22 +1636,33 @@ mod tests {
     /// 实测形态：`clang /path/src/src -I… -o gpac`（无 `-c`）→ 追加 `-o x.o` 后
     /// clang 报 "cannot specify -o when generating multiple output files" →
     /// `set -eu` 中止整个插桩脚本 → 每个 harness 的 coverage 都失败（status=123）。
-/// P0-1 回归（2026-11-25）：TU 的裸目录位置参数必须丢弃，否则 clang 报
+    /// P0-1 回归（2026-11-25）：TU 的裸目录位置参数必须丢弃，否则 clang 报
     /// "cannot specify -o when generating multiple output files" 并中止整份脚本。
+    ///
+    /// 同时锁住另一半（旧测试的绿灯掩盖了它）：**双段选项的值不能被连带丢掉**。
+    /// `-I <dir>` 的 dir 若被当成"裸位置参数"删掉，悬空的 `-I` 会把下一个真实参数
+    /// 当 include 路径 —— CMake 类目标上整批 TU 报"自己的头文件找不到"。
     #[test]
-    fn plan_drops_bare_workdir_positional() {
+    fn plan_drops_bare_workdir_positional_and_keeps_option_values() {
         let d = std::env::temp_dir().join(format!("ff_db_dir_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("inc")).unwrap();
         std::fs::write(d.join("src/a.c"), "int a;").unwrap();
+        // 两个路径**故意不同**：旧 fixture 用同一个目录既当裸位置参数又当
+        // `-I` 的值，于是"保留 -I 的值"和"丢掉裸目录"两件事互相掩盖。
+        let workdir_arg = d.join("src").display().to_string();
+        let inc_arg = d.join("inc").display().to_string();
         let db = d.join("compile_commands.json");
         let body = serde_json::json!([{
             "directory": d.join("src").display().to_string(),
             "file": "a.c",
             "arguments": [
                 "clang",
-                d.join("src").display().to_string(), // 裸目录（实测 gpac 有两条这样）
-                "-I", d.join("src").display().to_string(),
+                workdir_arg,          // 裸目录（实测 gpac 有两条这样）
+                "-I", inc_arg,        // 双段选项：值必须保留
+                "-D", "FOO=1",        // 双段选项：值必须保留
+                "-isystem", inc_arg,
                 "-c", "a.c", "-o", "a.o"
             ]
         }]);
@@ -1384,10 +1671,44 @@ mod tests {
         let plan = super::plan_from_compile_db(&db, &stems).expect("plan");
         let argv = &plan[0].argv;
         assert!(
-            !argv.iter().any(|a| a == &d.join("src").display().to_string()),
+            !argv.iter().any(|a| a == &workdir_arg),
             "裸目录参数必须被丢弃：{argv:?}"
         );
         assert!(argv.iter().any(|a| a == "-c"), "必须保留 -c");
+        assert!(argv.iter().any(|a| a == "-I"), "必须保留 -I：{argv:?}");
+        assert!(argv.contains(&inc_arg), "`-I` 的值不能被丢掉：{argv:?}");
+        assert!(
+            argv.contains(&"FOO=1".to_string()),
+            "`-D` 的值不能被丢掉：{argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "-isystem") && argv.contains(&inc_arg),
+            "`-isystem` 的值不能被丢掉：{argv:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_keeps_fused_option_forms() {
+        let d = std::env::temp_dir().join(format!("ff_db_fused_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.c"), "int a;").unwrap();
+        let db = d.join("compile_commands.json");
+        let body = serde_json::json!([{
+            "directory": d.display().to_string(),
+            "file": "a.c",
+            "arguments": [
+                "clang", "-I/some/inc", "-DFOO=1", "-std=c11", "-O2",
+                "-c", "a.c", "-o", "a.o"
+            ]
+        }]);
+        std::fs::write(&db, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+        let plan = super::plan_from_compile_db(&db, &["a".to_string()]).expect("plan");
+        let argv = &plan[0].argv;
+        for want in ["-I/some/inc", "-DFOO=1", "-std=c11", "-O2", "-c"] {
+            assert!(argv.iter().any(|a| a == want), "丢了 {want}：{argv:?}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1917,5 +2238,113 @@ mod tests {
         assert_eq!(p.lib, PathBuf::from("/src/build/cov/libcov.a"));
         assert_eq!(p.bin, PathBuf::from("/src/build/cov/fuzz_cov_0007"));
         assert_eq!(p.profdata, PathBuf::from("/out/cov/0007.profdata"));
+    }
+}
+
+/// 2026-11-25 P1-2 回归：db 漏掉的 TU 要补进计划，且**合成 TU 编译失败不得中止整份脚本**。
+#[cfg(test)]
+mod extra_tu_tests {
+    use super::*;
+
+    #[test]
+    fn synthesizes_missing_tu_and_makes_its_failure_nonfatal() {
+        let root = std::env::temp_dir().join(format!("ff_extra_tu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let qjs = root.join("quickjs");
+        std::fs::create_dir_all(&qjs).unwrap();
+        for (src, obj) in [("quickjs.c", "quickjs.o"), ("dtoa.c", "dtoa.o")] {
+            std::fs::write(qjs.join(src), "int x;").unwrap();
+            std::fs::write(qjs.join(obj), "").unwrap();
+        }
+        // db 只覆盖 quickjs.c
+        let units = vec![CovUnit {
+            stem: "quickjs".to_string(),
+            workdir: qjs.clone(),
+            source: qjs.join("quickjs.c"),
+            argv: vec!["-I".into(), "/inc".into(), "-c".into(), "quickjs.c".into()],
+        }];
+        let (extra, synth) = merge_extra_tus(&root, &units);
+        assert_eq!(synth, vec!["dtoa".to_string()], "应补出 dtoa 这个漏掉的 TU");
+        assert_eq!(extra.len(), 1);
+        let u = &extra[0];
+        assert_eq!(u.stem, "dtoa");
+        assert!(
+            u.argv.iter().any(|a| a.ends_with("dtoa.c")),
+            "克隆的命令行必须指向新源文件：{:?}",
+            u.argv
+        );
+        assert!(
+            !u.argv.iter().any(|a| a.ends_with("quickjs.c")),
+            "模板里的旧源文件必须被换掉：{:?}",
+            u.argv
+        );
+
+        let mut all = units.clone();
+        all.extend(extra);
+        let script = build_script_from_plan_with_synth(
+            &root,
+            "0001",
+            Path::new("/bin/true"),
+            &[],
+            &all,
+            &[],
+            &synth,
+        )
+        .expect("脚本");
+        assert!(
+            script.contains("SYNTH_FAIL dtoa"),
+            "合成 TU 的失败必须被兜住并记日志"
+        );
+        assert_eq!(
+            script.matches("|| {").count(),
+            1,
+            "只有合成 TU 带兜底，db 来的 TU 仍要 set -eu 中止"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 2026-11-25 P0-3 回归：`-DLLVMFuzzerTestOneInput=ff_harness_body` 必须加在
+/// **harness** 上，不能加在 guard 对象上（加错方向 → 链接期
+/// "multiple definition" + "undefined reference to ff_harness_body"）。
+#[cfg(test)]
+mod guard_define_tests {
+    use super::*;
+
+    #[test]
+    fn body_define_goes_on_harness_compile_line_only() {
+        let dir = std::env::temp_dir().join(format!("ff_guard_def_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.c"), "int f(void){return 0;}").unwrap();
+        let units = vec![CovUnit {
+            stem: "a".to_string(),
+            workdir: dir.clone(),
+            source: dir.join("a.c"),
+            argv: vec!["-c".into(), "a.c".into()],
+        }];
+        let s = build_script_from_plan(
+            &dir,
+            "0001",
+            Path::new("/bin/true"),
+            &[],
+            &units,
+            &[],
+        )
+        .expect("脚本");
+        for line in s.lines() {
+            if !line.contains("ff_harness_body") {
+                continue;
+            }
+            assert!(
+                line.contains("harness_0001.c"),
+                "改名宏只能出现在 harness 编译行，实际：{line}"
+            );
+            assert!(
+                !line.contains("ffz_guard.c"),
+                "guard 自己必须保留真入口 LLVMFuzzerTestOneInput，实际：{line}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
