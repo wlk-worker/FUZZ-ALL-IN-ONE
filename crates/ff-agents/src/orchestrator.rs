@@ -526,6 +526,10 @@ pub struct RoundReport {
     pub stage: Stage,
     /// 不同方向数（非精英槽），是有效 K 的唯一口径。
     pub k_effective: u32,
+    /// 本轮多路 harness 的调用集最大两两重合度（Jaccard）；0 = 未测。
+    pub direction_overlap: f64,
+    /// 是否判"方向坍缩"（实测方向数 < 路数的一半）。
+    pub direction_collapse: bool,
     /// 归属到被 record 的会话的 token 之和（不含 Seed/Coverage 失败等漏账）。
     pub tokens: u64,
     /// 客户端侧真实累计 token（prompt+completion），预算审计口径。
@@ -597,6 +601,50 @@ pub struct RoundReport {
     pub witness_fail: usize,
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
+}
+
+/// 把"每路 harness 的调用集合"聚成方向：Jaccard ≥ 0.9 视为同一方向。
+///
+/// 2026-11-25 专家复核：`distinct_directions` 原来数的是**标签**（direction fingerprint），
+/// 于是 r2 四路"标签不同、代码是同一精英 + 三段 append"照样数出 4——方向坍缩不可见。
+/// 这里按**实际代码区域**数，并返回最大两两重合度用于告警。
+pub(crate) fn cluster_directions(
+    sets: &[std::collections::BTreeSet<String>],
+) -> (usize, f64) {
+    let non_empty: Vec<&std::collections::BTreeSet<String>> =
+        sets.iter().filter(|s| !s.is_empty()).collect();
+    if non_empty.is_empty() {
+        return (0, 0.0);
+    }
+    let jaccard = |a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>| -> f64 {
+        let inter = a.intersection(b).count() as f64;
+        let union = a.union(b).count() as f64;
+        if union == 0.0 {
+            0.0
+        } else {
+            inter / union
+        }
+    };
+    // 贪心聚类：与任一簇代表重合 ≥0.9 就并进去。
+    let mut reps: Vec<&std::collections::BTreeSet<String>> = Vec::new();
+    let mut max_overlap: f64 = 0.0;
+    for s in &non_empty {
+        let mut merged = false;
+        for r in &reps {
+            let j = jaccard(s, r);
+            if j > max_overlap {
+                max_overlap = j;
+            }
+            if j >= 0.9 {
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            reps.push(s);
+        }
+    }
+    (reps.len(), max_overlap)
 }
 
 impl RoundReport {
@@ -710,6 +758,12 @@ impl RoundReport {
             dir_total
         ));
         out.push_str(&format!("k_effective={}\n", self.k_effective));
+        if self.direction_overlap > 0.0 {
+            out.push_str(&format!(
+                "direction_collapse={} max_overlap={:.2}\n",
+                self.direction_collapse, self.direction_overlap
+            ));
+        }
         for (name, sha) in &self.guidance_shas {
             out.push_str(&format!("guidance_sha: {name} {sha}\n"));
         }
@@ -5340,12 +5394,47 @@ impl RoundDispatcher {
             .unwrap_or_default();
         let k_launched = specs.len() as u32;
         let k_variants = specs.values().flatten().count() as u32;
-        let distinct_directions = specs
+        let labeled_directions = specs
             .values()
             .flatten()
             .map(|d| d.fingerprint.clone())
             .collect::<std::collections::BTreeSet<_>>()
             .len() as u32;
+        // **按实测代码区域数方向**（不是标签）：读本轮每路 harness 的调用集合，
+        // Jaccard ≥0.9 视为同一方向。标签不同但代码同源时，这里会诚实地报 1。
+        let round_ids: Vec<String> = crate::lang::list_harnesses(&self.ctx.env.root().join("harnesses"))
+            .iter()
+            .filter_map(|p| {
+                crate::lang::harness_id_from_name(
+                    &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                )
+                .map(|s| s.to_string())
+            })
+            .collect();
+        let call_sets: Vec<std::collections::BTreeSet<String>> = round_ids
+            .iter()
+            .filter_map(|id| {
+                crate::lang::find_harness_source(&self.ctx.env.root().join("harnesses"), id)
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|src| crate::evolve::call_seq(&src).into_iter().collect())
+            })
+            .collect();
+        let (measured_directions, max_overlap) = cluster_directions(&call_sets);
+        let distinct_directions = if round_ids.len() >= 2 {
+            measured_directions.max(1) as u32
+        } else {
+            labeled_directions
+        };
+        if round_ids.len() >= 2 && (distinct_directions as usize) * 2 < round_ids.len() {
+            tracing::warn!(
+                measured = measured_directions,
+                labeled = labeled_directions,
+                lanes = round_ids.len(),
+                max_overlap,
+                "方向坍缩：本轮多路 harness 的调用集高度重合（按实测计 {} 个方向）",
+                measured_directions
+            );
+        }
         let k_effective = distinct_directions;
         let k_admitted = self.k_admitted.load(std::sync::atomic::Ordering::Relaxed);
         let slot_status = self
@@ -5383,6 +5472,9 @@ impl RoundDispatcher {
             crate_name: self.cfg.crate_name.clone(),
             stage: final_stage,
             k_effective,
+            direction_overlap: max_overlap,
+            direction_collapse: round_ids.len() >= 2
+                && (k_effective as usize) * 2 < round_ids.len(),
             manager_epochs: session.stats().epochs,
             manager_outcome: describe(&outcome),
             tokens_attributed: attributed,
@@ -6354,6 +6446,16 @@ impl RoundDispatcher {
             } else {
                 format!("\n{direction_note}")
             };
+            // **P0-4（2026-11-25 专家复核）**：只有 slot 0 继承精英。
+            // 旧实现把精英预置给**每一个**非探索槽，再叠加 append-only 约束 →
+            // 四路 harness = 同一基座 + 三段 append（r2 实测并集重合 ≥98%、
+            // 覆盖全落在 quickjs、目标自身代码 0 次）。
+            let seed_elite = elite_path.is_some() && slot == 0 && !is_explore_slot;
+            let elite_note = if elite_path.is_some() && !seed_elite {
+                "\n## 本轮你这一路不继承精英\n上一轮的精英只交给第 1 路。你这一路必须**从零写一个新 harness**：\n- 选一个与上面「本路方向」一致的公开入口族（不要与精英同族）；\n- 不要复制、也不要尝试读取上一轮文件（沙箱外，会被拒）；\n- append-only / 行保持约束**不适用于**你这一路。\n"
+            } else {
+                ""
+            };
             // 上一轮被否决的槽位：必须让模型看见，否则它会原样重做一遍。
             let reject_note = rejected_note(self.ctx.env.root(), &id);
             // ② 剪枝（饱和信号，不做族匹配）：
@@ -6615,14 +6717,15 @@ impl RoundDispatcher {
                 String::new()
             };
             let task = format!(
-                "{scope}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
+                "{scope}{elite_note}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
+                elite_note = elite_note,
                 tail = Self::SLOT_TASK_TAIL
             );
             // 精英源码由编排器**预置**到本槽产物位。沙箱（`FileSandbox::resolve_read`）
             // 只放行 `SRC/` 与本轮产物目录，让 agent 自己 `bash cp` 上一轮目录一定失败
             // （2026-11-15 json-c 现场：task 里写着"先 cp 到 harnesses/…"，而 r1 不在可读范围）。
             // 探索槽**不预置**精英源码：它的契约是"从零另写"，预置等于把它变成精英副本。
-            if let Some(elite) = elite_path.as_ref().filter(|_| !is_explore_slot) {
+            if let Some(elite) = elite_path.as_ref().filter(|_| seed_elite) {
                 let mine = self
                     .ctx
                     .env
@@ -10043,6 +10146,114 @@ impl RoundDispatcher {
         }
     }
 
+    /// 收集"模块归属"信号并落 `state/modules.json`（vendored / internal / owned）。
+    ///
+    /// 2026-11-25 架构复核：引擎面会吸走所有方向，要按分区做配额与"禁止跨分区比较"，
+    /// 先得**通用地**认出内嵌引擎。判据见 `ff_cov::ownership`（≥2 条独立信号才判 vendored）。
+    /// 这里只做廉价的 I/O 收集：upstream URL / 版权 holder / git 单次导入。
+    fn write_module_ownership(&self) {
+        let src = self.ctx.src.clone();
+        let module_root = src.join("src");
+        let root = if module_root.is_dir() { module_root } else { src.clone() };
+        // 根 COPYING/LICENSE 的版权 holder
+        let root_holder = ["COPYING", "LICENSE", "COPYING.txt", "LICENSE.txt"]
+            .iter()
+            .find_map(|n| std::fs::read_to_string(src.join(n)).ok())
+            .and_then(|t| crate::evolve::copyright_holder(&t));
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if name.starts_with('.') || name == "build" {
+                continue;
+            }
+            // 取样：最多 40 个源文件，只读前 4KB
+            let mut upstream_anchor = false;
+            let mut copyright_mismatch = false;
+            let mut scanned = 0;
+            if let Ok(files) = std::fs::read_dir(&dir) {
+                for f in files.flatten().take(40) {
+                    let p = f.path();
+                    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+                    if !matches!(ext, "c" | "cc" | "cpp" | "h" | "hh" | "hpp") {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&p) else {
+                        continue;
+                    };
+                    let head: String = text.chars().take(4096).collect();
+                    scanned += 1;
+                    if head.contains("github.com/") || head.contains("gitlab.com/")
+                        || head.contains("This file is part of")
+                    {
+                        upstream_anchor = true;
+                    }
+                    if let Some(holder) = crate::evolve::copyright_holder(&head) {
+                        if let Some(root_h) = root_holder.as_deref() {
+                            if !holder.eq_ignore_ascii_case(root_h) {
+                                copyright_mismatch = true;
+                            }
+                        }
+                    }
+                }
+            }
+            // S6：git 历史里只有一次导入（无 git 就跳过，不判真）
+            let single_import = std::path::Path::new(&format!("{}/.git", src.display())).is_dir()
+                && std::process::Command::new("git")
+                    .arg("log")
+                    .arg("--oneline")
+                    .arg("--")
+                    .arg(&dir)
+                    .current_dir(&src)
+                    .output()
+                    .ok()
+                    .map(|o| {
+                        let n = String::from_utf8_lossy(&o.stdout).lines().count();
+                        n == 1
+                    })
+                    .unwrap_or(false);
+            let signals = ff_cov::ownership::ModuleSignals {
+                isolated_symbols: false,
+                copyright_mismatch,
+                upstream_anchor,
+                public_header_unreachable: false,
+                facts_hint: false,
+                single_import,
+            };
+            out.push(serde_json::json!({
+                "module": name,
+                "files_scanned": scanned,
+                "score": signals.score(),
+                "ownership": format!("{:?}", signals.ownership()).to_lowercase(),
+                "signals": signals.hits(),
+            }));
+        }
+        if out.is_empty() {
+            return;
+        }
+        let state = self.ctx.env.root().join("state");
+        let _ = std::fs::create_dir_all(&state);
+        let body = serde_json::json!({
+            "root": root.display().to_string(),
+            "root_holder": root_holder,
+            "modules": out,
+        });
+        let _ = std::fs::write(
+            state.join("modules.json"),
+            serde_json::to_vec_pretty(&body).unwrap_or_default(),
+        );
+        tracing::info!(
+            modules = body["modules"].as_array().map(|a| a.len()).unwrap_or(0),
+            "模块归属已写入 state/modules.json（vendored/internal/owned）"
+        );
+    }
+
     /// **单层执行（B'，2026-11-24 用户裁决 + 专家团复核）**。
     ///
     /// 删掉全局层：它让 slot 0 拿到 61.8k worker-秒、挑战者只有 5.3k（12:1），
@@ -10652,9 +10863,15 @@ impl RoundDispatcher {
                 );
             } else if let Ok(elite_text) = std::fs::read_to_string(ep) {
                 let want = normalize_c_src(&elite_text);
+                // 只有继承精英的那一槽受 append-only / unchanged 约束；
+                // 其余槽是"从零写"，用精英做子序列/行保持检查会把它们全部误杀。
+                let elite_id = self.elite_slot.lock().ok().and_then(|g| g.clone());
                 let before = admitted.len();
                 admitted.retain(|k| {
                     let id0: &String = &k.0;
+                    if Some(id0) != elite_id.as_ref() {
+                        return true;
+                    }
                     let src = crate::lang::find_harness_source(
                         &self.ctx.env.root().join("harnesses"),
                         id0,
@@ -10692,6 +10909,9 @@ impl RoundDispatcher {
                     let before2 = admitted.len();
                     admitted.retain(|k| {
                         let id0: &String = &k.0;
+                        if Some(id0) != elite_id.as_ref() {
+                            return true;
+                        }
                         let Some(src) = crate::lang::find_harness_source(
                             &self.ctx.env.root().join("harnesses"),
                             id0,
@@ -10746,6 +10966,9 @@ impl RoundDispatcher {
                     let before_lines = admitted.len();
                     admitted.retain(|k| {
                         let id0: &String = &k.0;
+                        if Some(id0) != elite_id.as_ref() {
+                            return true;
+                        }
                         let Some(src) = crate::lang::find_harness_source(
                             &self.ctx.env.root().join("harnesses"),
                             id0,
@@ -11003,6 +11226,8 @@ impl RoundDispatcher {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err("所有 harness 都被 gate 隔离（见 gate/ 报告）".to_string());
         }
+        // 模块归属（vendored / internal / owned）：引擎面配额的输入，只标注不删证据。
+        self.write_module_ownership();
         // 语料治理（P0 第一部分）：**进 build_plans 之前**先把共享池压一次。
         //
         // 顺序很重要：build_plans 会给每一路复制一份 `corpus_shared`。如果它还是

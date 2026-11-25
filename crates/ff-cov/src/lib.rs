@@ -31,6 +31,7 @@
 //! ```
 
 pub mod analyzer;
+pub mod ownership;
 pub mod gaps;
 pub mod lcov;
 pub mod llvmcov;

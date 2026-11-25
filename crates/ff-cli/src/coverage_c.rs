@@ -276,6 +276,7 @@ pub fn plan_from_compile_db(
     // TU 守恒（评审 P1）：db 里有、build/*.o 里没有的 stem 要计数并 WARN，
     // 否则覆盖率分母会静默缩水 —— 这正是 capability_report 想防的同一类事。
     let mut dropped_due_to_missing_o = 0usize;
+    let mut dropped_not_compile_step = 0usize;
     for e in arr {
         let workdir = e
             .get("directory")
@@ -293,6 +294,17 @@ pub fn plan_from_compile_db(
         } else {
             continue;
         };
+        // **只接受"编译步"**（2026-11-25 实测 P0）：db 里混进了链接步
+        // （argv 形如 `clang /path/src/src -I… -o gpac`），旧实现把它当 TU：
+        //   - 没有 `-c` → clang 把输入当链接输入；
+        //   - 我们又追加 `-o '<cov>/<stem>.o'` → 多输入/重复 -o 冲突；
+        //   - `set -eu` 下脚本整体中止 → 每个 harness 插桩构建失败（status=123）
+        //   - → coverage 连续多轮 null → guidance=0 → 精英按裸 edges 选 → 方向坍缩。
+        // 编译步一定带 `-c`；链接步没有。
+        if !argv.iter().any(|a| a == "-c") {
+            dropped_not_compile_step += 1;
+            continue;
+        }
         // **源文件从 argv 里反推**（2026-11-23 某 C 多媒体库实测）：有些构建系统产出的
         // compile_commands.json **没有 `file` 字段**（某 C 多媒体库 就是：只有 arguments），
         // 旧实现按 `file` 取 stem → 全部 `continue` → 计划为空 → 静默退回 facts 口径
@@ -373,6 +385,12 @@ pub fn plan_from_compile_db(
     }
     out.sort_by(|a, b| a.stem.cmp(&b.stem));
     // 守恒校验：rebuilt + dropped 应当覆盖 db 里的全部 TU
+    if dropped_not_compile_step > 0 {
+        tracing::warn!(
+            dropped = dropped_not_compile_step,
+            "覆盖率：compile_commands 里有链接步（无 -c）被跳过 —— 它们不是 TU"
+        );
+    }
     if dropped_due_to_missing_o > 0 {
         tracing::warn!(
             dropped = dropped_due_to_missing_o,
@@ -599,6 +617,19 @@ pub async fn prepare(
         // 必须把编译器输出打出来：只报"插桩构建失败"时，2026-11-14 的实测
         // 花了很久才反推出「链接行缺 -lz」这一条。
         tracing::warn!(harness = %id, status = out.status, "覆盖率跳过：插桩构建失败");
+        // **完整构建日志落盘**（2026-11-25）：以前只打 10 行 warn，事后只能看到
+        // "所有槽位都跳过"。现在写入 `<cov>/build_cov_<id>.fail.log`，可离线复查。
+        let fail_log = cov_dir.join(format!("build_cov_{id}.fail.log"));
+        let _ = std::fs::write(
+            &fail_log,
+            format!(
+                "harness={id} status={} script={}\n\n{}",
+                out.status,
+                script_path.display(),
+                out.stderr
+            ),
+        );
+        tracing::warn!(log = %fail_log.display(), "覆盖率：插桩构建失败日志已落盘");
         let tail: Vec<&str> = out.stderr.lines().rev().take(10).collect();
         for line in tail.iter().rev() {
             tracing::warn!("  构建输出: {line}");
@@ -1241,6 +1272,37 @@ mod tests {
     /// 这条是整条覆盖率链的生死线：db 的原行带 `-c`，丢掉它 clang 会进入
     /// **链接**模式 → 第一个 TU 就 `undefined reference to std::ios_base::Init()`
     /// → 4 个槽位全 skip → 轮次 degraded → 覆盖永远算不出来。
+/// P0-1 回归（2026-11-25）：db 里的**链接步**不得被当成 TU。
+    /// 实测形态：`clang /path/src/src -I… -o gpac`（无 `-c`）→ 追加 `-o x.o` 后
+    /// clang 报 "cannot specify -o when generating multiple output files" →
+    /// `set -eu` 中止整个插桩脚本 → 每个 harness 的 coverage 都失败（status=123）。
+    #[test]
+    fn plan_skips_link_steps_in_compile_db() {
+        let d = std::env::temp_dir().join(format!("ff_db_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.c"), "int a;").unwrap();
+        let db = d.join("compile_commands.json");
+        let body = serde_json::json!([
+            {
+                "directory": d.display().to_string(),
+                "file": "a.c",
+                "arguments": ["clang", "-c", "a.c", "-o", "a.o"]
+            },
+            {
+                // 链接步：没有 -c，输入是一个裸目录
+                "directory": d.display().to_string(),
+                "arguments": ["clang", d.display().to_string(), "-o", "gpac"]
+            }
+        ]);
+        std::fs::write(&db, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+        let stems = vec!["a".to_string()];
+        let plan = super::plan_from_compile_db(&db, &stems).expect("plan");
+        assert_eq!(plan.len(), 1, "只应保留编译步：{:?}", plan.iter().map(|u| &u.stem).collect::<Vec<_>>());
+        assert_eq!(plan[0].stem, "a");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn build_script_from_plan_keeps_c_flag() {
         let units = vec![

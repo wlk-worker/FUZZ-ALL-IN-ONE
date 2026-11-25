@@ -2529,6 +2529,47 @@ void harness(const uint8_t *data, size_t size)
         );
     }
 
+/// 从版权声明里抽 holder：`Copyright (C) 2002-2024 Fabrice Bellard` → `Fabrice Bellard`。
+///
+/// 只用于"模块归属"的 S2 信号（模块文件的 holder 与根 COPYING 不一致 ⇒ vendored 候选）。
+/// 宁可抽不出来（返回 None）也不猜：错判会把自有代码当内嵌引擎，影响配额。
+pub fn copyright_holder(text: &str) -> Option<String> {
+    for line in text.lines().take(80) {
+        let Some(pos) = line.find("Copyright") else {
+            continue;
+        };
+        let mut s = line[pos + "Copyright".len()..].trim_start();
+        // "(C)" / "(c)" 这类标记
+        if s.starts_with('(') {
+            if let Some(end) = s.find(')') {
+                s = s[end + 1..].trim_start();
+            }
+        }
+        // 前导年份/区间
+        loop {
+            let first = s.chars().next();
+            match first {
+                Some(c) if c.is_ascii_digit() || c == '-' || c == ',' || c == ' ' => {
+                    s = &s[1..];
+                }
+                _ => break,
+            }
+        }
+        let holder: String = s
+            .chars()
+            .take(60)
+            .collect::<String>()
+            .trim_end_matches(|c: char| c == '.' || c == ',')
+            .trim()
+            .to_string();
+        // 至少两字且含字母，避免把 "Copyright (C) 2020" 抽成空
+        if holder.chars().filter(|c| c.is_alphabetic()).count() >= 2 {
+            return Some(holder);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3125,5 +3166,18 @@ mod similarity_tests {
         let prev = vec!["completely different".to_string(), "hello world guidance".to_string()];
         assert!((max_guidance_similarity(&cur, &prev) - 1.0).abs() < 1e-9);
         assert_eq!(max_guidance_similarity(&cur, &[]), 0.0);
+    }
+
+    #[test]
+    fn copyright_holder_parses_common_forms() {
+        assert_eq!(
+            copyright_holder("Copyright (C) 2002-2024 Fabrice Bellard").as_deref(),
+            Some("Fabrice Bellard")
+        );
+        assert_eq!(
+            copyright_holder(" * Copyright 2020 Jean Le Feuvre").as_deref(),
+            Some("Jean Le Feuvre")
+        );
+        assert_eq!(copyright_holder("no copyright here"), None);
     }
 }
