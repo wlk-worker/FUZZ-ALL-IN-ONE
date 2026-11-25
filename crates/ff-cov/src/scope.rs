@@ -92,6 +92,7 @@ mod tests {
                 branches_untaken: 2,
             }],
             branches: vec![branch("/x/src/a.rs", 2, 0), branch("/x/src/a.rs", 3, 0)],
+            key_kind: "json_v1".to_string(),
         };
         let mut after = before.clone();
         after.branches[0].count = 1;

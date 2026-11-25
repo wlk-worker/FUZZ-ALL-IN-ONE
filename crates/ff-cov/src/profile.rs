@@ -108,6 +108,12 @@ pub struct CoverageProfile {
     pub crate_marker: String,
     pub functions: Vec<FunctionCov>,
     pub branches: Vec<BranchCov>,
+    /// 分支身份的量纲：`json_v1` = (file, line, col)，`lcov_v1` = (file, line, block)。
+    ///
+    /// 2026-11-25：vim 上 JSON 导出峰值 15.2 GB 被 OOM，改用 lcov（140 MB / 0.6 s）。
+    /// 两种键**形状相同、语义不同**，必须带戳，禁止静默求交集。
+    #[serde(default)]
+    pub key_kind: String,
 }
 
 impl CoverageProfile {
@@ -328,8 +334,13 @@ impl CoverageProfile {
 /// 做法：取**所有已测 harness 的并集**作为分母（谁实例化过就算数），落盘冻结。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Denominator {
-    /// (文件, 行, 列) 三元组是分支的稳定身份。
+    /// (文件, 行, 列/区号) 三元组是分支的稳定身份。
+    ///
+    /// 量纲由 `key_kind` 决定：`json_v1` 是列号，`lcov_v1` 是 lcov 的 block 号。
     pub branches: Vec<(String, u32, u32)>,
+    /// 与 `CoverageProfile.key_kind` 同义；不同量纲的分母与 profile 禁止求交集。
+    #[serde(default)]
+    pub key_kind: String,
     pub functions: Vec<String>,
     /// 参与并集的 harness 编号（可审计：分母从哪来）。
     pub sources: Vec<String>,
@@ -358,6 +369,7 @@ impl Denominator {
         }
         Self {
             branches: branches.into_iter().collect(),
+            key_kind: "json_v1".to_string(),
             functions: functions.into_iter().collect(),
             sources: sources.to_vec(),
         }
@@ -556,6 +568,192 @@ fn belongs_to_marker(path: &str, crate_marker: &str) -> bool {
         }
     }
     false
+}
+
+
+/// 解析 `llvm-cov export -format=lcov`。
+///
+/// 为什么需要（2026-11-25 实测，vim 147 TU / 84 MB 二进制）：同一份产物，
+/// `-format=text`（JSON）峰值 **15.2 GB** 被内核 OOM（exit 137，stdout 空）；
+/// `-format=lcov` 只要 **140 MB / 0.6 s**，且数据不丢——单 TU `regexp.o` 的
+/// BRDA 15,434 条 == JSON `totals.branches.count` 15,434，`FN` 168 == `functions` 168。
+///
+/// 唯一损失是**列号**：`col` 改用 lcov 的 block（同一行内的分支区号）。两个方向仍
+/// 保留在 `true_count`/`false_count` 里，所以 `has_untaken_direction()` 的 gap 判定
+/// 不受影响；跨轮/跨 harness 的身份改为 `(file, line, block)`，必须配合
+/// `Denominator.key_kind` 一起用，禁止和旧 `(file,line,col)` 分母静默求交集。
+pub fn parse_lcov_profile(
+    text: &str,
+    crate_marker: &str,
+) -> Result<CoverageProfile, FuzzForgeError> {
+    if text.trim().is_empty() {
+        return Err(FuzzForgeError::Coverage(
+            "llvm-cov export -format=lcov 输出为空（多为 OOM：先看 dmesg | grep -i oom）"
+                .to_string(),
+        ));
+    }
+    let mut functions: Vec<FunctionCov> = Vec::new();
+    let mut branches: Vec<BranchCov> = Vec::new();
+    let mut file = String::new();
+    let mut defs: Vec<(u32, String)> = Vec::new();
+    let mut hits: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut regs: std::collections::BTreeMap<(u32, u32), BranchCov> =
+        std::collections::BTreeMap::new();
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("SF:") {
+            flush_lcov_record(
+                &mut functions,
+                &mut branches,
+                &mut file,
+                &mut defs,
+                &mut hits,
+                &mut regs,
+            );
+            file = p.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("FN:") {
+            // 两种写法：`FN:<start>,<name>` 与 `FN:<start>,<end>,<name>`
+            let parts: Vec<&str> = rest.splitn(3, ',').collect();
+            let (start, name) = match parts.len() {
+                3 => (parts[0], parts[2]),
+                2 => (parts[0], parts[1]),
+                _ => continue,
+            };
+            if let Ok(l) = start.trim().parse::<u32>() {
+                let name = name.trim();
+                if !name.is_empty() {
+                    defs.push((l, name.to_string()));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("FNDA:") {
+            if let Some((h, name)) = rest.split_once(',') {
+                if let Ok(n) = h.trim().parse::<u64>() {
+                    let name = name.trim().to_string();
+                    if !name.is_empty() {
+                        *hits.entry(name).or_insert(0) += n;
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("BRDA:") {
+            // BRDA:<line>,<block>,<branch>,<taken>；taken == "-" 表示该方向没走到。
+            let p: Vec<&str> = rest.split(',').collect();
+            if p.len() < 4 {
+                continue;
+            }
+            let (Ok(ln), Ok(block), Ok(br)) = (
+                p[0].trim().parse::<u32>(),
+                p[1].trim().parse::<u32>(),
+                p[2].trim().parse::<u32>(),
+            ) else {
+                continue;
+            };
+            let taken = p[3].trim();
+            let count = if taken == "-" {
+                0
+            } else {
+                taken.parse::<u64>().unwrap_or(0)
+            };
+            let e = regs.entry((ln, block)).or_insert_with(|| BranchCov {
+                function: String::new(),
+                file: file.clone(),
+                line: ln,
+                col: block,
+                count: 0,
+                true_count: 0,
+                false_count: 0,
+            });
+            if br == 0 {
+                e.true_count += count;
+            } else {
+                e.false_count += count;
+            }
+            e.count = e.count.max(e.true_count).max(e.false_count);
+        } else if line.trim() == "end_of_record" {
+            flush_lcov_record(
+                &mut functions,
+                &mut branches,
+                &mut file,
+                &mut defs,
+                &mut hits,
+                &mut regs,
+            );
+        }
+    }
+    flush_lcov_record(
+        &mut functions,
+        &mut branches,
+        &mut file,
+        &mut defs,
+        &mut hits,
+        &mut regs,
+    );
+
+    Ok(CoverageProfile {
+        crate_marker: crate_marker.to_string(),
+        functions,
+        branches,
+        key_kind: "lcov_v1".to_string(),
+    })
+}
+
+/// 把一条 lcov 记录（到 `end_of_record`）收成函数 + 分支。
+///
+/// 区域→函数的归属用"行号落在哪个 FN 之后"的最近前置定义（lcov 的 FN 顺序即文件顺序）。
+fn flush_lcov_record(
+    functions: &mut Vec<FunctionCov>,
+    branches: &mut Vec<BranchCov>,
+    file: &mut String,
+    defs: &mut Vec<(u32, String)>,
+    hits: &mut std::collections::BTreeMap<String, u64>,
+    regs: &mut std::collections::BTreeMap<(u32, u32), BranchCov>,
+) {
+    if file.is_empty() && defs.is_empty() && regs.is_empty() {
+        return;
+    }
+    let taken_regs = std::mem::take(regs);
+    let mut per_fn: std::collections::BTreeMap<String, (u32, u32, u32)> =
+        std::collections::BTreeMap::new(); // name -> (total, covered, untaken)
+    for (_, mut r) in taken_regs {
+        let name = defs
+            .iter()
+            .rev()
+            .find(|(l, _)| *l <= r.line)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_default();
+        r.function = name.clone();
+        if !name.is_empty() {
+            let e = per_fn.entry(name).or_insert((0, 0, 0));
+            e.0 += 1;
+            if r.count > 0 {
+                e.1 += 1;
+            }
+            if r.true_count == 0 || r.false_count == 0 {
+                e.2 += 1;
+            }
+        }
+        branches.push(r);
+    }
+    for (l, name) in defs.iter() {
+        let (total, covered, untaken) = per_fn.get(name).copied().unwrap_or((0, 0, 0));
+        functions.push(FunctionCov {
+            name: name.clone(),
+            file: file.clone(),
+            line: *l,
+            count: *hits.get(name).unwrap_or(&0),
+            lines_total: 0,
+            lines_covered: 0,
+            branches_total: total,
+            branches_covered: covered,
+            branches_untaken: untaken,
+        });
+    }
+    file.clear();
+    defs.clear();
+    hits.clear();
 }
 
 pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, FuzzForgeError> {
@@ -792,6 +990,7 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
         crate_marker: crate_marker.to_string(),
         functions,
         branches,
+        key_kind: "json_v1".to_string(),
     })
 }
 
@@ -1179,5 +1378,63 @@ mod tests {
             short_name("arrayvec::ArrayVec<u8, 10>::drain::<core::iter::Cloned<core::slice::Iter<u8>>>"),
             "drain"
         );
+    }
+}
+
+/// lcov 解析的回归（2026-11-25：JSON 导出 15.2 GB OOM，改 lcov 140 MB）。
+#[cfg(test)]
+mod lcov_profile_tests {
+    use super::*;
+
+    const FIXTURE: &str = "TN:\n\
+SF:/x/src/a.c\n\
+FN:10,foo\n\
+FN:20,bar\n\
+FNDA:3,foo\n\
+FNDA:0,bar\n\
+BRDA:10,0,0,5\n\
+BRDA:10,0,1,0\n\
+BRDA:20,0,0,-\n\
+BRDA:20,0,1,0\n\
+BRDA:25,1,0,2\n\
+BRDA:25,1,1,7\n\
+end_of_record\n";
+
+    #[test]
+    fn parses_directions_and_grouping() {
+        let p = parse_lcov_profile(FIXTURE, "/x/src/").expect("应解析成功");
+        assert_eq!(p.key_kind, "lcov_v1");
+        assert_eq!(p.branches.len(), 3, "{:?}", p.branches);
+        let b10 = p.branches.iter().find(|b| b.line == 10).expect("line 10");
+        assert_eq!((b10.true_count, b10.false_count), (5, 0), "方向必须保留");
+        assert!(b10.has_untaken_direction(), "false 方向没走到 = gap");
+        assert_eq!(b10.function, "foo");
+        let b25 = p.branches.iter().find(|b| b.line == 25).expect("line 25");
+        assert_eq!((b25.true_count, b25.false_count), (2, 7));
+        assert!(!b25.has_untaken_direction());
+        assert_eq!(b25.function, "bar", "区域按最近的 FN 归属");
+        let foo = p.functions.iter().find(|f| f.name == "foo").expect("foo");
+        assert_eq!(
+            (foo.branches_total, foo.branches_covered, foo.branches_untaken),
+            (1, 1, 1)
+        );
+        assert_eq!(foo.count, 3, "FNDA 命中数进 count");
+    }
+
+    #[test]
+    fn empty_output_is_reported_as_possible_oom() {
+        let err = parse_lcov_profile("  \n", "/x/").expect_err("空输出必须报错");
+        let msg = format!("{err}");
+        assert!(msg.contains("OOM") || msg.contains("为空"), "{msg}");
+    }
+
+    #[test]
+    fn empty_taken_means_zero_not_missing() {
+        let text = "SF:/x/a.c\nFN:1,f\nBRDA:1,0,0,-\nBRDA:1,0,1,-\nend_of_record\n";
+        let p = parse_lcov_profile(text, "/x/").expect("ok");
+        let b = &p.branches[0];
+        assert_eq!((b.true_count, b.false_count), (0, 0));
+        assert_eq!(b.count, 0);
+        assert!(b.has_untaken_direction());
     }
 }

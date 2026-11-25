@@ -8783,6 +8783,56 @@ impl RoundDispatcher {
                 }
             }
         }
+        // **reachability 门**（2026-11-25 专家建议）：覆盖率 <1% 或命中文件 <10% 时，
+        // 说明 harness 根本没进目标（vim r1 实测 196/86,145 站点、7/183 文件）。
+        // 这时生成的是"8 万条 gap"的垃圾 guidance，会把方向池彻底污染；
+        // 改为不发方向，只留一条可诊断的告警（下一轮 harness 任务会收到 reachability 提示）。
+        {
+            let (mut total, mut covered) = (0u64, 0u64);
+            let mut files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut hit_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for p in &paths {
+                let Ok(text) = std::fs::read_to_string(p) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(bs) = v.get("branches").and_then(|b| b.as_array()) else {
+                    continue;
+                };
+                for b in bs {
+                    total += 1;
+                    let f = b.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let c = b.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                    if c > 0 {
+                        covered += 1;
+                        hit_files.insert(f.clone());
+                    }
+                    files.insert(f);
+                }
+            }
+            if total > 0 {
+                let ratio = covered as f64 / total as f64;
+                let file_ratio = if files.is_empty() {
+                    1.0
+                } else {
+                    hit_files.len() as f64 / files.len() as f64
+                };
+                if ratio < 0.01 || file_ratio < 0.10 {
+                    tracing::warn!(
+                        covered,
+                        total,
+                        hit_files = hit_files.len(),
+                        files = files.len(),
+                        ratio = format!("{ratio:.4}"),
+                        file_ratio = format!("{file_ratio:.4}"),
+                        "harness_reachability_low：覆盖率极低，harness 很可能没进目标；                         本轮不发 branch guidance（避免无效 gap 污染方向池）"
+                    );
+                    return Vec::new();
+                }
+            }
+        }
         let mut api: std::collections::BTreeMap<String, ApiId> = std::collections::BTreeMap::new();
         for p in paths {
             let Ok(text) = std::fs::read_to_string(&p) else {

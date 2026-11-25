@@ -3609,6 +3609,18 @@ fn hit_set_from_structured(
     }
     let prof: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(profile_path).ok()?).ok()?;
+    // **量纲守卫**（2026-11-25）：`json_v1` 的键是 (file,line,col)、`lcov_v1` 是
+    // (file,line,block)。形状相同、语义不同，混用会把交集算成 0 或错值。
+    let denom_kind = denom.get("key_kind").and_then(|k| k.as_str()).unwrap_or("");
+    let prof_kind = prof.get("key_kind").and_then(|k| k.as_str()).unwrap_or("");
+    if !denom_kind.is_empty() && !prof_kind.is_empty() && denom_kind != prof_kind {
+        tracing::warn!(
+            denom_kind,
+            prof_kind,
+            "覆盖率键量纲不一致：拒绝求交集（本轮按未测量处理）"
+        );
+        return None;
+    }
     let hit: std::collections::BTreeSet<String> = prof
         .get("branches")?
         .as_array()?

@@ -11,7 +11,7 @@
 
 use ff_agents::tool::{CommandRunner, ShellSpec};
 use ff_core::FuzzForgeError;
-use ff_cov::profile::{parse_export, short_name, CoverageProfile};
+use ff_cov::profile::{parse_export, parse_lcov_profile, short_name, CoverageProfile};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -235,6 +235,8 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
 
     let mut collected: Vec<(String, PathBuf, ff_cov::profile::CoverageProfile)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    // 本轮覆盖率键的量纲：C 走 lcov，Rust 走 JSON。
+    let mut key_kind = "json_v1";
     for (id, corpus) in targets {
         let target = format!("harness_{id}");
         let cov_root = args.out.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
@@ -262,10 +264,18 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                 Some((profdata, covbin)) => {
                     // 必须用 PATH 上的 llvm-cov：profdata 是同一套 clang 的
                     // llvm-profdata 写的，混用 rustup 自带的 LLVM 版本会读不出来。
+                    // 必须用 PATH 上的 llvm-cov：profdata 是同一套 clang 的
+                    // llvm-profdata 写的，混用 rustup 自带的 LLVM 版本会读不出来。
+                    //
+                    // **为什么是 lcov 不是 text（2026-11-25 实测）**：同一份 vim 产物
+                    // （147 TU / 84 MB 二进制），`-format=text` 的 JSON 导出峰值 **15.2 GB**
+                    // 被内核 OOM（exit 137、stdout 空）；`-format=lcov` 只要 **140 MB / 0.6 s**，
+                    // 且分支/函数数据一条不少（单 TU BRDA 15,434 == JSON 15,434）。
+                    // 唯一损失是列号：键变成 (file, line, block)，由 `Denominator.key_kind` 标记。
                     let export = runner
                         .run(&ShellSpec {
                             command: format!(
-                                "llvm-cov export --instr-profile='{}' '{}' -format=text",
+                                "llvm-cov export --instr-profile='{}' '{}' -format=lcov",
                                 profdata.display(),
                                 covbin.display(),
                             ),
@@ -275,11 +285,44 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                         .await
                         .map_err(FuzzForgeError::Process)?;
                     if !export.success() {
-                        tracing::warn!(harness = %id, "C 覆盖率：llvm-cov export 失败，跳过该槽位");
+                        // **失败必须可诊断**（2026-11-25）：旧实现只打一句"失败"，
+                        // 于是 4 路 OOM 只能靠 dmesg 才知道（exit=137、stderr 空）。
+                        let tail: String = export
+                            .stderr_raw()
+                            .lines()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        tracing::warn!(
+                            harness = %id,
+                            status = export.status,
+                            timed_out = export.timed_out,
+                            stderr_tail = %tail,
+                            "C 覆盖率：llvm-cov export 失败，跳过该槽位（若 status=137/被 KILL：多为 OOM，查 dmesg | grep -i oom）"
+                        );
                         skipped.push(id.clone());
                         continue;
                     }
-                    let profile = parse_export(&export.stdout, &marker)?;
+                    // 空输出按"跳过该槽位"处理（旧实现用 `?` 升级成整条命令失败，
+                    // 与上面的失败分支语义不一致）。
+                    let profile = match parse_lcov_profile(&export.stdout, &marker) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!(
+                                harness = %id,
+                                error = %e,
+                                out_bytes = export.stdout.len(),
+                                "C 覆盖率：解析 lcov 失败，跳过该槽位"
+                            );
+                            skipped.push(id.clone());
+                            continue;
+                        }
+                    };
+                    key_kind = "lcov_v1";
                     collected.push((id, cov_root, profile));
                 }
                 None => skipped.push(id.clone()),
@@ -394,7 +437,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     let ids: Vec<String> = collected.iter().map(|(id, _, _)| id.clone()).collect();
     // 规则 4：分母是 **crate 级**、只在第一次冻结；后续轮次必须复用，
     // 否则"函数分母 538→382"这种变化会被误读成退化。
-    let denominator = match &args.denominator {
+    let mut denominator = match &args.denominator {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| FuzzForgeError::io(path, e))?;
@@ -407,8 +450,23 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             );
             d
         }
-        None => ff_cov::profile::Denominator::freeze(&ids, &refs),
+        None => {
+            let mut d = ff_cov::profile::Denominator::freeze(&ids, &refs);
+            d.key_kind = key_kind.to_string();
+            d
+        }
     };
+    // **量纲守卫**（2026-11-25）：旧分母是 (file,line,col)（json_v1），本轮是
+    // (file,line,block)（lcov_v1）。形状一样、语义不同，混着求交集会把 covered 算成 0 或错值。
+    if denominator.key_kind.is_empty() {
+        denominator.key_kind = key_kind.to_string();
+    } else if denominator.key_kind != key_kind {
+        tracing::warn!(
+            denom_kind = %denominator.key_kind,
+            current_kind = key_kind,
+            "分母量纲与本轮 coverage 不一致：本轮覆盖按未测量处理（禁止跨量纲求交集）"
+        );
+    }
     let denom_dir = args.out.join("coverage");
     std::fs::create_dir_all(&denom_dir).map_err(|e| FuzzForgeError::io(&denom_dir, e))?;
     let denom_json = denom_dir.join("denominator.json");
