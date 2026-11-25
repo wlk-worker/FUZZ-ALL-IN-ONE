@@ -5271,6 +5271,28 @@ impl RoundDispatcher {
         // 可能**新建出 facts.json** → 仍用旧值 ready=false → 会白派一次
         // Builder（单次成本 20 万~60 万 token，虽然是真钱）。
         let mut ready = script.is_file() && facts.is_file();
+        // **归档不自洽 → 强制重派 Builder 修一次**（2026-11-25 现场验证）：
+        // 闸门能判死（vim r1：2,491 个重复定义），但 `ready` 路径不派 Builder ——
+        // 模型看得懂报错，却没有机会改 build.sh。这里把结论置 hint、把 ready 打回
+        // false，让下面的 Builder 任务带上它。**每轮只允许一次**，避免反复烧 token。
+        let mut archive_hint: Option<String> = None;
+        if script.is_file() && facts.is_file() && matches!(lang, "c" | "cc" | "cpp") {
+            if let Err(e) = self.check_archive_self_contained() {
+                let marker = self.ctx.env.root().join("state/archive_repair_attempted");
+                if marker.is_file() {
+                    return Err(format!(
+                        "{e}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该把哪些对象打进归档）"
+                    ));
+                }
+                let _ = std::fs::write(&marker, b"1");
+                tracing::warn!(
+                    gate = "archive",
+                    "归档不自洽：强制重派 Builder 修 build.sh（本 round 只一次）"
+                );
+                archive_hint = Some(e);
+                ready = false;
+            }
+        }
         // **早退路径也要有锁**（2026-11-20 评审）：`needs_build_script` 只看
         // `script_exists`（= script && facts 都在），于是 **Builder 越成功、
         // 越可能直接 return，拿不到锁** → k 路并发互删 cmake 目录。
@@ -5402,10 +5424,16 @@ impl RoundDispatcher {
         let state = match (script.is_file(), facts.is_file()) {
             (false, _) => "build/build.sh 还不存在",
             (true, false) => "build/build.sh 已经存在，但它跑完没有产出 build/facts.json",
-            (true, true) => "已有产物",
+            (true, true) => "已有产物，但产物被判为不可用（见下）",
         };
+        // **把闸门的结论原样交给 Builder**（2026-11-25）：不然它只能看到"已有产物"
+        // 然后不动 build.sh —— vim r1 就是这样空转成 failed 的。
+        let hint = archive_hint
+            .as_ref()
+            .map(|h| format!("\n\n**这次必须修的具体问题**：\n{h}\n"))
+            .unwrap_or_default();
         let task = format!(
-            "为 `{}` 准备插桩库构建。源码树：{}。\n当前状态：{state}。\n\
+            "为 `{}` 准备插桩库构建。源码树：{}。\n当前状态：{state}。{hint}\n\
              先判断构建系统（configure / cmake / 手写 Makefile），再写或修 build/build.sh，\
              让它产出 build/<stem>.o 与 build/facts.json，\
              最后用 run_and_check_build_script 自验证通过再退出。\n\
