@@ -214,16 +214,28 @@ v2 标签落到 `state/plateau.json`（`orchestrator.rs:5269-5288`），由 driv
 
 ### 3.7 崩溃确认（artifact → crash 的闸门）
 
-`confirm_crash_artifacts`（`campaign_set.rs:1033-1145`）：
+2026-11-25 专家复核后重写（旧实现"按文件名排序取前 50"有三个硬缺陷：`leak-*` 被 `crash-*`
+结构性饿死、预算从未生效、50 次重放只换来 1 个站点）：
 
-1. 只挑 `is_crash_evidence` 的文件（`crash-`/`leak-`/`timeout-`/`oom-`/`seed_`，`:622-638`），按文件名排序（`:1070`）；
-2. 超过 `FF_CRASH_CONFIRM_CAP`（默认 50）的直接 `Unverified` 进 suspected（`:1071-1076`）；
-3. **`timeout-`/`oom-` 跳过 3 次重放**，直接按资源类记 `Unverified`（`:1077-1093`），原因是每个要等满 `replay_timeout`（默认 60s），曾触发 600s stall 看门狗；
-4. 确认总预算 `FF_CRASH_CONFIRM_BUDGET_SECS`（默认 300s），超预算的也不丢，记 `Unverified`（`:1046-1055`、`:1094-1101`）；
-5. 每次重放 `FF_CRASH_CONFIRM_TIMEOUT_SECS`（默认 60s）（`:1040-1045`）；栈顶必须归一化 PID（`:1123-1135`）；
-6. 判定 `verdict_from_hits`：命中 ≥2/3 且唯一栈顶 ≤1 才是 `Confirmed`；有一次跑不起来 → `Unverified`；否则 `Flaky`（`:968-997`）。
+1. **分区配额**：按 `artifact_kind()` 分 `crash` / `leak` / `seed` 各自配额（每类至少 1 个名额），
+   `timeout-` / `oom-` 直接按资源类记账（不做 3 次重放：每重放一次要等满超时）。
+2. **等距覆盖**：每类内部用 `stride_indices(n, quota)`（含首尾、单调、无重复）取探测样本，
+   **不再取前缀**——前缀会把只在尾部出现的第二个站点结构性排除。
+3. **站点聚类**：每个探测样本跑 **1 次**重放，从 stderr 抽站点键（复用
+   `ff_core::fuzzlog::{location_from_top, first_site, normalize_top}`），按 `(kind, site)` 去重。
+   日志只是超集先验、`crash_reports/*_triage.md` 是下游产物，都不能当聚类输入。
+4. **按站点补足**：每个 `(kind, site)` 代表补足到 `FF_CRASH_CONFIRM_TRIES`（默认 3）次；
+   ≥2/3 命中且栈顶唯一才 `Confirmed`。同站点其余样本记 `Unverified reason=same_site`（可见、不重复确认）。
+5. **推导上限**：`cap = clamp(预算 / (tries × 实测 p95 重放秒), 3, 硬上限)`，
+   硬上限 `FF_CRASH_CONFIRM_CAP`（默认 256）。实测 0.19s/次、300s 预算 → 526 → 夹到 256。
+6. **预算逐次检查**：`FF_CRASH_CONFIRM_BUDGET_SECS`（默认 300s）在**每次重放前**判断，
+   单个 hang 样本吃不掉整轮；探测另有 `FF_CRASH_CONFIRM_PROBE_SECS`（默认 120s）子预算。
+7. **账本可读**：`suspected_crashes.json` 每条带 `site` 与 `reason`
+   （`resource` / `budget` / `cap` / `same_site` / `not_probed` / `not_reproduced` / `flaky`），
+   顶层带 `probe_coverage` 与 `sites` 汇总——洪泛时的残余风险是明示数字，不是隐形。
+8. **硬证据白名单**含 `LeakSanitizer` / `MemorySanitizer` / `ThreadSanitizer`
+   （旧白名单只有 ASan/UBSan/assert；LSan 若以 exit 1 报告会被判 `Clean` → 真崩溃静默消失）。
 
-只有 `Confirmed` 进 `crashes`，其余写 `<fuzzer>/crashes/suspected_crashes.json`（`:1806-1808`、`:1868`）。另外"首片 0 execs 且已产 artifact"判 `seed_self_crash` 提前结束该槽（`:1600-1610`），慢输入由 `park_slow_inputs` 移到 `corpus_slow/`（`:704-714`）。
 
 ### 3.8 覆盖率（compile_commands 逐 TU + 冻结分母）
 
@@ -434,9 +446,10 @@ None       => 报错（--preset 必填，见 resolve_preset）
 | 变量 | 默认 | 含义与影响 | 位置 |
 |---|---|---|---|
 | `FF_CRASH_CONFIRM_TIMEOUT_SECS` | 60 | 单次重放超时 | `campaign_set.rs:1040-1045` |
-| `FF_CRASH_CONFIRM_BUDGET_SECS` | 300（>0） | 确认阶段总预算；超预算记 `Unverified` 但保留证据 | `campaign_set.rs:1046-1055` |
+| `FF_CRASH_CONFIRM_BUDGET_SECS` | 300（>0） | 确认阶段总预算；**每次重放前**检查，超预算记 `Unverified reason=budget` | `campaign_set.rs::confirm_crash_artifacts` |
 | `FF_CRASH_CONFIRM_TRIES` | 3 | 每条 artifact 重放次数（≥2/3 命中才算确认） | `campaign_set.rs:1815-1818`、`:968-997` |
-| `FF_CRASH_CONFIRM_CAP` | 50 | 每槽参与确认的 artifact 上限 | `campaign_set.rs:1819-1822` |
+| `FF_CRASH_CONFIRM_CAP` | 256 | **硬上限**；实际上限由 `预算/(tries×实测p95)` 推导 | `campaign_set.rs::derived_cap` |
+| `FF_CRASH_CONFIRM_PROBE_SECS` | 120（>0） | 探测（1 次重放/样本、聚类站点）子预算 | `campaign_set.rs::confirm_crash_artifacts` |
 | `FF_COVERAGE_TIMEOUT_SECS` | 300（>0） | `ff coverage` 子进程超时；同时决定 coverage 派活预算 `max(timeout+180, 480)` | `campaign_driver.rs:379-386`、`orchestrator.rs:3786-3818` |
 | `FF_COV_COMPILE_COMMANDS` | 无 | C 覆盖率优先使用的 `compile_commands.json` | `coverage_c.rs:213-220` |
 | `FF_COV_CFLAGS` | 空 | 覆盖率编译额外 flags（逃逸开关） | `coverage_c.rs:657-666` |

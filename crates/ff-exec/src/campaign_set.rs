@@ -991,6 +991,13 @@ fn replay_with_timeout(
 fn sanitizer_evidence(stderr: &str) -> bool {
     stderr.contains("runtime error:")
         || stderr.contains("UndefinedBehaviorSanitizer")
+        // 2026-11-25 专家复核：leak/MSan/TSan 也必须算硬证据。旧白名单里没有它们，
+        // 目标若以 exit 1 报告 leak，`success()` 为假但 `sanitizer_evidence` 为假 →
+        // 判 Clean → NotReproduced → **真崩溃静默消失**。
+        || stderr.contains("ERROR: LeakSanitizer")
+        || stderr.contains("LeakSanitizer: detected memory leaks")
+        || stderr.contains("ERROR: MemorySanitizer")
+        || stderr.contains("ERROR: ThreadSanitizer")
         || stderr.contains("ERROR: AddressSanitizer")
         || stderr.contains("AddressSanitizer: SEGV")
         || stderr.contains("AddressSanitizer: heap-")
@@ -1063,34 +1070,144 @@ fn account_capped_slice(
     }
 }
 
+/// 未确认样本的账本条目：**必须带 site 与 reason**，否则 97,343 行完全相同的
+/// `{"verdict":"unverified"}` 等于没有信息（2026-11-25 专家复核）。
+#[derive(Debug, Clone)]
+pub struct SuspectedArtifact {
+    pub artifact: std::path::PathBuf,
+    pub verdict: CrashVerdict,
+    /// 站点键（`kind:file:line`）；资源类或无法解析时为 None。
+    pub site: Option<String>,
+    /// 未确认原因：resource / budget / cap / same_site / not_probed / not_reproduced / flaky。
+    pub reason: &'static str,
+}
+
+/// 确认阶段的结果（含探测覆盖率，供账本明示残余风险）。
+#[derive(Debug, Clone, Default)]
+pub struct ConfirmReport {
+    pub confirmed: Vec<std::path::PathBuf>,
+    pub suspected: Vec<SuspectedArtifact>,
+    /// 实际探测数 / 候选数；洪泛时 < 1.0。
+    pub probe_coverage: f64,
+    /// (站点, 探测样本数, 是否确认)
+    pub sites: Vec<(String, u64, bool)>,
+}
+
+/// 分区键（确定顺序 + 可读）：崩溃证据按类别各自配额，避免 `crash-` 洪泛饿死 `leak-`。
+fn kind_label(kind: ArtifactKind) -> &'static str {
+    match kind {
+        ArtifactKind::Crash => "crash",
+        ArtifactKind::Leak => "leak",
+        ArtifactKind::SeedCrash => "seed",
+        ArtifactKind::Timeout => "timeout",
+        ArtifactKind::Oom => "oom",
+        ArtifactKind::SlowUnit => "slow",
+        ArtifactKind::Other => "other",
+    }
+}
+
+/// 一次重放的 stderr → 站点键（复用 `ff_core::fuzzlog`，不写第三份解析器）。
+fn site_key(text: &str) -> Option<String> {
+    let raw_top = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("#0 "))
+        .or_else(|| text.lines().find(|l| l.contains("ERROR:")))
+        .map(|s| s.to_string());
+    ff_core::fuzzlog::location_from_top(raw_top.as_deref())
+        .or_else(|| ff_core::fuzzlog::first_site(text))
+        .or_else(|| {
+            let norm = ff_core::fuzzlog::normalize_top(raw_top.as_deref());
+            (!norm.trim().is_empty() && norm != "<no-stack>").then_some(norm)
+        })
+}
+
+/// 等距覆盖：从 `0..n` 取 `k` 个下标，含首尾，单调去重；`k >= n` 时退化为全量。
+///
+/// 为什么不用前缀：实测前缀会把尾部结构性排除——第二个站点若只在尾部出现就永远不被看到。
+pub fn stride_indices(n: usize, k: usize) -> Vec<usize> {
+    if n == 0 || k == 0 {
+        return Vec::new();
+    }
+    if k >= n {
+        return (0..n).collect();
+    }
+    let mut v: Vec<usize> = (0..k).map(|j| j * n / k).collect();
+    v.dedup();
+    v
+}
+
+/// 由预算与**实测**重放成本推导确认上限，而不是硬编码 50。
+fn derived_cap(
+    budget: std::time::Duration,
+    tries: u32,
+    p95_cost_secs: f64,
+    hard_cap: usize,
+) -> usize {
+    let per = (p95_cost_secs * tries.max(1) as f64).max(0.01);
+    let n = (budget.as_secs_f64() / per).floor() as usize;
+    n.clamp(3, hard_cap.max(3))
+}
+
+fn percentile95(mut costs: Vec<f64>) -> f64 {
+    if costs.is_empty() {
+        return 0.0;
+    }
+    costs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((costs.len() as f64 * 0.95).ceil() as usize).saturating_sub(1);
+    costs[idx.min(costs.len() - 1)]
+}
+
+/// 崩溃确认：分区配额 + 等距探测 + 站点聚类 + 按站点补足重放。
+///
+/// 与旧实现的区别（2026-11-25 专家复核）：
+/// - 不再"按文件名排序取前 cap 个"：那会让 `leak-*` 永远排在 `crash-*` 后面而饿死；
+/// - 站点键来自**1 次重放**的 stderr（日志只是超集先验，`crash_reports` 是下游产物不能用）；
+/// - 确认上限由 `预算 / (tries × 实测 p95)` 推导，硬上限默认 256；
+/// - 预算检查**下移到每次重放前**（一个 hang 样本能吃掉 180s）；
+/// - 未确认样本带 `site` + `reason`，账本可读。
 pub fn confirm_crash_artifacts(
     binary: &std::path::Path,
     artifact_root: &std::path::Path,
     tries: u32,
-    cap: usize,
-) -> (Vec<std::path::PathBuf>, Vec<(std::path::PathBuf, CrashVerdict)>) {
-    use std::process::{Command, Stdio};
+    hard_cap: usize,
+) -> ConfirmReport {
     let replay_timeout = std::time::Duration::from_secs(
         std::env::var("FF_CRASH_CONFIRM_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60),
     );
-    // **确认阶段总预算**（2026-11-23 实测）：47 个 artifact × 3 次 × 60s 最坏 2.5 小时，
-    // 会把整轮拖到看门狗超时。超预算的 artifact 不丢弃，记 `Unverified` 保留证据。
     let budget = std::time::Duration::from_secs(
         std::env::var("FF_CRASH_CONFIRM_BUDGET_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            // 0 不能静默禁用确认（仓内其它旋钮都要求 >0）
             .filter(|n: &u64| *n > 0)
             .unwrap_or(300),
     );
+    let probe_budget = std::time::Duration::from_secs(
+        std::env::var("FF_CRASH_CONFIRM_PROBE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &u64| *n > 0)
+            .unwrap_or(120),
+    );
+    confirm_crash_artifacts_with(binary, artifact_root, tries, hard_cap, replay_timeout, budget, probe_budget)
+}
+
+/// 显式参数版（测试用；避免并行测试改进程级环境变量互相干扰）。
+pub(crate) fn confirm_crash_artifacts_with(
+    binary: &std::path::Path,
+    artifact_root: &std::path::Path,
+    tries: u32,
+    hard_cap: usize,
+    replay_timeout: std::time::Duration,
+    budget: std::time::Duration,
+    probe_budget: std::time::Duration,
+) -> ConfirmReport {
     let started = std::time::Instant::now();
-    let mut confirmed = Vec::new();
-    let mut suspected = Vec::new();
+    let mut report = ConfirmReport::default();
     let Ok(rd) = std::fs::read_dir(artifact_root) else {
-        return (confirmed, suspected);
+        return report;
     };
     let mut arts: Vec<std::path::PathBuf> = rd
         .flatten()
@@ -1101,81 +1218,214 @@ pub fn confirm_crash_artifacts(
         })
         .collect();
     arts.sort();
-    for (i, art) in arts.iter().enumerate() {
-        if i >= cap {
-            // 超出上限的：不确认、也不算 confirmed，直接进 suspected（保留证据）
-            suspected.push((art.clone(), CrashVerdict::Unverified));
-            continue;
-        }
-        // **`timeout-` / `oom-` 不做 3 次重放确认**（2026-11-23 实测）：
-        // 它们本来就是"单输入超时/OOM"类资源证据，每重放一次要等满 `replay_timeout`
-        // （默认 60s）。47 个 artifact 里有 8 个 timeout → 确认阶段静默 8×60s，
-        // 触发 600s stall 看门狗把整轮打断（日志里连"确认中"都看不到）。
-        // 处理：直接按 DoS/资源证据记账，不进内存安全确认链。
-        let name = art
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name.starts_with("timeout-") || name.starts_with("oom-") {
-            tracing::info!(
-                artifact = %art.display(),
-                "资源类 artifact：跳过 3 次崩溃重放确认（DoS 证据按资源类记账）"
-            );
-            suspected.push((art.clone(), CrashVerdict::Unverified));
-            continue;
-        }
-        if started.elapsed() >= budget {
-            tracing::warn!(
-                artifact = %name,
-                "确认预算用尽：剩余 artifact 记 Unverified（证据保留，不做 3 次重放）"
-            );
-            suspected.push((art.clone(), CrashVerdict::Unverified));
-            continue;
-        }
-        // 让"长确认"也产生进度信号（否则看门狗按静默 600s 判死）
-        tracing::info!(
-            i = i + 1,
-            total = arts.len(),
-            artifact = %name,
-            "确认崩溃（3 次重放）"
-        );
-        let mut tops: Vec<String> = Vec::new();
-        let mut hits = 0u32;
-        let mut inconclusive = 0u32;
-        for _ in 0..tries.max(1) {
-            let stderr_text = match replay_with_timeout(binary, art, replay_timeout) {
-                ReplayOutcome::Crashed(text) => text,
-                ReplayOutcome::Clean => continue, // 跑完了、没崩 = 这一次没复现
-                ReplayOutcome::Inconclusive => {
-                    // 重放机制自身失败（spawn/超时）：既不算复现，也不算不复现
-                    inconclusive += 1;
-                    continue;
-                }
-            };
-            hits += 1;
-            // **必须归一化 PID**：libFuzzer 的报错行是 `==10567== ERROR: ...`，
-            // 每次重放 pid 都不同，不归一化会让 `uniq.len()==3` 恒成立
-            // → 所有崩溃（含真实复现的）全部被判 Flaky → crashes 恒空
-            // （2026-11-19 评审抓到的 P0；`ff_core::fuzzlog` 里早就有这个东西）。
-            let text = stderr_text;
-            let raw_top = text
-                .lines()
-                .find(|l| l.trim_start().starts_with("#0 "))
-                .map(|l| l.to_string())
-                .or_else(|| text.lines().find(|l| l.contains("ERROR:")).map(|l| l.to_string()));
-            let top = ff_core::fuzzlog::location_from_top(raw_top.as_deref())
-                .unwrap_or_else(|| ff_core::fuzzlog::normalize_top(raw_top.as_deref()));
-            tops.push(top);
-        }
-        let uniq: std::collections::BTreeSet<&String> = tops.iter().collect();
-        let v = verdict_from_hits(hits, inconclusive, uniq.len(), tries, tops.first().cloned());
-        match v {
-            CrashVerdict::Confirmed { .. } => confirmed.push(art.clone()),
-            other => suspected.push((art.clone(), other)),
+
+    // ---- 分区：资源类直接记账，其余按 kind 分桶 ----
+    // 用字符串键排序（既有 ArtifactKind 没有 Ord，且分区顺序必须确定）。
+    let mut by_kind: std::collections::BTreeMap<&'static str, Vec<std::path::PathBuf>> =
+        std::collections::BTreeMap::new();
+    for p in &arts {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let kind = artifact_kind(&name);
+        // 资源类（timeout/oom）不做 3 次重放：每重放一次要等满 timeout，
+        // 实测 16 个 timeout × 3 × 60s 会触发看门狗（2026-11-23）。
+        if matches!(kind, ArtifactKind::Timeout | ArtifactKind::Oom) {
+            report.suspected.push(SuspectedArtifact {
+                artifact: p.clone(),
+                verdict: CrashVerdict::Unverified,
+                site: None,
+                reason: "resource",
+            });
+        } else {
+            by_kind
+                .entry(kind_label(kind))
+                .or_default()
+                .push(p.clone());
         }
     }
-    (confirmed, suspected)
+    let n_total: usize = by_kind.values().map(|v| v.len()).sum();
+
+    // ---- 探测列表：每 kind 至少 1 个名额，其余按占比；等距覆盖 ----
+    let mut probe_list: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+    for (kind, items) in &by_kind {
+        let quota = if n_total == 0 {
+            0
+        } else {
+            std::cmp::max(
+                1,
+                (hard_cap as f64 * items.len() as f64 / n_total as f64).round() as usize,
+            )
+        };
+        for idx in stride_indices(items.len(), quota) {
+            probe_list.push((*kind, items[idx].clone()));
+        }
+    }
+
+    // ---- 探测：每个候选 1 次重放，按 (kind, site) 聚类 ----
+    struct Group {
+        representative: std::path::PathBuf,
+        members: Vec<std::path::PathBuf>,
+        site: String,
+        hits: u32,
+        inconclusive: u32,
+        tops: Vec<String>,
+    }
+    let mut groups: std::collections::BTreeMap<(&'static str, String), Group> =
+        std::collections::BTreeMap::new();
+    let mut order: Vec<(&'static str, String)> = Vec::new();
+    let mut probed_paths: std::collections::BTreeSet<std::path::PathBuf> =
+        std::collections::BTreeSet::new();
+    let mut costs: Vec<f64> = Vec::new();
+    for (kind, art) in &probe_list {
+        if started.elapsed() >= probe_budget {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        match replay_with_timeout(binary, art, replay_timeout) {
+            ReplayOutcome::Crashed(text) => {
+                costs.push(t0.elapsed().as_secs_f64());
+                probed_paths.insert(art.clone());
+                let site = site_key(&text).unwrap_or_else(|| "<unknown-site>".to_string());
+                let key = (*kind, site.clone());
+                if let Some(g) = groups.get_mut(&key) {
+                    g.members.push(art.clone());
+                } else {
+                    order.push(key.clone());
+                    groups.insert(
+                        key,
+                        Group {
+                            representative: art.clone(),
+                            members: vec![art.clone()],
+                            site,
+                            hits: 1,
+                            inconclusive: 0,
+                            tops: vec![site_key(&text).unwrap_or_else(|| "<unknown-site>".to_string())],
+                        },
+                    );
+                }
+            }
+            ReplayOutcome::Clean => {
+                costs.push(t0.elapsed().as_secs_f64());
+                probed_paths.insert(art.clone());
+                report.suspected.push(SuspectedArtifact {
+                    artifact: art.clone(),
+                    verdict: CrashVerdict::NotReproduced,
+                    site: None,
+                    reason: "not_reproduced",
+                });
+            }
+            ReplayOutcome::Inconclusive => {
+                costs.push(t0.elapsed().as_secs_f64());
+                report.suspected.push(SuspectedArtifact {
+                    artifact: art.clone(),
+                    verdict: CrashVerdict::Unverified,
+                    site: None,
+                    reason: "flaky",
+                });
+            }
+        }
+    }
+    let probed = probed_paths.len();
+    report.probe_coverage = if n_total == 0 {
+        1.0
+    } else {
+        probed as f64 / n_total as f64
+    };
+
+    // 未被探测到的（超出预算 / 等距未覆盖）→ 明示 reason=not_probed
+    for items in by_kind.values() {
+        for p in items {
+            if !probed_paths.contains(p)
+                && !report.suspected.iter().any(|s| &s.artifact == p)
+            {
+                report.suspected.push(SuspectedArtifact {
+                    artifact: p.clone(),
+                    verdict: CrashVerdict::Unverified,
+                    site: None,
+                    reason: "not_probed",
+                });
+            }
+        }
+    }
+
+    // ---- 确认：按站点补足到 tries，预算每次重放前检查 ----
+    let p95 = percentile95(costs.clone());
+    let cap_eff = derived_cap(budget, tries, p95, hard_cap);
+    let mut confirmed_groups = 0usize;
+    for key in &order {
+        let Some(g) = groups.get(key) else { continue };
+        if confirmed_groups >= cap_eff || started.elapsed() >= budget {
+            let reason = if confirmed_groups >= cap_eff { "cap" } else { "budget" };
+            for m in &g.members {
+                report.suspected.push(SuspectedArtifact {
+                    artifact: m.clone(),
+                    verdict: CrashVerdict::Unverified,
+                    site: Some(g.site.clone()),
+                    reason,
+                });
+            }
+            continue;
+        }
+        let mut hits = g.hits;
+        let mut inconclusive = g.inconclusive;
+        let mut tops = g.tops.clone();
+        let mut budget_hit = false;
+        for _ in 1..tries.max(1) {
+            if started.elapsed() >= budget {
+                budget_hit = true;
+                break;
+            }
+            let t0 = std::time::Instant::now();
+            match replay_with_timeout(binary, &g.representative, replay_timeout) {
+                ReplayOutcome::Crashed(text) => {
+                    costs.push(t0.elapsed().as_secs_f64());
+                    hits += 1;
+                    if let Some(s) = site_key(&text) {
+                        tops.push(s);
+                    }
+                }
+                ReplayOutcome::Clean => {
+                    costs.push(t0.elapsed().as_secs_f64());
+                }
+                ReplayOutcome::Inconclusive => {
+                    costs.push(t0.elapsed().as_secs_f64());
+                    inconclusive += 1;
+                }
+            }
+        }
+        let uniq = tops.iter().collect::<std::collections::BTreeSet<_>>().len();
+        let v = verdict_from_hits(hits, inconclusive, uniq, tries, tops.first().cloned());
+        match v {
+            CrashVerdict::Confirmed { .. } if !budget_hit => {
+                report.confirmed.push(g.representative.clone());
+                report.sites.push((g.site.clone(), g.members.len() as u64, true));
+                confirmed_groups += 1;
+                // 同站点其余样本不重复确认（它们不是独立证据），但保留可见。
+                for m in g.members.iter().filter(|m| **m != g.representative) {
+                    report.suspected.push(SuspectedArtifact {
+                        artifact: m.clone(),
+                        verdict: CrashVerdict::Unverified,
+                        site: Some(g.site.clone()),
+                        reason: "same_site",
+                    });
+                }
+            }
+            other => {
+                report.sites.push((g.site.clone(), g.members.len() as u64, false));
+                let reason = if budget_hit { "budget" } else { "not_reproduced" };
+                for m in &g.members {
+                    report.suspected.push(SuspectedArtifact {
+                        artifact: m.clone(),
+                        verdict: other.clone(),
+                        site: Some(g.site.clone()),
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    report
 }
+
 
 pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
     fuzz_argv_for(spec, spec.duration)
@@ -2096,35 +2346,37 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(3);
-                let cap: usize = std::env::var("FF_CRASH_CONFIRM_CAP")
+                // 硬上限（可用 FF_CRASH_CONFIRM_CAP 覆盖）；**真正的上限由预算推导**：
+                // 实测单次重放 0.19s、3 次/样本、300s 预算 → 526 → 夹到 256。
+                let hard_cap: usize = std::env::var("FF_CRASH_CONFIRM_CAP")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(50);
-                // **挪进 spawn_blocking**：确认阶段是同步轮询（每 20ms 醒一次），
-                // 直接在 async fn 里跑会占住 tokio worker；最坏
-                // cap×tries×timeout = 50×3×60s = 2.5h（评审 R5）。
+                    .unwrap_or(256);
+                // **挪进 spawn_blocking**：确认阶段是同步重放，直接在 async fn 里跑会占住
+                // tokio worker；预算与逐次检查已在 confirm_crash_artifacts 内部负责。
                 let (bin, root) = (spec.binary.clone(), spec.artifact_root.clone());
-                let (confirmed, suspected) = tokio::task::spawn_blocking(move || {
-                    confirm_crash_artifacts(&bin, &root, tries, cap)
+                let report = tokio::task::spawn_blocking(move || {
+                    confirm_crash_artifacts(&bin, &root, tries, hard_cap)
                 })
                 .await
-                .unwrap_or_else(|_| (Vec::new(), Vec::new()));
-                if !suspected.is_empty() {
+                .unwrap_or_default();
+                if !report.suspected.is_empty() || report.probe_coverage < 1.0 {
                     tracing::warn!(
                         total = all.len(),
-                        confirmed = confirmed.len(),
-                        suspected = suspected.len(),
-                        "崩溃确认后只剩 {} 个可复现；{} 个进 suspected（保留证据，不驱动 repair）",
-                        confirmed.len(),
-                        suspected.len()
+                        confirmed = report.confirmed.len(),
+                        suspected = report.suspected.len(),
+                        probe_coverage = report.probe_coverage,
+                        "崩溃确认：{} 个可复现；{} 个进 suspected（带 site/reason，保留证据）",
+                        report.confirmed.len(),
+                        report.suspected.len()
                     );
-                    // ff-exec 不依赖 serde_json：手写 JSON（结构简单，转义只需处理引号与反斜杠）
+                    // ff-exec 不依赖 serde_json：手写 JSON（转义只需引号与反斜杠）
                     fn esc(s: &str) -> String {
                         s.replace('\\', "\\\\").replace('"', "\\\"")
                     }
                     let mut items = String::new();
-                    for (i, (p, v)) in suspected.iter().enumerate() {
-                        let verdict = match v {
+                    for (i, item) in report.suspected.iter().enumerate() {
+                        let verdict = match item.verdict {
                             CrashVerdict::NotReproduced => "not_reproduced",
                             CrashVerdict::Flaky => "flaky",
                             CrashVerdict::Unverified => "unverified",
@@ -2134,20 +2386,40 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                             items.push(',');
                         }
                         items.push_str(&format!(
-                            "\n    {{\"artifact\": \"{}\", \"verdict\": \"{}\"}}",
-                            esc(&p.display().to_string()),
-                            verdict
+                            "\n    {{\"artifact\": \"{}\", \"verdict\": \"{}\", \"site\": {}, \"reason\": \"{}\"}}",
+                            esc(&item.artifact.display().to_string()),
+                            verdict,
+                            match &item.site {
+                                Some(site) => format!("\"{}\"", esc(site)),
+                                None => "null".to_string(),
+                            },
+                            item.reason
                         ));
                     }
+                    let sites = report
+                        .sites
+                        .iter()
+                        .map(|(site, n, ok)| {
+                            format!(
+                                "\n    {{\"site\": \"{}\", \"samples\": {}, \"confirmed\": {}}}",
+                                esc(site),
+                                n,
+                                ok
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
                     let body = format!(
-                        "{{\n  \"total\": {},\n  \"confirmed\": {},\n  \"items\": [{}]\n}}\n",
+                        "{{\n  \"total\": {},\n  \"confirmed\": {},\n  \"probe_coverage\": {:.3},\n  \"sites\": [{}],\n  \"items\": [{}]\n}}\n",
                         all.len(),
-                        confirmed.len(),
+                        report.confirmed.len(),
+                        report.probe_coverage,
+                        sites,
                         items
                     );
                     let _ = std::fs::write(spec.artifact_root.join("suspected_crashes.json"), body);
                 }
-                confirmed
+                report.confirmed
             }
         },
         plateau,
@@ -2279,11 +2551,18 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        std::env::set_var("FF_CRASH_CONFIRM_TIMEOUT_SECS", "1");
         let started = std::time::Instant::now();
-        let (_confirmed, suspected) = super::confirm_crash_artifacts(&fake, &crashes, 1, 50);
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            1,
+            50,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(120),
+        );
+        let suspected = &report.suspected;
         let elapsed = started.elapsed();
-        std::env::remove_var("FF_CRASH_CONFIRM_TIMEOUT_SECS");
         let log = std::fs::read_to_string(&spawns).unwrap_or_default();
         assert!(log.contains("crash-aaa"), "内存安全 artifact 必须重放：{log}");
         assert!(!log.contains("timeout-bbb"), "timeout 不得进重放链：{log}");
@@ -2292,8 +2571,244 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "资源类被跳过时不该等待：{elapsed:?}"
         );
-        assert!(suspected.iter().any(|(p, _)| p.ends_with("timeout-bbb")));
+        assert!(
+            suspected.iter().any(|s| s.artifact.ends_with("timeout-bbb")),
+            "资源类必须进账本（带 reason=resource）"
+        );
+        assert!(suspected.iter().any(|s| s.reason == "resource"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+// ================= 崩溃确认：分区 / 等距 / 站点聚类 / 推导上限 =================
+
+    fn mk_artifacts(dir: &Path, names: &[String]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for n in names {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+    }
+
+    fn fake_bin(dir: &Path, script: &str) -> std::path::PathBuf {
+        let p = dir.join("fake_confirm.sh");
+        std::fs::write(&p, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    /// T1：`leak-*` 不得被 `crash-*` 洪泛结构性饿死（旧实现按文件名前缀取 50，leak 永远排不到）。
+    #[test]
+    fn cap_does_not_starve_leaks() {
+        let d = std::env::temp_dir().join(format!("ff_leak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        let mut names: Vec<String> = (0..60).map(|i| format!("crash-{i:04}")).collect();
+        names.extend((0..40).map(|i| format!("leak-{i:04}")));
+        mk_artifacts(&crashes, &names);
+        let log = d.join("spawns.txt");
+        let fake = fake_bin(
+            &d,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\n\
+                 echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2\n\
+                 echo '    #0 0x1 in f /src/src/a.c:10:5' >&2\nexit 2\n",
+                log.display()
+            ),
+        );
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            50,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(120),
+        );
+        let spawned = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(spawned.contains("leak-"), "leak 必须被探测：{spawned}");
+        assert!(
+            report.confirmed.iter().any(|p| p.to_string_lossy().contains("leak-")),
+            "至少一个 leak 必须被确认：{:?}",
+            report.confirmed
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// T2：等距覆盖必须触及尾部站点（旧的前缀策略只覆盖前 cap 个，尾部站点永远看不到）。
+    #[test]
+    fn stride_covers_tail_site() {
+        let d = std::env::temp_dir().join(format!("ff_tail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        // 150 个 aaa（站点 A）+ 50 个 zzz（站点 B）；排序后 B 全在尾部。
+        let mut names: Vec<String> = (0..150).map(|i| format!("crash-aaa-{i:04}")).collect();
+        names.extend((0..50).map(|i| format!("crash-zzz-{i:04}")));
+        mk_artifacts(&crashes, &names);
+        let fake = fake_bin(
+            &d,
+            "#!/bin/sh\ncase \"$1\" in\n  *zzz*) echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2; \
+             echo '    #0 0x1 in f /src/src/b.c:20:5' >&2 ;;\n  *) echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2; \
+             echo '    #0 0x1 in f /src/src/a.c:10:5' >&2 ;;\nesac\nexit 2\n",
+        );
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            60,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(120),
+        );
+        let sites: Vec<&str> = report.sites.iter().map(|(s, _, _)| s.as_str()).collect();
+        assert!(
+            sites.iter().any(|s| s.contains("b.c:20")),
+            "尾部站点必须被探测到：{sites:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// T3：同站点去重——100 个同站点样本的重放次数应约等于探测配额+tries，而不是 300。
+    #[test]
+    fn site_dedup_bounds_replays() {
+        let d = std::env::temp_dir().join(format!("ff_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        let names: Vec<String> = (0..100).map(|i| format!("crash-{i:04}")).collect();
+        mk_artifacts(&crashes, &names);
+        let log = d.join("spawns.txt");
+        let fake = fake_bin(
+            &d,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\n\
+                 echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2\n\
+                 echo '    #0 0x1 in f /src/src/a.c:10:5' >&2\nexit 2\n",
+                log.display()
+            ),
+        );
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            40,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(120),
+        );
+        let spawns = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert_eq!(report.confirmed.len(), 1, "同一站点只该确认 1 个代表");
+        assert!(
+            spawns <= 40 + 3,
+            "同站点去重失败：重放 {spawns} 次（应是探测配额 + tries）"
+        );
+        assert!(
+            report.suspected.iter().any(|s| s.reason == "same_site"),
+            "同站点其余样本必须带 reason=same_site 可见"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// T4：预算必须在每次重放前检查——单个慢样本不得把整轮确认掐死。
+    #[test]
+    fn budget_checked_inside_tries() {
+        let d = std::env::temp_dir().join(format!("ff_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        mk_artifacts(&crashes, &["crash-slow".to_string(), "crash-fast".to_string()]);
+        let fake = fake_bin(
+            &d,
+            "#!/bin/sh\ncase \"$1\" in\n  *slow*) sleep 3; echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2; \
+             echo '    #0 0x1 in f /src/src/a.c:10:5' >&2 ;;\n  *) echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2; \
+             echo '    #0 0x1 in f /src/src/a.c:10:5' >&2 ;;\nesac\nexit 2\n",
+        );
+        let started = std::time::Instant::now();
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            10,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(120),
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 8, "预算未生效，耗时 {elapsed:?}");
+        assert!(
+            report
+                .suspected
+                .iter()
+                .any(|s| s.reason == "budget" || s.reason == "not_probed"),
+            "预算耗尽必须带 reason 记账：{:?}",
+            report.suspected.iter().map(|s| s.reason).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// T5：账本条目必须带 site/reason，且 probe_coverage 可解释。
+    #[test]
+    fn unverified_keeps_site_and_reason() {
+        let d = std::env::temp_dir().join(format!("ff_ledger_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        let mut names: Vec<String> = (0..80).map(|i| format!("crash-{i:04}")).collect();
+        names.push("oom-res".to_string());
+        names.push("timeout-res".to_string());
+        mk_artifacts(&crashes, &names);
+        let fake = fake_bin(
+            &d,
+            "#!/bin/sh\ncase \"$1\" in\n  *oom*|*timeout*) sleep 5 ;;\nesac\n\
+             echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2\n\
+             echo '    #0 0x1 in f /src/src/a.c:10:5' >&2\nexit 2\n",
+        );
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            5,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(120),
+        );
+        assert!(!report.suspected.is_empty());
+        for s in &report.suspected {
+            assert!(!s.reason.is_empty(), "每条都必须有 reason");
+        }
+        assert!(report.suspected.iter().any(|s| s.reason == "resource"));
+        assert!(report.probe_coverage > 0.0 && report.probe_coverage <= 1.0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// T6：等距覆盖纯函数：首尾都含、无重复、单调；k>=n 退化为全量。
+    #[test]
+    fn stride_indices_is_covering_and_deterministic() {
+        let v = super::stride_indices(415, 50);
+        assert_eq!(v.len(), 50);
+        assert_eq!(v[0], 0);
+        assert!(v.last().copied().unwrap_or(0) >= 400, "必须覆盖尾部：{v:?}");
+        assert!(v.windows(2).all(|w| w[0] < w[1]), "必须单调：{v:?}");
+        assert_eq!(super::stride_indices(3, 50), vec![0, 1, 2]);
+        assert!(super::stride_indices(0, 10).is_empty());
+    }
+
+    /// T7：LeakSanitizer / MSan / TSan 也是硬证据（旧白名单缺失会导致真崩溃被判 Clean）。
+    #[test]
+    fn leak_sanitizer_counts_as_evidence() {
+        assert!(super::sanitizer_evidence(
+            "==1==ERROR: LeakSanitizer: detected memory leaks"
+        ));
+        assert!(super::sanitizer_evidence("ERROR: MemorySanitizer: use-of-uninitialized-value"));
+        assert!(super::sanitizer_evidence("ERROR: ThreadSanitizer: data race"));
+    }
+
+    /// 推导上限：300s / 3 次 / 0.19s → 夹到硬上限 256（不是硬编码 50）。
+    #[test]
+    fn derived_cap_follows_budget_not_a_constant() {
+        let cap = super::derived_cap(std::time::Duration::from_secs(300), 3, 0.19, 256);
+        assert_eq!(cap, 256);
+        let small = super::derived_cap(std::time::Duration::from_secs(30), 3, 1.0, 256);
+        assert!(small >= 3 && small <= 30);
     }
 
     #[test]
