@@ -993,6 +993,7 @@ impl Ctx {
                     &msg,
                     &session.stats(),
                     session.history(),
+                    session.reasoning_log(),
                 );
                 return Err(msg);
             }
@@ -1009,6 +1010,7 @@ impl Ctx {
                     &msg,
                     &session.stats(),
                     session.history(),
+                    session.reasoning_log(),
                 );
                 return Err(msg);
             }
@@ -1023,6 +1025,7 @@ impl Ctx {
             &describe(&outcome),
             &stats,
             session.history(),
+            session.reasoning_log(),
         );
         Ok(AgentRun {
             agent: format!("{kind:?}").to_lowercase(),
@@ -1042,6 +1045,7 @@ fn write_transcript(
     outcome: &str,
     stats: &crate::session::SessionStats,
     history: &[ff_core::ChatMessage],
+    reasoning: &[crate::reasoning::EpochReasoning],
 ) {
     let dir = out.join("transcripts");
     if std::fs::create_dir_all(&dir).is_err() {
@@ -1060,6 +1064,80 @@ fn write_transcript(
         kind,
         std::process::id()
     ));
+    // **推理侧写**（2026-11-25）：每 epoch 一条结构化记录 + session_end。
+    // 与 transcript 的区别：这是"可 jq 的时间线"，带门控/邀请次数/主张标签，
+    // 让"为什么强杀 / 为什么选这个入口 / 它以为证明了什么"不必翻 68 KB JSON。
+    let mut reasoning_file: Option<String> = None;
+    let abnormal = outcome.contains("强制")
+        || outcome.contains("耗尽")
+        || outcome.contains("失败")
+        || outcome.contains("timeout")
+        || outcome.contains("无进展");
+    if !reasoning.is_empty() {
+        let rdir = out.join("state/reasoning");
+        let _ = std::fs::create_dir_all(&rdir);
+        let stem = format!("{}_{:?}_{id}_{}", round, kind, std::process::id());
+        let rpath = rdir.join(format!("{stem}.jsonl"));
+        let mut lines: Vec<String> = Vec::new();
+        for r in reasoning {
+            if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                "schema": "reasoning_v1",
+                "round": round,
+                "agent": format!("{:?}", kind),
+                "harness_id": id,
+                "kind": "epoch",
+                "epoch": r.epoch,
+                "tools": r.tools,
+                "tokens": r.tokens,
+                "gate_open": r.gate_open,
+                "ignored_invites": r.ignored_invites,
+                "segments_ok": r.segments_ok,
+                "truncated": r.truncated,
+                "chars": r.chars,
+                "claims": r.claims,
+                "contradictions": r.contradictions,
+                "reasoning": r.reasoning,
+                "thought": r.thought,
+                "action_text": r.action_text,
+            })) {
+                lines.push(line);
+            }
+        }
+        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+            "schema": "reasoning_v1",
+            "round": round,
+            "agent": format!("{:?}", kind),
+            "harness_id": id,
+            "kind": "session_end",
+            "outcome": outcome,
+            "epochs": stats.epochs,
+            "tool_errors": stats.tool_errors,
+            "rejected_exits": stats.rejected_exits,
+            "no_progress_epochs": stats.no_progress_epochs,
+            "last_progress_epoch": stats.last_progress_epoch,
+        })) {
+            lines.push(line);
+        }
+        let joined = format!("{}\n", lines.join("\n"));
+        if std::fs::write(&rpath, joined.as_bytes()).is_ok() {
+            reasoning_file = Some(rpath.display().to_string());
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(out.join("state/reasoning.jsonl"))
+            {
+                let _ = f.write_all(joined.as_bytes());
+            }
+            if abnormal {
+                let md = crate::reasoning::render_digest(reasoning, outcome);
+                let _ = std::fs::write(
+                    rdir.join(format!("{stem}.md")),
+                    md.as_bytes(),
+                );
+            }
+        }
+    }
     let body = serde_json::json!({
         "agent": format!("{:?}", kind),
         "harness_id": id,
@@ -1070,6 +1148,8 @@ fn write_transcript(
         "tool_errors": stats.tool_errors,
         "messages": history,
         "message_count": history.len(),
+        "reasoning_file": reasoning_file,
+        "outcome_abnormal": abnormal,
     });
     if let Ok(text) = serde_json::to_vec_pretty(&body) {
         if std::fs::write(&path, text).is_ok() {
@@ -7254,6 +7334,25 @@ impl RoundDispatcher {
             };
             // 没有 guidance 时不能假装有（2026-11-25 专家复核）：旧 tail 无条件写
             // 「依据在下面『上一轮 guidance』第 1 节」，首轮/guidance 缺失时模型会去找不存在的文件。
+            // **占位任务识别**（2026-11-25 专家复核）：Manager 有时在全局任务里写
+            // 「占位：等待 observation 结果后再决定是否派发」，而本路没有 file:line 目标——
+            // 模型只能自选入口（vim r1 四路里三路撞到 libvterm）。这里显式说出来，
+            // 并在 exit reason 里要求写「任务无目标」，让下一轮的 reasoning/digest 能归因。
+            let placeholder_task = task.contains("占位") || task.contains("等待 observation");
+            if placeholder_task {
+                tracing::warn!(
+                    lane = %id,
+                    "全局任务含占位文本：本路没有具体目标，按本路方向/可选公开函数执行"
+                );
+            }
+            let task: String = if placeholder_task {
+                format!(
+                    "{task}\n\n[编排器提示] 上面「全局任务」含占位文本，没有具体 file:line 目标。\
+                     请按本路方向 + 可选公开函数挑入口，并在 exit 的 reason 里写清楚「任务无目标」。"
+                )
+            } else {
+                task.to_string()
+            };
             let tail_text = Self::SLOT_TASK_TAIL.replace(
                 "{evidence}",
                 if guidances.is_empty() {

@@ -41,6 +41,7 @@ pub mod oracle;
 pub mod orchestrator;
 pub mod panic_table;
 pub mod prompt;
+pub mod reasoning;
 pub mod session;
 pub mod tool;
 pub mod triage;

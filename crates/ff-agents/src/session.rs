@@ -610,6 +610,10 @@ pub struct AgentSession {
     started: SystemTime,
     history: Vec<ChatMessage>,
     stats: SessionStats,
+    /// 每个 epoch 的推理侧写（见 `reasoning.rs`）：写进 `state/reasoning/*.jsonl`。
+    reasoning_log: Vec<crate::reasoning::EpochReasoning>,
+    /// 本会话执行过多少次 `bash`（门控/诊断用：C harness 的三条自检都靠它）。
+    bash_runs: u32,
     /// 最近一次写盘成功的轮次。
     last_write_epoch: Option<u32>,
     /// 最近一次"验证类工具"成功的轮次。
@@ -675,6 +679,8 @@ impl AgentSession {
             started,
             history: Vec::new(),
             stats: SessionStats::default(),
+            reasoning_log: Vec::new(),
+            bash_runs: 0,
             last_write_epoch: None,
             last_verified_epoch: None,
             last_dispatch_epoch: None,
@@ -711,6 +717,8 @@ impl AgentSession {
             started,
             history: Vec::new(),
             stats: SessionStats::default(),
+            reasoning_log: Vec::new(),
+            bash_runs: 0,
             last_write_epoch: None,
             last_verified_epoch: None,
             last_dispatch_epoch: None,
@@ -754,6 +762,11 @@ impl AgentSession {
             }),
         });
         self.runner = Some(runner);
+    }
+
+    /// 每个 epoch 的推理侧写（顺序 = epoch 递增）。
+    pub fn reasoning_log(&self) -> &[crate::reasoning::EpochReasoning] {
+        &self.reasoning_log
     }
 
     pub fn stats(&self) -> SessionStats {
@@ -923,11 +936,45 @@ impl AgentSession {
                 "agent epoch"
             );
             self.append_progress(epoch, total, &resp);
+            if resp.tool_calls.iter().any(|c| c.name == "bash") {
+                self.bash_runs = self.bash_runs.saturating_add(1);
+            }
+            // **推理侧写**（2026-11-25）：把这一步的思考与机械证据一起落盘。
+            // 没有它，事后只能翻 68 KB transcript，且无法回答"为什么强杀/为什么选这个入口"。
+            {
+                let tools: Vec<String> =
+                    resp.tool_calls.iter().map(|c| c.name.clone()).collect();
+                let gate_open = self.rejection_reason().is_none();
+                let entry = crate::reasoning::EpochReasoning::build(
+                    epoch,
+                    &resp.text,
+                    tools,
+                    self.stats.prompt_tokens + self.stats.completion_tokens,
+                    gate_open,
+                    self.ignored_invites,
+                );
+                self.reasoning_log.push(entry);
+            }
 
             // 退出邀请的计数：产物已齐但本回合没有调用 exit -> 记一次无视
+            //
+            // **修复动作不算"无视"**（2026-11-25 复核）：0001 的真实轨迹是
+            // 自检崩溃 → 判断"这是 harness 缺陷" → 正在写补丁时被第 3 次邀请强杀；
+            // 把 write/patch/compile 也算成无视，等于杀掉正确的修复。
             if self.cfg.allow_exit {
                 let called_exit = resp.tool_calls.iter().any(|c| c.name == "exit");
-                if self.rejection_reason().is_none() && !called_exit {
+                let repairing = resp.tool_calls.iter().any(|c| {
+                    matches!(
+                        c.name.as_str(),
+                        "write_file"
+                            | "edit"
+                            | "patch"
+                            | "apply_patch"
+                            | "compile_and_check_harness"
+                            | "run_and_check_build_script"
+                    )
+                });
+                if self.rejection_reason().is_none() && !called_exit && !repairing {
                     self.ignored_invites += 1;
                     if self.ignored_invites >= 3 {
                         self.answer_unhandled(&resp.tool_calls, &std::collections::BTreeSet::new(), "未执行：会话被强制收尾");
@@ -1396,9 +1443,14 @@ impl AgentSession {
         if ok && self.cfg.allow_exit && self.rejection_reason().is_none() {
             if let Some(ChatMessage::Tool { content, .. }) = self.history.last_mut() {
                 content.push_str(
-                    "\n（门控状态：产物已落盘。exit 前请确认已满足 SLOT_TASK_HEAD 硬约束 1：\n \
-                     用 bash 跑过三条自检（空输入 / 全字节区间 / ≥128 字节随机），都 exit=0 并贴出 execs 行。\n \
-                     只编过没跑过的路会被记 unverified（不计入 K）；崩过的路请在 reason 里写清崩在 harness 还是库。）",
+                    &format!(
+                        "\n（门控状态：产物已落盘。exit 前请确认已满足 SLOT_TASK_HEAD 硬约束 1：\n \
+                         用 bash 跑过三条自检（空输入 / 全字节区间 / ≥128 字节随机），都 exit=0 并贴出 execs 行。\n \
+                         只编过没跑过的路会被记 unverified（不计入 K）；崩过的路请在 reason 里写清崩在 harness 还是库。\n \
+                         这是第 {}/3 次非 exit 收尾邀请：写文件/改代码/编译这类修复动作不再计数，\n \
+                         但连续三次纯探索动作（读文件、查找、跳转）会被强制收尾。）",
+                        self.ignored_invites + 1
+                    ),
                 );
             }
         }
