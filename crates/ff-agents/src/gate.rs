@@ -635,6 +635,31 @@ fn gate_crash_dir(work: &Path) -> PathBuf {
         .unwrap_or_else(|| work.join("crash_reports"))
 }
 
+
+/// smoke 的"前置条件嫌疑"判定（纯函数，便于单测）。
+///
+/// 只做**标注**，不改变 `passed`（2026-11-25 复核 B-2）：`execs` 分不开
+/// "漏 init 的 harness"与"真在空输入上崩的库"。归属交给 campaign/triage。
+pub fn precondition_suspect_reason(
+    execs: Option<u64>,
+    crashes: u64,
+    stats_present: bool,
+    timed_out: bool,
+    limit: u64,
+) -> Option<String> {
+    if crashes == 0 || !stats_present || timed_out {
+        return None;
+    }
+    let n = execs.unwrap_or(0);
+    if n >= limit {
+        return None;
+    }
+    Some(format!(
+        "precondition_suspect: 崩在库内但 execs={n}（<{limit}）——先怀疑前置条件\
+         （init/callbacks/宿主全局态），仍交 campaign/triage 判"
+    ))
+}
+
 async fn run_smoke(
     runner: &dyn crate::tool::CommandRunner,
     binary: &Path,
@@ -798,18 +823,31 @@ async fn run_smoke(
                     report.execs.unwrap_or(0)
                 )
             };
-        // **前置条件缺失指纹**（2026-11-25 专家复核 B）：`crashes>0` 但 execs 极小，
-        // 说明 harness 还没把库带到"可工作"的状态就崩了（漏 init/callbacks/宿主全局态）。
-        // 这不是库漏洞的证据，放它进 campaign 只会刷 artifact（实测 vim r1：0004 execs=7 /
-        // 0002 execs=2696，每输入必崩，两路一共刷了 3.6 万个 crash 文件）。
-        // 判据保守：execs < 200 且崩溃帧不在 harness 自身（后者已由 harness_defect 处理）。
-        if report.crashes > 0 && report.execs.unwrap_or(0) < 200 && harness_defect.is_none() {
-            report.passed = false;
-            report.reason = format!(
-                "precondition_suspect: 崩在库内但 execs={}（<200）——更像前置条件没满足\
-                 （init/callbacks/宿主全局态），不是可复现的库漏洞；请先补 init 链再重编",
-                report.execs.unwrap_or(0)
-            );
+        // **前置条件嫌疑只做标注，不判死**（2026-11-25 复核 B-2）：`execs` 分不开
+        // "漏 init 的 harness"和"真在空输入上崩的库"，后者恰恰是本仓最想要的那类证据
+        // （128 字节以内的畸形容器 PoC 就是这样）。归属交给 campaign/triage；
+        // 这里只把信号留给下一轮提示词与精英选择（`select_elite` 对
+        // `execs<200 && crashes>0` 的槽不作为精英候选）。
+        // 阈值可用 `FF_SMOKE_PRECONDITION_EXECS` 覆盖（默认 200）。
+        if harness_defect.is_none() {
+            let limit: u64 = std::env::var("FF_SMOKE_PRECONDITION_EXECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(200);
+            if let Some(flag) = precondition_suspect_reason(
+                report.execs,
+                report.crashes,
+                report.stats_present,
+                report.timed_out,
+                limit,
+            ) {
+                report.reason = if report.reason.is_empty() || report.reason == "ok" {
+                    flag
+                } else {
+                    format!("{flag}；{}", report.reason)
+                };
+            }
         }
         }
         Err(e) => {

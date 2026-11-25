@@ -3949,6 +3949,65 @@ pub fn uncovered_specs(uncovered: &[ApiId]) -> Vec<DirectionSpec> {
     out
 }
 
+/// 方向预算（纯函数，便于单测）：
+/// 返回 `(k_dirs, want_dirs)` —— 有探索槽时槽位预算 `k-1`；有精英时 slot0 占一个槽。
+///
+/// **`k_dirs == 1` 且有精英时预算必须是 1**（2026-11-25 复核 B-1）：`plan_variants(k=1)`
+/// 会早退并只用 slot0，而 slot0 的方向取自 `dir_specs.first()`；截成 0 会把那个
+/// guidance 方向丢掉 → 每轮 `guidance_gain_unmeasured` → degraded。
+pub fn direction_budget(k: u32, has_explore: bool, has_elite: bool) -> (u32, usize) {
+    let k_dirs = if has_explore {
+        k.saturating_sub(1).max(1)
+    } else {
+        k
+    };
+    let want = if has_elite {
+        if k_dirs <= 1 {
+            1
+        } else {
+            (k_dirs as usize).saturating_sub(1)
+        }
+    } else {
+        k_dirs as usize
+    };
+    (k_dirs, want)
+}
+
+/// 把方向池截/补到预算；补位用 `fallback_spec(n)`，`n` 与现有 fallback 的编号错开，
+/// 避免撞指纹（撞了会在 `plan_variants` 里被去重 → K 又静默塌）。
+/// 返回给日志/`k_plan` 的说明。
+pub fn align_directions(
+    dir_specs: &mut Vec<crate::evolve::DirectionSpec>,
+    want: usize,
+) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    if dir_specs.len() > want {
+        notes.push(format!(
+            "方向多于槽位 {} → {}（多余方向不派，避免静默浪费）",
+            dir_specs.len(),
+            want
+        ));
+        dir_specs.truncate(want);
+    }
+    if dir_specs.len() < want {
+        // 从现有 fallback 标签里取最大编号+1，绝不与已存在的指纹撞车。
+        let mut next = 1u32;
+        for s in dir_specs.iter() {
+            if let crate::evolve::Direction::Custom { label, .. } = &s.direction {
+                if let Some(n) = label.strip_prefix("fallback-").and_then(|x| x.parse::<u32>().ok()) {
+                    next = next.max(n + 1);
+                }
+            }
+        }
+        while dir_specs.len() < want {
+            dir_specs.push(fallback_spec(next));
+            notes.push(format!("方向不足，补 fallback-{next}"));
+            next += 1;
+        }
+    }
+    notes
+}
+
 fn fallback_spec(slot: u32) -> DirectionSpec {
     DirectionSpec::new(
         Direction::Custom {
@@ -6533,36 +6592,11 @@ impl RoundDispatcher {
                 tracing::info!("本轮没有探索槽：已清掉上一 attempt 的 explore_slot.json");
             }
         }
-        // **方向池与槽位预算对齐**（2026-11-25 专家复核 H1/B3）：
-        //   · 有探索槽时槽位预算 = k-1，可消费方向 = k_dirs-1；
-        //   · `plan_direction_specs_with_reach` 恒补满到 want（有精英 = k-1），
-        //     直接喂给 `plan_variants` 会被 `take(wanted)` **静默丢掉**一个方向；
-        //   · `skip_attempted` 删方向后只在全空时补 1 个 → K 会静默 4→2。
-        // 这里统一：先定 k_dirs，再把 dir_specs 截/补到该预算，并记录原因。
-        let k_dirs = if explore_plan.is_some() {
-            k.saturating_sub(1).max(1)
-        } else {
-            k
-        };
-        let want_dirs = if elite_path.is_some() {
-            (k_dirs as usize).saturating_sub(1)
-        } else {
-            k_dirs as usize
-        };
-        let mut dir_notes: Vec<String> = Vec::new();
-        if dir_specs.len() > want_dirs {
-            dir_notes.push(format!(
-                "方向多于槽位 {} → {}（多余方向不派，避免静默浪费）",
-                dir_specs.len(),
-                want_dirs
-            ));
-            dir_specs.truncate(want_dirs);
-        }
-        while dir_specs.len() < want_dirs {
-            let n = dir_specs.len() as u32 + 1;
-            dir_specs.push(fallback_spec(n));
-            dir_notes.push(format!("方向不足，补 fallback-{n}"));
-        }
+        // **方向池与槽位预算对齐**（2026-11-25 专家复核 H1/B3/B-1）：
+        // 预算算式抽到 `direction_budget`（纯函数、有单测），补位抽到
+        // `align_directions`（补位编号与已有 fallback 错开，避免撞指纹再被去重）。
+        let (k_dirs, want_dirs) = direction_budget(k, explore_plan.is_some(), elite_path.is_some());
+        let dir_notes = align_directions(&mut dir_specs, want_dirs);
         let (specs, planned_k, dir_reason) = if elite_path.is_some() {
             // 用户要求：饱和的精英当**基础**，但不保留原 harness 到下一轮。
             // 所以 slot 0 也拿一个"加深"方向（在精英已进入的函数里往更深的路径走）。
@@ -17420,5 +17454,56 @@ mod review_fix_tests_20261125 {
         );
         assert!(is_free_slot(&root, "0002", 2), "最后一槽可以自由改写");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 复核 B-1/B-2 的回归（2026-11-25 第二轮）：预算算式、补位不撞指纹、前提嫌疑边界。
+#[cfg(test)]
+mod r2_review_tests {
+    use super::*;
+
+    #[test]
+    fn direction_budget_k2_with_explore_keeps_one_direction() {
+        // k=2 + 探索槽 + 精英：k_dirs=1，预算必须 1（不是 0，否则 guidance 方向被丢）
+        assert_eq!(direction_budget(2, true, true), (1, 1));
+        // k=4 有探索槽 + 精英：槽位预算 3，可消费方向 2
+        assert_eq!(direction_budget(4, true, true), (3, 2));
+        // k=4 无探索槽 + 精英：预算 3
+        assert_eq!(direction_budget(4, false, true), (4, 3));
+        // 首轮无精英：槽位预算 = k，方向预算 = k
+        assert_eq!(direction_budget(4, false, false), (4, 4));
+    }
+
+    #[test]
+    fn align_directions_pads_without_duplicate_fingerprints() {
+        let mut specs = vec![fallback_spec(2)];
+        let notes = align_directions(&mut specs, 3);
+        assert_eq!(specs.len(), 3, "{notes:?}");
+        let fps: std::collections::BTreeSet<String> =
+            specs.iter().map(|s| s.fingerprint.clone()).collect();
+        assert_eq!(fps.len(), 3, "补位不得与已有 fallback 撞指纹：{notes:?}");
+        // 补位编号从 3 起（已有 fallback-2）
+        assert!(notes.iter().any(|n| n.contains("fallback-3")), "{notes:?}");
+    }
+
+    #[test]
+    fn align_directions_truncates_and_records_reason() {
+        let mut specs = vec![fallback_spec(1), fallback_spec(2), fallback_spec(3)];
+        let notes = align_directions(&mut specs, 2);
+        assert_eq!(specs.len(), 2);
+        assert!(notes.iter().any(|n| n.contains("方向多于槽位")), "{notes:?}");
+    }
+
+    #[test]
+    fn precondition_suspect_boundaries() {
+        // 崩得极快 → 标注，但不是拒绝（拒绝逻辑不在这里）
+        assert!(crate::gate::precondition_suspect_reason(Some(1), 1, true, false, 200).is_some());
+        assert!(crate::gate::precondition_suspect_reason(Some(7), 1, true, false, 200).is_some());
+        // 到达阈值 → 不标注（"有崩就拒"不是判据）
+        assert!(crate::gate::precondition_suspect_reason(Some(200), 1, true, false, 200).is_none());
+        // 没崩 / 超时 / 无统计 → 不标注
+        assert!(crate::gate::precondition_suspect_reason(Some(1), 0, true, false, 200).is_none());
+        assert!(crate::gate::precondition_suspect_reason(Some(1), 1, true, true, 200).is_none());
+        assert!(crate::gate::precondition_suspect_reason(Some(1), 1, false, false, 200).is_none());
     }
 }
