@@ -3,8 +3,8 @@
 //! 行为约定：
 //! - 从 [`LlmConfig`] 读 `base_url` / `model` / `max_tokens` / `temperature`；
 //!   [`LlmRequest`] 里非 0 的 `max_tokens` 与合法的 `temperature` 会覆盖配置；
-//! - 超时固定 120 秒；请求失败后等待 2 秒重试一次，仍失败返回
-//!   [`FuzzForgeError::Llm`]；
+//! - 超时 90 秒（`FF_LLM_TIMEOUT_SECS` 可覆盖）；请求失败后指数退避重试，默认共 6 次尝试
+//!   （`FF_LLM_RETRIES` 可调，夹在 1..=10），仍失败返回 [`FuzzForgeError::Llm`]；
 //! - 成功响应的 prompt/completion token 累加到 [`TokenCounter`]，通过
 //!   [`OpenAiLlmClient::tokens_used`] 读取；
 //! - `max_tokens_per_round` 在发请求前做硬闸：已用 token 达到上限时直接拒绝，
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::fmt;
 use std::time::Duration;
 
-/// 请求总超时：120 秒。
+/// 请求总超时：90 秒（`FF_LLM_TIMEOUT_SECS` 可覆盖）。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// 单请求硬超时：`FF_LLM_TIMEOUT_SECS` 可覆盖（0/非法值回退默认）。
@@ -35,7 +35,7 @@ pub fn http_timeout() -> Duration {
         .unwrap_or(DEFAULT_TIMEOUT)
 }
 
-/// 失败后的重试等待：2 秒（退化策略是"一次重试"，不做无限退避）。
+/// 失败后的**首次**重试等待：2 秒，之后指数退避（默认共 6 次尝试，见 `llm_max_attempts()`）。
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// 按顺序尝试的环境变量名。供 [`OpenAiLlmClient::from_env`] 使用。
@@ -275,13 +275,13 @@ impl OpenAiLlmClient {
         Ok(body)
     }
 
-    /// 带工具的完整调用：同样的预算闸、重试一次、token 计数。
+    /// 带工具的完整调用：同样的预算闸、指数退避重试（默认最多 6 次）、token 计数。
     /// 把一次性成本从本轮预算闸里豁免（报告仍显示真实用量）。
     pub fn exempt_round_tokens(&self, n: u64) {
         self.tokens.exempt(n);
     }
 
-    /// 发一次请求，失败按指数退避重试（默认共 3 次尝试）。
+    /// 发一次请求，失败按指数退避重试（默认共 6 次尝试，`FF_LLM_RETRIES` 可调）。
     ///
     /// 只重试**偶发**错误；结构性 400 立即放弃（盲重发只会得到同样的 400）。
     async fn send_retry(&self, body: &Value) -> Result<Value, FuzzForgeError> {
@@ -356,7 +356,7 @@ impl OpenAiLlmClient {
                 } else {
                     body.clone()
                 };
-                // 这一轮本身再按 send_retry 重试（退避 + 最多 3 次尝试）。
+                // 这一轮本身再按 send_retry 重试（退避 + 默认最多 6 次尝试）。
                 self.send_retry(&retry_body).await?
             }
         };
@@ -367,7 +367,7 @@ impl OpenAiLlmClient {
         Ok(response)
     }
 
-    /// 完整调用流程：预算闸 → 构造请求 → 失败重试一次 → 解析并计数。
+    /// 完整调用流程：预算闸 → 构造请求 → 失败重试（默认最多 6 次）→ 解析并计数。
     async fn complete_inner(&self, req: LlmRequest) -> Result<LlmResponse, FuzzForgeError> {
         let limit = self.config.max_tokens_per_round;
         if limit > 0 && self.tokens.billed() >= limit {

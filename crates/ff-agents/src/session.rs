@@ -34,7 +34,6 @@ fn llm_request_budget() -> Duration {
     env_secs("FF_LLM_REQUEST_SECS", 120)
 }
 
-/// 一次 send_agent_task 派活的硬超时；必须大于单个 agent 的 stage budget。
 /// 派活用的规范名 → [`AgentKind`]。未知名字走 `stage_budget` 的默认分支（600s）。
 fn kind_for(canonical: Option<&str>) -> AgentKind {
     match canonical {
@@ -46,6 +45,7 @@ fn kind_for(canonical: Option<&str>) -> AgentKind {
     }
 }
 
+/// 一次 send_agent_task 派活的硬超时；必须大于单个 agent 的 stage budget。
 fn dispatch_budget(canonical: Option<&str>) -> Duration {
     // 硬超时 = 该 agent 的阶段软预算 + 余量。
     //
@@ -429,11 +429,11 @@ pub fn is_timeout_error(text: &str) -> bool {
 /// 会话参数（默认值照抄 FuzzAgent 的 config）。
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    /// `MAX_AGENT_EPOCHS`
+    /// FuzzAgent 的 `MAX_AGENT_EPOCHS`：单个会话最多几个 epoch（FuzzAgent 配置名，本仓库无同名常量）。
     pub max_epochs: u32,
-    /// `MAX_TOKEN_LEN`：prompt + completion 累计上限
+    /// FuzzAgent 的 `MAX_TOKEN_LEN`：prompt + completion 累计上限。
     pub max_token_len: u64,
-    /// `REMINDER_TOKEN_RATIO`
+    /// FuzzAgent 的 `REMINDER_TOKEN_RATIO`：提醒注入占 token 预算的比例。
     pub reminder_ratio: f32,
     pub max_tokens: u32,
     pub temperature: f32,

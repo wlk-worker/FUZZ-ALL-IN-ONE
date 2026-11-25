@@ -492,7 +492,7 @@ fn round_timeout_override() -> Option<u64> {
 /// 纯函数版（可单测）：由 `plan_budget` 的**同一份计划**推导，下限 90 分钟。
 fn round_timeout_secs(fuzz_secs: u64, k: u32) -> u64 {
     let plan = ff_core::budget::plan_budget(fuzz_secs, 1, k);
-    // 串行墙钟：全局层跑完才跑 SP，SP 的 k 路并行 → 只加一份 sp_secs。
+    // 全局层已删除（B'）：`global_secs` 恒 0，墙钟 = sp_secs（k 路同墙钟并行）。
     let fuzz_wall = plan.global_secs.saturating_add(plan.sp_secs).max(1);
     // **单一事实源**（ADR-0001 Phase 1）：轮截止 = fuzz 墙钟 + 非 fuzz 开销 + 余量，
     // 由 `WallBudget` 一处算；driver 只把这个数导出给子进程（见 run 里的 set_var）。
@@ -3678,10 +3678,10 @@ fn source_tree_sha(src: &Path) -> String {
 /// - `k = 4`：默认四路；
 /// - `max_round_tokens = 0`：**不设 token 上限**（0 的语义见 `orchestrator` 的预算闸门）；
 /// - `campaign` 的 `fuzz_secs = 28260`：这是"每轮 fuzz 墙钟 ≈ 2 小时"的反推值，不是拍脑袋 ——
-///   分配公式（`ff-core/src/budget.rs::plan_budget`）：
-///     global = min(fuzz_secs/4, 180)            = 180
-///     per_sp = (fuzz_secs − sp_used) / k        = (28260 − 180)/4 = 7020
-///     墙钟   = global + per_sp                  = 7200s = 2 小时（两层串行，SP 4 路并行）
+///   分配公式（`ff-core/src/budget.rs::plan_budget`；B' 后单层：全局层已删除、`global_secs` 恒 0）：
+///     sp_count = min(fuzz_secs/60, k) = 4
+///     per_sp   = fuzz_secs / sp_count = 28260/4 = 7065
+///     墙钟     = per_sp               = 7065s ≈ 1.96h（k 路同墙钟并行，无全局层）
 ///   `smoke` 的 60s 保持不变：它是"只验管道"的档位，不是用来挖洞的。
 pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
     match name {

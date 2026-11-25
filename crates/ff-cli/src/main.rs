@@ -768,7 +768,7 @@ async fn repair_command(args: RepairCliArgs) -> Result<(), FuzzForgeError> {
         model,
         ..LlmConfig::default()
     };
-    // 12288：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
+    // 16384：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
     config.max_tokens = 16384;
     config.temperature = 0.4;
     let client = ff_llm::OpenAiLlmClient::from_env(config)?;
@@ -819,7 +819,7 @@ async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FuzzForgeError>
         model,
         ..LlmConfig::default()
     };
-    // 12288：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
+    // 16384：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
     config.max_tokens = 16384;
     config.temperature = 0.5;
     let client = ff_llm::OpenAiLlmClient::from_env(config)?;
@@ -843,7 +843,7 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         model: model.clone(),
         ..LlmConfig::default()
     };
-    // 12288：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
+    // 16384：写 4–6KB 的 harness 时，4096 会把 tool_calls 的 arguments 截断成非法 JSON
     config.max_tokens = 16384;
     config.temperature = 0.6;
     // 预算单一事实源：CLI 的 --max-round-tokens 同时给 LLM 客户端与编排器，

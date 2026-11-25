@@ -414,8 +414,8 @@ pub fn instance_seed(index: u16) -> u64 {
 /// 其余参数（`-dict=`、`-max_len=`、harness 自定义参数）原样保留。
 ///
 /// **本函数走的是独立实例路径，绝不追加 `-fork`**：适配器若给了 `-fork=` 也在这里
-/// 删掉。`-fork` 只属于"全局共享 corpus"层（见 [`apply_fork_flag`] /
-/// [`ff_core::budget::BudgetLayer::Global`]）。
+/// 删掉。`-fork` 由 campaign 层按 lane 决定（见 [`apply_fork_flag`]）；本路径是
+/// "单进程单实例"语义，必须清掉它。
 pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext) {
     for prefix in [
         "-seed=",

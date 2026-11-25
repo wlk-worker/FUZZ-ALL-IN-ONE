@@ -10,9 +10,9 @@
 /// 一条可独立调度的 lane（全局层 or 某一路 SP）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum LaneId {
-    /// 全局层：1 个 harness + 共享 corpus + `-fork=N`
+    /// 全局层（B' 已删除：仅为旧快照保留，`global_secs` 恒 0）
     Global,
-    /// SP 层的一路：独立 corpus，永不 fork
+    /// SP 层的一路：独立 corpus；fork 由 `fork_plan` 按实测 RSS 逐 lane 决定，与 corpus 归属无关
     Sp { harness: String },
 }
 

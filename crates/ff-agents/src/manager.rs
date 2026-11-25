@@ -603,7 +603,7 @@ async fn stage_fuzz(
 /// Coverage：委托覆盖率命令、读取原始数据、交给分析器算缺口。
 ///
 /// 骨架假设原始数据是 llvm-cov JSON（项目设计要求 `-format=text` 的 JSON 输出）；
-/// 换格式只改这里与适配器的 `coverage_reaw_path`。
+/// 换格式只改这里与适配器的 `coverage_raw_path`。
 async fn stage_coverage(
     deps: &Deps<'_>,
     config: &RunConfig,

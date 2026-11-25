@@ -1,40 +1,41 @@
-//! 双层 fuzz 预算：全局层（ONE 共享 corpus + `-fork=8`）与 SP 层
-//! （每个 Suspicious Point 独立 binary + 独立 corpus + 短预算）。
+//! 单层 lane 预算：k 路**同墙钟、独立 corpus** 的 lane 并行（B'，2026-11-24）。
 //!
-//! # 为什么是两层
+//! # 为什么是单层
 //!
 //! 32 核机器上，K 路并行各起 1 个 libFuzzer 进程是把核浪费在"同一份状态"上
-//! （K=1/8/16/32 的覆盖完全相同，见 `docs/anti-duplicate.md`）。正确形态是：
-//!
-//! 1. **全局层**：只跑一个 harness，所有 worker 共享一份 corpus（libFuzzer `-fork=8`
-//!    由父进程做工作分区），把长预算放在这里；
-//! 2. **SP 层**：每个 Suspicious Point 有独立 binary（只针对一个假设）和自己的
-//!    corpus，预算短，失败互不污染。
+//! （K=1/8/16/32 的覆盖完全相同，见 `docs/anti-duplicate.md`）。旧设计因此设过一个
+//! "1 个 harness + 共享 corpus + `-fork=8`"的全局层；**B'（2026-11-24，用户裁决）已删除它**：
+//! 全局层独占 round/4 造成 12:1 的资源特权，使 `select_elite` 的总量比较变成赛前内定。
+//! 现在全部预算平均分给 k 路**同墙钟**的独立 lane（公平竞争），多核吞吐由**每 lane 自带的
+//! `-fork`** 提供（数量由 `fork_plan` 按实测 RSS 逐 lane 推导，精英加成 ≤1.5×），不再奖励墙钟。
 //!
 //! # 铁律（本模块的可断言不变量）
 //!
-//! 1. **两层 corpus 永不混用**：`BudgetLayer::Global` 的切片永远只有共享 corpus；
-//!    `BudgetLayer::Sp` 的每个切片各自独立 corpus。混用会让"这个新分支是谁跑出来的"
-//!    永远算不清（`docs/anti-duplicate.md` §1）。
-//! 2. **每个 SP 的预算随 k 单调不增**：SP 池子是固定的 `round_secs * 2/5`，
-//!    分配只做整数除法；`k` 变大时 `sp_secs` 只可能变小或不变。
-//! 3. **每层切片秒数之和不超过本轮预算，也不超过剩余总预算**：
-//!    `global_secs + sp_count * sp_secs <= round_secs` 且
+//! 1. **每路秒数 = `round_secs / sp_count`**：分配只做整数除法；`k` 变大时
+//!    `sp_secs` 只可能变小或不变。
+//! 2. **切片秒数之和不超过本轮预算，也不超过剩余总预算**：
+//!    `sp_count * sp_secs <= round_secs` 且
 //!    `round_secs * max(1, rounds_left) <= total_fuzz_secs`。
-//! 4. **零预算/零轮次必须安全**：`total_fuzz_secs == 0` 或
+//! 3. **零预算/零轮次必须安全**：`total_fuzz_secs == 0` 或
 //!    `rounds_left == 0` 时返回禁用计划（全 0、无 fork），绝不除零、绝不凭空发预算。
-//! 5. **本模块零 I/O**：只做算术；落盘与起进程分别在编排层/执行层。
+//! 4. **本模块零 I/O**：只做算术；落盘与起进程分别在编排层/执行层。
+//!
+//! 兼容保留、**恒为 0 / 不参与分配**：`BudgetPlan::global_secs`、`global_fork`、
+//! `BudgetLayer::Global`、`global_slice()`，以及 `GLOBAL_FORK` / `SP_SHARE_*` 常量
+//! （只为旧快照反序列化、旧引用与测试留名）。
 
 use serde::{Deserialize, Serialize};
 
 /// 计划的契约版本。字段语义变化必须递增。
 pub const BUDGET_PLAN_VERSION: u32 = 1;
 
-/// 全局层的 libFuzzer worker 数：32 核机器上 1 个 harness × 8 worker。
+/// fork 数硬上限：32 核机器上 1 个 harness × 8 worker。
+/// 全局层删除（B'）后，本常量只作 [`adaptive_fork`] 的上界。
 pub const GLOBAL_FORK: u32 = 8;
 
-/// 全局层 fork 数（可配）。内存重的目标（ASan 下单次执行数百 MB）应调小，
-/// 否则 8 个并发子进程会互相抢内存、并刷出大量"启动即崩"的假 artifact。
+/// **已废弃（B'，2026-11-24）**：全局层已删除，本函数**没有调用方**，
+/// 设置 `FF_GLOBAL_FORK` 不产生任何效果（fork 现由 [`crate::fork_plan::plan_lane_forks`]
+/// 按实测 RSS 逐 lane 推导）。保留仅为兼容旧引用与测试。
 pub fn global_fork() -> u32 {
     std::env::var("FF_GLOBAL_FORK")
         .ok()
@@ -71,9 +72,9 @@ fn adaptive_fork() -> u32 {
     by_core.min(by_mem).min(GLOBAL_FORK).max(1)
 }
 
-/// SP 层占本轮预算的比例：2/5 = 40%。
+/// **已废弃**：B' 后预算按 `round_secs / sp_count` 平均分，本比例不再参与分配（仅留名）。
 pub const SP_SHARE_NUM: u64 = 2;
-/// 见 [`SP_SHARE_NUM`]。
+/// 见 [`SP_SHARE_NUM`]（同样已废弃，不参与分配）。
 pub const SP_SHARE_DEN: u64 = 5;
 
 /// 把 SP 秒预算换算成 execs 上限时的保守 exec/s 估计。
@@ -94,9 +95,9 @@ pub const SP_MIN_SECS: u64 = 60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BudgetLayer {
-    /// 全局层：一个 harness，一份共享 corpus，`-fork=global_fork`。
+    /// 全局层（B' 已删除：仅为旧快照反序列化保留，`global_secs` 恒 0，不再产生该层）。
     Global,
-    /// SP 层：一个 Suspicious Point 一份独立 corpus，**绝不加 `-fork`**。
+    /// SP 层：一个 Suspicious Point 一份独立 corpus。fork 与 corpus 归属无关，由 `fork_plan` 逐 lane 决定。
     Sp,
 }
 
@@ -115,7 +116,8 @@ pub struct SliceBudget {
     pub layer: BudgetLayer,
     /// 本切片最多跑多少秒。
     pub secs: u64,
-    /// libFuzzer `-fork=N`；0/1 = 关闭。SP 切片永远是 0。
+    /// libFuzzer `-fork=N`；0/1 = 关闭。fork 与 corpus 归属无关（由 `fork_plan` 逐 lane 推导）；
+    /// 本处切片恒为 0。
     pub fork: u32,
     /// 可选 execs 上限（SP 短预算用）。
     pub max_execs: Option<u64>,
@@ -180,7 +182,8 @@ impl BudgetPlan {
         })
     }
 
-    /// SP 层切片：每个 SP 一份独立切片（独立 corpus），永不 fork。
+    /// SP 层切片：每个 SP 一份独立切片（独立 corpus）；本处 `fork` 恒为 0，
+    /// 实际 `-fork` 由 `fork_plan` 在编排层逐 lane 下发。
     pub fn sp_slices(&self) -> Vec<SliceBudget> {
         if !self.sp_enabled() {
             return Vec::new();

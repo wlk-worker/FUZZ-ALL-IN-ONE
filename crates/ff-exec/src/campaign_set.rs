@@ -45,9 +45,9 @@ pub struct CampaignSpec {
     /// 跑几片（片间共享同一 corpus，用于判 plateau）。
     pub slices: u32,
     pub dictionary: Option<PathBuf>,
-    /// libFuzzer `-fork=N` 的 N；0/1 = 关闭。**只有全局共享 corpus 层允许 >1**。
+    /// libFuzzer `-fork=N` 的 N；0/1 = 关闭。**与语料是否独立无关**：N>1 就下发 `-fork`（B'，2026-11-24）。
     pub fork: u32,
-    /// true = SP/独立 corpus（默认）：独占自己的 corpus，永不追加 `-fork`。
+    /// true = SP/独立 corpus（默认）：独占自己的 corpus。**不影响 `-fork`**（fork 由 `fork_plan` 按实测 RSS 逐 lane 决定）。
     pub independent_corpus: bool,
     /// 可选 execs 上限（写成 `-runs=N`）；None = 只按 `-max_total_time` 收口。
     pub max_execs: Option<u64>,
@@ -526,13 +526,6 @@ pub async fn run_campaign_set(
     Ok(outcomes)
 }
 
-/// campaign 的 libFuzzer argv（不含 binary；corpus 永远是最后一个位置参数）。
-///
-/// 双层执行的 argv 契约：
-/// - 默认（SP / 独立 corpus）：**绝不出现 `-fork`**，即使 `spec.fork > 1`；
-/// - 只有 `independent_corpus == false` 且 `fork > 1` 的全局共享 corpus 层，
-///   才会追加 `-fork=N`（N 只由 [`CampaignSpec::shared_global`] 显式给出）；
-/// - `max_execs` 落成 `-runs=N`（SP 的短预算上限）。
 /// 读一个正整数环境变量；缺省/0/非法值时用默认。
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -542,11 +535,6 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// 单输入的 libFuzzer 超时。必须**显著小于** `-max_total_time`，否则永远不触发
-/// （历史：从没传过 `-timeout`，默认 1200s > 600s 片长，`timeout-*` artifact 为 0）。
-///
-/// 默认取片长的 1/4，下限 30s、上限 1200s：zune-jpeg 单条解码 ~71ms，
-/// 30s 足够宽松；真挂住的输入能在片内被单独识别而不是拖死整片。
 /// 复制一份命令，把 `-max_total_time=` 换成指定时长（其余参数原样）。
 ///
 /// 用于"同一片内续跑"：argv 由 `fuzz_argv()` 一次生成，续跑只改时长，
@@ -569,6 +557,11 @@ fn cmd_with_duration(base: &CommandSpec, spec: &CampaignSpec, duration: Duration
     c
 }
 
+/// 单输入的 libFuzzer 超时。必须**显著小于** `-max_total_time`，否则永远不触发
+/// （历史：从没传过 `-timeout`，默认 1200s > 600s 片长，`timeout-*` artifact 为 0）。
+///
+/// 默认取片长的 1/2，夹在 [30, 180]（`FF_FUZZ_INPUT_TIMEOUT_SECS` 可覆盖）：zune-jpeg 单条解码 ~71ms，
+/// 30s 足够宽松；长片给挂住输入留识别窗口，定值上限 180s 避免单个输入吃掉半片预算。
 fn input_timeout_secs(duration_secs: u64) -> u64 {
     // 默认片长的一半，夹在 [30, 1200]：短片（30~60s）里 timeout≈片长，等价于
     // "不单独判超时"（本来也没有检测价值）；长片里给真正的挂住输入留出识别窗口。
@@ -841,10 +834,6 @@ pub enum CrashVerdict {
     Unverified,
 }
 
-/// 在 campaign 出口确认 crash artifact。
-///
-/// `tries`：每个 artifact 重放几次（默认 3）。`cap`：最多确认几个（防止 3911 个
-/// 假 artifact 把一轮拖死，默认 50；其余原样留在 suspected）。
 /// `setarch -R` 前缀（关 ASLR）。ff-exec 不依赖 ff-agents，所以本地实现。
 ///
 /// 为什么必须（2026-11-20 评审 P0-1）：ASan 在高熵 ASLR 下会随机启动即
@@ -861,7 +850,7 @@ fn setarch_prefix() -> Option<std::path::PathBuf> {
 
 /// 单输入重放，**带超时**（不引入新依赖：轮询 try_wait）。
 ///
-/// 为什么必须有：确认阶段是同步 `Command::output()`，cap=50 时最多 150 次 spawn。
+/// 为什么必须有：确认阶段是同步 `Command::output()`，cap×tries 最坏几百次 spawn（256×3）。
 /// 一个"回放时会 hang"的崩溃输入（fuzz 阶段被 `-ignore_timeouts=1` 吞掉的那类）
 /// 会让确认阶段无限阻塞，而且阻塞在 tokio worker 上（2026-11-19 评审 P0-2 隐患 1）。
 ///
@@ -1157,6 +1146,11 @@ fn percentile95(mut costs: Vec<f64>) -> f64 {
     costs[idx.min(costs.len() - 1)]
 }
 
+/// 在 campaign 出口确认 crash artifact。
+///
+/// `tries`：每个 artifact 重放几次（调用方默认 3）。`cap`：上限的硬值（调用方默认 256）；
+/// 真正的上限由 `预算 / (tries × 实测 p95)` 推导（见 [`derived_cap`]），其余原样留在 suspected。
+///
 /// 崩溃确认：分区配额 + 等距探测 + 站点聚类 + 按站点补足重放。
 ///
 /// 与旧实现的区别（2026-11-25 专家复核）：
@@ -1427,6 +1421,13 @@ pub(crate) fn confirm_crash_artifacts_with(
 }
 
 
+/// campaign 的 libFuzzer argv（不含 binary；corpus 永远是最后一个位置参数）。
+///
+/// argv 契约：
+/// - fork 与"语料是否独立"**无关**：任何 lane 只要 `spec.fork > 1` 就追加 `-fork=N`（B'，2026-11-24）；
+///   N 由编排层的 `fork_plan` 按实测 RSS 逐 lane 推导（见 [`CampaignSpec::auto_fork_budget_mb`]）；
+/// - N<=1 绝不追加（不会写 `-fork=1`）；
+/// - `max_execs` 落成 `-runs=N`（SP 的短预算上限）。
 pub fn fuzz_argv(spec: &CampaignSpec) -> Vec<String> {
     fuzz_argv_for(spec, spec.duration)
 }
@@ -1565,8 +1566,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     // 每片都要把整份语料跑一遍；插桩后单条解码慢 10~20 倍，24 片 × 148s 里
     // 每片要付一次重放成本（实测 94 份语料/1MB 的那片，149s 只跑到 1348 次执行）。
     //
-    // 规则：片长不得低于 `FF_MIN_SLICE_SECS`（默认 600s）；片数 = 预算/片长，
-    // 夹在 [2, spec.slices]（plateau v2 至少需要 2 个有效片）。
+    // 规则：片长不得低于 `FF_MIN_SLICE_SECS`（默认 1200s，下限 60、非法值回退默认）；片数 = 预算/片长，
+    // 夹在 [3, spec.slices]（"连续两片零增长"要 3 片才凑得齐）。
     // **不动语料、不动 argv、不动判据** —— 所以变异质量按定义不变，只是少付回放税。
     let min_slice = std::env::var("FF_MIN_SLICE_SECS")
         .ok()
@@ -1676,8 +1677,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         // **崩溃早退要把时间还给这一片**（2026-11-21 实测）：libFuzzer 非 fork 模式
         // 遇到第一个 crash 就退出，而一片预算是 148s —— 实测 20~40s 就退出，
         // 24 片下来真正 fuzz 的时间不足预算的三分之一。
-        // 这里在同一片内重跑，把"没花完的时间"继续用掉（上限 3 次续跑，防同一确定性
-        // crash 无限重放）；语料/归因口径完全不变（还是这一片、这一份 corpus）。
+        // 这里在同一片内重跑，把"没花完的时间"继续用掉（硬上限 `FF_SLICE_RESTARTS` 默认 8，
+        // 同一点位连撞 3 次即停本片）；语料/归因口径完全不变（还是这一片、这一份 corpus）。
         let mut remaining = slice_duration;
         // 本片累计耗时（含崩退重启的每一轮）：样本里的 elapsed_real_secs 必须是它，
         // 不是最后一次运行的 `out.duration`（2026-11-24 实测：0001 首片记成 0）。
