@@ -4739,6 +4739,55 @@ impl RoundDispatcher {
             for w in capability_gate_warnings(&self.ctx.src) {
                 tracing::warn!(gate = "capability", "{w}");
             }
+            // 构建成功了：之前那次"环境阻塞"已经被解决，删掉记录，别下次又拦。
+            let state = self.ctx.env.root().join("state");
+            let _ = std::fs::remove_file(state.join("env_blocked.json"));
+            if let Some(base) = self.ctx.env.root().parent() {
+                let _ = std::fs::remove_file(base.join("state/env_blocked.json"));
+            }
+        } else if let Err(e) = &r {
+            // **权限类失败单独记账**（2026-11-25 用户要求）：这类阻塞 agent 自己做不了，
+            // 硬扛下去只会把"环境没配好"记成"这轮目标没跑出结果"，白烧 repair 与 token。
+            // 判据只有权限/内核信号（见 `env_guard::is_permission_blocked`），
+            // "缺头文件"这类可自修的情况不在此列。
+            if crate::env_guard::is_permission_blocked(e) {
+                let probe = crate::build_heal::build_command(
+                    &self.ctx.src.join("build/build.sh"),
+                    &self.ctx.src.join("build"),
+                );
+                let body = serde_json::json!({
+                    "kind": "needs_root",
+                    "summary": e.lines().next().unwrap_or("构建被权限挡住"),
+                    "evidence": {
+                        "cmd": probe,
+                        "stderr_tail": e.chars().rev().take(2000).collect::<String>()
+                            .chars().rev().collect::<String>(),
+                    },
+                    "asks": [{
+                        "what": "构建需要宿主权限（安装系统包 / 改系统目录 / 关 ASLR 等）",
+                        "why": "沙箱内无法完成：这些操作需要 root 或宿主级权限",
+                    }],
+                    "resume_hint": "解决问题后原样重跑同一条 campaign 命令；已完成的轮次与构建产物会复用",
+                });
+                let state = self.ctx.env.root().join("state");
+                let _ = std::fs::create_dir_all(&state);
+                let _ = std::fs::write(
+                    state.join("env_blocked.json"),
+                    serde_json::to_vec_pretty(&body).unwrap_or_default(),
+                );
+                if let Some(base) = self.ctx.env.root().parent() {
+                    let bs = base.join("state");
+                    let _ = std::fs::create_dir_all(&bs);
+                    let _ = std::fs::write(
+                        bs.join("env_blocked.json"),
+                        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+                    );
+                }
+                tracing::error!(
+                    gate = "env",
+                    "构建被宿主权限挡住：已写 state/env_blocked.json，本轮不计入目标失败"
+                );
+            }
         }
         r
     }

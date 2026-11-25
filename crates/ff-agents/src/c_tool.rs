@@ -390,10 +390,37 @@ impl Tool for CompileCHarnessTool {
         }
         let extra = crate::link_resolve::missing_lib_dirs(&facts.link_flags, &incs);
         if !extra.is_empty() {
-            tracing::warn!(
+            // **先判来源，再决定补不补**（2026-11-25 实测）。
+            //
+            // 补进来的 `-L` 会被 `ff_core::build::rpath_args` 派生为 `-Wl,-rpath`，
+            // 于是 harness 运行时就用该前缀下的库。gpac 那次：系统缺 openssl 开发包，
+            // `missing_lib_dirs` 从 `-I.../miniconda3/include` 推出 `-L.../miniconda3/lib`，
+            // 补完以后 libssl/libcrypto/libz/libstdc++ 全部来自 conda，而轮报告里
+            // 一个字都看不见（"被测对象换了库"最难查的形态）。
+            //
+            // 规则：只允许**项目树 / 系统目录 / facts.json 显式声明**的前缀；
+            // 外来前缀一律拒绝，并给出三个通用出口，让 Builder 自己决定。
+            let declared = crate::env_guard::declared_prefixes(&build_dir);
+            let policy =
+                crate::env_guard::EnvPolicy::new(self.sb.src_root(), &build_dir, &declared);
+            let dirs: Vec<&str> = extra
+                .iter()
+                .map(|f| f.trim_start_matches("-L"))
+                .collect();
+            let foreign = crate::env_guard::foreign_prefixes(&policy, dirs);
+            if !foreign.is_empty() {
+                for p in &foreign {
+                    crate::env_guard::record(&build_dir, "denied", p);
+                }
+                return Err(ToolError::new(crate::env_guard::deny_message(&foreign)));
+            }
+            tracing::info!(
                 flags = ?extra,
-                "链接参数缺 -L：已按 include 前缀补齐（否则 -lX 找不到）"
+                "链接参数缺 -L：已按 include 前缀补齐（前缀在项目树/系统目录内）"
             );
+            for p in &extra {
+                crate::env_guard::record(&build_dir, "patched", p);
+            }
             for (i, f) in extra.iter().enumerate() {
                 facts.link_flags.insert(i, f.clone());
             }

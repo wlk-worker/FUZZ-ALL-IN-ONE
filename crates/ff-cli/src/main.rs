@@ -490,7 +490,12 @@ async fn main() -> ExitCode {
         Err(error) => {
             // 错误走 stderr（日志），退出码非零；stdout 留给 status 等正常输出。
             tracing::error!(%error, "ff: command failed");
-            ExitCode::from(1)
+            // **3 = 需要人**（环境被宿主权限挡住），与"代码/目标失败"的 1 分开：
+            // 脚本据此决定"去修机器"还是"去改代码"。见 `FuzzForgeError::EnvBlocked`。
+            match &error {
+                FuzzForgeError::EnvBlocked { .. } => ExitCode::from(3),
+                _ => ExitCode::from(1),
+            }
         }
     }
 }

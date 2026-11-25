@@ -32,6 +32,14 @@ pub enum FuzzForgeError {
 
     #[error("serialization error: {0}")]
     Serde(String),
+
+    /// 构建被**宿主权限**挡住：agent 自己解决不了，需要人先处理。
+    ///
+    /// 刻意独立成一个变体（而不是 `Config`）：它的退出码是 3，与"代码/目标失败"
+    /// 的 1 分开，脚本一眼能分清"要人"还是"要改代码"。也刻意**不进轮状态机** ——
+    /// 环境没准备好不是"这轮目标没跑出结果"。
+    #[error("environment blocked (needs host privileges): {summary} — 详情见 {path}")]
+    EnvBlocked { path: PathBuf, summary: String },
 }
 
 pub type Result<T> = std::result::Result<T, FuzzForgeError>;

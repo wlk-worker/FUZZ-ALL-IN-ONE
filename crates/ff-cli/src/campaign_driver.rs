@@ -1084,6 +1084,8 @@ struct MarkerState {
     continued: bool,
     reason: String,
     target_commit: Option<String>,
+    /// 生成这一轮时的环境指纹（旧标记没有这个字段 → `None`）。
+    env_digest: Option<String>,
 }
 
 fn marker_state(base: &Path, n: u32) -> Option<MarkerState> {
@@ -1106,6 +1108,11 @@ fn marker_state(base: &Path, n: u32) -> Option<MarkerState> {
             .to_string(),
         target_commit: v
             .get("target_commit")
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string()),
+        // 环境指纹（2026-11-25）：换编译器/换依赖前缀后旧轮不能被"源码没变"跳过。
+        env_digest: v
+            .get("env_digest")
             .and_then(|x| x.as_str())
             .map(|x| x.to_string()),
     })
@@ -1332,7 +1339,15 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                 .and_then(|s| s.target_commit.as_deref())
                 .map(|s| s == current_sha.as_str())
                 .unwrap_or(false);
-            if same_sha && outcome.moved_on() {
+            // 环境指纹（2026-11-25）：源码没变但编译器/依赖前缀换了 → 不能跳过。
+            // 旧标记没有这个字段（`None`）时按"无法判断"处理，保持老 base 的续跑语义。
+            let current_env = env_digest_of(&args.src, &args.base.join("src/build"));
+            let same_env = state
+                .as_ref()
+                .and_then(|s| s.env_digest.as_deref())
+                .map(|d| d == current_env)
+                .unwrap_or(true);
+            if same_sha && same_env && outcome.moved_on() {
                 println!(
                     "[campaign] R{n} 已{}且源树未变（sha 一致），跳过",
                     outcome.label()
@@ -1344,6 +1359,12 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     }
                 }
                 continue;
+            }
+            // 源码一致但环境指纹不同（编译器/依赖前缀变了）：不复用旧轮证据。
+            if same_sha && !same_env {
+                println!(
+                    "[campaign] R{n} 环境指纹变了（编译器或依赖前缀不同）：重跑该轮，不复用旧证据"
+                );
             }
             match (&state, same_sha) {
                 // 已越过本轮但源树变了：重做（否则旧产物会被当成本轮结果）。
@@ -1460,6 +1481,25 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             Some(out.join("state/heartbeat.json")),
             )
             .await;
+            // **环境被权限挡住**：子进程已经写好 `state/env_blocked.json`。
+            // 这时必须**立刻停整个 campaign**，而不是按"本轮失败"重试/推进 ——
+            // 否则会把"机器没配好"记成"目标这轮没跑出结果"，白烧 repair 与 token。
+            let blocked = out.join("state/env_blocked.json");
+            if blocked.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&blocked) {
+                    println!("[campaign] 环境被阻塞，需要宿主权限；已停止（不计入目标失败）");
+                    println!("{text}");
+                }
+                let summary = std::fs::read_to_string(&blocked)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(String::from))
+                    .unwrap_or_else(|| "构建需要宿主权限".to_string());
+                return Err(FuzzForgeError::EnvBlocked {
+                    path: blocked,
+                    summary,
+                });
+            }
             match attempt {
                 Ok(v) => break v,
                 Err(e) => {
@@ -1713,6 +1753,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             },
             "denominator": frozen_denominator.as_ref().map(|p| p.display().to_string()),
             "target_commit": target_commit,
+            // 环境指纹：下次续跑要求"源码 + 环境"都一致才复用本轮的证据。
+            "env_digest": env_digest_of(&args.src, &args.base.join("src/build")),
             "completed_at": chrono_now(),
         });
         // **必须原子写**（2026-11-22 审计 P0-4）：半截 JSON 会让下次读成"空标记"，
@@ -5040,4 +5082,17 @@ mod round_limit_tests {
         // 极小预算也至少 1 轮
         assert_eq!(planned_rounds_from(Some(1), 11200), Some(1));
     }
+}
+
+/// 环境指纹：编译器身份 + 允许前缀 + `facts.json` 里显式声明的第三方前缀。
+///
+/// 用途（2026-11-25）：续跑原来只比源码 sha。换编译器/换依赖前缀后源码没变，
+/// 旧轮会被当成"已推进"跳过 —— 两个环境的证据混在同一本账上，而报告里看不出差别。
+fn env_digest_of(src: &std::path::Path, build: &std::path::Path) -> String {
+    let declared = ff_agents::env_guard::declared_prefixes(build);
+    let policy = ff_agents::env_guard::EnvPolicy::new(src, build, &declared);
+    let compiler = crate::coverage_c::load_facts(src)
+        .and_then(|f| f.compiler)
+        .unwrap_or_else(|| std::path::PathBuf::from("clang"));
+    policy.env_digest(&compiler)
 }

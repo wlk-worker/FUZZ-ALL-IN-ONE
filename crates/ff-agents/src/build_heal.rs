@@ -190,18 +190,58 @@ fn join_path_list(v: &[PathBuf]) -> String {
         .join(":")
 }
 
-/// 跑 build.sh 的命令行：带上 `deps` 前缀推导出来的 `CPATH` / `PKG_CONFIG_PATH`。
+/// 跑 build.sh 的命令行：**先清掉宿主的前缀类环境变量**，再带上 `deps` 推导出的
+/// `CPATH` / `PKG_CONFIG_PATH`。
 ///
-/// 用 `env` 前缀而不是改 build.sh：脚本是 Builder 产出的、每轮都会被改写，
+/// 为什么清（2026-11-25 实测）：目标机的 `configure` 会"就近借用"环境里能找到的
+/// 依赖 —— gpac 那次系统缺 openssl 开发包，configure 就用了 `/home/wlk/miniconda3`
+/// 的头和库，写进 `config.mak`，最后 harness 的 RUNPATH 全指向 conda。
+/// 这些变量（`CPATH`/`PKG_CONFIG_PATH`/`CONDA_PREFIX`/`VIRTUAL_ENV`…）不属于
+/// **这个项目**，而是**这台机器上别的工具链**的痕迹；构建时不该继承。
+///
+/// 我们需要的路径由 `env_assignments` 从 `build/deps` 推导后显式给出，
+/// 所以先 `-u` 清空、再赋值，语义上是"只认项目自己的依赖"。
+/// 用 `env` 前缀而不是改 build.sh：脚本是 Builder 产出的、每轮会被改写，
 /// 改脚本会顶高 mtime 触发"库必须新于脚本"的重建判定，而且会污染 LLM 的产物。
 pub fn build_command(script: &Path, build_dir: &Path) -> String {
-    let env = env_assignments(build_dir);
+    let mut parts: Vec<String> = scrub_prefix_vars();
+    parts.extend(env_assignments(build_dir));
     let base = format!("bash {}", sh_quote(&script.display().to_string()));
-    if env.is_empty() {
+    if parts.is_empty() {
         base
     } else {
-        format!("env {} {}", env.join(" "), base)
+        format!("env {} {}", parts.join(" "), base)
     }
+}
+
+/// 构建时**必须不继承**的环境变量：宿主工具链/包管理器留下的前缀。
+///
+/// 只看"名字形态"（`*_PATH`/`*_PREFIX`/`*_ROOT` 里属于依赖探测的那几个），
+/// 不含任何库名、包名、目标名。
+pub fn scrub_prefix_vars() -> Vec<String> {
+    const NAMES: &[&str] = &[
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "CONDA_SHLVL",
+        "VIRTUAL_ENV",
+        "CMAKE_PREFIX_PATH",
+        "ACLOCAL_PATH",
+        "PYTHONPATH",
+    ];
+    let mut v = Vec::new();
+    for n in NAMES {
+        v.push("-u".to_string());
+        v.push((*n).to_string());
+    }
+    v
 }
 
 /// `KEY=VALUE` 形式的环境赋值（`build_command` 与 `env_export_lines` 共用一份推导）。
@@ -1455,10 +1495,13 @@ mod tests {
             cmd.contains("${CPATH:+:$CPATH}"),
             "必须追加而不是覆盖已有的 CPATH：{cmd}"
         );
-        // 没有 deps 前缀时不要画蛇添足
+        // 没有 deps 前缀时仍然要清宿主污染（2026-11-25）：命令行不再是裸 `bash`，
+        // 而是 `env -u <前缀变量>… bash '<脚本>'`。
         let bare = tmpdir("cmd2");
         let cmd2 = build_command(&bare.join("build.sh"), &bare);
-        assert_eq!(cmd2, format!("bash '{}'", bare.join("build.sh").display()));
+        assert!(cmd2.contains("bash "), "{cmd2}");
+        assert!(cmd2.contains("-u CONDA_PREFIX"), "{cmd2}");
+        assert!(!cmd2.contains("CPATH="), "没有 deps 时不该凭空造 CPATH：{cmd2}");
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&bare);
     }
@@ -1758,5 +1801,31 @@ mod tests {
     fn sh_quote_escapes_single_quote() {
         assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
         assert_eq!(sh_quote("a'b"), r"'a'\''b'");
+    }
+}
+
+/// 2026-11-25 回归：构建命令必须**不继承**宿主的前缀类变量。
+#[cfg(test)]
+mod build_cmd_tests {
+    use super::*;
+
+    #[test]
+    fn build_command_scrubs_host_prefix_vars_and_keeps_deps() {
+        let d = std::env::temp_dir().join(format!("ffbc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let b = d.join("build");
+        // 与真实布局一致（同 `build_command_carries_cpath_and_bypasses_missing_deps`）：
+        // deps 解出来的树在 `deps/<root>/usr/include/<multiarch>`。
+        std::fs::create_dir_all(b.join("deps/deps_root/usr/include/x86_64-linux-gnu")).unwrap();
+        let cmd = build_command(&b.join("build.sh"), &b);
+        assert!(cmd.starts_with("env "), "必须走 env 前缀：{cmd}");
+        assert!(cmd.contains("-u CONDA_PREFIX"), "必须清掉宿主前缀：{cmd}");
+        assert!(cmd.contains("-u PKG_CONFIG_PATH"), "{cmd}");
+        // 我们自己推导出来的 deps 前缀仍然要带上（清空后再赋值）
+        assert!(cmd.contains("CPATH="), "deps 的 CPATH 必须保留：{cmd}");
+        assert!(cmd.contains("bash "), "{cmd}");
+        // 不含任何库名（判据必须是通用的）
+        assert!(!cmd.to_lowercase().contains("openssl"), "{cmd}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -20,6 +20,7 @@
 pub mod api_surface;
 pub mod audit;
 pub mod build_heal;
+pub mod env_guard;
 pub mod environment;
 pub mod evolve;
 pub mod findings;
