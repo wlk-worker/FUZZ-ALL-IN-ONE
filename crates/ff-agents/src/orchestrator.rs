@@ -2132,13 +2132,23 @@ fn resolve_facts_path(build: &std::path::Path, raw: &str) -> std::path::PathBuf 
 /// 2026-11-25 实测（gpac-v1）：facts 指向 137 MB/`__ubsan=0` 的那份，而按
 /// `(mtime,size)` 自选会挑到 347 MB/`__ubsan=1285` 的另一份 → 门禁 PASS，
 /// 但 harness 链的是没有 UBSan 的库。
+/// 挑"主库"：`facts.libs` 的顺序优先 —— 保证**校验对象 = harness 链接对象**。
+///
+/// **两边都先 canonicalize 再比**（2026-11-25 复核）：`facts_libs` 已被
+/// `resolve_facts_path` 规范化，而 `libs` 来自 `collect_libs`（未规范化）。
+/// 只比原始路径时，`--src` 含软链/`..` 就会全部 miss → 退回"最新最大" →
+/// gpac-v1 那种"facts 指向 137 MB、verify 选 347 MB"的假 PASS 复现。
 pub fn pick_primary(
     libs: &[std::path::PathBuf],
     facts_libs: &[std::path::PathBuf],
 ) -> Option<std::path::PathBuf> {
+    let norm = |p: &std::path::PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
     facts_libs
         .iter()
-        .find(|f| libs.iter().any(|l| l == *f))
+        .find(|f| {
+            let nf = norm(f);
+            libs.iter().any(|l| norm(l) == nf)
+        })
         .cloned()
         .or_else(|| libs.first().cloned())
 }
@@ -2147,12 +2157,14 @@ pub fn pick_primary(
 /// 构建系统若把编译参数固化进配置缓存（configure 产物 / `config.mk`），
 /// 改 `build.sh` 再"重编"会是 no-op —— vim r1 实测只花了 0.7 秒，`__ubsan` 仍是 0。
 /// 这里不判"参数在哪"，只判"产物变没变"：没变就不该再拿同一份库继续跑。
+/// **路径要先按 build/ 解析**（facts 可能写相对路径，否则 mock None 永不判 no-op）。
 fn ubsan_stamp(src: &std::path::Path) -> Option<(u64, u64)> {
     let build = src.join("build");
     let text = std::fs::read_to_string(build.join("facts.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let first = v.get("libs")?.as_array()?.first()?.as_str()?.to_string();
-    let meta = std::fs::metadata(first).ok()?;
+    let raw = v.get("libs")?.as_array()?.first()?.as_str()?;
+    let first = resolve_facts_path(&build, raw);
+    let meta = std::fs::metadata(&first).ok()?;
     let mtime = meta
         .modified()
         .ok()
@@ -2161,6 +2173,7 @@ fn ubsan_stamp(src: &std::path::Path) -> Option<(u64, u64)> {
         .unwrap_or(0);
     Some((meta.len(), mtime))
 }
+
 pub fn verify_build_artifacts(
     src: &std::path::Path,
     want_ubsan: bool,
@@ -2232,27 +2245,34 @@ pub fn verify_build_artifacts(
     let primary = pick_primary(&libs, &facts_libs);
 
     // ② 产物必须**新于**脚本（防"新脚本 + 旧库"这种静默复用）。
-    // **只对主库判，且主库必须来自 facts.libs**（评审 H1）：facts 里可能先列依赖
-    // 归档，用它判 mtime 会误报"脚本失败后复用了旧库"。
-    if let Some(p) = primary.as_ref() {
-        let in_facts = facts_norm.iter().any(|x| x == &norm(p));
-        if !in_facts {
-            tracing::warn!(
-                gate = "artifact_mtime",
-                "主库不在 facts.libs 里：跳过「库必须新于脚本」判定，避免误归因"
-            );
-        } else if let (Ok(sm), Ok(lm)) = (
-            std::fs::metadata(&script).and_then(|m| m.modified()),
-            std::fs::metadata(p).and_then(|m| m.modified()),
-        ) {
-            if lm < sm {
-                return Err(format!(
-                    "构建产物比 build.sh 旧（库 {} < 脚本 {}）—— 脚本很可能跑失败后复用了旧库",
-                    p.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
-                    script.file_name().and_then(|s| s.to_str()).unwrap_or("?")
-                ));
+    //
+    // 判据是"**facts.libs 里至少有一份**库新于脚本"（2026-11-25 复核）：
+    // facts 可能先列依赖/预编归档（Builder 手写 facts 时很常见），拿第一份判会误报
+    // "脚本跑失败后复用了旧库"；而只判主库又会漏掉"主库是依赖归档"的情况。
+    match std::fs::metadata(&script).and_then(|m| m.modified()) {
+        Ok(sm) => {
+            let newest = facts_norm
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+                .max();
+            match newest {
+                Some(lm) if lm < sm => {
+                    return Err(format!(
+                        "facts.libs 里的库都不比 build.sh 新（脚本 {}）—— 脚本很可能跑失败后复用了旧库",
+                        script.file_name().and_then(|s| s.to_str()).unwrap_or("?")
+                    ));
+                }
+                None => tracing::warn!(
+                    gate = "artifact_mtime",
+                    "facts.libs 里的库都取不到 mtime：跳过「库必须新于脚本」判定"
+                ),
+                _ => {}
             }
         }
+        Err(_) => tracing::warn!(
+            gate = "artifact_mtime",
+            "build.sh 取不到 mtime：跳过「库必须新于脚本」判定"
+        ),
     }
 
     // ②b **产物必须是本次构建**（2026-11-23 某 C 多媒体库实测）：
@@ -4845,8 +4865,13 @@ impl RoundDispatcher {
             // 成员，与另外 4 个成员重复定义 2,490 个强符号 → 3/4 路 harness 链接失败，
             // 唯一活的那路绕开库直接 `#include` 子组件源码（实际 fuzz 的是 vendored 依赖）。
             // 这一步在**扇出之前**判死，省掉整批 harness token。
-            if let Err(e) = self.check_archive_self_contained() {
-                return Err(e);
+            // **lang 守卫**（2026-11-25 复核）：Rust 目标没有 build/facts.json，
+            // 不加守卫会每轮打一条"没有 facts.json：跳过归档体检"的假 WARN ——
+            // 与 `ensure_library_build_inner` 里那条"假信号要消灭"的注释冲突。
+            if matches!(self.ctx.toolbox.lang.id(), "c" | "cc" | "cpp") {
+                if let Err(e) = self.check_archive_self_contained() {
+                    return Err(e);
+                }
             }
         } else if let Err(e) = &r {
             // **权限类失败单独记账**（2026-11-25 用户要求）：这类阻塞 agent 自己做不了，
@@ -4997,7 +5022,7 @@ impl RoundDispatcher {
                 let sample: Vec<String> = dups
                     .iter()
                     .take(5)
-                    .map(|d| format!("{}（{} 个成员）", d.symbol, d.members.len()))
+                    .map(|d| format!("{}（定义 {} 次）", d.symbol, d.occurrences))
                     .collect();
                 return Err(format!(
                     "归档自洽性体检失败：{} 里有 {} 个符号被多个成员重复定义，例如 {}。\
@@ -5291,9 +5316,17 @@ impl RoundDispatcher {
                         .await
                         .map_err(|e| format!("库构建校验失败且重建失败（{e}）：{e1}"))?;
                     if let Err(e2) = verify_build_artifacts(&self.ctx.src, true, true) {
-                        return Err(format!(
-                            "库构建校验失败（重建后仍不达标，不能拿它 fuzz）：{e2}"
-                        ));
+                        // **归档体检必须在这里也跑**（2026-11-25 复核 blocker）：
+                        // 这条是"库已存在 → 插桩不达标 → 重建 → 仍不达标"的路径，正是
+                        // vim r1 的现场（上一轮留下的坏库）。不跑的话 2,490 个重复定义
+                        // 永远不会被说出来，模型只看到"没有 __ubsan"。
+                        let archive = self.check_archive_self_contained();
+                        return Err(match archive {
+                            Err(ea) => format!("{ea}\n（同时插桩校验失败：{e2}）"),
+                            Ok(()) => format!(
+                                "库构建校验失败（重建后仍不达标，不能拿它 fuzz）：{e2}"
+                            ),
+                        });
                     }
                     tracing::info!("重建后校验通过");
                 }

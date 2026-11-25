@@ -22,7 +22,11 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Duplicate {
     pub symbol: String,
+    /// 去重后的成员名（`ar` 只存 basename，两个不同目录的同名对象会显示成一个名字）。
     pub members: Vec<String>,
+    /// **定义出现次数**（判据用它，不用成员名个数）——两个不同目录下的 `json.o`
+    /// 在 `nm -A` 里同名，按名字去重会漏判。
+    pub occurrences: usize,
 }
 
 /// 链接失败的类别。
@@ -88,31 +92,46 @@ pub fn parse_nm_defined(text: &str) -> Vec<(String, char, String)> {
     out
 }
 
-/// 找出"同一**强**符号出现在 ≥2 个成员"的项（按出现成员数降序）。
+/// 找出"同一**强**符号被定义 ≥2 次"的项（按定义次数降序）。
 ///
 /// 强符号集合取 `T D B R S G A i`：
 /// - **不算** `C`（common / tentative definition）——链接期会合并，从来不是
 ///   "multiple definition"（`-fcommon` 编的老 C 项目会成片出现，算进去就是误杀）；
 /// - **不算** `V`（weak object）与 `W`（weak）—— 语义同族，弱符号本来就可以重复；
 /// - **不算** `U`（未定义）。
-/// vim 归档里 `main` 是 `W`，若按 `T main` 判会误判成"没问题"；反过来把 `C`/`V`
-/// 算成强符号，会把健康的 `-fcommon` 构建判死（2026-11-25 评审 B1）。
+///
+/// **判据看"定义出现次数"，不看"不同成员名个数"**（2026-11-25 复核）：
+/// `ar` 只存 basename，`src/a/json.o` 与 `src/b/json.o` 在 `nm -A` 里同名，
+/// 按名字去重会漏判 —— 而"build.sh 用 `src/*.o` 通配打库"恰好就会造出这种归档。
 pub fn duplicate_strong_symbols(defs: &[(String, char, String)]) -> Vec<Duplicate> {
-    let mut map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (member, ty, sym) in defs {
         if matches!(ty, 'T' | 'D' | 'B' | 'R' | 'S' | 'G' | 'A' | 'i') {
-            map.entry(sym.as_str()).or_default().insert(member.as_str());
+            map.entry(sym.as_str()).or_default().push(member.as_str());
         }
     }
     let mut out: Vec<Duplicate> = map
         .into_iter()
-        .filter(|(_, m)| m.len() >= 2)
-        .map(|(sym, m)| Duplicate {
-            symbol: sym.to_string(),
-            members: m.into_iter().map(|s| s.to_string()).collect(),
+        .filter(|(_, occ)| occ.len() >= 2)
+        .map(|(sym, occ)| {
+            let mut uniq: Vec<String> = Vec::new();
+            for m in &occ {
+                if !uniq.iter().any(|x| x == m) {
+                    uniq.push((*m).to_string());
+                }
+            }
+            Duplicate {
+                symbol: sym.to_string(),
+                members: uniq,
+                occurrences: occ.len(),
+            }
         })
         .collect();
-    out.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then(a.symbol.cmp(&b.symbol)));
+    out.sort_by(|a, b| {
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then(a.symbol.cmp(&b.symbol))
+    });
     out
 }
 
@@ -122,24 +141,37 @@ pub fn duplicate_strong_symbols(defs: &[(String, char, String)]) -> Vec<Duplicat
 /// undefined 在第 9,670 行），但把全量回灌给模型就是 2 MB ≈ 50 万 token/条。
 /// 判据与"回话"必须分开：这里只给回话用。
 pub fn capped(text: &str, head: usize, tail: usize) -> String {
+    // **行数有界不等于字节有界**：链接器单行可以带两条长路径。行数在界内时也要过
+    // 字节上限（2026-11-25 复核）。
+    const MAX_BYTES: usize = 64 * 1024;
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= head + tail {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    for l in &lines[..head] {
-        out.push_str(l);
-        out.push('\n');
-    }
-    out.push_str(&format!(
-        "… 省略 {} 行（原文 {} 行 / {} 字节；完整输出见构建日志）…\n",
-        lines.len() - head - tail,
-        lines.len(),
-        text.len()
-    ));
-    for l in &lines[lines.len() - tail..] {
-        out.push_str(l);
-        out.push('\n');
+    let mut out = if lines.len() <= head + tail {
+        text.to_string()
+    } else {
+        let mut s = String::new();
+        for l in &lines[..head] {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s.push_str(&format!(
+            "… 省略 {} 行（原文 {} 行 / {} 字节；完整输出见构建日志）…\n",
+            lines.len() - head - tail,
+            lines.len(),
+            text.len()
+        ));
+        for l in &lines[lines.len() - tail..] {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s
+    };
+    if out.len() > MAX_BYTES {
+        let mut cut = MAX_BYTES;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str("\n… 已按 64 KiB 字节上限截断（完整输出见构建日志）…\n");
     }
     out
 }
@@ -366,5 +398,24 @@ mod reviewer_fix_tests {
         );
         // 短文本原样返回
         assert_eq!(capped("a\nb\n", 40, 20), "a\nb\n");
+    }
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    use super::*;
+
+    /// `ar` 只存 basename：不同目录下的 `json.o` 在 `nm -A` 里同名。
+    /// 判据必须按"定义出现次数"，不能按"不同成员名个数"（2026-11-25 复核）。
+    #[test]
+    fn same_basename_members_are_counted_by_occurrence() {
+        let text = "\
+/tmp/lib.a:json.o:0000000000000000 T json_encode
+/tmp/lib.a:json.o:0000000000000000 T json_encode
+";
+        let dups = duplicate_strong_symbols(&parse_nm_defined(text));
+        assert_eq!(dups.len(), 1, "{dups:?}");
+        assert_eq!(dups[0].occurrences, 2, "同名成员也要按次数判");
+        assert_eq!(dups[0].members.len(), 1, "展示侧去重");
     }
 }
