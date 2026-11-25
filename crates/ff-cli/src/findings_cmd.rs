@@ -444,6 +444,9 @@ fn build_finding(
         verdict == "candidate" && reproducible && crate_frame_in_src && hard_evidence;
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
     // -> confirmed；其余 candidate 仍不计入 headline。
+    // **FAKED_STATE 的机械后果**（2026-11-26 复核）：harness 自己声明"手搓了库状态"
+    // = 放弃本族漏洞发现权；它的崩溃一律降为契约档（证据保留，人工可推翻）。
+    let faked_state = harness_declared_faked_state(out, harness_id);
     let finding_triage = if injected {
         // 注入靶子也不能绕过硬证据白名单（agent 可用 --injected 自己晋升）。
         if reproducible && hard_evidence {
@@ -451,6 +454,8 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
+    } else if faked_state && reproducible {
+        FindingTriage::HarnessContract
     } else if reproducible && triage_meta.attribution_kind.as_deref() == Some("harness-violation") {
         // **harness 契约违约单独一档**（2026-11-26）：语义归因已经说是 harness 自己的
         // 问题（缺 init/callbacks、手搓全局、对象生命周期错位……），即使 sanitizer
@@ -611,6 +616,24 @@ fn arithmetic_confirmation_enabled() -> bool {
 ///   （`capacity overflow` 是库的既定 CapacityError 语义，不是 sanitizer）；
 /// - oracle-assert 只认结构化 `meta.oracle`，不从 md 文案反推；
 /// - contract-panic 仍可标注，但**不再进硬证据白名单**（见 findings::HARD_EVIDENCE_KINDS）。
+/// 该 harness 是否在 `state/faked_state.json` 里声明了 FAKED_STATE。
+fn harness_declared_faked_state(out: &Path, harness_id: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(out.join("state/faked_state.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v.get("harnesses")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter().any(|e| {
+                e.get("harness").and_then(|h| h.as_str()) == Some(harness_id)
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str {
     // sanitizer 文本只有在结构化产者签名的报告里才算数：md 位于 agent 可写目录，
     // 单靠文本无法区分真实 ASan 与伪造（专家复审 F3）。
@@ -2385,5 +2408,34 @@ mod leak_evidence_tests {
             &TriageMeta::default(),
         );
         assert_ne!(k, "leak", "agent 可写目录里的文本不能给硬证据");
+    }
+}
+
+#[cfg(test)]
+mod faked_state_tests {
+    use super::*;
+
+    #[test]
+    fn faked_state_file_is_read_by_harness_id() {
+        let d = std::env::temp_dir().join(format!("fffake_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::write(
+            d.join("state/faked_state.json"),
+            r#"{"harnesses":[{"harness":"0004","state":"p_ambw"}]}"#,
+        )
+        .unwrap();
+        assert!(harness_declared_faked_state(&d, "0004"));
+        assert!(!harness_declared_faked_state(&d, "0003"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_file_means_no_downgrade() {
+        let d = std::env::temp_dir().join(format!("fffake_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!harness_declared_faked_state(&d, "0001"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

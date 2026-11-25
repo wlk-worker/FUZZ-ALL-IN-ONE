@@ -5120,13 +5120,41 @@ impl RoundDispatcher {
         let crashes = smoke.get("crashes").and_then(|x| x.as_u64()).unwrap_or(0);
         let exit = smoke.get("exit").and_then(|x| x.as_i64());
         let reason = smoke.get("reason").and_then(|x| x.as_str()).unwrap_or("");
-        if reason.is_empty() {
+        // **只在真有问题时注入**（2026-11-26 复核）：`reason=="ok"` 时同样注入会把
+        // "崩在极少量执行内…"这句假陈述塞给一个健康的 harness。
+        if reason.is_empty() || (crashes == 0 && !reason.contains("precondition_suspect")) {
             return String::new();
         }
+        // 上一轮的 CONTRACT 校验结论也要进回执（否则它只是一份没人读的 JSON）。
+        let contract = std::fs::read_to_string(
+            base.join(format!("r{}", n - 1)).join("state/contract_check.json"),
+        )
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("checks")?.as_array()?.iter().find_map(|c| {
+                (c.get("harness")?.as_str()? == id).then(|| {
+                    if c.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                        format!(
+                            "CONTRACT 通过（INIT {} 项、DRIVE 行 {:?}、FAKED_STATE {:?}）",
+                            c.get("init").and_then(|x| x.as_u64()).unwrap_or(0),
+                            c.get("drive"),
+                            c.get("faked_state")
+                        )
+                    } else {
+                        format!(
+                            "CONTRACT **未通过**：{}",
+                            c.get("error").and_then(|x| x.as_str()).unwrap_or("?")
+                        )
+                    }
+                })
+            })
+        })
+        .unwrap_or_else(|| "CONTRACT 未记录".to_string());
         format!(
             "\n\n## 上一版体检回执（机器判的，不是模型猜的）\n\
              上一版 `harness_{id}` 的 smoke：execs={execs:?}、crashes={crashes}、exit={exit:?}。\n\
-             判定：**{reason}**\n\
+             判定：**{reason}**；{contract}。\n\
              含义：崩在极少量执行内且崩溃帧在库内 → 更像「前置条件没建立」，不是库漏洞。\n\
              本路本轮**唯一硬指标**：重跑 smoke 后 `crashes == 0`（execs 不设上限）。\n\
              禁止：不要为这个锚点加调用/加输入/加 oracle；不要把它写进「本路主目标」。\n"
@@ -5148,6 +5176,7 @@ impl RoundDispatcher {
             return;
         };
         let mut rows: Vec<serde_json::Value> = Vec::new();
+        let mut faked: Vec<serde_json::Value> = Vec::new();
         for e in rd.flatten() {
             let p = e.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -5171,6 +5200,7 @@ impl RoundDispatcher {
                             faked = %f,
                             "CONTRACT 声明了 FAKED_STATE：该 harness 的崩溃不计 confirmed"
                         );
+                        faked.push(serde_json::json!({"harness": id.clone(), "state": f.clone()}));
                     }
                     rows.push(serde_json::json!({
                         "harness": id,
@@ -5197,6 +5227,13 @@ impl RoundDispatcher {
         let _ = std::fs::write(
             &path,
             serde_json::to_vec_pretty(&serde_json::json!({"checks": rows})).unwrap_or_default(),
+        );
+        // **FAKED_STATE 的机械后果**（2026-11-26 复核）：该 harness 的崩溃在
+        // findings 晋升时直接降为 HarnessContract（不删证据）。
+        let _ = std::fs::write(
+            root.join("state/faked_state.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"harnesses": faked}))
+                .unwrap_or_default(),
         );
         tracing::info!(count = rows.len(), path = %path.display(), "CONTRACT 校验已落盘");
     }

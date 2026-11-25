@@ -1043,10 +1043,12 @@ pub fn crash_is_harness_defect(log: &str) -> Option<String> {
     // 的栈帧，不是使用点。使用点在库内、对象属于 harness 栈帧，就是 harness 生命周期缺陷
     //（vim r1 第 4 路：`VTermScreenCallbacks cbs` 声明在块内，使用点在 libvterm）。
     // 旧实现没有这一路，所以这种"帧全在库内"的 harness 缺陷永远判不出来。
-    if log.contains("stack-use-after-scope")
-        || log.contains("stack-buffer-overflow")
-        || log.contains("stack-buffer-underflow")
-    {
+    //
+    // **只对 `stack-use-after-scope` 做对象归属判定**（2026-11-26 复核 blocker）：
+    // `stack-buffer-overflow` / `underflow` 的"对象所有者=harness 栈帧"**不能**单独
+    // 作为归咎依据——库写入调用方提供的定长栈缓冲越界，恰恰是**真漏洞**（真实调用方
+    // 也会这么传）。这类仍按"证据不足 → 待人工核查"处理，不降成契约档。
+    if log.contains("stack-use-after-scope") {
         if let Some(owner) = frame_after_marker(log, &["located in stack of thread", "in frame #"]) {
             if is_harness_path(&owner) {
                 return Some(owner);
@@ -2274,5 +2276,20 @@ mod object_owner_tests {
                    #0 0x4d556f in LLVMFuzzerTestOneInput /run/harnesses/harness_0009.c:44:1\n";
         let who = crash_is_harness_defect(log).expect("origin 在 harness");
         assert!(who.contains("harness_0009.c"), "{who}");
+    }
+
+    /// 复核 blocker 回归：`stack-buffer-overflow` 的对象在 harness 栈上**不能**
+    /// 单独归咎 harness——库写调用方的定长栈缓冲越界是真漏洞。
+    #[test]
+    fn stack_buffer_overflow_with_harness_owner_is_not_blamed() {
+        let log = "==1==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7ffe\n\
+                   WRITE of size 32 at 0x7ffe thread T0\n\
+                   #0 0x4d1a2b in foo_write /src/foo/io.c:88:3\n\
+                   Address 0x7ffe is located in stack of thread T0 at offset 32 in frame\n\
+                   #0 0x4d556f in LLVMFuzzerTestOneInput /run/harnesses/harness_0002.c:31:1\n";
+        assert!(
+            crash_is_harness_defect(log).is_none(),
+            "库写调用方栈缓冲越界是真漏洞，不能降成契约档"
+        );
     }
 }

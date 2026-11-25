@@ -61,6 +61,12 @@ pub fn extract_chain(headers: &[(String, String)]) -> Vec<(String, String, Strin
             if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
                 continue;
             }
+            // **排除宏/字段名**（2026-11-26 复核）：`PyObject_HEAD_INIT`、`FOO_INIT_TYPE`
+            // 这类全大写或带 `_HEAD_` 的名字不是可调用的 init 链，混进来只会误导模型。
+            let all_caps = name.chars().all(|c| !c.is_ascii_lowercase());
+            if all_caps || name.contains("_HEAD_") || name.contains("__") {
+                continue;
+            }
             let low = name.to_ascii_lowercase();
             let is_init = INIT_FAMILIES.iter().any(|f| low.ends_with(f) || low.contains(f));
             let is_free = FREE_FAMILIES
@@ -84,10 +90,30 @@ pub fn render_chain(chain: &[(String, String, String)]) -> Option<String> {
     if chain.is_empty() {
         return None;
     }
+    // 稳定排序：创建/取句柄/回调/复位在前，释放在后（同族保持抽取顺序）。
+    let mut ordered: Vec<&(String, String, String)> = chain.iter().collect();
+    let free_rank = |name: &str| {
+        let low = name.to_ascii_lowercase();
+        if ["_free", "_destroy", "_close", "_release"]
+            .iter()
+            .any(|f| low.ends_with(f))
+        {
+            2
+        } else if low.contains("_set_callbacks") || low.contains("_register") {
+            1
+        } else {
+            0
+        }
+    };
+    ordered.sort_by_key(|(name, _, _)| free_rank(name));
     let mut out = String::from("### 库契约链（机械抽取自公开头文件，**不是模型记忆**）\n");
     out.push_str("创建/取句柄/设回调/复位 在前，驱动调用在后；缺一步 = 非法状态（该状态下的崩溃不计漏洞）。\n\n");
     out.push_str("| 函数 | 声明（原文） | 来源 |\n|---|---|---|\n");
-    for (name, decl, path) in chain.iter().take(24) {
+    // **不能只取前 24 条**（2026-11-26 复核）：vim 树上 78 个头文件抽出 70 条链，
+    // 目标子系统的 `new→set_callbacks→reset` 落在索引 41–54，被旧 cap 全截掉，
+    // 模型看到的是 `timer_start / PyObject_Init / MIDL_user_allocate` 这种噪声。
+    // 120 条 ≈ 4–6 KB，相对每路 30 万 token 是噪声，但足以覆盖真实链。
+    for (name, decl, path) in ordered.into_iter().take(120) {
         let short = path.rsplit('/').next().unwrap_or(path);
         out.push_str(&format!("| `{name}` | `{decl}` | `{short}` |\n"));
     }
@@ -348,6 +374,36 @@ mod tests {
         assert!(names.contains(&"foo_free"));
         assert!(!names.contains(&"foo_write"), "驱动入口不属于 init/free 族");
         assert_eq!(names.iter().filter(|n| **n == "foo_new").count(), 1);
+    }
+
+/// 2026-11-26 复核：不能只取前 24 条（真链会被截断），宏名要排除，释放族排最后。
+    #[test]
+    fn render_chain_does_not_truncate_real_chains() {
+        let mut headers = vec![(
+            "/x/include/foo.h".to_string(),
+            "void foo_free(Foo*);\nvoid foo_write(Foo*);\n# define FOO_HEAD_INIT {0}\n".to_string(),
+        )];
+        let mut body = String::new();
+        for i in 0..30 {
+            body.push_str(&format!("Foo *foo_new_{i}(int);\n"));
+        }
+        body.push_str("void foo_set_callbacks(Foo*, Cb*);\n");
+        headers.push(("/x/include/bar.h".to_string(), body));
+        let chain = extract_chain(&headers);
+        assert!(
+            !chain.iter().any(|(n, _, _)| n == "FOO_HEAD_INIT"),
+            "宏名不能进契约链：{chain:?}"
+        );
+        let rendered = render_chain(&chain).expect("有链");
+        for i in [0usize, 15, 29] {
+            assert!(
+                rendered.contains(&format!("foo_new_{i}")),
+                "第 {i} 条被截断：cap 太小"
+            );
+        }
+        let free_pos = rendered.find("foo_free").unwrap_or(usize::MAX);
+        let new_pos = rendered.find("foo_new_0").unwrap_or(0);
+        assert!(new_pos < free_pos, "释放族必须排在创建族之后");
     }
 
     #[test]
