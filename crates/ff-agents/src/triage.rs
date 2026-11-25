@@ -1038,7 +1038,79 @@ pub fn crash_is_harness_defect(log: &str) -> Option<String> {
             }
         }
     }
+    // **对象归属**（2026-11-26 复核）：`stack-use-after-scope` / `stack-buffer-*` 会打印
+    // `Address … located in stack of thread T0 … in frame #N <path>` —— 这是**对象所有者**
+    // 的栈帧，不是使用点。使用点在库内、对象属于 harness 栈帧，就是 harness 生命周期缺陷
+    //（vim r1 第 4 路：`VTermScreenCallbacks cbs` 声明在块内，使用点在 libvterm）。
+    // 旧实现没有这一路，所以这种"帧全在库内"的 harness 缺陷永远判不出来。
+    if log.contains("stack-use-after-scope")
+        || log.contains("stack-buffer-overflow")
+        || log.contains("stack-buffer-underflow")
+    {
+        if let Some(owner) = frame_after_marker(log, &["located in stack of thread", "in frame #"]) {
+            if is_harness_path(&owner) {
+                return Some(owner);
+            }
+        }
+        // 有的版本只写 `Address ... is located in stack of thread`，用更宽的标记兜底。
+        if let Some(owner) = frame_after_marker(log, &["is located in stack"]) {
+            if is_harness_path(&owner) {
+                return Some(owner);
+            }
+        }
+    }
+    // MSan 的 origin：`Uninitialized value was created by an allocation of 'x' in the stack
+    // frame of ...`；对象在 harness 栈上、使用在库内 → harness 缺陷。
+    if log.contains("Uninitialized value was created by") {
+        if let Some(owner) = frame_after_marker(log, &["Uninitialized value was created by"]) {
+            if is_harness_path(&owner) {
+                return Some(owner);
+            }
+        }
+    }
     None
+}
+
+/// 从某个标记之后的若干行里取第一个用户帧（`path.c:line` 形式的 token）。
+///
+/// 用于 ASan 的 `located in stack of thread`（对象所有者）与 MSan 的
+/// `Uninitialized value was created by`（origin）——两者语法同构：
+/// 标记行之后是 `#N 0x... in <fn> <path>:<line>`。
+fn frame_after_marker(log: &str, markers: &[&str]) -> Option<String> {
+    let mut armed = false;
+    for line in log.lines() {
+        if !armed && markers.iter().any(|m| line.contains(m)) {
+            armed = true;
+            // 标记行本身可能就带帧（`… in frame #3 /path/x.c:12`），先就地试一次。
+            if let Some(f) = source_token(line) {
+                return Some(f);
+            }
+            continue;
+        }
+        if armed {
+            if let Some(f) = source_token(line) {
+                return Some(f);
+            }
+            if line.trim().is_empty() {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// 从一行里取第一个 `*.c:行` / `*.cc:行` / `*.cpp:行` / `*.rs:行` token。
+fn source_token(line: &str) -> Option<String> {
+    line.split_whitespace().find_map(|w| {
+        let t = w.trim_matches(|c: char| c == ',' || c == ')' || c == ';');
+        if (t.contains(".c:") || t.contains(".cc:") || t.contains(".cpp:") || t.contains(".rs:"))
+            && t.rsplit(':').next().map(|n| n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
+        {
+            Some(t.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 /// 从 ASan 报告的 `freed by thread ... #N` 段里取第一个用户帧。
@@ -2164,5 +2236,43 @@ mod tests {
         let t: Triage = serde_json::from_str(json).expect("old json");
         assert_eq!(t.attribution.kind, AttributionKind::Unknown);
         assert_eq!(t.attribution.oracle, None);
+    }
+}
+
+/// 2026-11-26 复核：对象归属帧（`located in stack of thread`）必须能把
+/// "使用点在库内、对象属于 harness 栈帧"的崩溃判成 harness 缺陷。
+#[cfg(test)]
+mod object_owner_tests {
+    use super::*;
+
+    #[test]
+    fn stack_use_after_scope_with_harness_owner_is_harness_defect() {
+        let log = "==1==ERROR: AddressSanitizer: stack-use-after-scope on address 0x7ffe\n\
+                   READ of size 8 at 0x7ffe thread T0\n\
+                   #0 0x4d1a2b in vterm_screen_get_state /src/libvterm/src/screen.c:425:3\n\
+                   #1 0x4d3c4d in harness_inner /run/harnesses/harness_0004.c:120:5\n\
+                   Address 0x7ffe is located in stack of thread T0 at offset 32 in frame\n\
+                   #0 0x4d556f in LLVMFuzzerTestOneInput /run/harnesses/harness_0004.c:31:1\n";
+        let who = crash_is_harness_defect(log).expect("应判成 harness 缺陷");
+        assert!(who.contains("harness_0004.c"), "{who}");
+    }
+
+    #[test]
+    fn stack_use_after_scope_without_harness_owner_is_not_blamed() {
+        let log = "==1==ERROR: AddressSanitizer: stack-use-after-scope on address 0x7ffe\n\
+                   #0 0x4d1a2b in foo_use /src/foo/state.c:340:2\n\
+                   Address 0x7ffe is located in stack of thread T0 at offset 32 in frame\n\
+                   #0 0x4d556f in foo_inner /src/foo/parse.c:88:9\n";
+        assert!(crash_is_harness_defect(log).is_none());
+    }
+
+    #[test]
+    fn msan_origin_in_harness_counts_as_harness_defect() {
+        let log = "==1==WARNING: MemorySanitizer: use-of-uninitialized-value\n\
+                   #0 0x4d1a2b in foo_use /src/foo/state.c:10:1\n\
+                   Uninitialized value was created by an allocation of 'buf' in the stack frame\n\
+                   #0 0x4d556f in LLVMFuzzerTestOneInput /run/harnesses/harness_0009.c:44:1\n";
+        let who = crash_is_harness_defect(log).expect("origin 在 harness");
+        assert!(who.contains("harness_0009.c"), "{who}");
     }
 }

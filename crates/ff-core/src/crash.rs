@@ -12,6 +12,12 @@ use std::fmt;
 pub enum MemoryFault {
     HeapBufferOverflow,
     StackBufferOverflow,
+    /// 使用点与对象生命周期错位（对象在 harness 的栈帧里，使用点在其作用域外）。
+    /// 2026-11-26 复核：这一类原本落到 `Unknown`，于是"不算硬证据"的原因是错的；
+    /// 它的对象归属帧（`located in stack of thread`）能直接判 harness 缺陷。
+    StackUseAfterScope,
+    /// 向下越界（与 `stack-buffer-overflow` 对称）。
+    StackBufferUnderflow,
     GlobalBufferOverflow,
     /// 落在同一分配对象内部的越界——ASan 默认**不报**，需要 `detect_container_overflow`
     IntraObjectOverflow,
@@ -43,6 +49,8 @@ impl MemoryFault {
         let table: &[(&str, MemoryFault)] = &[
             ("heap-buffer-overflow", MemoryFault::HeapBufferOverflow),
             ("stack-buffer-overflow", MemoryFault::StackBufferOverflow),
+            ("stack-use-after-scope", MemoryFault::StackUseAfterScope),
+            ("stack-buffer-underflow", MemoryFault::StackBufferUnderflow),
             ("global-buffer-overflow", MemoryFault::GlobalBufferOverflow),
             ("intra-object-overflow", MemoryFault::IntraObjectOverflow),
             ("heap-use-after-free", MemoryFault::UseAfterFree),
@@ -64,6 +72,8 @@ impl MemoryFault {
         match self {
             MemoryFault::HeapBufferOverflow => "heap-buffer-overflow",
             MemoryFault::StackBufferOverflow => "stack-buffer-overflow",
+            MemoryFault::StackUseAfterScope => "stack-use-after-scope",
+            MemoryFault::StackBufferUnderflow => "stack-buffer-underflow",
             MemoryFault::GlobalBufferOverflow => "global-buffer-overflow",
             MemoryFault::IntraObjectOverflow => "intra-object-overflow",
             MemoryFault::UseAfterFree => "use-after-free",

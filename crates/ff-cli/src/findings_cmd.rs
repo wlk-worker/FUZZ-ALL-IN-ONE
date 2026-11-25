@@ -451,6 +451,11 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
+    } else if reproducible && triage_meta.attribution_kind.as_deref() == Some("harness-violation") {
+        // **harness 契约违约单独一档**（2026-11-26）：语义归因已经说是 harness 自己的
+        // 问题（缺 init/callbacks、手搓全局、对象生命周期错位……），即使 sanitizer
+        // 证据带类型也不再进 confirmed；artifact / anchor / repro 全部保留，人工可推翻。
+        FindingTriage::HarnessContract
     } else if reproducible && crate_frame_in_src && verdict == "library-bug" {
         // **可复现 + 崩在库帧 + triage 判 library-bug，但证据类型不够硬**
         // → 落 `NeedsManualTriage`，不是 `Candidate`（2026-11-19 评审）。

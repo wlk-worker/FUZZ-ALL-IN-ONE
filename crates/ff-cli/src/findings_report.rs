@@ -31,6 +31,10 @@ enum Bucket {
     /// 也没有释放后使用，库随后还会校验并返回 Invalid_input。
     /// 它不能和 ASan 内存错误混在同一栏里，否则报告会谎报内存破坏。
     Ub,
+    /// **harness 契约违约**（2026-11-26）：崩溃真实存在、可复现，但触发前提是
+    /// harness 没按库的使用契约（缺 init/callbacks、手搓全局、对象生命周期错位）。
+    /// 它不是库漏洞，也不能静默丢掉——evidence / repro 原样保留，只是不进 headline。
+    HarnessContract,
     Suspected,
 }
 
@@ -64,6 +68,7 @@ fn group_key(h: &Hit) -> (Bucket, bool, String) {
         "confirmed" | "confirmed-injected" if !h.ub_kind.is_empty() => Bucket::Ub,
         "confirmed" | "confirmed-injected" => Bucket::Confirmed,
         "confirmed-dos" => Bucket::Dos,
+        "harness-contract" => Bucket::HarnessContract,
         _ => Bucket::Suspected,
     };
     let injected = h.triage == "confirmed-injected";
@@ -308,6 +313,10 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     let ub: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Ub).collect();
     let dos: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Dos).collect();
     let suspected: Vec<&Group> = groups.iter().filter(|g| g.bucket == Bucket::Suspected).collect();
+    let harness_contract: Vec<&Group> = groups
+        .iter()
+        .filter(|g| g.bucket == Bucket::HarnessContract)
+        .collect();
     let crate_name = groups
         .iter()
         .flat_map(|g| g.hits.iter())
@@ -331,7 +340,7 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     ));
     out.push_str(&format!("- 来源：`{}`\n", base.display()));
     out.push_str(&format!(
-        "- 已确认的内存安全缺陷（E0/E1：可复现 + sanitizer 硬证据；**可达性与影响未证**）：**{}** 条（{} 次命中{}）\n\
+        "- 已确认的内存安全缺陷（E0/E1：可复现 + **带类型**的 sanitizer 硬证据）：**{}** 条（{} 次命中{}）\n\
          - 确定性 UB（非内存安全：UBSan 检查报告；**不影响内存安全，需人工定级**）：**{}** 条（{} 次命中）\n\
          - DoS（发布版可达的确定性崩溃，需人工核对责任归属）：**{}** 条（{} 次命中）\n\
          - 疑似（证据不足或非确定性，需人工判断）：**{}** 条（{} 次命中，按源码位置合并）\n",
@@ -413,6 +422,13 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     section("二、确定性 UB（非内存安全，需人工定级）", &ub, "（无）");
     section("三、可复现的 DoS（暴露面与查重待人工）", &dos, "（无）");
     section("四、疑似漏洞（需人工判断）", &suspected, "（无）");
+    // **契约违约单独一档**（2026-11-26）：降档不删除——artifact/anchor/repro 全部保留，
+    // 人工复核可以逐条推翻；但默认不计入 headline，避免把"harness 用错库"写成库漏洞。
+    section(
+        "五、harness 契约违约（非库漏洞，不参与查重；证据与复现保留）",
+        &harness_contract,
+        "（无）",
+    );
     // **资源类证据必须有消费者**（2026-11-23 审计 P7）：`resource_artifacts.json`
     // 之前只有写者没有读者 → 盘上的 timeout-*/oom-* 永远不会出现在报告里，
     // "DoS 栏恒 0"不是没抓到，是没人读。
@@ -742,5 +758,42 @@ mod tests {
         assert!(b.join("findings-report.md").is_file());
         let md = std::fs::read_to_string(b.join("findings-report.md")).expect("md");
         assert!(md.contains("疑似（证据不足或非确定性，需人工判断）：**1** 条"), "{md}");
+    }
+}
+
+/// 2026-11-26：契约违约必须单独成栏（降档不删除）。
+#[cfg(test)]
+mod harness_contract_bucket_tests {
+    use super::*;
+
+    fn mk(triage: &str, anchor: &str) -> serde_json::Value {
+        serde_json::json!({
+            "triage": triage,
+            "evidence_kind": "sanitizer",
+            "ub_kind": "",
+            "api_impl": anchor,
+            "trigger_input": {"path": "/x/a"},
+            "expected_vs_actual": "boom",
+            "repro_command": "/bin/h /x/a",
+            "replays": [{"stack_top": anchor}],
+        })
+    }
+
+    #[test]
+    fn harness_contract_has_its_own_section_and_stays_out_of_headline() {
+        let groups = group(vec![
+            hit_of(1, &mk("harness-contract", "src/glue.c:1615")),
+            hit_of(1, &mk("confirmed", "src/lib.c:10")),
+        ]);
+        let md = render(std::path::Path::new("/base"), &groups);
+        assert!(md.contains("## 五、harness 契约违约"), "{md}");
+        assert!(md.contains("src/glue.c:1615"), "证据必须保留：{md}");
+        // headline 的确认条数不能把契约项算进去
+        assert!(md.contains("已确认的内存安全缺陷（E0/E1：可复现 + **带类型**的 sanitizer 硬证据）"));
+        let confirmed_line = md
+            .lines()
+            .find(|l| l.contains("已确认的内存安全缺陷"))
+            .unwrap_or("");
+        assert!(confirmed_line.contains("**1** 条"), "confirm 只数真漏洞：{confirmed_line}");
     }
 }

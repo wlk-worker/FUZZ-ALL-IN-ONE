@@ -884,6 +884,10 @@ impl Gate {
         }
         r.smoke = Some(report.clone());
         r.updated_at_unix = now_unix();
+        // **smoke × 模型主张对撞**（2026-11-26）：模型在 reasoning 里写的
+        // "这是 harness 缺陷/前置条件缺失"过去没有任何读者；这里在拿到 smoke
+        // 结果后补一次机械对撞，写进 `state/reasoning.jsonl` 的 `smoke_check` 记录。
+        crate::reasoning::append_smoke_check(&self.out, id, report.execs, report.crashes);
         store.save(&r)
     }
 }

@@ -5091,6 +5091,112 @@ impl RoundDispatcher {
     ///
     /// **任何"测不了"都必须留 WARN**（评审 H2）：相对路径、文件不存在、`nm` 缺失
     /// 或非 0 退出，静默 `continue` 会让闸门以"体检通过"的姿态空转。
+    /// 上一版 harness 的 smoke 回执（机器判的，不是模型猜的）。
+    ///
+    /// 把 `precondition_suspect` 从日志里的一个 WARN 变成下一轮的**硬指标**：
+    /// "重跑 smoke 后 crashes == 0"。这是最便宜的一处闭环（gate 已经在算）。
+    fn smoke_receipt_note(&self, id: &str) -> String {
+        let Some(base) = self.ctx.env.root().parent() else {
+            return String::new();
+        };
+        let n = self.round_number();
+        if n <= 1 {
+            return String::new();
+        }
+        let p = base
+            .join(format!("r{}", n - 1))
+            .join("gate")
+            .join(format!("{id}.json"));
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            return String::new();
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return String::new();
+        };
+        let Some(smoke) = v.get("smoke") else {
+            return String::new();
+        };
+        let execs = smoke.get("execs").and_then(|x| x.as_u64());
+        let crashes = smoke.get("crashes").and_then(|x| x.as_u64()).unwrap_or(0);
+        let exit = smoke.get("exit").and_then(|x| x.as_i64());
+        let reason = smoke.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+        if reason.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\n## 上一版体检回执（机器判的，不是模型猜的）\n\
+             上一版 `harness_{id}` 的 smoke：execs={execs:?}、crashes={crashes}、exit={exit:?}。\n\
+             判定：**{reason}**\n\
+             含义：崩在极少量执行内且崩溃帧在库内 → 更像「前置条件没建立」，不是库漏洞。\n\
+             本路本轮**唯一硬指标**：重跑 smoke 后 `crashes == 0`（execs 不设上限）。\n\
+             禁止：不要为这个锚点加调用/加输入/加 oracle；不要把它写进「本路主目标」。\n"
+        )
+    }
+
+    /// 逐个校验本轮 harness 的 `CONTRACT` 块，写 `state/contract_check.json`。
+    ///
+    /// **只标注、不拦 campaign**（2026-11-26）：一个误杀 = 一整路作废，代价远大
+    /// 于"契约块缺失"本身；标注会进 reasoning/报告，供人工与下一轮提示词使用。
+    fn validate_harness_contracts(&self) {
+        let root = self.ctx.env.root();
+        let hdir = root.join("harnesses");
+        let Ok(rd) = std::fs::read_dir(&hdir) else {
+            return;
+        };
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("harness_") {
+                continue;
+            }
+            let id = name
+                .trim_start_matches("harness_")
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            match crate::contract::validate_contract_block(&text) {
+                Ok(c) => {
+                    if let Some(f) = &c.faked_state {
+                        tracing::warn!(
+                            harness = %id,
+                            faked = %f,
+                            "CONTRACT 声明了 FAKED_STATE：该 harness 的崩溃不计 confirmed"
+                        );
+                    }
+                    rows.push(serde_json::json!({
+                        "harness": id,
+                        "ok": true,
+                        "init": c.init.len(),
+                        "drive": c.drive,
+                        "faked_state": c.faked_state,
+                    }));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        harness = %id,
+                        error = %err,
+                        "CONTRACT 校验失败（只标注，不拦 campaign）"
+                    );
+                    rows.push(serde_json::json!({"harness": id, "ok": false, "error": err}));
+                }
+            }
+        }
+        let path = root.join("state/contract_check.json");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({"checks": rows})).unwrap_or_default(),
+        );
+        tracing::info!(count = rows.len(), path = %path.display(), "CONTRACT 校验已落盘");
+    }
+
     /// 本轮实际规划的槽位数（降 K 后的）—— 供 gate 的"按槽放权"使用。
     ///
     /// 2026-11-25 专家复核 B2：原来用 `self.cfg.k`（请求值），降 K 后自由槽数量算错。
@@ -6157,7 +6263,7 @@ impl RoundDispatcher {
 「每份都要」这类复数说法，一律按「你这一路 / 你这一个 harness」理解；
 它列的 API 优先级只是建议，只作用于你这一路，不构成限制。
 
-## 硬约束（system「硬性要求」1–4 继续有效，这里只补它没写的）
+## 硬约束（本段与 system「硬性要求」**并列**；冲突时以本段为准，编号不互相引用）
 1. **编译通过 + 三条自检运行**：收尾前必须让 `compile_and_check_harness(\"{id}\")` 成功，
    **并且**用 `bash` 在本会话里跑出三条运行记录，每条都要 `exit=0` 且贴出 `#N ... execs=` 行：
    ①空输入（`-runs=1` 无参）②全字节区间输入（自己生成 0x00–0xff 的一段）③≥128 字节随机输入。
@@ -7364,6 +7470,24 @@ impl RoundDispatcher {
             } else {
                 task.to_string()
             };
+            // **库契约注入**（2026-11-26，generic）：从公开头文件抽 init/free 族，
+            // 连同"崩溃合法性三判据"一起给模型——不再让每路自己重新推导 init 链。
+            let contract_note = if lang_ext == "c" {
+                let headers = crate::contract::header_texts(&self.ctx.src);
+                let chain = crate::contract::extract_chain(&headers);
+                let mut note = String::from("\n\n");
+                if let Some(table) = crate::contract::render_chain(&chain) {
+                    note.push_str(&table);
+                    note.push('\n');
+                }
+                note.push_str(crate::contract::prompt_rules());
+                note
+            } else {
+                String::new()
+            };
+            // **上一版 smoke 回执**（机器判的，不是模型猜的）：把 gate 的
+            // precondition_suspect 变成下一轮的硬指标，而不是只躺在日志里。
+            let smoke_note = self.smoke_receipt_note(&id);
             let tail_text = Self::SLOT_TASK_TAIL.replace(
                 "{evidence}",
                 if guidances.is_empty() {
@@ -7373,7 +7497,7 @@ impl RoundDispatcher {
                 },
             );
             let task = format!(
-                "{scope}{elite_note}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
+                "{scope}{elite_note}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}{contract_note}{smoke_note}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
                 elite_note = elite_note,
                 tail = tail_text
             );
@@ -12681,6 +12805,7 @@ impl SubAgentRunner for RoundDispatcher {
                 match r {
                     Ok(v) => {
                         tracing::info!(step = "dispatch:harness:end", "派活结束");
+                        self.validate_harness_contracts();
                         v
                     }
                     Err(_) => {

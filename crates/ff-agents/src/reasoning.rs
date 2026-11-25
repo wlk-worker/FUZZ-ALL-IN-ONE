@@ -278,6 +278,77 @@ pub fn render_digest(rows: &[EpochReasoning], outcome: &str) -> String {
     out
 }
 
+/// 把"模型的主张"与"机器观测到的 smoke"对撞，追加一条 `kind:"smoke_check"` 记录。
+///
+/// 2026-11-26 复核：`contradictions()` 的三个 smoke 检测器在生产路径上永远为假，
+/// 因为 `EpochReasoning::build` 拿不到 smoke。这里在 smoke 出结果之后补一次对撞，
+/// 让"模型自己写出根因"这件事真正进入机器可读的账本。
+pub fn append_smoke_check(
+    round_dir: &std::path::Path,
+    harness_id: &str,
+    execs: Option<u64>,
+    crashes: u64,
+) {
+    let path = round_dir.join("state/reasoning.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut last_text = String::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("harness_id").and_then(|x| x.as_str()) != Some(harness_id) {
+            continue;
+        }
+        if v.get("kind").and_then(|x| x.as_str()) != Some("epoch") {
+            continue;
+        }
+        let mut t = String::new();
+        for k in ["reasoning", "thought", "action_text"] {
+            if let Some(x) = v.get(k).and_then(|x| x.as_str()) {
+                t.push_str(x);
+                t.push(' ');
+            }
+        }
+        if !t.trim().is_empty() {
+            last_text = t;
+        }
+    }
+    if last_text.is_empty() {
+        return;
+    }
+    let claims = classify_claims(&last_text);
+    let contradictions = contradictions(&claims, crashes, execs.unwrap_or(0), true, 0);
+    let record = serde_json::json!({
+        "schema": "reasoning_v1",
+        "kind": "smoke_check",
+        "harness_id": harness_id,
+        "smoke_execs": execs,
+        "smoke_crashes": crashes,
+        "claims": claims,
+        "contradictions": contradictions,
+    });
+    if let Ok(line) = serde_json::to_string(&record) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = f.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+    if !contradictions.is_empty() {
+        tracing::warn!(
+            harness = %harness_id,
+            claims = ?claims,
+            contradictions = ?contradictions,
+            "smoke 与模型主张矛盾（已记账，供报告/下一轮提示词使用）"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +392,37 @@ mod tests {
         let (cut, truncated) = cap_bytes(text, 10);
         assert!(truncated);
         assert!(cut.is_char_boundary(cut.len()));
+    }
+
+    #[test]
+    fn smoke_check_contradicts_claims_after_the_fact() {
+        let d = std::env::temp_dir().join(format!("ffsmoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        let line = serde_json::json!({
+            "schema": "reasoning_v1",
+            "kind": "epoch",
+            "harness_id": "0001",
+            "epoch": 3,
+            "reasoning": "崩溃是 harness 缺陷，自检都 exit=0",
+            "thought": "准备修 cbs 生命周期",
+            "action_text": "write_file",
+            "claims": [],
+        });
+        std::fs::write(
+            d.join("state/reasoning.jsonl"),
+            format!("{}\n", serde_json::to_string(&line).unwrap()),
+        )
+        .unwrap();
+        append_smoke_check(&d, "0001", Some(10), 1);
+        let text = std::fs::read_to_string(d.join("state/reasoning.jsonl")).unwrap();
+        let last = text.lines().last().unwrap();
+        let v: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(v["kind"], "smoke_check");
+        let cs = v["contradictions"].as_array().unwrap();
+        assert!(cs.iter().any(|c| c == "claim_self_test_ok_vs_smoke_crash"), "{cs:?}");
+        assert!(cs.iter().any(|c| c == "crash_before_meaningful_execs"), "{cs:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

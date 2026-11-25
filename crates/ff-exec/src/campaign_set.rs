@@ -369,6 +369,13 @@ pub struct CampaignOutcome {
     pub site_share: f64,
     /// 种子语料自己就崩（首片 0 execs 且已产出 artifact）→ 24 片空转没有意义。
     pub seed_self_crash: bool,
+    /// **首个崩溃 artifact 出现时的累计 execs**（2026-11-26）。
+    ///
+    /// 一个整数就能区分"崩在探索之前"（<1e3，典型是 harness 前置条件缺失）与
+    /// "跑了很多之后才崩"（探索驱动）。旧 schema 只有整槽 execs，无法区分，
+    /// 于是"3 个确认站点 / 3.79M execs"把崩槽的崩溃算进了健康槽的探索量。
+    #[serde(default)]
+    pub execs_at_first_crash: Option<u64>,
     /// `slow-unit-*` 慢输入（不是崩溃，是性能/复杂度信号）。
     ///
     /// 2026-11-22：这类 artifact 原来完全没有读者 —— 而"单输入几十秒"正是
@@ -1540,6 +1547,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     let mut plateau = Plateau::default();
     let mut status = CampaignStatus::Measured;
     let mut seed_self_crash = false;
+    let mut execs_at_first_crash: Option<u64> = None;
     let mut exit_code: Option<i32> = None;
     let mut panic_at: Option<String> = None;
     let mut slices_run = 0u32;
@@ -2120,6 +2128,11 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             }
         }
 
+        // 首次崩溃 artifact 出现时记下当时的累计 execs（探索前 vs 探索后）。
+        if execs_at_first_crash.is_none() && crash_artifacts_in(&spec.artifact_root) > 0 {
+            execs_at_first_crash = Some(execs);
+        }
+
         // **种子自崩冒烟**（2026-11-22 评审）：首片 0 execs 且已产出 artifact，
         // 说明崩在"种子语料自带的输入"上（实测 0004：每片第 1 次执行就崩、
         // 24 片 × 1 exec、预算利用率 0.006）。这不是 fuzz 失败，是**语料/入口问题**，
@@ -2303,6 +2316,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             if total > 0 { top as f64 / total as f64 } else { 0.0 }
         },
         seed_self_crash,
+        execs_at_first_crash,
         slow_units: {
             let mut v: Vec<PathBuf> = std::fs::read_dir(&spec.artifact_root)
                 .map(|rd| {

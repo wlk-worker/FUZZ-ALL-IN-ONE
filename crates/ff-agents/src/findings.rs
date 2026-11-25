@@ -60,6 +60,10 @@ pub enum FindingTriage {
     /// NeedsManualTriage 是"证据充分到必须有人看，但机械判据不敢认"。
     /// **两者都不计入 headline，但都必须在报表里逐条列出。**
     NeedsManualTriage,
+    /// **harness 契约违约**（2026-11-26）：崩溃可复现，但触发前提是 harness 没按库的
+    /// 使用契约（缺 init/callbacks、手搓全局、对象生命周期错位）。它不是库漏洞，
+    /// 但 evidence/artifact/repro 全部保留，单独一档呈现（降档不删除）。
+    HarnessContract,
     /// 可复现但无法定性（例如无 panic 行）。不计入 headline。
     Candidate,
 }
@@ -140,6 +144,7 @@ impl FindingTriage {
             FindingTriage::ConfirmedInjected => "confirmed-injected",
             FindingTriage::ConfirmedDos => "confirmed-dos",
             FindingTriage::NeedsManualTriage => "needs-triage",
+            FindingTriage::HarnessContract => "harness-contract",
             FindingTriage::Candidate => "candidate",
         }
     }
@@ -242,12 +247,31 @@ impl Finding {
             // 这类是**契约违约/加固拦截**，不是内存破坏 → 归 contract-assert。
             || panic_line.contains("Fatal error")
             || panic_line.contains("assertion failed");
+        // **类型擦除修正**（2026-11-26 复核）：旧实现只要文本里出现
+        // `AddressSanitizer` 就写 `sanitizer`，把 `FaultClass::is_hard_evidence()`
+        // 已经判对的「未知类型内存错误（SEGV on unknown address）」又抬回硬证据——
+        // vim r1 的 3 条契约崩溃就是这样被写成 `confirmed` 的。
+        // 现在按 ASan 报告里**说得出类型**才给 `sanitizer`；说不出类型记
+        // `sanitizer-untyped`（不在 HARD_EVIDENCE_KINDS 里 → 最多进"待人工核查"）。
+        let typed_mem = matches!(
+            ff_core::crash::MemoryFault::parse(&panic_line),
+            Some(m)
+                if !matches!(
+                    m,
+                    ff_core::crash::MemoryFault::Unknown
+                        | ff_core::crash::MemoryFault::MemoryLeak
+                )
+        );
         let base_kind = if is_assert {
             "contract-assert"
         } else if panic_line.contains("AddressSanitizer")
             || panic_line.contains("LeakSanitizer")
         {
-            "sanitizer"
+            if typed_mem {
+                "sanitizer"
+            } else {
+                "sanitizer-untyped"
+            }
         } else {
             "signal"
         };
@@ -550,6 +574,8 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
     // needs_triage：可复现 + 崩在库帧，但证据类型不足以判真。
     // **不计入 headline，但必须在报表里逐条列出**（L4 可见性）。
     let mut needs_triage = 0usize;
+    // harness 契约违约：可复现但触发前提是 harness 用错库；单列，不计入 headline。
+    let mut harness_contract = 0usize;
     for p in &findings {
         if let Ok(text) = std::fs::read_to_string(p) {
             if let Ok(f) = serde_json::from_str::<Finding>(&text) {
@@ -562,6 +588,7 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
                     FindingTriage::ConfirmedInjected => injected += 1,
                     FindingTriage::ConfirmedDos => dos += 1,
                     FindingTriage::NeedsManualTriage => needs_triage += 1,
+                    FindingTriage::HarnessContract => harness_contract += 1,
                     FindingTriage::Candidate => candidate += 1,
                 }
             }
