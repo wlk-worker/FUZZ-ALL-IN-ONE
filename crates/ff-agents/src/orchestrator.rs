@@ -5312,7 +5312,10 @@ impl RoundDispatcher {
         // 复用了旧的 ASan-only 库 → `nm | grep -c __ubsan` = 0，
         // 而整轮照样跑完（16 分钟、9 个切片）才发现"UBSan 不见了"。
         // 有产物就校验：插桩没落地 = 这个库不能用来 fuzz，直接失败重来。
-        if matches!(lang, "c" | "cc" | "cpp") && script.is_file() {
+        // **归档已判不自洽时跳过这段校验**（2026-11-25 现场）：这里以"插桩没落地"
+        // 为由硬失败，会在 Builder 拿到修复任务之前就终止 —— vim r1 那次 3 秒失败、
+        // 只写了 marker 却没派 Builder 就是这个原因。归档结论更可执行，交给 Builder。
+        if archive_hint.is_none() && matches!(lang, "c" | "cc" | "cpp") && script.is_file() {
             let lib_exists = std::fs::read_dir(self.ctx.src.join("build"))
                 .map(|rd| {
                     rd.flatten().any(|e| {
