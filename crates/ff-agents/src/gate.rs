@@ -798,6 +798,19 @@ async fn run_smoke(
                     report.execs.unwrap_or(0)
                 )
             };
+        // **前置条件缺失指纹**（2026-11-25 专家复核 B）：`crashes>0` 但 execs 极小，
+        // 说明 harness 还没把库带到"可工作"的状态就崩了（漏 init/callbacks/宿主全局态）。
+        // 这不是库漏洞的证据，放它进 campaign 只会刷 artifact（实测 vim r1：0004 execs=7 /
+        // 0002 execs=2696，每输入必崩，两路一共刷了 3.6 万个 crash 文件）。
+        // 判据保守：execs < 200 且崩溃帧不在 harness 自身（后者已由 harness_defect 处理）。
+        if report.crashes > 0 && report.execs.unwrap_or(0) < 200 && harness_defect.is_none() {
+            report.passed = false;
+            report.reason = format!(
+                "precondition_suspect: 崩在库内但 execs={}（<200）——更像前置条件没满足\
+                 （init/callbacks/宿主全局态），不是可复现的库漏洞；请先补 init 链再重编",
+                report.execs.unwrap_or(0)
+            );
+        }
         }
         Err(e) => {
             report.timed_out = true;

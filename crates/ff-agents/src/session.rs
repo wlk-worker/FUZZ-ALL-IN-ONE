@@ -1396,8 +1396,9 @@ impl AgentSession {
         if ok && self.cfg.allow_exit && self.rejection_reason().is_none() {
             if let Some(ChatMessage::Tool { content, .. }) = self.history.last_mut() {
                 content.push_str(
-                    "\n（门控状态：本轮产物已就绪，现在调用 exit 是合法的。\n \
-                     **请立刻调用 exit 并给出摘要**；继续其它操作会消耗预算且不会被采纳。）",
+                    "\n（门控状态：产物已落盘。exit 前请确认已满足 SLOT_TASK_HEAD 硬约束 1：\n \
+                     用 bash 跑过三条自检（空输入 / 全字节区间 / ≥128 字节随机），都 exit=0 并贴出 execs 行。\n \
+                     只编过没跑过的路会被记 unverified（不计入 K）；崩过的路请在 reason 里写清崩在 harness 还是库。）",
                 );
             }
         }
@@ -1919,9 +1920,10 @@ mod tests {
             SessionOutcome::CompletedForced { epochs: 4 },
             "产物齐后连续 3 次无视邀请应强制收工"
         );
-        // 邀请文案必须真的进过 observation
+        // 邀请文案必须真的进过 observation（2026-11-25：改成"exit 合法 + 三条自检要求"，
+        // 不再无条件催 exit —— 那会把"只编过没跑过"的 harness 推成成功）
         let history = format!("{:?}", s.history());
-        assert!(history.contains("请立刻调用 exit"), "{history}");
+        assert!(history.contains("三条自检"), "{history}");
     }
 
     #[tokio::test]

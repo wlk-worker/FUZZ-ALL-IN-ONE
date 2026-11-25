@@ -499,6 +499,38 @@ impl DirectionSpec {
                 .join(",")
         )
     }
+
+    /// 给**不继承精英**的槽用的补丁指令（2026-11-25 专家复核 B1）。
+    ///
+    /// 旧实现让非 slot0 槽也拿到 `patch_instruction_with` 的正文
+    /// （「保留精英的其它所有操作与常量」），而同一路又收到 `elite_note`
+    /// 「必须从零写」—— 一条提示词里两条相反硬约束。
+    /// 这里给"从零写"的独立措辞：不再提"保留精英"，只约束本方向要打的 API 组。
+    pub fn patch_instruction_scratch_with(&self, keep: impl Fn(&ApiId) -> bool) -> String {
+        let shown: Vec<&ApiId> = self.targets.iter().filter(|t| keep(t)).collect();
+        if shown.is_empty() {
+            return self.direction.patch_instruction();
+        }
+        let targets = shown
+            .iter()
+            .map(|t| format!("`{}`", t.key()))
+            .collect::<Vec<_>>()
+            .join("、");
+        let blockers = self
+            .targets
+            .iter()
+            .map(|t| t.blocker.as_str())
+            .filter(|b| !b.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "这一路**从零写**（不继承任何已有 harness）：本方向要求打到的目标 API 组是 {targets}\
+             （blocker={blockers}）。新增调用必须先满足前置条件（索引/长度先 clamp 到合法范围、\
+             容量与边界先确认）；不要依赖任何「已有操作」——没有父代可保留。"
+        )
+    }
 }
 
 /// 方向指纹：方向标签 + 排序后的 target key（重复指纹 = 重复方向）。
@@ -3179,5 +3211,40 @@ mod similarity_tests {
             Some("Jean Le Feuvre")
         );
         assert_eq!(copyright_holder("no copyright here"), None);
+    }
+}
+
+/// 2026-11-25 专家复核 B1 的回归：非精英槽的指令不能提"保留精英"。
+#[cfg(test)]
+mod scratch_instruction_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_instruction_never_mentions_preserving_the_elite() {
+        let spec = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "f".to_string(),
+            },
+            vec![ApiId::new("io", "T", "f", "src/x.c", true)],
+            vec![],
+        );
+        let text = spec.patch_instruction_scratch_with(|_| true);
+        assert!(text.contains("从零写"), "{text}");
+        assert!(!text.contains("保留精英"), "非精英槽不能承诺保留精英：{text}");
+        assert!(text.contains('f'), "目标 API 必须在正文里：{text}");
+    }
+
+    /// 反之，继承精英的那条路径必须继续承诺"保留其它操作"（两种口径不能互换）。
+    #[test]
+    fn elite_instruction_keeps_the_preserve_wording() {
+        let spec = DirectionSpec::new(
+            Direction::CoverageGap {
+                api: "f".to_string(),
+            },
+            vec![ApiId::new("io", "T", "f", "src/x.c", true)],
+            vec![],
+        );
+        let text = spec.patch_instruction_with(|_| true);
+        assert!(text.contains("保留精英"), "{text}");
     }
 }

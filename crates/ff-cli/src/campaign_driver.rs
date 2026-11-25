@@ -2712,6 +2712,10 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     // 池化需要**全部**候选（不只是最好的那个）才能算独特贡献。
     let mut all_cands: Vec<Cand> = Vec::new();
     let mut empty_slots: Vec<String> = Vec::new();
+    // 覆盖率「未测量」的槽：既不是空转，也不能参与覆盖排序。
+    let mut unknown_slots: Vec<String> = Vec::new();
+    // 崩得极快的槽（execs<200 且 crashes>0）：前置条件嫌疑，不参选。
+    let mut suspect_slots: Vec<String> = Vec::new();
     for line in attr.lines() {
         let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
         if cells.len() < 6 || !cells[1].chars().all(|c| c.is_ascii_digit()) {
@@ -2722,6 +2726,20 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         }
         let id = cells[1].to_string();
         let execs: u64 = cells[3].replace(',', "").trim().parse().unwrap_or(0);
+        // **前置条件嫌疑不参选**（2026-11-25 专家复核 H2）：表头是
+        // `| harness | 状态 | execs | edges | ft | corpus | crashes | plateau |`，
+        // cells[7] = crashes。崩得极快（execs<200 且 crashes>0）说明 harness 没把库
+        // 带到可工作状态，把它当精英会把"必崩基座"复制给下一轮。
+        let crashes: u64 = cells.get(7).map(|c| c.replace(',', "").trim().parse().unwrap_or(0)).unwrap_or(0);
+        if crashes > 0 && execs < 200 {
+            tracing::warn!(
+                harness = %id,
+                execs, crashes,
+                "precondition_suspect：崩得极快，不作为精英候选（更像漏 init/callbacks）"
+            );
+            suspect_slots.push(id.clone());
+            continue;
+        }
         let cov_dir = out.join(format!("fuzzers/fuzzer_{id}/coverage"));
         let hits =
             hit_set_from_structured(&denom_path, &cov_dir.join("profile.json")).unwrap_or_default();
@@ -2735,6 +2753,10 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         let covered_report = covered_from_text(&cov_dir.join("coverage_report.md")).unwrap_or(0);
         // 是否用了 edges 兜底（决定这个 cand 的 covered 是什么量纲）
         let mut covered_is_edges_marker = false;
+        // **"未测量" ≠ "测得 0"**（2026-11-25 专家复核 H3）：`coverage` 是 Option，
+        // harness 崩在第一条 `cov:` 之前时三级来源都不可用。旧实现把它当 0 →
+        // 判空转槽 → 有价值的崩溃证据被丢掉。这里记 `unknown`，不参与覆盖排序也不当 0。
+        let mut covered_unknown = false;
         let covered = if !hits.is_empty() {
             hits.len() as u64
         } else if covered_report > 0 {
@@ -2750,6 +2772,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
                     edges = e,
                     "覆盖率不可用：用 attribution 的 edges 兜底（量纲不同，仅本轮排序，不进棘轮基线）"
                 );
+            } else {
+                covered_unknown = true;
             }
             e
         };
@@ -2771,6 +2795,15 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         };
         // 空转槽：固定分母命中 0 的“成功”槽不参与精英选择（不是有效 K）。
         if covered == 0 {
+            if covered_unknown {
+                // 三级来源都不可用 = 没测出来，不是「覆盖 0」。记录但不判空转槽。
+                tracing::warn!(
+                    harness = %id,
+                    "unknown_coverage：覆盖率三级来源都不可用，不当作 0 覆盖（保留为 unknown，不进排序）"
+                );
+                unknown_slots.push(id.clone());
+                continue;
+            }
             tracing::warn!(harness = %id, "empty_slot：固定分母命中 0，移出精英候选");
             empty_slots.push(id.clone());
             continue;
@@ -2834,6 +2867,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         serde_json::to_vec_pretty(&serde_json::json!({
             "round": round,
             "empty_slots": empty_slots,
+            "unknown_slots": unknown_slots,
+            "suspect_slots": suspect_slots,
         }))
         .unwrap_or_default(),
     );

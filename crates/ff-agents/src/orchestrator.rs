@@ -3432,6 +3432,13 @@ pub fn is_free_slot(round_root: &std::path::Path, id: &str, k: u32) -> bool {
     //   `slot + 2 > 4`  → slot >= 3 → 只放行 0004（最后 1 路）
     //   `slot + 2 >= 4` → slot >= 2 → 放行 0003/0004（最后 2 路，与注释一致）
     // 差一导致 r11 有 3/4 路被 elite_lines_changed 拒，64% token 烧在被拒槽。
+    // **slot0 永不自由**（2026-11-25 专家复核 B2）：slot0 是精英槽，契约是
+    // "精英 + 加深"，若它也自由，K=2 时 append-only 整体失效（历史 bug：k=2 slot0
+    // → `0+2>=2` 为真 → free_slot=true，行保持门与子序列门都不生效）。
+    // k 由调用方传本轮 `planned_k`（不是 cfg.k），否则降 K 后自由槽数量算错。
+    if slot == 0 {
+        return false;
+    }
     k >= 2 && slot + 2 >= k
 }
 
@@ -4934,6 +4941,18 @@ impl RoundDispatcher {
     ///
     /// **任何"测不了"都必须留 WARN**（评审 H2）：相对路径、文件不存在、`nm` 缺失
     /// 或非 0 退出，静默 `continue` 会让闸门以"体检通过"的姿态空转。
+    /// 本轮实际规划的槽位数（降 K 后的）—— 供 gate 的"按槽放权"使用。
+    ///
+    /// 2026-11-25 专家复核 B2：原来用 `self.cfg.k`（请求值），降 K 后自由槽数量算错。
+    fn planned_k_hint(&self) -> u32 {
+        self.specs_by_slot
+            .lock()
+            .ok()
+            .map(|m| m.len() as u32)
+            .filter(|n| *n > 0)
+            .unwrap_or(self.cfg.k)
+    }
+
     fn check_archive_self_contained(&self) -> Result<(), String> {
         const VERDICT_VERSION: u32 = 2;
         let build = self.ctx.src.join("build");
@@ -5989,9 +6008,14 @@ impl RoundDispatcher {
 它列的 API 优先级只是建议，只作用于你这一路，不构成限制。
 
 ## 硬约束（system「硬性要求」1–4 继续有效，这里只补它没写的）
-1. 编译到通过：收尾必须让 `compile_and_check_harness(\"{id}\")` 成功，否则本路记 compile_fail。
+1. **编译通过 + 三条自检运行**：收尾前必须让 `compile_and_check_harness(\"{id}\")` 成功，
+   **并且**用 `bash` 在本会话里跑出三条运行记录，每条都要 `exit=0` 且贴出 `#N ... execs=` 行：
+   ①空输入（`-runs=1` 无参）②全字节区间输入（自己生成 0x00–0xff 的一段）③≥128 字节随机输入。
+   只编过没跑过 → 本路记 `unverified`（不计入 K）；跑了但崩 → 先在 reason 里写清崩在
+   harness 还是库、前置条件缺哪一环，再决定是否 exit。
 2. 别搬文件：沙箱只放行 `SRC/` 与本轮产物目录，`bash cp` 上一轮目录会被拒。{base}
-3. 回报：`exit` 的 reason 写清两件事：①你实际打到的 API 组 ②本 harness 需要的输入形状（文本/结构化/原始字节）。
+3. 回报：`exit` 的 reason 写清三件事：①你实际打到的 API 组 ②本 harness 需要的输入形状
+   （文本/结构化/原始字节）③**前置条件**（库/宿主需要哪些 init 链，一行写全）。
 
 ## 全局任务（编排器书写；按上面的读法折算成本路）
 ";
@@ -6002,7 +6026,7 @@ impl RoundDispatcher {
     /// guidance 只说明"上一轮哪里没打到"，不让 agent 停在清单里。
     const SLOT_TASK_TAIL: &str = "\
 ## 本路主目标：把下面这几条未覆盖分支打掉
-依据在下面「上一轮 guidance」第 1 节的 `file:line:col` 里。做法：
+依据在下面「上一轮 guidance」第 1 节的 `file:line:col` 里。{evidence}
 1. 先 `open`/`goto` 到那几行，看清是什么条件、被谁调用——你能直达，还是只能经由公开入口。
 2. 至少让其中 **2 条**分支真的被执行；做不到的，在 reason 里写「哪一条 + 卡在哪」。
 3. 验证口径：下一轮 coverage 里那几行必须**变绿**才算打到；「程序没崩」不算。
@@ -6012,10 +6036,9 @@ impl RoundDispatcher {
 
 ## 资源卫生（硬要求，违反会让本轮直接作废）
 每一条 `*_reference_*` / `*_get_*` / `*_create*` 返回并交给你的句柄，**必须在同一个
-`LLVMFuzzerTestOneInput` 里释放**：`hb_blob_destroy` / `hb_face_destroy` /
-`hb_font_destroy` / `hb_set_destroy` / `hb_buffer_destroy` / `free` 等，按库自己的契约来。
-依据：LeakSanitizer 会在进程退出时报泄漏，进程以非 0 退出 → 这一片提前结束、整轮只跑一片，
-覆盖直接腰斩。**harness 自己的泄漏不算库漏洞**，只会浪费一整轮。
+`LLVMFuzzerTestOneInput` 里释放**：按该库自己的契约（`*_destroy` / `*_free` / `free`），
+函数名写进 `exit` 的 reason。依据：LeakSanitizer 会在进程退出时报泄漏，进程以非 0 退出
+→ 这一片提前结束、整轮只跑一片，覆盖直接腰斩。**harness 自己的泄漏不算库漏洞**。
 
 ## 参考材料（读了再说；它们只给方向，不限制范围）
 ";
@@ -6500,23 +6523,53 @@ impl RoundDispatcher {
                 reason = %p.reason,
                 "探索决策：换入口"
             );
+        } else {
+            // **清掉上一 attempt 留下的探索槽标记**（2026-11-25 专家复核 H5）：
+            // 同一轮目录被重跑、而本轮没有探索槽时，旧 marker 会让 `is_explore_slot_id`
+            // 继续把那个 id 当探索槽（豁免 append-only + 强制命中目标模块）。
+            let stale = self.ctx.env.root().join("state/explore_slot.json");
+            if stale.is_file() {
+                let _ = std::fs::remove_file(&stale);
+                tracing::info!("本轮没有探索槽：已清掉上一 attempt 的 explore_slot.json");
+            }
+        }
+        // **方向池与槽位预算对齐**（2026-11-25 专家复核 H1/B3）：
+        //   · 有探索槽时槽位预算 = k-1，可消费方向 = k_dirs-1；
+        //   · `plan_direction_specs_with_reach` 恒补满到 want（有精英 = k-1），
+        //     直接喂给 `plan_variants` 会被 `take(wanted)` **静默丢掉**一个方向；
+        //   · `skip_attempted` 删方向后只在全空时补 1 个 → K 会静默 4→2。
+        // 这里统一：先定 k_dirs，再把 dir_specs 截/补到该预算，并记录原因。
+        let k_dirs = if explore_plan.is_some() {
+            k.saturating_sub(1).max(1)
+        } else {
+            k
+        };
+        let want_dirs = if elite_path.is_some() {
+            (k_dirs as usize).saturating_sub(1)
+        } else {
+            k_dirs as usize
+        };
+        let mut dir_notes: Vec<String> = Vec::new();
+        if dir_specs.len() > want_dirs {
+            dir_notes.push(format!(
+                "方向多于槽位 {} → {}（多余方向不派，避免静默浪费）",
+                dir_specs.len(),
+                want_dirs
+            ));
+            dir_specs.truncate(want_dirs);
+        }
+        while dir_specs.len() < want_dirs {
+            let n = dir_specs.len() as u32 + 1;
+            dir_specs.push(fallback_spec(n));
+            dir_notes.push(format!("方向不足，补 fallback-{n}"));
         }
         let (specs, planned_k, dir_reason) = if elite_path.is_some() {
             // 用户要求：饱和的精英当**基础**，但不保留原 harness 到下一轮。
             // 所以 slot 0 也拿一个"加深"方向（在精英已进入的函数里往更深的路径走）。
-            // K=2 + 探索槽时 k_dirs=1，plan_variants 在 k==1 处会早退并丢弃 dir_specs
-            // （evolve.rs:614-625），而 slot0 的 elite_deepen_spec 不带 guidance
-            // → 本轮没有任何槽消费上一轮 guidance → guidance_gain_unmeasured
-            // → K=2 从 R2 起每轮 degraded（审查 agent-16 实测 B/C）。
-            // 修法：k_dirs==1 时让 slot0 直接用 guidance 方向（既从精英出发，又消费 guidance）。
-            // **给探索槽预留一个名额**：否则追加后 specs.len() = k+1 > k_target，
-            // 会触发 k_overflow → driver 判"未分级 degraded" → 整条链在第 2 轮停死
-            // （2026-11-18 代码审查 blocker B1）。
-            let k_dirs = if explore_plan.is_some() {
-                k.saturating_sub(1).max(1)
-            } else {
-                k
-            };
+            // K=2 + 探索槽时 k_dirs=1，`plan_variants` 在 k==1 处早退并丢弃 dir_specs，
+            // 而 slot0 的 elite_deepen_spec 不带 guidance → 本轮没有槽消费上一轮
+            // guidance → guidance_gain_unmeasured → K=2 从 R2 起每轮 degraded
+            // （审查 agent-16 实测 B/C）。修法：k_dirs==1 时让 slot0 直接用 guidance 方向。
             let deepen = if k_dirs == 1 {
                 dir_specs.first().cloned().or_else(|| self.elite_deepen_spec())
             } else {
@@ -6527,11 +6580,6 @@ impl RoundDispatcher {
         } else {
             // 首轮没有精英：slot 0..k 都是独立生成，但方向仍然互斥。
             let mut specs = Vec::new();
-            let k_dirs = if explore_plan.is_some() {
-                k.saturating_sub(1).max(1)
-            } else {
-                k
-            };
             for slot in 0..k_dirs {
                 // 逐槽取方向：1 个真实方向 + 1 个 fallback 也要保留真实方向，
                 // 不能因为 dir_specs.len() < k 就把整批真实方向丢掉。
@@ -6546,6 +6594,12 @@ impl RoundDispatcher {
                 });
             }
             (specs, k_dirs, format!("首轮独立生成 {k_dirs} 路（每路互斥方向）"))
+        };
+        // 方向池的调整（截断/补位）必须进入可观测输出：K 缩水不能没有解释。
+        let dir_reason = if dir_notes.is_empty() {
+            dir_reason
+        } else {
+            format!("{dir_reason}；{}", dir_notes.join("；"))
         };
         // Phase 1：k_actual 只数“新方向”，精英槽不占 K（否则 k_actual-k_effective 恒为 1）。
         // 首轮没有精英时 slot 0 也是新方向，必须计入，否则 k_actual 恒比 k_effective 少 1。
@@ -6586,12 +6640,20 @@ impl RoundDispatcher {
         let k = planned_k;
         if let Ok(mut g) = self.k_plan.lock() {
             let requested = g.0;
+            // **planned_k 必须进 reason**（2026-11-25 专家复核 B3）：原来第二元是
+            // `variants`，请求 K 与实际槽位数不同时报表里看不出来（K 静默 4→2）。
             *g = (
                 requested,
                 variants,
                 format!(
-                    "{}；plan_variants: {}；variants={variants}",
-                    g.2, dir_reason
+                    "{}；plan_variants: {}；variants={variants}；planned_k={planned_k}（requested={requested}）{}",
+                    g.2,
+                    dir_reason,
+                    if planned_k < requested {
+                        " ← K 被收缩（方向池不足或被防重删空）"
+                    } else {
+                        ""
+                    }
                 ),
             );
         }
@@ -6616,7 +6678,9 @@ impl RoundDispatcher {
             let slot = spec.slot;
             let id = format!("{:04}", base + slot);
             // 本槽是不是探索槽：explore_plan 存在且是最后一槽。
-            let is_explore_slot = explore_plan.is_some() && k >= 2 && slot + 1 == k;
+            // 本轮是否有探索槽只看 `explore_plan`（2026-11-25 专家复核 H4）：
+            // 此处 `k` 已是 `planned_k`，`k >= 2` 恒真，是死条件。
+            let is_explore_slot = explore_plan.is_some() && slot + 1 == k;
             if is_explore_slot {
                 let st = self.ctx.env.root().join("state");
                 let _ = std::fs::create_dir_all(&st);
@@ -6734,27 +6798,40 @@ impl RoundDispatcher {
                      只做下面这一个方向的补丁：\n\
                      方向：{dir}\n\
                      \n\
-                     **怎么改（照这个做，别整份重写）**：\n\
-                     1. 已有行**一行都不许删、不许改、不许换顺序**（连注释也算）。\n\
-                     2. 在 `harness()` **之前**、精英已有代码之后新增一个 `static` 函数，例如 `static void deepen_N(const uint8_t *d, size_t n){{...}}`，\n\
-                        里面放这一方向需要的状态构造 + 目标调用；C 的 helper 不接收 `pos`。\n\
-                     3. 在 `harness()` 的**最后一行之前**补一行调用它（`deepen_N(data, size);`）。\n\
-                     4. 只新增这三类代码（`#define ELITE_SPAN`、helper、调用）；编译必需的 include/类型声明也只能新增，已有行一律不动。\n\
-                     {tail_rule}机械检查（不通过会被直接拒绝，不进 campaign）：\n\
-                     - 原文件的调用序列必须是新文件调用序列的**子序列**（删一个调用就判 op_dropped）；\n\
-                     - 去掉注释/空白后必须与原文不同（只改注释判 unchanged）。\n\
-                     硬要求：{requirement}",
+                      **怎么改**（机械判据在下面，照这个做）：\n\
+                      1. 已有 **API 调用**一行都不许删、不许换顺序；只允许**新增**调用。\n\
+                         常量、注释、文件头可以改（换方向/加深常常必须改常量）；但不要整份重写。\n\
+                      2. 在 `harness()` **之前**、精英已有代码之后新增一个 `static` 函数，例如 `static void deepen_N(const uint8_t *d, size_t n){{...}}`，\n\
+                         里面放这一方向需要的状态构造 + 目标调用；C 的 helper 不接收 `pos`。\n\
+                      3. 在 `harness()` 的**最后一行之前**补一行调用它（`deepen_N(data, size);`）。\n\
+                      4. 只新增这三类代码（`#define ELITE_SPAN`、helper、调用）；编译必需的 include/类型声明也只能新增。\n\
+                      {tail_rule}机械检查（不通过会被直接拒绝，不进 campaign）：\n\
+                      - 原文件的调用序列必须是新文件调用序列的**子序列**（删一个调用就判 op_dropped，C 目标同样生效）；\n\
+                      - 去掉注释/空白后必须与原文不同（只改注释判 unchanged）。\n\
+                      硬要求：{requirement}",
                     id = id,
                     dir = dir,
                     requirement = requirement,
                     tail_rule = tail_rule
                 )
             } else if let Some(dir) = spec.direction.as_ref() {
+                // **非精英槽用"从零写"措辞**（2026-11-25 专家复核 B1）：
+                // 旧文本「保留精英的其它所有操作与常量」与同路的 `elite_note`
+                // 「必须从零写」直接相反；"不能是上一轮的逐字节复制"在首轮还是空指。
+                let dir_text = dir.patch_instruction_scratch_with(|a| match &callable {
+                    Some(s) => s.contains(&a.method) || s.contains(&a.key()),
+                    None => true,
+                });
+                let novelty = if elite_path.is_some() {
+                    "硬要求：最终文件不能是上一轮的逐字节复制。"
+                } else {
+                    "硬要求：本路必须与同轮其它路打不同的入口族（重叠会记 api_overlap）。"
+                };
                 format!(
                     "\n\n## 本路方向（硬约束：只改这一个方向）\n方向：{}\n\
-                     只写这一路；不要与其它路共享同一组 API。\n\
-                     硬要求：最终文件不能是上一轮的逐字节复制。",
-                    dir.patch_instruction_with(|a| match &callable { Some(s) => s.contains(&a.method) || s.contains(&a.key()), None => true })
+                     只写这一路；与其它路的入口族重叠会被记录（api_overlap），不阻断但会影响归因。\n\
+                     {}",
+                    dir_text, novelty
                 )
             } else {
                 String::new()
@@ -7141,10 +7218,20 @@ impl RoundDispatcher {
             } else {
                 String::new()
             };
+            // 没有 guidance 时不能假装有（2026-11-25 专家复核）：旧 tail 无条件写
+            // 「依据在下面『上一轮 guidance』第 1 节」，首轮/guidance 缺失时模型会去找不存在的文件。
+            let tail_text = Self::SLOT_TASK_TAIL.replace(
+                "{evidence}",
+                if guidances.is_empty() {
+                    "（本轮没有上一轮 guidance：按下面「全局任务」的优先级挑公开入口，不要找不存在的文件。）"
+                } else {
+                    ""
+                },
+            );
             let task = format!(
                 "{scope}{elite_note}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
                 elite_note = elite_note,
-                tail = Self::SLOT_TASK_TAIL
+                tail = tail_text
             );
             // 精英源码由编排器**预置**到本槽产物位。沙箱（`FileSandbox::resolve_read`）
             // 只放行 `SRC/` 与本轮产物目录，让 agent 自己 `bash cp` 上一轮目录一定失败
@@ -11508,17 +11595,16 @@ impl RoundDispatcher {
                         let Ok(text) = std::fs::read_to_string(&src) else {
                             return true;
                         };
-                        // C 上面已经有更强的"精英行必须原样保留"检查（行保持 ⇒ 子序列），
-                        // 两道门表达同一约束会把排序类变异双杀，C 只留行级那道。
+                        // **C 不再豁免**（2026-11-25 专家复核 B2）：原来这里直接 `true`，
+                        // 于是提示词承诺的"删一个调用就判 op_dropped"在 C 目标上根本不存在。
+                        // 现在 C 与其它语言同口径：精英的调用序列必须是新文件的子序列。
+                        // 剪枝轮（明确允许删已饱和族）仍在上面豁免。
                         let ok = if prune_round {
-                            // 剪枝轮允许删调用（删的是已饱和族，任务里已点名）。
                             tracing::warn!(
                                 step = "gate:op_dropped:prune_allowed",
                                 id = %id0,
                                 "剪枝轮：允许删除调用"
                             );
-                            true
-                        } else if self.ctx.toolbox.lang.source_ext() == "c" {
                             true
                         } else {
                             crate::evolve::is_subsequence(
@@ -11661,8 +11747,18 @@ impl RoundDispatcher {
                         // 不然"换方向"永远过不了 gate —— 模型换方向必然删调用，
                         // 子序列判定也拒，实测只剩探索槽能跑、覆盖掉到 23/8193。
                         let free_slot = is_explore
-                            || is_free_slot(self.ctx.env.root(), id0, self.cfg.k);
-                        let ok = free_slot || seq_ok || lines_ok;
+                            || is_free_slot(self.ctx.env.root(), id0, self.planned_k_hint());
+                        // **硬约束取交集**（2026-11-25 专家复核 B2）：原来 `free_slot || seq_ok || lines_ok`
+                        // 是析取——只要"行文本没变"或"调用是子序列"任一成立就放行，比提示词承诺弱得多。
+                        // 精英槽必须满足**子序列**（调用不删、不乱序）；`lines_ok` 只作观测（模型允许改常量，
+                        // 那是换方向/加深的必要手段，见 2026-11-19 评审 A2）。
+                        let ok = free_slot || seq_ok;
+                        if !free_slot && seq_ok && !lines_ok {
+                            tracing::info!(
+                                id = %id0,
+                                "精英槽：调用序列保持子序列，但行文本有改动（允许：常量/注释可改）"
+                            );
+                        }
                         if free_slot && !lines_ok {
                             tracing::info!(
                                 id = %id0,
@@ -17271,5 +17367,58 @@ mod archive_wiring_tests {
             "只出现一次的符号不能误报：{dups:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// 2026-11-25 专家复核的回归：K 算术、slot0 永不自由、从零写措辞。
+#[cfg(test)]
+mod review_fix_tests_20261125 {
+    use super::*;
+
+    fn api(m: &str) -> crate::evolve::ApiId {
+        crate::evolve::ApiId::new("io", "T", m, "src/x.c", true)
+    }
+
+    fn spec(m: &str) -> crate::evolve::DirectionSpec {
+        crate::evolve::DirectionSpec::new(
+            crate::evolve::Direction::CoverageGap {
+                api: m.to_string(),
+            },
+            vec![api(m)],
+            vec![],
+        )
+    }
+
+    /// 方向被防重删到只剩 1 个时，K 必须显式塌到 2（1 个精英槽 + 1 个变体），
+    /// 而不是静默变成"4 路请求、2 路执行"却无人知晓。
+    #[test]
+    fn k_collapses_to_two_when_only_one_direction_survives() {
+        let (plans, k, reason) = plan_variants("elite", vec![spec("a")], 4, None);
+        assert_eq!(k, 2, "1(slot0) + 1(方向) = 2：{reason}");
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].direction.is_none(), "slot0 是精英槽");
+        assert!(plans[1].direction.is_some());
+    }
+
+    /// 方向充足时 K 必须保持请求值（不被 `take(wanted)` 静默浪费）。
+    #[test]
+    fn k_keeps_requested_value_when_directions_suffice() {
+        let specs = vec![spec("a"), spec("b"), spec("c")];
+        let (plans, k, _) = plan_variants("elite", specs, 4, None);
+        assert_eq!(k, 4);
+        assert_eq!(plans.len(), 4);
+    }
+
+    #[test]
+    fn slot_zero_is_never_a_free_slot() {
+        let root = std::env::temp_dir().join(format!("fffree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        assert!(
+            !is_free_slot(&root, "0001", 2),
+            "slot0 是精英槽，K=2 时也不能自由改写"
+        );
+        assert!(is_free_slot(&root, "0002", 2), "最后一槽可以自由改写");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
