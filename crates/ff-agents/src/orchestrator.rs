@@ -2337,7 +2337,12 @@ pub fn verify_build_artifacts(
         match count("__ubsan") {
             Some(0) => {
                 return Err(
-                    "请求了 UBSan 但产物里 __ubsan 符号数为 0（脚本里的 -fsanitize 很可能没生效）"
+                    "请求了 UBSan 但产物里 __ubsan 符号数为 0。\
+                     说明**真实编译命令里没有 -fsanitize=undefined**：\
+                     常见原因是构建系统把编译参数缓存进了自己的配置产物（configure 结果 / \
+                     `config.mk` / CMakeCache），只改 build.sh 里的变量不会生效；\
+                     也可能是那个变量根本没被传入编译命令。\
+                     请先确认参数的实际来源，再决定是清理配置缓存重跑，还是把 flag 写进真正的编译行。"
                         .to_string(),
                 );
             }
@@ -5271,25 +5276,36 @@ impl RoundDispatcher {
         // 可能**新建出 facts.json** → 仍用旧值 ready=false → 会白派一次
         // Builder（单次成本 20 万~60 万 token，虽然是真钱）。
         let mut ready = script.is_file() && facts.is_file();
-        // **归档不自洽 → 强制重派 Builder 修一次**（2026-11-25 现场验证）：
-        // 闸门能判死（vim r1：2,491 个重复定义），但 `ready` 路径不派 Builder ——
-        // 模型看得懂报错，却没有机会改 build.sh。这里把结论置 hint、把 ready 打回
-        // false，让下面的 Builder 任务带上它。**每轮只允许一次**，避免反复烧 token。
+        // **产物不达标 → 把结论置 hint、ready 打回 false，让 Builder 修一次**
+        // （2026-11-25 现场验证）：直接判死的话，模型看得懂报错却没有机会改 build.sh ——
+        // vim r1 前两轮就是这样 3 秒失败、一次 Builder 都没派。
+        // 这里把**两道门**的结论一起收（归档不自洽 + 插桩没落地），一次交给 Builder；
+        // **每 round 只允许一次**，避免反复烧 token。
         let mut archive_hint: Option<String> = None;
         if script.is_file() && facts.is_file() && matches!(lang, "c" | "cc" | "cpp") {
+            let mut defects: Vec<String> = Vec::new();
             if let Err(e) = self.check_archive_self_contained() {
-                let marker = self.ctx.env.root().join("state/archive_repair_attempted");
+                defects.push(e);
+            }
+            if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
+                // 归档问题更可执行，放前面；插桩问题随后。
+                defects.push(e);
+            }
+            if !defects.is_empty() {
+                let marker = self.ctx.env.root().join("state/build_defect_repair_attempted");
+                let msg = defects.join("\n\n");
                 if marker.is_file() {
                     return Err(format!(
-                        "{e}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该把哪些对象打进归档）"
+                        "{msg}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该改什么）"
                     ));
                 }
                 let _ = std::fs::write(&marker, b"1");
                 tracing::warn!(
-                    gate = "archive",
-                    "归档不自洽：强制重派 Builder 修 build.sh（本 round 只一次）"
+                    gate = "build_defect",
+                    defects = defects.len(),
+                    "产物不达标：强制重派 Builder 修 build.sh（本 round 只一次）"
                 );
-                archive_hint = Some(e);
+                archive_hint = Some(msg);
                 ready = false;
             }
         }
@@ -5358,7 +5374,11 @@ impl RoundDispatcher {
             }
         }
         // 自愈重建可能刚刚补出 facts.json —— 重算，避免白派 Builder（R-A）
-        if script.is_file() && facts.is_file() && !ready {
+        //
+        // **但归档已判不自洽时不能重算**（2026-11-25 现场）：这里把 ready 翻回 true
+        // 会让 `needs_build_script` 为假 → 直接 return Ok → 外层闸门再判死 →
+        // Builder 一次都没被派（vim r1 第三轮就是这样 3 秒失败的）。
+        if script.is_file() && facts.is_file() && !ready && archive_hint.is_none() {
             tracing::info!("自愈重建后 script+facts 均已就绪：重算 ready=false→true，跳过 Builder");
             ready = true;
         }
