@@ -5138,6 +5138,10 @@ impl RoundDispatcher {
     /// **只标注、不拦 campaign**（2026-11-26）：一个误杀 = 一整路作废，代价远大
     /// 于"契约块缺失"本身；标注会进 reasoning/报告，供人工与下一轮提示词使用。
     fn validate_harness_contracts(&self) {
+        // Rust 目标没有 C 契约块；不加守卫会每轮刷 4 条 contract_missing 假告警。
+        if !matches!(self.ctx.toolbox.lang.id(), "c" | "cc" | "cpp") {
+            return;
+        }
         let root = self.ctx.env.root();
         let hdir = root.join("harnesses");
         let Ok(rd) = std::fs::read_dir(&hdir) else {
