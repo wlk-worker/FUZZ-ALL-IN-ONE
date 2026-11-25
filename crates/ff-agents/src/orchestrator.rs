@@ -2119,6 +2119,26 @@ fn dwarf_version_max(lib: &std::path::Path) -> Option<u32> {
     if max == 0 { None } else { Some(max) }
 }
 
+
+/// 归档指纹（大小 + mtime 秒）：用来判"这次重编到底改没改产物"。
+///
+/// 构建系统若把编译参数固化进配置缓存（configure 产物 / `config.mk`），
+/// 改 `build.sh` 再"重编"会是 no-op —— vim r1 实测只花了 0.7 秒，`__ubsan` 仍是 0。
+/// 这里不判"参数在哪"，只判"产物变没变"：没变就不该再拿同一份库继续跑。
+fn ubsan_stamp(src: &std::path::Path) -> Option<(u64, u64)> {
+    let build = src.join("build");
+    let text = std::fs::read_to_string(build.join("facts.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let first = v.get("libs")?.as_array()?.first()?.as_str()?.to_string();
+    let meta = std::fs::metadata(first).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
 pub fn verify_build_artifacts(
     src: &std::path::Path,
     want_ubsan: bool,
@@ -2157,13 +2177,27 @@ pub fn verify_build_artifacts(
     if libs.is_empty() {
         return Err(format!("构建产物里没有 .a/.so（build/ 与 bin/ 下都没有）：{}", build.display()));
     }
-    // 最新优先，其次体积（真正的主库通常最大）
-    libs.sort_by(|a, b| {
-        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
-        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
-        let sa = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
-        let sb = std::fs::metadata(b).map(|m| m.len()).unwrap_or(0);
-        mb.cmp(&ma).then(sb.cmp(&sa))
+    // **校验对象必须与链接对象一致**（2026-11-25 实测）：harness 链接用的是
+    // `facts.json` 的 `libs`，而这里原来自己按 `(mtime,size)` 挑最新最大 ——
+    // gpac-v1 上就出现 "facts 指向 137 MB / `__ubsan`=0 的那份，verify 却选了
+    // 347 MB / `__ubsan`=1285 的那份" → 门禁 PASS，但 harness 链的是没有 UBSan 的库。
+    // 现在：`facts.libs` 排在最前，其余归档只作为后备。
+    let facts_libs: Vec<std::path::PathBuf> = std::fs::read_to_string(build.join("facts.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("libs").and_then(|x| x.as_array()).cloned())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(std::path::PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    libs.sort_by_key(|p| {
+        facts_libs
+            .iter()
+            .position(|x| x == p)
+            .unwrap_or(usize::MAX)
     });
 
     // ② 产物必须**新于**脚本（防"新脚本 + 旧库"这种静默复用）
@@ -4735,9 +4769,16 @@ impl RoundDispatcher {
             if let Some(base) = self.ctx.env.root().parent() {
                 let _ = capability_report(&self.ctx.src, &base.to_path_buf());
             }
-            // 能力可达性门：缺依赖 → 特性被静默关掉 → 必须开轮就喊出来
             for w in capability_gate_warnings(&self.ctx.src) {
                 tracing::warn!(gate = "capability", "{w}");
+            }
+            // **归档自洽性体检**（2026-11-25 vim 实测）：`facts.libs` 里的 `.a` 必须是
+            // "可链接的库单元"。Builder 把 150 个 `.o` 全打包时混进了 5 个测试/入口
+            // 成员，与另外 4 个成员重复定义 2,490 个强符号 → 3/4 路 harness 链接失败，
+            // 唯一活的那路绕开库直接 `#include` 子组件源码（实际 fuzz 的是 vendored 依赖）。
+            // 这一步在**扇出之前**判死，省掉整批 harness token。
+            if let Err(e) = self.check_archive_self_contained() {
+                return Err(e);
             }
             // 构建成功了：之前那次"环境阻塞"已经被解决，删掉记录，别下次又拦。
             let state = self.ctx.env.root().join("state");
@@ -4790,6 +4831,89 @@ impl RoundDispatcher {
             }
         }
         r
+    }
+
+    /// 归档自洽性体检：`facts.json` 的 `libs` 里每个 `.a`，不允许"同一**强**符号
+    /// 被 ≥2 个成员定义"（弱符号不算 —— vim 归档里 `main` 就是 `W`）。
+    ///
+    /// 判据是符号级的，不涉及库名/文件名/目标名；结论按 `(size, mtime)` 缓存在
+    /// `state/archive_verdict.json`，避免每轮对几十 MB 的归档重扫。
+    fn check_archive_self_contained(&self) -> Result<(), String> {
+        let build = self.ctx.src.join("build");
+        let Ok(text) = std::fs::read_to_string(build.join("facts.json")) else {
+            return Ok(());
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Ok(());
+        };
+        let libs: Vec<std::path::PathBuf> = v
+            .get("libs")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stamp_path = self.ctx.env.root().join("state/archive_verdict.json");
+        let cached = std::fs::read_to_string(&stamp_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        for lib in &libs {
+            let Ok(meta) = std::fs::metadata(lib) else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let key = format!("{}:{}:{}", lib.display(), meta.len(), mtime);
+            // 缓存命中且上次判定 ok → 跳过重扫。
+            if let Some(c) = cached.as_ref() {
+                let same = c.get("key").and_then(|x| x.as_str()) == Some(key.as_str());
+                let ok = c.get("ok").and_then(|x| x.as_bool()) == Some(true);
+                if same && ok {
+                    continue;
+                }
+            }
+            let Some(dups) = crate::archive_gate::scan_archive(lib) else {
+                continue;
+            };
+            let body = serde_json::json!({
+                "key": key,
+                "ok": dups.is_empty(),
+                "lib": lib.display().to_string(),
+                "duplicates": dups.len(),
+                "sample": dups.iter().take(5).map(|d| serde_json::json!({
+                    "symbol": d.symbol,
+                    "members": d.members,
+                })).collect::<Vec<_>>(),
+            });
+            if let Some(dir) = stamp_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&stamp_path, serde_json::to_vec_pretty(&body).unwrap_or_default());
+            if !dups.is_empty() {
+                let sample: Vec<String> = dups
+                    .iter()
+                    .take(5)
+                    .map(|d| format!("{}（{} 个成员）", d.symbol, d.members.len()))
+                    .collect();
+                return Err(format!(
+                    "归档自洽性体检失败：{} 里有 {} 个符号被多个成员重复定义，例如 {}。\
+                     说明打包进库的对象里有**非库单元**（测试程序 / 入口程序 / 同一批源码的副本）：\
+                     请让 build.sh 只把被库依赖的 TU 打进归档。归档不是可链接的库单元时，\
+                     harness 链接会失败，或者绕开库去 `#include` 子组件源码 —— 那样 fuzz 的就不是本目标了。",
+                    lib.display(),
+                    dups.len(),
+                    sample.join("、")
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// 跑一次 build.sh，失败时做**确定性自愈**（2026-11-21 某 C/C++ 媒体库 v14 教训）。
@@ -5124,9 +5248,8 @@ impl RoundDispatcher {
             match self.run_build_script_healing(&script, 900).await {
                 Ok(()) if facts.is_file() => {
                     tracing::info!(lang, "自动重跑 build.sh 成功：facts.json 已生成");
-                    if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
-                        tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
-                    }
+                    // 硬失败（2026-11-25）：插桩不全的轮没有证据价值，见 rebuild 分支的说明。
+                    verify_build_artifacts(&self.ctx.src, true, true)?;
                     return Ok(());
                 }
                 Ok(()) => {
@@ -5199,6 +5322,7 @@ impl RoundDispatcher {
                 dirty_collision = dirty_collision,
                 "build.sh 被改写（flock/collision/ubsan），必须重跑才能让产物新于脚本"
             );
+            let stamp_before = ubsan_stamp(&self.ctx.src);
             match self.run_build_script_healing(&script, 1800).await {
                 Ok(()) => {
                     tracing::info!("UBSan 版重编成功");
@@ -5207,9 +5331,22 @@ impl RoundDispatcher {
                     tracing::warn!(error = %e, "UBSan 版重编失败（库可能仍是旧版）");
                 }
             }
-            // 重编后强制校验：插桩必须真的落地
+            // 重编后强制校验：插桩必须真的落地。**失败即硬失败**（2026-11-25 实测）：
+            // 原先只 WARN，于是"没有 __ubsan 的库"照样进 harness 扇出 —— vim r1 就是
+            // 3 路 harness 白烧 110 万 token、8 分钟 fuzz 花在一个 UB 不可见的目标上，
+            // 而且唯一的活路绕开库去 fuzz 了 vendored 依赖。
+            // 先判"这次重编到底改没改产物"：构建系统若把参数固化进配置缓存，重编是 no-op，
+            // 报"删 .o 重编"只会空转（vim 那次 0.7 秒"重编成功"、__ubsan 仍为 0）。
             if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
-                tracing::warn!(error = %e, "重编后校验失败：UBSan 可能仍未生效");
+                let noop = stamp_before.is_some() && stamp_before == ubsan_stamp(&self.ctx.src);
+                let hint = if noop {
+                    "；而且这次重编没有改变产物（大小/时间都没变）——编译参数很可能被构建系统的\
+                     配置缓存固化了（改 build.sh 不生效）。请让 build.sh 在重编前清掉配置缓存，\
+                     或把 -fsanitize=undefined 显式写进真实编译命令。"
+                } else {
+                    ""
+                };
+                return Err(format!("{e}{hint}"));
             }
         }
         if !facts.is_file() {
@@ -5221,9 +5358,8 @@ impl RoundDispatcher {
             if self.run_build_script_healing(&script, 900).await.is_ok() {
                 if facts.is_file() {
                     tracing::info!("补跑成功：facts.json 已生成");
-                    if let Err(e) = verify_build_artifacts(&self.ctx.src, true, true) {
-                        tracing::warn!(error = %e, "构建后置校验失败：插桩可能不完整");
-                    }
+                    // 硬失败（2026-11-25）：插桩不全的轮没有证据价值，见 rebuild 分支的说明。
+                    verify_build_artifacts(&self.ctx.src, true, true)?;
                     return Ok(());
                 }
             }

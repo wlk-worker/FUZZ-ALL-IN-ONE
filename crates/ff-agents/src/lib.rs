@@ -18,6 +18,7 @@
 )]
 
 pub mod api_surface;
+pub mod archive_gate;
 pub mod audit;
 pub mod build_heal;
 pub mod env_guard;

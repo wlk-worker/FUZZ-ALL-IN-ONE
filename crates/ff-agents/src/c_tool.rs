@@ -988,10 +988,35 @@ impl BuildScriptTool {
         if out.success() {
             return Ok(());
         }
+        // **先分类，再归因**（2026-11-25 vim 实测）：探测失败的 stderr 里往往**两种错误混在一起**
+        // （9,411 行 `multiple definition` + 20 行 `undefined reference`），而旧实现只留前
+        // 225 行、且优先按 undefined 归因 → 报"构建脚本漏编源文件"，把真因（归档里混了
+        // 重复成员）藏掉。这里按**原始 stderr**（不截断）分类，且重复定义优先。
+        let stderr = out.stderr_raw().to_string();
+        match crate::archive_gate::classify_link_failure(&stderr) {
+            crate::archive_gate::LinkFailure::DuplicateDefinition { count, sample } => {
+                return Err(format!(
+                    "库不自洽：{} 个符号被多个成员重复定义（例如 {}）。\n\
+                     归档里混进了非库单元（测试/入口程序/同一批源码的副本）——\
+                     请让 build.sh 只把被库依赖的 TU 打进归档；不要把测试或可执行文件的\
+                     目标文件打进去，也不要靠 harness 侧绕开库。\n{stderr}",
+                    count,
+                    sample.join(", ")
+                ));
+            }
+            crate::archive_gate::LinkFailure::MissingLibrary(libs) => {
+                return Err(format!(
+                    "链接器找不到库：{}。若开发包没装，属于**环境准备**（需要人工），\
+                     不要用空桩或 `#include` 源码绕过。\n{stderr}",
+                    libs.join(", ")
+                ));
+            }
+            crate::archive_gate::LinkFailure::UndefinedSymbols(_)
+            | crate::archive_gate::LinkFailure::Other => {}
+        }
         // **未定义符号 → 补系统库**（2026-11-23 某 C 多媒体库实测，接上之前从未被调用的解析器）：
         // `config.mak` 里其实写着 `-lssl -lcrypto`，只是 facts.json 没抄。
         // 这类"外部库缺失"可机械判定，不该让 LLM 写空桩糊过去。
-        let stderr = out.render();
         let syms = crate::link_resolve::undefined_symbols(&stderr);
         if !syms.is_empty() {
             let add = crate::link_resolve::resolve(&syms, &facts.link_flags);
