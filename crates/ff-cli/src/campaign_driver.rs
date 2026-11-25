@@ -3611,9 +3611,12 @@ fn hit_set_from_structured(
         serde_json::from_str(&std::fs::read_to_string(profile_path).ok()?).ok()?;
     // **量纲守卫**（2026-11-25）：`json_v1` 的键是 (file,line,col)、`lcov_v1` 是
     // (file,line,block)。形状相同、语义不同，混用会把交集算成 0 或错值。
+    // **严格相等才放行**（2026-11-25 复核 B3）：旧分母没有 `key_kind`，
+    // 旧实现"任一侧为空就放行"正好在最需要拦的迁移路径上失效。
+    // 两边都空 = 都是旧 json 口径，仍然允许（历史轮次内部自洽）。
     let denom_kind = denom.get("key_kind").and_then(|k| k.as_str()).unwrap_or("");
     let prof_kind = prof.get("key_kind").and_then(|k| k.as_str()).unwrap_or("");
-    if !denom_kind.is_empty() && !prof_kind.is_empty() && denom_kind != prof_kind {
+    if denom_kind != prof_kind {
         tracing::warn!(
             denom_kind,
             prof_kind,
@@ -5142,4 +5145,62 @@ fn env_digest_of(src: &std::path::Path, build: &std::path::Path) -> String {
         .and_then(|f| f.compiler)
         .unwrap_or_else(|| std::path::PathBuf::from("clang"));
     policy.env_digest(&compiler)
+}
+
+/// 2026-11-25 复核 B3：旧分母（无 key_kind）与新 lcov profile 不得求交集。
+#[cfg(test)]
+mod key_kind_guard_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_denominator_vs_lcov_profile_is_measured_none() {
+        let d = std::env::temp_dir().join(format!("ffkind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // 旧分母：没有 key_kind，键是 (file,line,col)
+        let denom = serde_json::json!({
+            "branches": [["/x/src/a.c", 10, 5]],
+            "functions": ["f"],
+            "sources": ["0001"]
+        });
+        std::fs::write(d.join("denominator.json"), denom.to_string()).unwrap();
+        // 新 profile：lcov 量纲
+        let prof = serde_json::json!({
+            "crate_marker": "/x/src/",
+            "key_kind": "lcov_v1",
+            "functions": [],
+            "branches": [{"function":"f","file":"/x/src/a.c","line":10,"col":0,"count":9,
+                          "true_count":9,"false_count":0}]
+        });
+        std::fs::write(d.join("profile.json"), prof.to_string()).unwrap();
+        assert!(
+            hit_set_from_structured(&d.join("denominator.json"), &d.join("profile.json")).is_none(),
+            "跨量纲必须返回 None（按未测量处理），不能给出一个看起来合理的错数"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn same_kind_intersects_normally() {
+        let d = std::env::temp_dir().join(format!("ffkind2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let denom = serde_json::json!({
+            "key_kind": "lcov_v1",
+            "branches": [["/x/src/a.c", 10, 0]],
+            "functions": [],
+            "sources": ["0001"]
+        });
+        std::fs::write(d.join("denominator.json"), denom.to_string()).unwrap();
+        let prof = serde_json::json!({
+            "key_kind": "lcov_v1",
+            "functions": [],
+            "branches": [{"function":"f","file":"/x/src/a.c","line":10,"col":0,"count":3}]
+        });
+        std::fs::write(d.join("profile.json"), prof.to_string()).unwrap();
+        let hits = hit_set_from_structured(&d.join("denominator.json"), &d.join("profile.json"))
+            .expect("同量纲应当能求交");
+        assert_eq!(hits.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

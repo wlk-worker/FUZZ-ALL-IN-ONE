@@ -1068,15 +1068,26 @@ fn write_transcript(
     // 与 transcript 的区别：这是"可 jq 的时间线"，带门控/邀请次数/主张标签，
     // 让"为什么强杀 / 为什么选这个入口 / 它以为证明了什么"不必翻 68 KB JSON。
     let mut reasoning_file: Option<String> = None;
+    // 2026-11-25 复核：原来漏了 TokenExceeded（"token 上限打断"）、Stopped
+    // （"预算停止"）与 `exited(forced=true)` —— 这三类"提前停"最需要摘要。
     let abnormal = outcome.contains("强制")
         || outcome.contains("耗尽")
         || outcome.contains("失败")
         || outcome.contains("timeout")
-        || outcome.contains("无进展");
+        || outcome.contains("无进展")
+        || outcome.contains("token 上限")
+        || outcome.contains("预算停止")
+        || outcome.contains("forced=true");
     if !reasoning.is_empty() {
         let rdir = out.join("state/reasoning");
         let _ = std::fs::create_dir_all(&rdir);
-        let stem = format!("{}_{:?}_{id}_{}", round, kind, std::process::id());
+        // **必须带毫秒**：同轮同 id 可能跑两次（如 0004 的修复会话），旧命名会覆盖，
+        // 恰好丢掉"为什么强杀"的那条时间线。
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let stem = format!("{}_{:?}_{id}_{}_{ms}", round, kind, std::process::id());
         let rpath = rdir.join(format!("{stem}.jsonl"));
         let mut lines: Vec<String> = Vec::new();
         for r in reasoning {
@@ -1088,7 +1099,7 @@ fn write_transcript(
                 "kind": "epoch",
                 "epoch": r.epoch,
                 "tools": r.tools,
-                "tokens": r.tokens,
+                "tokens_cumulative": r.tokens,
                 "gate_open": r.gate_open,
                 "ignored_invites": r.ignored_invites,
                 "segments_ok": r.segments_ok,
@@ -8882,55 +8893,42 @@ impl RoundDispatcher {
                 }
             }
         }
-        // **reachability 门**（2026-11-25 专家建议）：覆盖率 <1% 或命中文件 <10% 时，
-        // 说明 harness 根本没进目标（vim r1 实测 196/86,145 站点、7/183 文件）。
-        // 这时生成的是"8 万条 gap"的垃圾 guidance，会把方向池彻底污染；
-        // 改为不发方向，只留一条可诊断的告警（下一轮 harness 任务会收到 reachability 提示）。
-        {
-            let (mut total, mut covered) = (0u64, 0u64);
-            let mut files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            let mut hit_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for p in &paths {
-                let Ok(text) = std::fs::read_to_string(p) else {
-                    continue;
-                };
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    continue;
-                };
-                let Some(bs) = v.get("branches").and_then(|b| b.as_array()) else {
-                    continue;
-                };
+        // **按文件的可达性过滤**（2026-11-25 复核，替代原来的全局比值门）：
+        // 全局门（<1% 或命中文件 <10%）会把 xdiff 这种"唯一有信号的模块"
+        // （392/493、命中文件只占 7.9%）连同 1,195 个不可达函数一起扔掉。
+        // 改为：只保留"本 harness 至少命中过一次的文件"里的函数——那些文件至少
+        // 证明接线是通的；一个都没命中才真的说明 harness 没进目标。
+        let mut hit_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for p in &paths {
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if let Some(bs) = v.get("branches").and_then(|b| b.as_array()) {
                 for b in bs {
-                    total += 1;
-                    let f = b.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let c = b.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
-                    if c > 0 {
-                        covered += 1;
-                        hit_files.insert(f.clone());
+                    if b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0 {
+                        if let Some(f) = b.get("file").and_then(|x| x.as_str()) {
+                            hit_files.insert(f.to_string());
+                        }
                     }
-                    files.insert(f);
                 }
             }
-            if total > 0 {
-                let ratio = covered as f64 / total as f64;
-                let file_ratio = if files.is_empty() {
-                    1.0
-                } else {
-                    hit_files.len() as f64 / files.len() as f64
-                };
-                if ratio < 0.01 || file_ratio < 0.10 {
-                    tracing::warn!(
-                        covered,
-                        total,
-                        hit_files = hit_files.len(),
-                        files = files.len(),
-                        ratio = format!("{ratio:.4}"),
-                        file_ratio = format!("{file_ratio:.4}"),
-                        "harness_reachability_low：覆盖率极低，harness 很可能没进目标；                         本轮不发 branch guidance（避免无效 gap 污染方向池）"
-                    );
-                    return Vec::new();
-                }
-            }
+        }
+        // **零命中时不套用过滤**：否则"分支列表为空/还没跑出覆盖"的新目标会被静默
+        // 清空方向（也会把只用 functions 字段的旧 profile 判死）。一旦有命中，就只保留命中文件。
+        let filter_reachable = !hit_files.is_empty();
+        if !filter_reachable {
+            tracing::warn!(
+                "harness_reachability_low：所有 profile 里没有任何分支被命中（harness 可能没进目标）；\
+                 本轮不按文件过滤（退回旧行为）"
+            );
+        } else {
+            tracing::info!(
+                hit_files = hit_files.len(),
+                "reachability：只对已命中文件里的函数发 branch guidance"
+            );
         }
         let mut api: std::collections::BTreeMap<String, ApiId> = std::collections::BTreeMap::new();
         for p in paths {
@@ -8970,6 +8968,11 @@ impl RoundDispatcher {
                 let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let file = f.get("file").and_then(|n| n.as_str()).unwrap_or("");
                 if name.is_empty() || file.is_empty() {
+                    continue;
+                }
+                // 可达性过滤：本 harness 从未命中过的文件里的函数，不当方向靶点
+                //（那是"接线面"问题，不是"边界没走完"）。
+                if filter_reachable && !hit_files.contains(file) {
                     continue;
                 }
                 if name.contains("harness") || !file.contains("/src/") {

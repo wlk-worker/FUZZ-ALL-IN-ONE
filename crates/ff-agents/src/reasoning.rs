@@ -102,7 +102,12 @@ pub fn cap_bytes(text: &str, max: usize) -> (String, bool) {
 pub fn classify_claims(text: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     let has = |needle: &str| text.contains(needle);
-    if has("没有上一轮 guidance") || has("没有具体") || has("占位") || has("等待 observation") {
+    if has("没有上一轮 guidance")
+        || has("没有具体")
+        || has("占位")
+        || has("等待 observation")
+        || has("任务无目标")
+    {
         out.push("no_target");
     }
     if has("公开入口") || has("入口族") || has("选一族") {
@@ -132,6 +137,28 @@ pub fn classify_claims(text: &str) -> Vec<&'static str> {
     out
 }
 
+/// **只依赖会话内证据**的矛盾检测（不碰 smoke）。
+///
+/// 2026-11-25 复核：`build()` 当年把 `smoke_crashes/smoke_execs` 硬传 0，
+/// 于是三个 smoke 检测器在生产路径上**永远为假**。这里拆开：
+/// 会话内能判的（占位任务、重复邀请）在 `build` 里算；smoke 相关的留给
+/// 知道 smoke 结果的调用方（`contradictions`）。
+pub fn contradictions_meta(
+    claims: &[&'static str],
+    gate_open: bool,
+    ignored_invites: u32,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let has = |c: &str| claims.iter().any(|x| *x == c);
+    if has("no_target") && !gate_open {
+        out.push("task_placeholder_no_target");
+    }
+    if ignored_invites >= 2 {
+        out.push("repeated_non_exit_while_gate_open");
+    }
+    out
+}
+
 /// 矛盾检测：把"模型以为的"和"管线实际观测到的"对撞。返回可 `grep` 的标签。
 pub fn contradictions(
     claims: &[&'static str],
@@ -140,7 +167,7 @@ pub fn contradictions(
     gate_open: bool,
     ignored_invites: u32,
 ) -> Vec<&'static str> {
-    let mut out = Vec::new();
+    let mut out = contradictions_meta(claims, gate_open, ignored_invites);
     let has = |c: &str| claims.iter().any(|x| *x == c);
     if has("self_test_ok_claim") && smoke_crashes > 0 {
         out.push("claim_self_test_ok_vs_smoke_crash");
@@ -148,15 +175,9 @@ pub fn contradictions(
     if has("reachable_claim") && smoke_crashes > 0 {
         out.push("claim_reachable_vs_smoke_crash");
     }
-    if has("no_target") && !gate_open {
-        out.push("task_placeholder_no_target");
-    }
     // 崩在第一两个执行里：更像漏 init，而不是"已经验证过"。
     if smoke_crashes > 0 && smoke_execs < 200 {
         out.push("crash_before_meaningful_execs");
-    }
-    if ignored_invites >= 2 {
-        out.push("repeated_non_exit_while_gate_open");
     }
     out
 }
@@ -197,7 +218,7 @@ impl EpochReasoning {
         let (thought, t2) = cap_bytes(&seg.thought, MAX_SEGMENT_BYTES);
         let (action_text, t3) = cap_bytes(&seg.action, MAX_SEGMENT_BYTES);
         let chars = (seg.reasoning.len() + seg.thought.len() + seg.action.len()) as u64;
-        let contradictions = contradictions(&claims, 0, 0, gate_open, ignored_invites);
+        let contradictions = contradictions_meta(&claims, gate_open, ignored_invites);
         Self {
             epoch,
             tools,
@@ -237,8 +258,13 @@ pub fn render_digest(rows: &[EpochReasoning], outcome: &str) -> String {
             r.reasoning.as_str()
         };
         if full {
+            let contra = if r.contradictions.is_empty() {
+                String::new()
+            } else {
+                format!("\n**contradictions**: {:?}\n", r.contradictions)
+            };
             out.push_str(&format!(
-                "## epoch {}（tools={:?} gate={} invites={} claims={:?}）\n\n{}\n\n",
+                "## epoch {}（tools={:?} gate={} invites={} claims={:?}）\n\n{}{contra}\n\n",
                 r.epoch, r.tools, r.gate_open, r.ignored_invites, r.claims, head
             ));
         } else {

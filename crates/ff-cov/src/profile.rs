@@ -404,7 +404,7 @@ impl Denominator {
 > 不是 crate 全量分支（未被任何 harness 链接的代码不计入）。跨轮复用同一份 sha 才可比。\n\n");
         s.push_str("## 单位\n");
         s.push_str(
-            "- **分支站点** = 源码级 `(file, line, column)` 三元组（llvm-cov branch 记录）。\n             - 它**不等于** llvm-cov 的 region 计数：region 会把泛型实例与布尔子式拆开，\
+            "- **分支站点** = `(file, line, X)` 三元组：`key_kind=json_v1` 时 X 是列号，`key_kind=lcov_v1` 时 X 是 lcov 的 block（同一行内的分支区号）。两种口径**不可混用**。\n             - 它**不等于** llvm-cov 的 region 计数：region 会把泛型实例与布尔子式拆开，\
              所以同一个 harness 可能出现 `31/52`（region）与 `20/35`（分支站点）两套归一化。\n",
         );
         s.push_str("\n## 数值\n");
@@ -613,6 +613,7 @@ pub fn parse_lcov_profile(
                 &mut defs,
                 &mut hits,
                 &mut regs,
+                crate_marker,
             );
             file = p.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("FN:") {
@@ -666,7 +667,10 @@ pub fn parse_lcov_profile(
                 true_count: 0,
                 false_count: 0,
             });
-            if br == 0 {
+            // **方向由 2k/2k+1 决定，不是 br==0**（2026-11-25 复核 B1）：
+            // 一行里第 2 个 region 的分支号是 2/3，旧实现把所有 2/3 都算进 false，
+            // 于是 true_count 恒 0（vim 上 23.4% 站点受影响）。
+            if br % 2 == 0 {
                 e.true_count += count;
             } else {
                 e.false_count += count;
@@ -680,6 +684,7 @@ pub fn parse_lcov_profile(
                 &mut defs,
                 &mut hits,
                 &mut regs,
+                crate_marker,
             );
         }
     }
@@ -690,6 +695,7 @@ pub fn parse_lcov_profile(
         &mut defs,
         &mut hits,
         &mut regs,
+        crate_marker,
     );
 
     Ok(CoverageProfile {
@@ -710,13 +716,27 @@ fn flush_lcov_record(
     defs: &mut Vec<(u32, String)>,
     hits: &mut std::collections::BTreeMap<String, u64>,
     regs: &mut std::collections::BTreeMap<(u32, u32), BranchCov>,
+    crate_marker: &str,
 ) {
     if file.is_empty() && defs.is_empty() && regs.is_empty() {
+        return;
+    }
+    // **归属过滤**（2026-11-25 复核）：`parse_export` 会按 crate_marker 过滤，
+    // lcov 路径旧实现没过滤 → `/tmp/rustfuzz-runtime/ffz_guard.c` 与
+    // `/usr/include/python3.10/object.h` 混进分母（vim 实测 24 条分支 / 36 个函数）。
+    if !crate_marker.is_empty() && !file.starts_with(crate_marker) {
+        file.clear();
+        defs.clear();
+        hits.clear();
+        regs.clear();
         return;
     }
     let taken_regs = std::mem::take(regs);
     let mut per_fn: std::collections::BTreeMap<String, (u32, u32, u32)> =
         std::collections::BTreeMap::new(); // name -> (total, covered, untaken)
+    // **FN 顺序不是升序**（实测 vim 135/183 个记录乱序），必须按行号排序后取
+    // "行号最近的前置函数"，不能拿最后发射的那条。
+    defs.sort_by_key(|(l, _)| *l);
     for (_, mut r) in taken_regs {
         let name = defs
             .iter()
@@ -1399,6 +1419,47 @@ BRDA:20,0,1,0\n\
 BRDA:25,1,0,2\n\
 BRDA:25,1,1,7\n\
 end_of_record\n";
+
+    /// 真实 lcov 布局：同一行里第 k 个 region 的分支号是 2k / 2k+1。
+    /// 旧实现用 `br==0` 判方向，会把块 1 的两臂都算进 false（vim 实测 23.4% 站点）。
+    #[test]
+    fn block_branches_use_2k_2k1_direction() {
+        let text = "SF:/x/src/a.c\nFN:3,foo\n\
+BRDA:3,0,0,10\nBRDA:3,0,1,0\n\
+BRDA:3,1,2,0\nBRDA:3,1,3,7\n\
+end_of_record\n";
+        let p = parse_lcov_profile(text, "/x/src/").expect("ok");
+        let b0 = p.branches.iter().find(|b| b.col == 0).expect("block0");
+        assert_eq!((b0.true_count, b0.false_count), (10, 0));
+        let b1 = p.branches.iter().find(|b| b.col == 1).expect("block1");
+        assert_eq!(
+            (b1.true_count, b1.false_count),
+            (0, 7),
+            "块 1 的分支号是 2/3：2=true、3=false，不是 br==0"
+        );
+        assert_eq!(b1.count, 7);
+    }
+
+    /// FN 顺序不保证升序（vim 实测 135/183 个记录乱序），归属必须按行号取最近前置。
+    #[test]
+    fn function_attribution_uses_sorted_defs() {
+        let text = "SF:/x/src/a.c\nFN:30,late\nFN:10,early\n\
+BRDA:12,0,0,1\nBRDA:35,0,0,1\nend_of_record\n";
+        let p = parse_lcov_profile(text, "/x/src/").expect("ok");
+        assert_eq!(p.branches.iter().find(|b| b.line == 12).unwrap().function, "early");
+        assert_eq!(p.branches.iter().find(|b| b.line == 35).unwrap().function, "late");
+    }
+
+    /// crate_marker 过滤：marker 外的文件（如 /usr/include、/tmp 运行时）不进分母。
+    #[test]
+    fn files_outside_crate_marker_are_dropped() {
+        let text = "SF:/x/src/a.c\nFN:1,f\nBRDA:1,0,0,1\nend_of_record\n\
+SF:/usr/include/x.h\nFN:1,g\nBRDA:1,0,0,1\nend_of_record\n";
+        let p = parse_lcov_profile(text, "/x/src/").expect("ok");
+        assert_eq!(p.branches.len(), 1);
+        assert!(p.branches[0].file.starts_with("/x/src/"));
+        assert_eq!(p.functions.len(), 1);
+    }
 
     #[test]
     fn parses_directions_and_grouping() {

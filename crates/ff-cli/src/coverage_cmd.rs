@@ -458,9 +458,14 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     };
     // **量纲守卫**（2026-11-25）：旧分母是 (file,line,col)（json_v1），本轮是
     // (file,line,block)（lcov_v1）。形状一样、语义不同，混着求交集会把 covered 算成 0 或错值。
+    // **旧分母（无 `key_kind`）不能猜成本轮量纲**（2026-11-25 复核 B3）：那等于把
+    // provenance 抹掉，随后的 (file,line,block)×(file,line,col) 会算出一个看起来
+    // 合理的错数。这里标 `unknown_legacy`，让所有下游守卫按"未测量"处理。
     if denominator.key_kind.is_empty() {
-        denominator.key_kind = key_kind.to_string();
-    } else if denominator.key_kind != key_kind {
+        denominator.key_kind = "unknown_legacy".to_string();
+    }
+    let kind_mismatch = denominator.key_kind != key_kind;
+    if kind_mismatch {
         tracing::warn!(
             denom_kind = %denominator.key_kind,
             current_kind = key_kind,
@@ -486,7 +491,14 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     );
 
     for (id, cov_root, profile) in collected {
-        write_report(&cov_root, &profile, &pub_apis, &id, &denominator)?;
+        write_report(
+            &cov_root,
+            &profile,
+            &pub_apis,
+            &id,
+            &denominator,
+            !kind_mismatch,
+        )?;
     }
     Ok(())
 }
@@ -497,22 +509,36 @@ fn write_report(
     pub_apis: &[String],
     id: &str,
     denominator: &ff_cov::profile::Denominator,
+    kind_ok: bool,
 ) -> Result<(), FuzzForgeError> {
     let json_path = cov_root.join("profile.json");
     let body = serde_json::to_vec_pretty(profile).unwrap_or_default();
     std::fs::write(&json_path, body).map_err(|e| FuzzForgeError::io(&json_path, e))?;
 
-    let covered_fixed = denominator.covered_by(profile);
-    let total_fixed = denominator.branch_total();
+    // **量纲不一致时不许给出数字**（复核 B3）：写"未测量"，否则下游
+    // `covered_from_text` 会把这个错数当第二级回退喂给精英选择。
+    let (covered_fixed, total_fixed) = if kind_ok {
+        (denominator.covered_by(profile), denominator.branch_total())
+    } else {
+        (0, 0)
+    };
+    let covered_line = if kind_ok {
+        format!(
+            "- 本 harness 覆盖分支 {covered_fixed}/{total_fixed} ({:.1}%)\n",
+            if total_fixed == 0 {
+                0.0
+            } else {
+                covered_fixed as f32 * 100.0 / total_fixed as f32
+            }
+        )
+    } else {
+        "- 本 harness 覆盖分支：**未测量**（分母量纲 `{}` 与当前 profile 不一致，禁止跨量纲求交集）\n"
+            .replace("{}", &denominator.key_kind)
+    };
     let mut digest = format!(
         "# 六级覆盖摘要\n\n## project（**固定 crate 级分母**，跨 harness 可比）\n\
-         - 本 harness 覆盖分支 {covered_fixed}/{total_fixed} ({:.1}%)\n\
-         - 注意：下面各级的 branch 数字是**本二进制**的实例化结果，只在同一 harness 内可比。\n\n",
-        if total_fixed == 0 {
-            0.0
-        } else {
-            covered_fixed as f32 * 100.0 / total_fixed as f32
-        }
+         {covered_line}\
+         - 注意：下面各级的 branch 数字是**本二进制**的实例化结果，只在同一 harness 内可比。\n\n"
     );
     // D25：digest_md 自带「# 六级覆盖摘要」标题，这里再拼一次会出现重复标题
     let body = profile.digest_md(pub_apis, 12);
@@ -527,8 +553,13 @@ fn write_report(
 
     let (bt, bc) = profile.branch_totals();
     let (ft, fc) = profile.function_totals();
+    let fixed_line = if kind_ok {
+        format!("{covered_fixed}/{total_fixed}")
+    } else {
+        "未测量（量纲不一致）".to_string()
+    };
     let mut md = format!(
-        "# 六级覆盖报告 harness_{id}\n\n- 固定分母：{covered_fixed}/{total_fixed}\n- 本二进制：branch {bc}/{bt}，function {fc}/{ft}\n\n{digest}\n"
+        "# 六级覆盖报告 harness_{id}\n\n- 固定分母：{fixed_line}\n- 本二进制：branch {bc}/{bt}，function {fc}/{ft}\n\n{digest}\n"
     );
     md.push_str("\n## branch 明细（未覆盖，最多 60 条）\n\n");
     for b in profile.branches.iter().filter(|b| b.count == 0).take(60) {

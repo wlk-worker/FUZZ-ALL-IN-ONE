@@ -563,6 +563,26 @@ impl SessionOutcome {
     }
 }
 
+/// 这一 epoch 的非-exit 动作**算不算**"无视收尾邀请"。
+///
+/// 2026-11-25 复核 B2：写文件/改代码/编译/跑 bash 自检都是"在干活"（硬约束 1 就是
+/// 用 bash 跑三条自检）；只读探索（open/find/goto）才算空转。全白名单判据要可单测。
+pub fn counts_as_ignored_invite(tools: &[String]) -> bool {
+    const WORK: &[&str] = &[
+        "write_file",
+        "edit",
+        "patch",
+        "apply_patch",
+        "compile_and_check_harness",
+        "run_and_check_build_script",
+        "bash",
+    ];
+    if tools.is_empty() {
+        return false;
+    }
+    !tools.iter().any(|t| WORK.contains(&t.as_str()))
+}
+
 /// 一次会话的用量账本。必须能写进 report.md。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionStats {
@@ -963,17 +983,13 @@ impl AgentSession {
             // 把 write/patch/compile 也算成无视，等于杀掉正确的修复。
             if self.cfg.allow_exit {
                 let called_exit = resp.tool_calls.iter().any(|c| c.name == "exit");
-                let repairing = resp.tool_calls.iter().any(|c| {
-                    matches!(
-                        c.name.as_str(),
-                        "write_file"
-                            | "edit"
-                            | "patch"
-                            | "apply_patch"
-                            | "compile_and_check_harness"
-                            | "run_and_check_build_script"
-                    )
-                });
+                // **`bash` 也豁免**（2026-11-25 复核 B2）：硬约束 1 要求用 bash 跑三条
+                // 自检，而门在第一次 write 后就开了 —— 把 bash 算成"无视邀请"，
+                // 合规会话必然在第 3 次自检/诊断时被强杀（r1 四路实测 3/5 仍被杀）。
+                // 反复只读（open/find_file/goto）才计入；这类空转由 max_epochs/token 兜底。
+                let tools: Vec<String> =
+                    resp.tool_calls.iter().map(|c| c.name.clone()).collect();
+                let repairing = crate::session::counts_as_ignored_invite(&tools) == false;
                 if self.rejection_reason().is_none() && !called_exit && !repairing {
                     self.ignored_invites += 1;
                     if self.ignored_invites >= 3 {
@@ -1447,9 +1463,10 @@ impl AgentSession {
                         "\n（门控状态：产物已落盘。exit 前请确认已满足 SLOT_TASK_HEAD 硬约束 1：\n \
                          用 bash 跑过三条自检（空输入 / 全字节区间 / ≥128 字节随机），都 exit=0 并贴出 execs 行。\n \
                          只编过没跑过的路会被记 unverified（不计入 K）；崩过的路请在 reason 里写清崩在 harness 还是库。\n \
-                         这是第 {}/3 次非 exit 收尾邀请：写文件/改代码/编译这类修复动作不再计数，\n \
-                         但连续三次纯探索动作（读文件、查找、跳转）会被强制收尾。）",
-                        self.ignored_invites + 1
+                         这是第 {}/3 次非 exit 收尾邀请（本会话已跑 {} 次 bash）：写文件/改代码/编译/跑自检\n \
+                         这类「在干活」的动作不再计数，只有连续三次纯探索动作（读文件、查找、跳转）才会被强制收尾。）",
+                        self.ignored_invites + 1,
+                        self.bash_runs
                     ),
                 );
             }
@@ -2481,5 +2498,30 @@ mod empty_tool_threshold_tests {
     fn threshold_is_three() {
         // 与 `session.rs` 里的判定同源；改阈值必须同时改这里，否则测试会红。
         assert_eq!(EMPTY_TOOL_EPOCH_LIMIT, 3);
+    }
+}
+
+/// 2026-11-25 复核 B2 的回归：bash / 修复动作不算"无视邀请"，只读探索才算。
+#[cfg(test)]
+mod invite_count_tests {
+    use super::*;
+
+    fn t(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bash_and_repair_are_work_not_ignoring() {
+        assert!(!counts_as_ignored_invite(&t(&["bash"])));
+        assert!(!counts_as_ignored_invite(&t(&["write_file"])));
+        assert!(!counts_as_ignored_invite(&t(&["compile_and_check_harness"])));
+        assert!(!counts_as_ignored_invite(&t(&["open", "bash"])), "同一 epoch 有 bash 也算干活");
+    }
+
+    #[test]
+    fn pure_exploration_is_ignoring() {
+        assert!(counts_as_ignored_invite(&t(&["open"])));
+        assert!(counts_as_ignored_invite(&t(&["find_file", "goto"])));
+        assert!(!counts_as_ignored_invite(&[]), "空 epoch 由 NoProgress 规则处理");
     }
 }
