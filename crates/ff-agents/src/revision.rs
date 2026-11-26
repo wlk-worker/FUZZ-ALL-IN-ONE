@@ -1,10 +1,15 @@
-//! 三段式重试的任务文本与账本记录（2026-11-26，用户拍板的流程）。
+//! 三段式重试的任务文本与账本读写（2026-11-26，用户拍板的流程）。
 //!
 //! 流程：Edit1 → Edit2 → Rewrite → EditAfterRewrite1 → EditAfterRewrite2 → 换方向；
 //! 任何一步成功即进 campaign；5 步全失败才换方向；换方向后重复同样 5 步。
 //!
 //! 本模块只负责**生成任务文本/账本读写**（纯函数 + 纯状态），
 //! 不碰 fanout / LLM：便于单测，也便于集成时保持流程原样。
+//!
+//! 与系统提示的关系（2026-11-26 提示词复核）：
+//! - `prompt.rs` 用**任务首行**判编辑模式 → 标记行必须是首行（契约骨架插在标记行之后）；
+//! - 系统提示的「[MODE:APPEND] 禁止改写任何已有行」「严禁整份重写」在这里被
+//!   **任务级收窄/覆盖**，且必须写明覆盖了哪一条（否则模型只能二选一）。
 
 use crate::direction_state::Step;
 use std::collections::BTreeMap;
@@ -36,10 +41,13 @@ impl RejectEvidence {
     }
 }
 
+fn c_like(ext: &str) -> bool {
+    matches!(ext, "c" | "cc" | "cpp")
+}
+
 /// 构建一次重试任务（三阶段之一）。
 ///
-/// `ext` 是源码扩展名（`c` / `cc` / `cpp`）：模板里的路径必须跟目标语言一致，
-/// 否则 C++ 目标会去打开 `harness_0001.c`（不存在）。
+/// `ext` 是源码扩展名（`c` / `cc` / `cpp` / `rs`）：模板里的路径必须跟目标语言一致。
 /// `baseline_path` 是**只读基线**（gate 判 append-only 时用的那一份，见调用方），
 /// 自检脚本必须对基线跑，不能拿目标文件跟自己比。
 #[allow(clippy::too_many_arguments)]
@@ -59,24 +67,43 @@ pub fn build_revision_task(
     let elite = if elite_inherit { "inherit" } else { "free" };
     let harness = format!("harnesses/harness_{id}.{ext}");
     let base_copy = format!("harnesses/_base_{id}.{ext}");
+    let total_note = format!(
+        "\n`[TOTAL:{total_submission}]` 是**跨方向累计**的验收提交数（只记账，不参与判据）；\
+         本方向的上限仍是 5 次（`[SUBMIT:n/5]`）。\n"
+    );
     let mut out = String::new();
     match step {
         Step::Edit1 | Step::Edit2 | Step::EditAfterRewrite1 | Step::EditAfterRewrite2 => {
             out.push_str(&format!(
-                "[MODE:APPEND] [STAGE:REPAIR] [SUBMIT:{}/5 本方向] [TOTAL:{total_submission}] [DIR:{direction_label}] [ELITE:{elite}] [TARGET:{target_path}]\n\n",
+                "[MODE:APPEND] [STAGE:REPAIR] [SUBMIT:{}/5 本方向] [TOTAL:{total_submission}] [DIR:{direction_label}] [ELITE:{elite}] [TARGET:{target_path}] [BASE-COPY:{base_copy}]（只读，不许改）\n\n",
                 step.index()
             ));
             out.push_str(&format!(
                 "## 这是本方向第 {n}/5 次提交（上一次被 gate 拒，未进入 campaign）\n\
-                 起始文件 = `{target_path}`（`open` 它），只允许追加或局部替换；\n\
-                 **禁止从零重写**——整份重写会再次触发 append-only。\n\
-                 本方向要打到的 API 组：{api_group}；方向说明：{direction_line}\n\n",
+                 起始文件 = `{target_path}`（`open` 它）。本阶段只允许「追加」与「局部替换」；\
+                 **禁止从零重写**（整份重写会再次触发 append-only）。\n\
+                 \n\
+                 **任务级收窄**（覆盖系统提示里「`[MODE:APPEND]` 禁止改写任何已有行」）：\n\
+                 - 允许改写的：非库调用行 —— 注释、常量、参数值、边界 clamp；\n\
+                 - 不许改写的：库调用行 —— 函数名不许换、不许删、相对顺序不许动，只能往后面加。\n",
                 n = step.index()
             ));
+            out.push_str(&total_note);
+            out.push_str(&format!(
+                "本方向要打到的 API 组：{api_group}；方向说明：{direction_line}\n\n"
+            ));
             if elite_inherit {
-                out.push_str("本路 `[ELITE:inherit]`：底座里的库调用一个都不许删/改名/换序。\n\n");
+                out.push_str(
+                    "本路 `[ELITE:inherit]`：底座里的库调用一个都不许删/改名/换序（gate 会判 `op_dropped`）。\n\n",
+                );
             } else {
                 out.push_str("本路 `[ELITE:free]`：可以不保留底座调用，但 CONTRACT 与自检照旧。\n\n");
+            }
+            if matches!(step, Step::EditAfterRewrite1 | Step::EditAfterRewrite2) {
+                out.push_str(&format!(
+                    "**基线提醒**：append 判据的基线是只读基线 `{base_copy}`（本方向第一次被拒时的版本），\
+                     不是上一版重写稿。不要为了自检去删掉自己刚加的调用。\n\n"
+                ));
             }
             out.push_str(&evidence_block(evidence));
             out.push_str(
@@ -93,18 +120,19 @@ pub fn build_revision_task(
         }
         Step::Rewrite => {
             out.push_str(&format!(
-                "[MODE:REWRITE] [STAGE:REWRITE] [SUBMIT:{}/5 本方向] [TOTAL:{total_submission}] [DIR:{direction_label}] [ELITE:{elite}] [BASE-COPY:{base_copy}]（只读，不许改）\n\n",
+                "[MODE:REWRITE] [STAGE:REWRITE] [SUBMIT:{}/5 本方向] [TOTAL:{total_submission}] [DIR:{direction_label}] [ELITE:{elite}] [TARGET:{target_path}] [BASE-COPY:{base_copy}]（只读，不许改）\n\n",
                 step.index()
             ));
             out.push_str(
                 "## 本方向已用满 2 次修改，仍未通过 → 现在允许整份重写，但只有一种写法：**底座 + 新逻辑**\n\
-                 这必须是整份文件的**重新组织**（新输入切分 / 新函数布局 / 新 deepen 结构），\n\
-                 不是第三次在上一版上补一行；底座调用必须存在且顺序不变。\n",
+                 **任务级覆盖**：本轮 `[MODE:REWRITE]` 覆盖系统提示里的「编辑策略·严禁整份重写」——\
+                 本轮允许并要求整份重新组织（不是第三次在上一版上补一行）。\n",
             );
+            out.push_str(&total_note);
             out.push_str(&format!(
                 "1. 先打开只读基线 `{base_copy}`，把 `harness()` 里那一串库调用**逐字**抄进新文件：\n\
                  ```c\n// ===== BASE (逐字保留，顺序不变) =====\n…\n// ===== /BASE =====\n```\n\
-                 2. 新逻辑（deepen/新分段/新参数表）一律写在 `/BASE` 之后。\n\
+                 2. 新逻辑（新输入切分 / 新函数布局 / 新 deepen 结构 / 新参数表）一律写在 `/BASE` 之后。\n\
                  3. 想删底座调用 → 不允许（`[ELITE:free]` 除外）；常量可以改。\n\
                  4. 产物写到 `{harness}`（**不要**写回 `_base_{id}.{ext}`）。\n\
                  本方向要打到的 API 组：{api_group}；方向说明：{direction_line}\n\n"
@@ -141,17 +169,19 @@ pub fn build_switch_task(
     let harness = format!("harnesses/harness_{id}.{ext}");
     let base_copy = format!("harnesses/_base_{id}.{ext}");
     let mut out = format!(
-        "[MODE:REWRITE] [STAGE:SWITCH] [SUBMIT:1/5 本方向] [TOTAL:{total_submission}] [DIR:{new_direction_label}] [ELITE:{elite}] [BASE-COPY:{base_copy}]（只读，不许改）\n\n\
+        "[MODE:REWRITE] [STAGE:SWITCH] [SUBMIT:1/5 本方向] [TOTAL:{total_submission}] [DIR:{new_direction_label}] [ELITE:{elite}] [TARGET:{harness}] [BASE-COPY:{base_copy}]（只读，不许改）\n\n\
          ## 本路换方向（前一个方向已用完 2 次修改 + 1 次重写 + 2 次修改）\n\
          新方向：{new_direction_line}\n目标 API 组：{api_group}\n\
          产物写到 `{harness}`（不要写回 `_base_{id}.{ext}`）。\n\n\
+         **任务级覆盖**：本轮 `[MODE:REWRITE]` 覆盖系统提示里的「编辑策略·严禁整份重写」——本轮允许整份重新组织。\n\
+         `[TOTAL:{total_submission}]` 是跨方向累计的验收提交数（只记账；本方向从 `1/5` 重新开始）。\n\n\
          ## 跨方向保留（与方向无关，别再重新试错）\n\
          - 输入形状约定：沿用上一版 harness 的输入切分（保持不变）\n\
          - 已验证可链接的 API：{api_group}\n\
          - CONTRACT 骨架 + 三条自检 + 契约自检脚本（原样复用）\n\n\
          ## 明确放弃\n\
          - 上一个方向的 deepen/变体函数、参数表与常量表。\n\
-         - 上一个方向被拒的写法：{rejected_pattern}\n\n"
+         - 上一个方向被拒的判据与事实：{rejected_pattern}\n\n"
     );
     if elite_inherit {
         out.push_str(
@@ -183,11 +213,12 @@ fn evidence_block(e: &RejectEvidence) -> String {
     )
 }
 
-/// 提交前自检；第 ④ 项与 gate 同源：
-/// - append-only 对**只读基线**跑（不是拿目标文件自比）；
-/// - 伪造 struct 的正则**不含** `*`（gate 放行指针）；
-/// - 补 malloc/calloc 三种写法；
-/// - 不再用 `cmp -s`。
+/// 提交前自检：**每一项都必须与 gate 同源**，且必须是能在 bash 里真的跑的。
+///
+/// - 底座对比脚本：先剥注释/字符串（与 `evolve::call_seq` 同序），再按调用名取序列；
+///   `[ELITE:inherit]` 必须 `APPEND-OK` + `ADDED:n≥1`；`[ELITE:free]` 要求文件与基线不同；
+/// - C/C++ 额外两项：伪造 struct（正则不含 `*`）、手工分配库对象；
+/// - 契约自检只在 C/C++ 上存在（Rust 目标没有契约骨架，不许要求它打印 `CONTRACT-OK`）。
 fn submit_checklist(
     id: &str,
     ext: &str,
@@ -196,45 +227,81 @@ fn submit_checklist(
     elite_inherit: bool,
 ) -> String {
     let harness = format!("harnesses/harness_{id}.{ext}");
-    let append_check = if elite_inherit {
+    let is_c = c_like(ext);
+    let append_line = if elite_inherit {
+        "print('APPEND-OK' if miss is None else f'APPEND-BAD: 底座调用 {miss} 缺失或被重排')"
+    } else {
+        "print('APPEND-SKIP: 本路是 [ELITE:free]，不要求 append-only')"
+    };
+    // **必须是 raw string**：Rust 的 `\n\` 续行会吞掉下一行缩进，而 Python 对缩进敏感
+    //（2026-11-26 本文件实测 IndentationError）。
+    let script_tpl = r#"   ```bash
+python3 - @BASE@ @TARGET@ <<'PY'
+import re,sys
+def clean(s):
+    s=re.sub(r'/\*.*?\*/','',s,flags=re.S)
+    s=re.sub(r'//[^\n]*','',s)
+    s=re.sub(r'"(\\.|[^"\\])*"','""',s)
+    s=re.sub(r"'(\\.|[^'\\])*'","''",s)
+    return s
+A=clean(open(sys.argv[1]).read()); B=clean(open(sys.argv[2]).read())
+def seq(s):
+    o=[]
+    for m in re.finditer(r'([A-Za-z_]\w*)\s*\(', s):
+        n=m.group(1)
+        if n in {'if','for','while','switch','return','sizeof','assert','memcpy','memset','malloc','free','printf'}: continue
+        if not o or o[-1]!=n: o.append(n)
+    return o
+a,b=seq(A),seq(B)
+added=len([x for x in dict.fromkeys(b) if x not in a])
+j=0; miss=None
+for w in a:
+    while j<len(b) and b[j]!=w: j+=1
+    if j==len(b): miss=w; break
+    j+=1
+@APPEND@
+print(f'ADDED:{added}')
+PY
+   ```
+"#;
+    let script = script_tpl
+        .replace("@BASE@", baseline_path)
+        .replace("@TARGET@", target_path)
+        .replace("@APPEND@", append_line);
+    let c_extra = if is_c {
         format!(
-            "\n   · append-only（对只读基线 `{baseline_path}`，与 gate 同序，必须 `APPEND-OK`）：\n\
-             ```bash\n\
-             python3 - {baseline_path} {target_path} <<'PY'\n\
-             import re,sys\n\
-             A=open(sys.argv[1]).read(); B=open(sys.argv[2]).read()\n\
-             def seq(s):\n\
-                 o=[]\n\
-                 for m in re.finditer(r'([A-Za-z_]\\w*)\\s*\\(', s):\n\
-                     n=m.group(1)\n\
-                     if n in {{'if','for','while','switch','return','sizeof','assert','memcpy','memset','malloc','free','printf'}}: continue\n\
-                     if not o or o[-1]!=n: o.append(n)\n\
-                 return o\n\
-             a,b=seq(A),seq(B); j=0; miss=None\n\
-             for w in a:\n\
-                 while j<len(b) and b[j]!=w: j+=1\n\
-                 if j==len(b): miss=w; break\n\
-                 j+=1\n\
-             print('APPEND-OK' if miss is None else f'APPEND-BAD: 底座调用 {{miss}} 缺失或被重排')\n\
-             PY\n\
-             ```\n"
+            "· 伪造 struct（**指针合法，不许误删**）：\n\
+             `grep -nE 'struct [A-Za-z_][A-Za-z0-9_]*[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[;=,\\[]' {harness}` → 无输出\n\
+             （若命中的类型在 `SRC/` 公共头里声明过，那是合法用法，不要删）\n\
+             · 手工分配库对象：\n\
+             `grep -nE '(malloc|calloc)\\([^)]*sizeof\\(struct ' {harness}` → 无输出\n\
+             · 底座对比（脚本先剥注释/字符串，与 gate 同序）：\n"
         )
     } else {
-        String::new()
+        String::from("· 产物必须与你交回的那一版不同（脚本先剥注释/字符串）：\n")
     };
-    format!(
+    let require = if elite_inherit {
+        "   - `APPEND-OK`（底座调用一个不少、顺序不变）**并且** `ADDED:n` 里 `n ≥ 1`（不是原样交回）\n"
+    } else {
+        "   - 文件必须与只读基线**不同**：`ADDED:n` 里 `n ≥ 1`（不是原样交回；`APPEND-SKIP` 是正常的）\n"
+    };
+    let steps_head = if is_c {
         "## 提交前必须贴的 GATE-SELFCHECK（四项缺一不算提交）\n\
          ① `compile_and_check_harness(\"{id}\")` → 成功\n\
          ② 空输入 / 全字节 / ≥128B 三条 bash 自检 exit=0，贴 `execs=` 行\n\
          ③ 契约自检末行 `CONTRACT-OK`\n\
-         ④ 与 gate 同源的三项预检：\n\
-         · 伪造 struct（**指针合法，不许误删**）：\n\
-           `grep -nE 'struct [A-Za-z_][A-Za-z0-9_]*[ \\t]+[A-Za-z_][A-Za-z0-9_]*[ \\t]*[;=,\\[]' {harness}` → 无输出\n\
-         · 手工分配库对象：\n\
-           `grep -nE '(malloc|calloc)\\([^)]*sizeof\\(struct ' {harness}` → 无输出\n\
-         · 至少新增一个调用（不是原样交回）：\n\
-           `grep -c '(' {harness}` 必须大于基线{append_check}"
-    )
+         ④ 与 gate 同源的三项预检：\n"
+    } else {
+        "## 提交前必须贴的 GATE-SELFCHECK（三项缺一不算提交）\n\
+         ① `compile_and_check_harness(\"{id}\")` → 成功\n\
+         ② 空输入 / 全字节 / ≥128B 三条 bash 自检 exit=0，贴 `execs=` 行\n\
+         ③ 与只读基线对比（本语言没有 CONTRACT 块，不要求契约自检）：\n"
+    };
+    let mut out = steps_head.replace("{id}", id);
+    out.push_str(&c_extra);
+    out.push_str(&script);
+    out.push_str(require);
+    out
 }
 
 /// 一次提交的账本行（写 `state/slot_attempts.jsonl`）。
@@ -497,37 +564,96 @@ mod tests {
         }
     }
 
-    #[test]
-    fn edit_task_is_append_only_and_cites_base() {
-        let t = build_revision_task(
+    fn edit(step: Step, elite_inherit: bool) -> String {
+        build_revision_task(
             "0001",
             "c",
-            Step::Edit2,
+            step,
             "harnesses/harness_0001.c",
             "harnesses/_base_0001.c",
             "dir-a",
-            true,
+            elite_inherit,
             &ev(),
-            "打 xdiff 的边界",
-            "xdl_*",
+            "打边界",
+            "api_*",
             2,
+        )
+    }
+
+    #[test]
+    fn first_line_is_the_mode_marker() {
+        // prompt.rs 用**任务首行**判编辑模式：契约骨架不能顶掉标记行。
+        for step in [
+            Step::Edit1,
+            Step::Edit2,
+            Step::Rewrite,
+            Step::EditAfterRewrite1,
+            Step::EditAfterRewrite2,
+        ] {
+            let t = edit(step, true);
+            assert!(
+                t.starts_with("[MODE:APPEND]") || t.starts_with("[MODE:REWRITE]"),
+                "首行必须是模式标记: {}",
+                t.lines().next().unwrap_or("")
+            );
+        }
+        let s = build_switch_task(
+            "0001",
+            "c",
+            "dir-b",
+            "line",
+            "api",
+            true,
+            "op_dropped（调用 foo 缺失）",
+            "harnesses/_base_0001.c",
+            6,
         );
-        assert!(t.contains("[STAGE:REPAIR]") && t.contains("[SUBMIT:2/5"), "{t}");
+        assert!(s.starts_with("[MODE:REWRITE]"), "{s}");
+    }
+
+    #[test]
+    fn edit_task_narrows_append_rule_and_cites_both_paths() {
+        let t = edit(Step::Edit2, true);
+        assert!(t.contains("[SUBMIT:2/5"), "{t}");
         assert!(t.contains("[TARGET:harnesses/harness_0001.c]"), "{t}");
-        assert!(t.contains("API 组：xdl_*") && t.contains("打 xdiff 的边界"), "{t}");
-        assert!(t.contains("禁止从零重写"), "{t}");
-        assert!(t.contains("op_dropped") && t.contains("foo_new"), "{t}");
+        assert!(t.contains("[BASE-COPY:harnesses/_base_0001.c]"), "{t}");
+        // 任务级收窄必须写明覆盖了系统提示的哪一条
+        assert!(t.contains("禁止改写任何已有行"), "{t}");
+        assert!(t.contains("允许改写的：非库调用行"), "{t}");
+        assert!(t.contains("不许改写的：库调用行"), "{t}");
+        // 累计计数要解释，避免读成 7/5
+        assert!(t.contains("跨方向累计"), "{t}");
         assert!(t.contains("APPEND-OK"), "inherit 必须给可执行自检: {t}");
-        // 自检必须对**只读基线**跑，不能拿目标文件跟自己比
         assert!(
             t.contains("python3 - harnesses/_base_0001.c harnesses/harness_0001.c"),
             "append 自检的第一参数必须是基线: {t}"
         );
-        assert!(t.contains("不许手搓库对象"), "Edit 也必须禁止伪造 struct: {t}");
-        assert!(!t.contains("cmp -s"), "不许再自比: {t}");
-        // 指针合法的正则不能带 `*`
+        assert!(t.contains("ADDED:"), "必须有可执行的\"不是原样交回\"判据: {t}");
+        // 脚本必须与 gate 同序：剥注释/字符串
+        assert!(t.contains("def clean(s):"), "{t}");
+        assert!(t.contains("不许手搓库对象"), "{t}");
+        assert!(!t.contains("grep -c '('"), "行数不是判据，已删除: {t}");
+        assert!(!t.contains("cmp -s"), "{t}");
         assert!(!t.contains("[ *]+"), "struct 正则不能把指针算进去: {t}");
         assert!(t.contains("malloc|calloc"), "必须抓手工分配: {t}");
+    }
+
+    #[test]
+    fn edit_after_rewrite_names_the_real_baseline() {
+        let t = edit(Step::EditAfterRewrite2, true);
+        assert!(t.contains("不是上一版重写稿"), "{t}");
+    }
+
+    #[test]
+    fn rewrite_overrides_the_system_rule_explicitly() {
+        let t = edit(Step::Rewrite, true);
+        assert!(t.contains("[STAGE:REWRITE]") && t.contains("[SUBMIT:3/5"), "{t}");
+        assert!(t.contains("严禁整份重写"), "必须写明覆盖了系统提示哪一条: {t}");
+        assert!(t.contains("重新组织"), "{t}");
+        assert!(t.contains("逐字"), "{t}");
+        assert!(t.contains("[TARGET:harnesses/harness_0001.c]"), "{t}");
+        assert!(t.contains("[BASE-COPY:harnesses/_base_0001.c]"), "{t}");
+        assert!(!t.contains("本路是 `[ELITE:free]`"), "{t}");
     }
 
     #[test]
@@ -563,51 +689,33 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_task_requires_base_copy() {
+    fn rust_target_is_not_asked_for_a_contract_block() {
         let t = build_revision_task(
-            "0002",
-            "c",
-            Step::Rewrite,
-            "harnesses/harness_0002.c",
-            "harnesses/_base_0002.c",
-            "dir-b",
-            true,
-            &ev(),
+            "0009",
+            "rs",
+            Step::Edit1,
+            "harnesses/harness_0009.rs",
+            "harnesses/_base_0009.rs",
             "d",
+            false,
+            &ev(),
+            "l",
             "a",
-            3,
+            1,
         );
-        assert!(t.contains("[STAGE:REWRITE]") && t.contains("[SUBMIT:3/5"), "{t}");
-        assert!(t.contains("BASE-COPY:harnesses/_base_0002.c"), "{t}");
-        assert!(t.contains("重新组织"), "重写必须是整份重新组织，不是第三次 edit: {t}");
-        assert!(t.contains("逐字"), "{t}");
-        assert!(t.contains("不要**写回 `_base_0002.c`") || t.contains("不要写回 `_base_0002.c`"), "{t}");
-        assert!(t.contains("[ELITE:inherit]"), "{t}");
-        assert!(!t.contains("本路是 `[ELITE:free]`"), "{t}");
+        assert!(t.contains("三项缺一"), "Rust 只有三项自检: {t}");
+        assert!(!t.contains("CONTRACT-OK"), "Rust 目标不许要求契约自检: {t}");
+        assert!(t.contains("ADDED:"), "{t}");
     }
 
     #[test]
-    fn switch_task_marks_elite_constraint() {
-        let t = build_switch_task(
-            "0003",
-            "c",
-            "dir-c",
-            "换到 xdiff 的另一个入口",
-            "xdl_*",
-            true,
-            "op_dropped",
-            "harnesses/_base_0003.c",
-            6,
-        );
-        assert!(t.contains("[STAGE:SWITCH]"), "{t}");
-        assert!(t.contains("[TOTAL:6]"), "{t}");
-        assert!(t.contains("SWITCH-BLOCKED"), "{t}");
-        assert!(t.contains("保留"), "{t}");
-    }
-
-    #[test]
-    fn free_elite_switch_allows_rewrite() {
-        let t = build_switch_task(
+    fn free_elite_checks_differ_from_baseline_not_append_only() {
+        let t = edit(Step::Edit1, false);
+        assert!(t.contains("[ELITE:free]"), "{t}");
+        assert!(!t.contains("APPEND-OK"), "free 路不该要求 append-only: {t}");
+        assert!(t.contains("APPEND-SKIP"), "free 路要明确说明为何不查 append: {t}");
+        assert!(t.contains("文件必须与只读基线**不同**"), "{t}");
+        let s = build_switch_task(
             "0004",
             "c",
             "dir-d",
@@ -618,9 +726,28 @@ mod tests {
             "harnesses/_base_0004.c",
             1,
         );
-        assert!(t.contains("[ELITE:free]"), "{t}");
-        assert!(!t.contains("SWITCH-BLOCKED"), "{t}");
-        assert!(!t.contains("APPEND-OK"), "free 路不该要求 append-only: {t}");
+        assert!(!s.contains("SWITCH-BLOCKED"), "{s}");
+        assert!(!s.contains("APPEND-OK"), "{s}");
+    }
+
+    #[test]
+    fn switch_task_names_judge_as_judge_not_as_style() {
+        let t = build_switch_task(
+            "0003",
+            "c",
+            "dir-c",
+            "换到另一个入口",
+            "x_*",
+            true,
+            "op_dropped（调用 foo 缺失）",
+            "harnesses/_base_0003.c",
+            6,
+        );
+        assert!(t.contains("[STAGE:SWITCH]"), "{t}");
+        assert!(t.contains("[TOTAL:6]"), "{t}");
+        assert!(t.contains("被拒的判据与事实"), "判据名不是\"写法\": {t}");
+        assert!(!t.contains("被拒的写法"), "{t}");
+        assert!(t.contains("SWITCH-BLOCKED"), "{t}");
     }
 
     #[test]
@@ -733,5 +860,78 @@ mod tests {
         b.note_usage("0002", 1234, 5600);
         assert_eq!(b.slots["0002"].last_tokens, 1234);
         assert_eq!(b.slots["0002"].last_elapsed_ms, 5600);
+    }
+
+    /// 任务里嵌的 Python 自检必须**真能跑**，且与 gate 同向。
+    /// （2026-11-26 教训：契约脚本曾因 Rust 续行吞掉缩进而 `IndentationError`。）
+    #[test]
+    fn embedded_selfcheck_script_runs_and_agrees_with_gate() {
+        let dir = std::env::temp_dir().join(format!("ffrev_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("_base_0001.c");
+        let target = dir.join("harness_0001.c");
+        std::fs::write(&base, "void h(void){foo(1);bar(2);}\n").unwrap();
+        let task = |base: &std::path::Path, target: &std::path::Path| {
+            build_revision_task(
+                "0001",
+                "c",
+                Step::Edit2,
+                target.to_str().unwrap(),
+                base.to_str().unwrap(),
+                "d",
+                true,
+                &ev(),
+                "l",
+                "a",
+                2,
+            )
+        };
+        let run = |t: &str| -> String {
+            let script = t
+                .split("```bash")
+                .nth(1)
+                .expect("任务里必须有 bash 自检")
+                .split("```")
+                .next()
+                .unwrap();
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .expect("bash 要能起来");
+            let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+            if !out.status.success() {
+                s.push_str(&format!("\n[stderr]{}", String::from_utf8_lossy(&out.stderr)));
+            }
+            s
+        };
+        // 底座调用一个不少 + 新增一个 → APPEND-OK / ADDED:1
+        std::fs::write(&target, "/* 注释里写 foo( 不许算调用 */\nvoid h(void){foo(1);bar(2);baz(3);}\n").unwrap();
+        let out = run(&task(&base, &target));
+        assert!(out.contains("APPEND-OK"), "{out}");
+        assert!(out.contains("ADDED:1"), "注释里的 foo( 不许被当成调用: {out}");
+        // 删掉底座调用 → APPEND-BAD（与 gate 的 op_dropped 同向）
+        std::fs::write(&target, "void h(void){foo(1);baz(3);}\n").unwrap();
+        let out = run(&task(&base, &target));
+        assert!(out.contains("APPEND-BAD"), "{out}");
+        // [ELITE:free] 不判 append，只要求与基线不同
+        let free = build_revision_task(
+            "0001",
+            "c",
+            Step::Edit1,
+            target.to_str().unwrap(),
+            base.to_str().unwrap(),
+            "d",
+            false,
+            &ev(),
+            "l",
+            "a",
+            1,
+        );
+        let out = run(&free);
+        assert!(out.contains("APPEND-SKIP"), "{out}");
+        assert!(out.contains("ADDED:1"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12007,7 +12007,11 @@ impl RoundDispatcher {
                     &line,
                     &api_group,
                     elite_inherit,
-                    &ev.judge,
+                    &if ev.detail.is_empty() {
+                        ev.judge.clone()
+                    } else {
+                        format!("{}（{}）", ev.judge, ev.detail)
+                    },
                     &baseline,
                     total,
                 )
@@ -12026,7 +12030,12 @@ impl RoundDispatcher {
                     total,
                 )
             };
-            let task = format!("{contract_head}{body}{contract_note}");
+            // 首行必须是 `[MODE:…]`（prompt.rs 按任务首行判编辑模式）；契约骨架紧跟
+            // 标记行之后（r3 教训：骨架放到第 6 段时模型已经写完文件）。
+            let task = match body.split_once("\n\n") {
+                Some((marker, rest)) => format!("{marker}\n\n{contract_head}{rest}{contract_note}"),
+                None => format!("{body}{contract_head}{contract_note}"),
+            };
             if let Ok(mut m) = self.slot_status.lock() {
                 m.insert(id.clone(), format!("retry:{}", step.label()));
             }
@@ -12415,6 +12424,9 @@ impl RoundDispatcher {
         // 这些不是"内容错"，再派一次也只会更重复，不能每一波都重新参与准入。
         let hard_dropped = sweep.dropped.clone();
         let mut admitted: Vec<(String, String)> = Vec::new();
+        // 已通过 smoke 的槽（跨 wave 累积）：重试波只补测新准入的槽。
+        let mut smoke_passed: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         loop {
                 if sweep.ready.is_empty() {
                     break;
@@ -12901,14 +12913,28 @@ impl RoundDispatcher {
             // P0-A 第 3 步：fast/full smoke（FF_GATE_SMOKE=fast|full 显式开启）。
             // 失败槽位从白名单移除并降为 Quarantined，不占 campaign 预算。
             let smoke_cfg = crate::gate::SmokeConfig::from_env();
-            let (admitted_smoke, smoke_failed) = crate::gate::smoke_admit(
+            // **只对还没过 smoke 的槽跑 smoke**：重试波会把整个准入列表重算一遍，
+            // 已准入的槽源码没变，再跑一次既费墙钟又只是覆盖同一份回执（实测 60s×k/波）。
+            let to_smoke: Vec<(String, String)> = admitted
+                .iter()
+                .filter(|(id, _)| !smoke_passed.contains(id))
+                .cloned()
+                .collect();
+            let (smoke_kept, smoke_failed) = crate::gate::smoke_admit(
                 &gate,
                 self.ctx.toolbox.runner.as_ref(),
-                admitted,
+                to_smoke,
                 &smoke_cfg,
             )
             .await;
-            admitted = admitted_smoke;
+            for (id, _) in &smoke_kept {
+                smoke_passed.insert(id.clone());
+            }
+            {
+                let failed: std::collections::BTreeSet<String> =
+                    smoke_failed.iter().map(|r| r.harness_id.clone()).collect();
+                admitted.retain(|(id, _)| !failed.contains(id));
+            }
             if !smoke_failed.is_empty() {
                 if let Ok(mut m) = self.gate_summary.lock() {
                     for rep in &smoke_failed {
