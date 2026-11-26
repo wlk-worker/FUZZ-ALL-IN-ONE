@@ -265,7 +265,8 @@ fn chunked_append_block(truncated: bool) -> String {
     format!(
         "\n## 分段落盘（硬要求；本阶段**不重建骨架**）\n{tail}\
          - 只在文件末尾**逐块追加**（每块 ≤120 行），每块追加完立刻 `compile_and_check_harness`；\n\
-         - 禁止为了重写删掉任何已有调用（append-only 会判 `op_dropped`）。\n\n"
+         - 编译错误要修的行可以**就地改**；但库调用行不许动（函数名/顺序），\
+         也不许为了重写删掉任何已有调用（append-only 会判 `op_dropped`）。\n\n"
     )
 }
 
@@ -275,10 +276,17 @@ fn chunked_append_block(truncated: bool) -> String {
 /// + 第一处喂字节。把骨架缩成"一条调用"会让那条调用变成 `DRIVE`，后续 setup 只能
 /// 追加到它之后 —— 与契约规则"建状态必须在第一次喂字节之前"结构性冲突。
 fn chunked_rebuild_block(truncated: bool, base_copy: &str, elite_inherit: bool) -> String {
-    let start = if elite_inherit {
-        format!("只读基线 `{base_copy}`")
+    // **骨架必须覆盖 gate 会比对的那条序列**：`call_seq` 取的是全文 `name(` 的顺序
+    // （含 `#if defined(...)`、含 helper 的定义行），不是"建状态调用的集合"。
+    // 所以 inherit 路必须"整段逐字复制"，抄子集会立刻 APPEND-BAD → gate 判 op_dropped。
+    let skeleton = if elite_inherit {
+        format!(
+            "把只读基线 `{base_copy}` 的**入口函数体、它用到的 helper、以及 `#if`/`#define` 这些行逐字复制**\
+             （调用与定义的顺序一个不漏，实参可改）；`DRIVE` 指向底座里第一处喂 `data/size` 的调用；\
+             `INIT` 按**本文件真实行号**填"
+        )
     } else {
-        "你自己写的最小可编译骨架".to_string()
+        "只写**最小可编译骨架**：入口 + 建状态调用 + 第一处喂字节；`INIT` 按真实行号填".to_string()
     };
     let tail = if truncated {
         "**上一版是被 token 上限截断的**：**不要接着它的断点续写**——\
@@ -288,8 +296,7 @@ fn chunked_rebuild_block(truncated: bool, base_copy: &str, elite_inherit: bool) 
     };
     format!(
         "\n## 分段落盘（硬要求；整份重建 → 先写可编译的完整骨架）\n{tail}\
-         - 第一步（骨架）：从{start}抄出**全部建状态调用 + 第一处喂字节**，\
-         按真实行号写 `INIT`，然后立刻 `compile_and_check_harness`；\n\
+         - 第一步（骨架）：{skeleton}；然后立刻 `compile_and_check_harness`；\n\
          - 第二步起：新逻辑一律加在 `DRIVE` **之后**，每块 ≤120 行，每块后立刻重编译；\n\
          - 只有确实没有任何建状态调用时才写 `INIT: 1:none`；之后在 `DRIVE` 之前新增了\
          建状态调用，必须**同一次提交**里把 `INIT` 补上（行号递增）；\n\
@@ -1100,12 +1107,32 @@ mod tests {
             1,
         );
         assert!(sw.contains("可编译的完整骨架"), "{sw}");
-        assert!(sw.contains("全部建状态调用 + 第一处喂字节"), "{sw}");
+        assert!(
+            sw.contains("逐字复制") && sw.contains("helper"),
+            "inherit 骨架必须整段逐字（gate 比的是全文调用序列）: {sw}"
+        );
         // Rewrite：骨架必须带 DRIVE 语义 + INIT 补登要求
         let rw = edit(Step::Rewrite, true);
         assert!(rw.contains("可编译的完整骨架"), "{rw}");
         assert!(rw.contains("DRIVE"), "{rw}");
         assert!(rw.contains("同一次提交"), "INIT 补登要求: {rw}");
+        assert!(rw.contains("逐字复制"), "{rw}");
+        // free 路才用"最小骨架"，不许要求抄底座
+        let rw_free = build_revision_task(
+            "0004",
+            "c",
+            Step::Rewrite,
+            "harnesses/harness_0004.c",
+            "harnesses/_base_0004.c",
+            "d",
+            false,
+            &ev(),
+            "l",
+            "a",
+            1,
+        );
+        assert!(rw_free.contains("最小可编译骨架"), "{rw_free}");
+        assert!(!rw_free.contains("逐字复制"), "{rw_free}");
     }
 
     #[test]
