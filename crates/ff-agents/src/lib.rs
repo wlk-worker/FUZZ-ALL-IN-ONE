@@ -22,6 +22,8 @@ pub mod archive_gate;
 pub mod audit;
 pub mod build_heal;
 pub mod contract;
+pub mod direction_state;
+pub mod revision;
 pub mod env_guard;
 pub mod environment;
 pub mod evolve;
