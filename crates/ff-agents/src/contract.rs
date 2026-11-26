@@ -319,7 +319,7 @@ fn validate_contract_impl(source: &str) -> Result<ContractCheck, String> {
         if t.is_empty() || t.starts_with('#') || t.starts_with("extern ") {
             continue;
         }
-        if is_top_level_definition(t) {
+        if is_pure_prototype(t) {
             continue;
         }
         for (name, _) in ident_calls(t) {
@@ -420,14 +420,25 @@ fn strip_comments(line: &str) -> String {
     out
 }
 
-/// 顶层定义/声明：`static void harness_init(...)` / `int foo_new(...)` 这种不以 `{` 结尾
-/// 但带返回类型的行——它不是"调用"，不该被要求点名。
-fn is_top_level_definition(t: &str) -> bool {
+/// 纯原型/声明行（`extern void foo_init(struct X *);`）——不是调用，跳过。
+///
+/// 2026-11-26 三轮复核 blocker：旧判定"第一个 `(` 前有空白或 `*`"把
+/// `Foo *p = foo_new();`、`return foo_new();`、`if (c) foo_new();` 也当成定义 →
+/// 完整性检查与 `none` 检测被整体绕过。现在只跳过"以 `;` 结尾、无 `=`、无 `{`、
+/// 且函数名前有类型"的纯原型。
+fn is_pure_prototype(t: &str) -> bool {
+    if !t.ends_with(';') || t.contains('=') || t.contains('{') {
+        return false;
+    }
+    // `if (c) foo_new();` / `return foo_new();` 是调用，不是原型。
+    let first = t.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+    if matches!(first, "if" | "for" | "while" | "switch" | "return" | "else" | "do") {
+        return false;
+    }
     let Some(open) = t.find('(') else {
         return false;
     };
     let head = &t[..open];
-    // 调用形如 `foo(` 或 `foo (`；定义/声明则前面还有返回类型（含空白或 `*`）。
     head.trim().contains(char::is_whitespace) || head.contains('*')
 }
 
@@ -687,7 +698,8 @@ pub fn prompt_rules() -> &'static str {
      3. `INIT` 项数 = 你实际调用的**建状态**函数个数（3 个就写 1、2、3 三项），且**全部在第一次喂 data/size 之前完成**；\n\
      第一次喂字节之后才调的 `*_reset / *_enable / *_start` 属于驱动，不要写进 INIT（写行尾注释）。\n\
      **DRIVE 之前的每个建状态调用都必须点名**（校验器逐行对照，漏一个 = contract_init_incomplete）。\n\
-     本族没有专门 init 函数时，第一个建状态调用 = INIT 1；**不要写 `none`**。`DRIVE` 只能 1 项。\n\
+     赋值形式（`vt = foo_new(...)`）同样要逐个点名。只有 DRIVE 之前确实没有任何建状态调用\n\
+     （parse+free 型目标）才写 `INIT: 1:none`。`DRIVE` 只能 1 项 = 第一处把 data/size 交给库的调用。\n\
      `TEARDOWN` 可选（给了就必须可解析）。`FAKED_STATE: none`（手搓了库状态就写清楚是哪个，等于放弃本族漏洞发现权）。\n\
      4. **崩溃合法性三判据**（三条全满足才允许写进 exit 的疑似漏洞）：① INIT 链完整且崩溃在 DRIVE 之后；\n\
      ② 涉及的对象/全局由库自己的 init 建立（FAKED_STATE: none）；③ 补齐前置、重编、用同一条 crash 输入重放后\n\
@@ -704,56 +716,70 @@ pub fn prompt_rules() -> &'static str {
 ///
 /// 放任务**最前面**而不是第 6 段：r3 实测模型读到契约段时已经写完文件；
 /// 且骨架里显式写了"本文件行号"，避免它沿用全篇的库坐标。
+///
+/// 用 raw string 返回：内嵌的自检脚本依赖 Python 缩进，普通 Rust 字符串的
+/// `\n\` 续行会吞掉前导空格（实测脚本因此跑不起来）；`PY` 必须在行首（heredoc 终止符）。
 pub fn prompt_head() -> &'static str {
-    "## 第 0 步：把下面 7 行原样贴成文件的**第 1 个字符**（不是第 55 行、不是塞进别的注释）\n\
-     ```c\n\
-     /* CONTRACT v1\n\
-      * INIT: 1:__FN1__(__LN1__)\n\
-      * DRIVE: __FN_DRIVE__(__LN_DRIVE__)\n\
-      * TEARDOWN: __FN_FREE__(__LN_FREE__)\n\
-      * FAKED_STATE: none\n\
-      */\n\
-     ```\n\
-     填法（机械）：\n\
-     - `__LN_x__` = **本文件**里你调用 `__FN_x__` 的那一行的行号（整数，从 1 数）。\n\
-       不是头文件声明行，不是库源码行，不许出现 `:` `/` `.c` `.h`。\n\
-     - `INIT` 项数 = 你实际调用的建状态函数个数（有几项写几项），且**全部在第一次喂 data/size 之前**；\n\
-       驱动中途才调的 `*_reset / *_enable / *_start` 写行尾注释，不要进 INIT。\n\
-       没有专门的 init 就把第一个建状态调用（prepare/new/open）算作 INIT 1；**不要写 `none`**。\n\
-     - `DRIVE` 只能 1 项：喂 `data/size` 的那一行。\n\
-     - 块就是上面这 6 行（第 1–6 行），代码从第 7 行开始；多写一行也行，行号以真实为准。\n\
-     - 行号不用手数：写完在 bash 里跑下面这条，它打印真实行号并直接判 CONTRACT-OK/BAD：\n\
-     ```bash\n\
-     python3 - harnesses/harness_XXXX.c <<'PY'\n\
-     import re,sys\n\
-     L=open(sys.argv[1],encoding='utf-8',errors='replace').read().splitlines()\n\
-     def bad(m): print('CONTRACT-BAD: '+m); sys.exit(0)\n\
-     if not L or not L[0].lstrip().startswith('/* CONTRACT'): bad('块必须从文件第 1 个字符开始，用 /* … */')\n\
-     e=next((i for i,l in enumerate(L) if '*/' in l), None)\n\
-     if e is None: bad('没有 */ 收尾')\n\
-     ini=[]; drv=None\n\
-     for k,b in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\\n]*)', '\\n'.join(L[:e+1])):\n\
-         if not re.search(r'\\(', b):\n\
-             if 'none' in b.lower(): continue\n\
-             bad(k+' 行没有 函数名(行号)')\n\
-         for fn,arg in re.findall(r'([A-Za-z_]\\w*)\\s*\\(([^)]*)\\)', b):\n\
-             n=arg.strip().rsplit(':',1)[-1].strip()\n\
-             if not n.isdigit(): bad(f'{k} {fn}({arg})：括号里必须是本文件行号')\n\
-             n=int(n)\n\
-             if n<=e+1 or n>len(L): bad(f'{k} {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')\n\
-             if fn+'(' not in L[n-1]: bad(f'{k} {fn}({n})：第 {n} 行不含 {fn}(')\n\
-             if k=='INIT': ini.append((n,fn))\n\
-             elif k=='DRIVE': drv=(n,fn)\n\
-     if not ini: bad('没有 INIT 项（不许写 none）')\n\
-     if drv is None: bad('没有 DRIVE 项')\n\
-     if ini[-1][0]>=drv[0]: bad('INIT 必须在 DRIVE 之前')\n\
-     for n,fn in ini+[drv]:\n\
-         for i,l in enumerate(L[:n-1]):\n\
-             if re.match(r'\\s*if\\s*\\(.*(size|len|count).*\\)', l) and 'return' in l: bad(f'{fn}({n}) 被第 {i+1} 行提前 return 挡住')\n\
-     print('CONTRACT-OK')\n\
-     PY\n\
-     ```\n"
-
+    r#"## 第 0 步：把下面 6 行原样贴成文件的**第 1 个字符**（不是第 55 行、不是塞进别的注释）
+```c
+/* CONTRACT v1
+ * INIT: 1:__FN1__(__LN1__) 2:__FN2__(__LN2__) 3:__FN3__(__LN3__)
+ * DRIVE: __FN_DRIVE__(__LN_DRIVE__)
+ * TEARDOWN: __FN_FREE__(__LN_FREE__)
+ * FAKED_STATE: none
+ */
+```
+填法（机械）：
+- `__LN_x__` = **本文件**里你调用 `__FN_x__` 的那一行的行号（整数，从 1 数）。
+  不是头文件声明行，不是库源码行，不许出现 `:` `/` `.c` `.h`。
+- `INIT` 项数 = 你实际调用的建状态函数个数（有几项写几项；上面骨架给了 3 项示例）；
+  **赋值形式也算**：`vt = foo_new(...)` / `Foo *vt = foo_new(...)` / `st = bar_obtain_state(vt)`
+  都是建状态调用，必须逐个点名，且**全部在第一次喂 data/size 之前**。
+  驱动中途才调的 `*_reset / *_enable / *_start` 写行尾注释，不要进 INIT。
+  只有 DRIVE 之前确实没有任何建状态调用（parse+free 型目标）才写 `INIT: 1:none`。
+- `DRIVE` 只能 1 项 = 本 harness 里**第一处**把 `data/size` 交给库的调用（不是 helper 里更早的那次），
+  且必须晚于所有 INIT 项。
+- 块就是上面这 6 行（第 1–6 行），代码从第 7 行开始；多写一行也行，行号以真实为准。
+- 行号不用手数：写完在 bash 里跑下面这条，它打印真实行号并直接判 CONTRACT-OK/BAD：
+```bash
+python3 - harnesses/harness_XXXX.c <<'PY'
+import re,sys
+L=open(sys.argv[1],encoding='utf-8',errors='replace').read().splitlines()
+def bad(m): print('CONTRACT-BAD: '+m); sys.exit(0)
+if not L or not L[0].lstrip().startswith('/* CONTRACT'): bad('块必须从文件第 1 个字符开始，用 /* … */')
+e=next((i for i,l in enumerate(L) if '*/' in l), None)
+if e is None: bad('没有 */ 收尾')
+ini=[]; drv=None
+for k,b in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\n]*)', '\n'.join(L[:e+1])):
+    if not re.search(r'\(', b):
+        if 'none' in b.lower(): continue
+        bad(k+' 行没有 函数名(行号)')
+    for fn,arg in re.findall(r'([A-Za-z_]\w*)\s*\(([^)]*)\)', b):
+        n=arg.strip().rsplit(':',1)[-1].strip()
+        if not n.isdigit(): bad(f'{k} {fn}({arg})：括号里必须是本文件行号')
+        n=int(n)
+        if n<=e+1 or n>len(L): bad(f'{k} {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')
+        if fn+'(' not in L[n-1]: bad(f'{k} {fn}({n})：第 {n} 行不含 {fn}(')
+        if k=='INIT': ini.append((n,fn))
+        elif k=='DRIVE': drv=(n,fn)
+if not ini: bad('没有 INIT 项（不许写 none）')
+if drv is None: bad('没有 DRIVE 项')
+if ini[-1][0]>=drv[0]: bad('INIT 必须在 DRIVE 之前')
+STRONG=('_new','_create','_init','_open','_alloc','_obtain','_set_callbacks','_register','_set_utf8')
+named={(n,fn) for n,fn in ini}
+for i,l in enumerate(L[e+1:drv[0]-1], start=e+2):
+    code=re.sub(r'/\*.*?\*/|//.*$','',l).strip()
+    if not code or code.startswith(('#','extern ')): continue
+    for fn in re.findall(r'([A-Za-z_]\w*)\s*\(', code):
+        if any(f in fn.lower() for f in STRONG) and (i,fn) not in named:
+            bad(f'第 {i} 行 {fn} 是建状态调用，但 INIT 没点名')
+for n,fn in ini+[drv]:
+    for i,l in enumerate(L[:n-1]):
+        if re.match(r'\s*if\s*\(.*(size|len|count).*\)', l) and 'return' in l: bad(f'{fn}({n}) 被第 {i+1} 行提前 return 挡住')
+print('CONTRACT-OK')
+PY
+```
+"#
 }
 
 #[cfg(test)]
@@ -1208,6 +1234,123 @@ mod extra_tests {
         .join("\n");
         let r = validate_contract_block(&src);
         assert!(r.is_ok(), "extern 原型不该要求点名: {:?}", r.err());
+    }
+
+/// 2026-11-26 四轮复核：赋值形式（`Foo *p = foo_new();`）也算建状态调用，
+    /// 旧 `is_top_level_definition` 把它当定义跳过 → 完整性/ none 检测被绕过。
+    #[test]
+    fn assignment_form_counts_as_state_building() {
+        // 写了 none、但源码里其实是赋值形式的建状态调用 → 必须拒
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:none",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  Foo *p = foo_new();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_init_none_not_allowed"), "{e}");
+
+        // 点名了就能过
+        let named = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(7)",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  Foo *p = foo_new();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        assert!(validate_contract_block(&named).is_ok());
+    }
+
+    /// 控制语句里的调用不能被当成"原型"跳过。
+    #[test]
+    fn call_inside_control_statement_is_counted() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:none",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  if (x) foo_open(&x);",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_init_none_not_allowed"), "{e}");
+    }
+
+    /// 提示词与判据必须一致：赋值形式、DRIVE 第一处、none 回退、块 6 行。
+    #[test]
+    fn prompt_mentions_assignment_and_first_data_feed() {
+        let head = prompt_head();
+        assert!(head.contains("赋值形式"), "{head}");
+        assert!(head.contains("第一处"), "{head}");
+        assert!(head.contains("6 行"), "{head}");
+        let rules = prompt_rules();
+        assert!(rules.contains("赋值形式"), "{rules}");
+        assert!(rules.contains("第一处"), "{rules}");
+        assert!(rules.contains("INIT: 1:none"), "{rules}");
+    }
+
+/// 2026-11-26 四轮复核 B：内嵌自检脚本必须真的能跑（转义/heredoc/参数），
+    /// 且与 gate 同向（好文件 OK、坏文件 BAD）。没有 python3 则跳过。
+    #[test]
+    fn embedded_script_runs_and_agrees_with_gate() {
+        let head = prompt_head();
+        let start = head
+            .find("python3 - harnesses/harness_XXXX.c <<'PY'")
+            .expect("脚本标记存在");
+        let rest = &head[start..];
+        let body_start = rest.find('\n').expect("换行") + 1;
+        let body_end = rest.find("\nPY").expect("PY 结束标记");
+        let script: String = rest[body_start..body_end].to_string();
+        let d = std::env::temp_dir().join(format!("ffscript_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        let run = |name: &str, content: &str| -> Option<String> {
+            let p = d.join(name);
+            std::fs::write(&p, content).unwrap();
+            let mut child = std::process::Command::new("python3")
+                .arg("-")
+                .arg(&p)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .ok()?;
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .ok()?;
+            let out = child.wait_with_output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).to_string())
+        };
+
+        let good = "/* CONTRACT v1\n * INIT: 1:foo_new(8)\n * DRIVE: foo_write(9)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  foo_new();\n  foo_write();\n}\n";
+        let bad = "/* CONTRACT v1\n * INIT: 1:none\n * DRIVE: foo_write(9)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  foo_new();\n  foo_write();\n}\n";
+        let Some(out_good) = run("good.c", good) else {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        };
+        assert!(out_good.contains("CONTRACT-OK"), "OUT=[{out_good}]");
+        let out_bad = run("bad.c", bad).expect("python3 可用");
+        assert!(out_bad.contains("CONTRACT-BAD"), "{out_bad}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
