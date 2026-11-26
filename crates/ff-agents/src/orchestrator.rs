@@ -1281,6 +1281,93 @@ pub struct CoverageAttempt {
     pub denominator_sha: String,
 }
 
+/// 一轮方向池里的一条方向（`state/dir_plan.json` 的 entry）。
+///
+/// 这是"换方向"的唯一候选来源：fanout 派活时把每个槽拿到方向写进来，
+/// 验收阶段的 `harness_revision_wave` 从这里领一个还没被消耗的方向。
+/// **不含任何库知识**：标签/说明/API 组全部来自 `DirectionSpec`。
+#[derive(Debug, Clone, Default)]
+struct DirPick {
+    /// 派给哪个槽（`harness_XXXX` 的 id）；池子扩容出来的候选为空串。
+    id: String,
+    /// 初始派活时的槽位号（写进 `slot_attempts.jsonl`）。
+    slot: u32,
+    /// 方向内容指纹（与 `DirectionSpec::fingerprint` 同源；重复指纹 = 重复方向）。
+    fingerprint: String,
+    /// 方向标签（进任务文本的 `[DIR:…]`）。
+    label: String,
+    /// 人类可读的方向说明（`DirectionSpec::patch_instruction()`）。
+    line: String,
+    /// 目标 API 组（进任务文本的"本方向要打到的 API 组"）。
+    api_group: String,
+}
+
+fn dir_plan_path(root: &Path) -> PathBuf {
+    root.join("state/dir_plan.json")
+}
+
+fn read_dir_plan(root: &Path) -> Vec<DirPick> {
+    std::fs::read_to_string(dir_plan_path(root))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("entries").and_then(|x| x.as_array()).cloned())
+        .map(|a| {
+            a.iter()
+                .map(|e| DirPick {
+                    id: e
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    slot: e.get("slot").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    fingerprint: e
+                        .get("fingerprint")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    label: e
+                        .get("label")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    line: e
+                        .get("line")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    api_group: e
+                        .get("api_group")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_dir_plan_file(root: &Path, entries: &[DirPick]) {
+    let body = serde_json::json!({
+        "schema": "dir_plan_v1",
+        "entries": entries
+            .iter()
+            .map(|e| serde_json::json!({
+                "id": e.id,
+                "slot": e.slot,
+                "fingerprint": e.fingerprint,
+                "label": e.label,
+                "line": e.line,
+                "api_group": e.api_group,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let path = dir_plan_path(root);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    crate::evolve::write_json_atomic(&path, &body);
+}
+
 /// 一轮编译清扫的结果：ready / failed / dropped 必须显式区分。
 ///
 /// Dropped 以前只 `warn+continue`，既不在 ready 也不在 failed，
@@ -6996,6 +7083,8 @@ impl RoundDispatcher {
             elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
             "槽位排定，开始建任务并 spawn"
         );
+        // 方向池快照：验收重试从这里领"换方向"的候选（通用，无库知识）。
+        self.record_dir_plan(base, &specs);
         for spec in specs {
             let slot = spec.slot;
             let id = format!("{:04}", base + slot);
@@ -7566,42 +7655,7 @@ impl RoundDispatcher {
             // 注入门必须与校验门一致（2026-11-26 复核）：`3b77aa6` 只把校验门改成
             // c|cc|cpp，注入门还是 `== "c"` → C++ 目标每轮都会 contract_missing 告警。
             // **P0**：骨架放任务最前面（r3 实测：放第 6 段时模型已经写完文件）。
-            let contract_head = if matches!(lang_ext, "c" | "cc" | "cpp") {
-                format!("{}\n\n", crate::contract::prompt_head())
-            } else {
-                String::new()
-            };
-            let contract_note = if matches!(lang_ext, "c" | "cc" | "cpp") {
-                let headers = crate::contract::header_texts(&self.ctx.src);
-                let chain = crate::contract::extract_chain(&headers);
-                let mut note = String::from("\n\n");
-                if let Some(table) = crate::contract::render_chain(&chain) {
-                    note.push_str(&table);
-                    note.push('\n');
-                }
-                // 宿主回填层：归档里未定义的符号必须由宿主提供/初始化。
-                let libs: Vec<std::path::PathBuf> =
-                    std::fs::read_to_string(self.ctx.src.join("build/facts.json"))
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                        .and_then(|v| v.get("libs").and_then(|x| x.as_array()).cloned())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str())
-                                .map(std::path::PathBuf::from)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                if let Some(host) =
-                    crate::contract::render_host_backfill(&crate::contract::host_backfill_symbols(&libs))
-                {
-                    note.push_str(&host);
-                }
-                note.push_str(crate::contract::prompt_rules());
-                note
-            } else {
-                String::new()
-            };
+            let (contract_head, contract_note) = self.harness_contract_notes(lang_ext);
             // **上一版 smoke 回执**（机器判的，不是模型猜的）：把 gate 的
             // precondition_suspect 变成下一轮的硬指标，而不是只躺在日志里。
             let smoke_note = self.smoke_receipt_note(&id);
@@ -11610,6 +11664,429 @@ impl RoundDispatcher {
     }
 
 
+    // ================= 验收重试（用户 2026-11-26 拍板的流程） =================
+    //
+    // 某方向：Edit1 → Edit2 → Rewrite → Edit1 → Edit2；任何一步通过验收即进 campaign；
+    // 5 步全被拒才换方向，换方向后重复同样 5 步；直到某方向成功，
+    // 或方向池里已经没有任何"够得着、还没被充分 fuzz"的方向。
+    //
+    // **不许加次数/方向上限**：步进（5 步）与方向消耗（zero_hit / sufficient）都是单调的，
+    // 天然收敛；唯一停止闸门是全局 token 用尽（`--max-round-tokens`，0 = 不限）。
+
+    /// 契约注入：骨架（放最前）+ 链/回填/规则（放后）。
+    ///
+    /// fanout 与验收重试必须用**同一份**注入，否则两边的"合格提交"定义会漂移。
+    fn harness_contract_notes(&self, lang_ext: &str) -> (String, String) {
+        if !matches!(lang_ext, "c" | "cc" | "cpp") {
+            return (String::new(), String::new());
+        }
+        let head = format!("{}\n\n", crate::contract::prompt_head());
+        let headers = crate::contract::header_texts(&self.ctx.src);
+        let chain = crate::contract::extract_chain(&headers);
+        let mut note = String::from("\n\n");
+        if let Some(table) = crate::contract::render_chain(&chain) {
+            note.push_str(&table);
+            note.push('\n');
+        }
+        let libs: Vec<PathBuf> = std::fs::read_to_string(self.ctx.src.join("build/facts.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("libs").and_then(|x| x.as_array()).cloned())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(host) = crate::contract::render_host_backfill(
+            &crate::contract::host_backfill_symbols(&libs),
+        ) {
+            note.push_str(&host);
+        }
+        note.push_str(crate::contract::prompt_rules());
+        (head, note)
+    }
+
+    /// 把本轮方向池写进 `state/dir_plan.json`，并在方向账本里登记 + 领走。
+    ///
+    /// 领走（`lease`）是必须的：同一方向不许同时派给两个槽（重复劳动）。
+    fn record_dir_plan(&self, base: u32, specs: &[VariantSpec]) {
+        let root = self.ctx.env.root();
+        let mut entries = read_dir_plan(root);
+        let mut ledger = crate::direction_state::DirectionLedger::load(root);
+        for s in specs {
+            let Some(d) = s.direction.as_ref() else { continue };
+            let id = format!("{:04}", base + s.slot);
+            ledger.register(&d.fingerprint, &d.label());
+            ledger.lease(&d.fingerprint);
+            let pick = DirPick {
+                id,
+                slot: s.slot,
+                fingerprint: d.fingerprint.clone(),
+                label: d.label(),
+                line: d.patch_instruction(),
+                api_group: d
+                    .targets
+                    .iter()
+                    .map(|t| t.key())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            };
+            match entries
+                .iter_mut()
+                .find(|e| e.fingerprint == pick.fingerprint)
+            {
+                Some(e) => {
+                    e.id = pick.id;
+                    e.slot = pick.slot;
+                    e.line = pick.line;
+                    e.api_group = pick.api_group;
+                }
+                None => entries.push(pick),
+            }
+        }
+        write_dir_plan_file(root, &entries);
+        let _ = ledger.save();
+    }
+
+    /// 换方向：从方向池里领一个"没被消耗、也没被其它活槽占着"的方向。
+    ///
+    /// 池子浅了就按**同一套通用规划**扩容（`plan_direction_specs_with_reach`，k 放大）：
+    /// 这是"继续换方向，直到所有方向都被充分 fuzz"的唯一来源。
+    /// 扩不出**新指纹** ⇒ 方向池真的用完了 ⇒ `None`（该槽停手）。
+    fn lease_next_direction(
+        &self,
+        exclude: &std::collections::BTreeSet<String>,
+    ) -> Option<DirPick> {
+        use crate::direction_state::{DirectionLedger, DirectionStatus};
+        let root = self.ctx.env.root();
+        let mut ledger = DirectionLedger::load(root);
+        let mut entries = read_dir_plan(root);
+        let avail = |entries: &[DirPick], ledger: &DirectionLedger| -> Option<usize> {
+            entries.iter().position(|e| {
+                if e.fingerprint.is_empty() || exclude.contains(&e.fingerprint) {
+                    return false;
+                }
+                match ledger.rows.get(&e.fingerprint).map(|r| r.status()) {
+                    None => true,
+                    Some(DirectionStatus::Pooled) | Some(DirectionStatus::Partial) => true,
+                    _ => false,
+                }
+            })
+        };
+        if let Some(i) = avail(&entries, &ledger) {
+            let mut p = entries[i].clone();
+            ledger.lease(&p.fingerprint);
+            let _ = ledger.save();
+            p.id = String::new();
+            p.slot = 0;
+            return Some(p);
+        }
+        // 扩容：与 fanout 同一套规划器、同一批输入，只是 k 更大（枚举更深）。
+        let want = self.planned_k_hint().max(2).saturating_mul(4).max(8);
+        let guidances = self.load_prev_guidance();
+        let uncovered = self.load_uncovered_apis();
+        let blockers = self.round_blockers(&uncovered);
+        let callable = self.callable_api_names();
+        let reached = self.reached_functions();
+        let has_elite = read_elite(root).is_some();
+        let specs = plan_direction_specs_with_reach(
+            &guidances,
+            want,
+            has_elite,
+            &blockers,
+            &uncovered,
+            callable.as_ref(),
+            reached.as_ref(),
+        );
+        let known: std::collections::BTreeSet<String> =
+            entries.iter().map(|e| e.fingerprint.clone()).collect();
+        let mut added = 0usize;
+        for d in &specs {
+            if known.contains(&d.fingerprint) || d.fingerprint.is_empty() {
+                continue;
+            }
+            entries.push(DirPick {
+                id: String::new(),
+                slot: 0,
+                fingerprint: d.fingerprint.clone(),
+                label: d.label(),
+                line: d.patch_instruction(),
+                api_group: d
+                    .targets
+                    .iter()
+                    .map(|t| t.key())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            });
+            ledger.register(&d.fingerprint, &d.label());
+            added += 1;
+        }
+        if added == 0 {
+            tracing::info!(
+                known = known.len(),
+                "方向池扩容无新方向：本目标的可用方向已经全部枚举"
+            );
+            return None;
+        }
+        write_dir_plan_file(root, &entries);
+        let i = avail(&entries, &ledger)?;
+        let mut p = entries[i].clone();
+        ledger.lease(&p.fingerprint);
+        let _ = ledger.save();
+        p.id = String::new();
+        p.slot = 0;
+        Some(p)
+    }
+
+    /// 一次验收重试波：只对"刚被 gate 拒"的槽重派会话。
+    ///
+    /// 返回实际 spawn 的槽数（0 = 全都停手了，调用方应结束本轮）。
+    /// **不做任何次数上限**：每个槽的推进完全由 `RetryBook`（5 步状态机）决定。
+    async fn harness_revision_wave(
+        &self,
+        rejects: &[(String, crate::revision::RejectEvidence)],
+    ) -> usize {
+        use crate::direction_state::{DirectionLedger, Step};
+        use crate::revision::{build_revision_task, build_switch_task, NextAction, RetryBook};
+        let root = self.ctx.env.root().to_path_buf();
+        let ext = self.ctx.toolbox.lang.source_ext().to_string();
+        let harness_dir = root.join("harnesses");
+        let mut book = RetryBook::load(&root);
+        let mut ledger = DirectionLedger::load(&root);
+        let mut entries = read_dir_plan(&root);
+        let elite = read_elite(&root);
+        let elite_slot = self.elite_slot.lock().ok().and_then(|g| g.clone());
+        let (contract_head, contract_note) = self.harness_contract_notes(&ext);
+        let round = self.round_number();
+        let attempts_path = root.join("state/slot_attempts.jsonl");
+        let budget = stage_budget(AgentKind::Harness)
+            .max(self.ctx.toolbox.lang.compile_timeout() + Duration::from_secs(300));
+        let mut set = tokio::task::JoinSet::new();
+        let mut spawned = 0usize;
+        for (id, ev) in rejects {
+            if book.is_stopped(id) {
+                continue;
+            }
+            let pick = entries
+                .iter()
+                .find(|e| e.id == *id)
+                .cloned()
+                .unwrap_or_else(|| DirPick {
+                    id: id.clone(),
+                    ..Default::default()
+                });
+            // 记"被拒的那一次提交"：判据 + 文件指纹 + 上一波会话用量。
+            let (failed_step, total_seen) = {
+                let e = book.entry(id, &pick.label, &pick.fingerprint);
+                (e.step, e.total)
+            };
+            let src_path = crate::lang::find_harness_source(&harness_dir, id)
+                .unwrap_or_else(|| harness_dir.join(crate::lang::harness_source_name(id, &ext)));
+            let sha = std::fs::read(&src_path)
+                .map(|b| sha256(&b))
+                .unwrap_or_default();
+            let (tokens, elapsed_ms) = book
+                .slots
+                .get(id)
+                .map(|s| (s.last_tokens, s.last_elapsed_ms))
+                .unwrap_or((0, 0));
+            let detail = if ev.detail.is_empty() {
+                ev.one_line_fix.as_str()
+            } else {
+                ev.detail.as_str()
+            };
+            append_jsonl(
+                &attempts_path,
+                &crate::revision::attempt_record(
+                    round,
+                    pick.slot,
+                    id,
+                    &pick.label,
+                    &pick.fingerprint,
+                    failed_step,
+                    total_seen + 1,
+                    &ev.judge,
+                    detail,
+                    tokens,
+                    elapsed_ms,
+                    &sha,
+                ),
+            );
+            // 推进状态机；5 步用尽 → 换方向。
+            let switched;
+            let step = match book.note_rejected(id, &ev.judge) {
+                NextAction::Retry(s) => {
+                    switched = false;
+                    s
+                }
+                NextAction::Switch => {
+                    // 本方向 5 次都没过验收 = 一次也没跑起来 = 零覆盖 → 消耗（冷却）。
+                    ledger.mark_zero_hit(&pick.fingerprint);
+                    let active: std::collections::BTreeSet<String> = entries
+                        .iter()
+                        .filter(|e| !e.id.is_empty() && e.id != *id && !book.is_stopped(&e.id))
+                        .map(|e| e.fingerprint.clone())
+                        .collect();
+                    let Some(next) = self.lease_next_direction(&active) else {
+                        book.stop(id);
+                        if let Ok(mut m) = self.slot_status.lock() {
+                            m.insert(id.clone(), "retry_exhausted".to_string());
+                        }
+                        tracing::warn!(
+                            harness = %id,
+                            "5 步用尽且方向池再没有新方向 → 该槽停手（方向账本见 state/direction_state.json）"
+                        );
+                        continue;
+                    };
+                    book.switch_to(id, &next.label, &next.fingerprint);
+                    match entries.iter_mut().find(|e| e.id == *id) {
+                        Some(e) => {
+                            e.fingerprint = next.fingerprint.clone();
+                            e.label = next.label.clone();
+                            e.line = next.line.clone();
+                            e.api_group = next.api_group.clone();
+                        }
+                        None => entries.push(DirPick {
+                            id: id.clone(),
+                            slot: pick.slot,
+                            ..next.clone()
+                        }),
+                    }
+                    tracing::info!(
+                        step = "gate:retry:switch",
+                        harness = %id,
+                        direction = %next.label,
+                        "本方向 5 次未过验收 → 换方向（用户流程）"
+                    );
+                    switched = true;
+                    Step::first()
+                }
+            };
+            let entry_now = entries.iter().find(|e| e.id == *id).cloned();
+            let label = book
+                .slots
+                .get(id)
+                .map(|s| s.direction.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("unassigned-{id}"));
+            let line = entry_now
+                .as_ref()
+                .map(|e| e.line.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "（没有方向说明：沿用当前 harness 的执行路径，只修被拒的那一项）".to_string());
+            let api_group = entry_now
+                .as_ref()
+                .map(|e| e.api_group.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "（沿用当前文件已有的调用族）".to_string());
+            let total = book.slots.get(id).map(|s| s.total).unwrap_or(0);
+            // 只读基线：必须与 gate 判 append-only 的参照物一致（精英槽 = 精英源码）。
+            let elite_inherit = elite_slot.as_deref() == Some(id.as_str()) && elite.is_some();
+            let baseline = format!("harnesses/_base_{id}.{ext}");
+            let baseline_abs = root.join(&baseline);
+            if !baseline_abs.exists() {
+                let src = if elite_inherit {
+                    elite.as_ref().map(|e| e.source_path.clone())
+                } else {
+                    None
+                }
+                .filter(|p| p.is_file())
+                .or_else(|| src_path.is_file().then(|| src_path.clone()));
+                if let Some(src) = src {
+                    let _ = std::fs::copy(&src, &baseline_abs);
+                }
+            }
+            let target = format!("harnesses/harness_{id}.{ext}");
+            let body = if switched {
+                build_switch_task(
+                    id,
+                    &ext,
+                    &label,
+                    &line,
+                    &api_group,
+                    elite_inherit,
+                    &ev.judge,
+                    &baseline,
+                    total,
+                )
+            } else {
+                build_revision_task(
+                    id,
+                    &ext,
+                    step,
+                    &target,
+                    &baseline,
+                    &label,
+                    elite_inherit,
+                    ev,
+                    &line,
+                    &api_group,
+                    total,
+                )
+            };
+            let task = format!("{contract_head}{body}{contract_note}");
+            if let Ok(mut m) = self.slot_status.lock() {
+                m.insert(id.clone(), format!("retry:{}", step.label()));
+            }
+            tracing::info!(
+                step = "gate:retry",
+                harness = %id,
+                stage = step.label(),
+                submission = step.index(),
+                total,
+                switched,
+                judge = %ev.judge,
+                "验收被拒 → 按 5 步状态机重派"
+            );
+            let ctx = self.ctx.clone();
+            let id2 = id.clone();
+            let task2 = task.clone();
+            set.spawn(async move {
+                let t0 = std::time::Instant::now();
+                let out = match tokio::time::timeout(
+                    budget,
+                    ctx.run_agent(AgentKind::Harness, &task2, &id2),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(format!(
+                        "session_timeout: 验收重试超出阶段预算 {}s",
+                        budget.as_secs()
+                    )),
+                };
+                (id2, out, t0.elapsed().as_millis() as u64)
+            });
+            spawned += 1;
+        }
+        let _ = book.save();
+        let _ = ledger.save();
+        write_dir_plan_file(&root, &entries);
+        while let Some(joined) = set.join_next().await {
+            if let Ok((id, out, ms)) = joined {
+                match out {
+                    Ok(run) => {
+                        book.note_usage(&id, run.stats.total_tokens(), ms);
+                        // 与 fanout 同一条记账路径：预算/全局 token 闸门都读 spent_tokens。
+                        self.record(run);
+                    }
+                    Err(e) => {
+                        book.note_usage(&id, 0, ms);
+                        tracing::warn!(
+                            harness = %id,
+                            error = %e,
+                            "验收重试会话失败（状态机照常推进，下一步会带同一判据）"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = book.save();
+        spawned
+    }
+
     async fn run_campaign_set(&self) -> Result<String, String> {
         // 阶段预算守卫：函数返回（含 Err）即删除，避免预算泄漏到下个阶段。
         struct AllowanceGuard(std::path::PathBuf);
@@ -11705,11 +12182,42 @@ impl RoundDispatcher {
                 );
             }
         }
+        // ===== 验收循环（用户 2026-11-26 拍板的流程）=====
+        // wave 0 = 本轮初始派活；之后每一"波"只重派被 gate 拒的槽。
+        // 不加次数/方向上限：步进与方向消耗都是单调的，天然收敛。
+        let mut wave_rejects: Vec<(String, crate::revision::RejectEvidence)> = Vec::new();
+        let push_compile_rejects =
+            |rejects: &mut Vec<(String, crate::revision::RejectEvidence)>,
+             failed: &[(String, String)]| {
+                for (id, error) in failed {
+                    let first = error
+                        .lines()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    rejects.push((
+                        id.clone(),
+                        crate::revision::RejectEvidence {
+                            judge: "compile".to_string(),
+                            detail: if first.is_empty() {
+                                "编译失败（错误原文见 gate/ 报告）".to_string()
+                            } else {
+                                first
+                            },
+                            one_line_fix:
+                                "先让 `compile_and_check_harness` 成功：只补编译错误指出的那一处，不要重写整份文件"
+                                    .to_string(),
+                        },
+                    ));
+                }
+            };
         let mut sweep = self.compile_sweep().await;
         // 编译淘汰也是 guidance 的 blocker 证据：必须带具体编译错误原文。
         for (id, error) in &sweep.failed {
             self.record_blocked_variant(BlockedVariant::compile_failed(id.clone(), error.clone()));
         }
+        push_compile_rejects(&mut wave_rejects, &sweep.failed);
         // 单一准入：只有 admit_all 返回的 id 才能进 build_plans。
         let gate = crate::gate::Gate::new(&seed_root, &self.ctx.src)
             .with_lang(std::sync::Arc::clone(&self.ctx.toolbox.lang));
@@ -11903,450 +12411,580 @@ impl RoundDispatcher {
                 tracing::info!(removed, remaining = sweep.ready.len(), "同质过滤完成");
             }
         }
-        let (admitted, reports) = gate.admit_all(&sweep.ready, &sweep.dropped);
-        if let Ok(mut m) = self.gate_summary.lock() {
-            // 不 clear：witness_rejected 已经写进摘要，clear 会把"为什么没跑"擦掉。
-            for r in &reports {
-                let stage = match r.stage {
-                    crate::gate::GateStage::Admitted => "admitted",
-                    crate::gate::GateStage::Quarantined => "quarantined",
-                    crate::gate::GateStage::Ungated => "ungated",
-                    _ => "other",
-                };
-                let label = format!("{stage}({})", r.admit_reason);
-                match m.iter_mut().find(|(id, _)| id == &r.key.id) {
-                    Some(slot) => slot.1 = label,
-                    None => m.push((r.key.id.clone(), label)),
+        // 结构性剔除（槽间复制 / 同质 / 探索槽没打到目标）跨 wave 保持：
+        // 这些不是"内容错"，再派一次也只会更重复，不能每一波都重新参与准入。
+        let hard_dropped = sweep.dropped.clone();
+        let mut admitted: Vec<(String, String)> = Vec::new();
+        loop {
+                if sweep.ready.is_empty() {
+                    break;
+                }
+                let (admitted_now, reports) = gate.admit_all(&sweep.ready, &sweep.dropped);
+            if let Ok(mut m) = self.gate_summary.lock() {
+                // 不 clear：witness_rejected 已经写进摘要，clear 会把"为什么没跑"擦掉。
+                for r in &reports {
+                    let stage = match r.stage {
+                        crate::gate::GateStage::Admitted => "admitted",
+                        crate::gate::GateStage::Quarantined => "quarantined",
+                        crate::gate::GateStage::Ungated => "ungated",
+                        _ => "other",
+                    };
+                    let label = format!("{stage}({})", r.admit_reason);
+                    match m.iter_mut().find(|(id, _)| id == &r.key.id) {
+                        Some(slot) => slot.1 = label,
+                        None => m.push((r.key.id.clone(), label)),
+                    }
                 }
             }
-        }
-        for report in &reports {
-            if !report.admitted {
-                self.record_blocked_variant(BlockedVariant::execution_failed(
-                    report.key.id.clone(),
-                    "gate-rejected",
-                    report.admit_reason.clone(),
-                    None,
-                ));
+            for report in &reports {
+                if !report.admitted {
+                    self.record_blocked_variant(BlockedVariant::execution_failed(
+                        report.key.id.clone(),
+                        "gate-rejected",
+                        report.admit_reason.clone(),
+                        None,
+                    ));
+                    wave_rejects.push((
+                        report.key.id.clone(),
+                        crate::revision::RejectEvidence {
+                            judge: format!("gate:{}", report.admit_reason),
+                            detail: format!("gate 未准入：{}", report.admit_reason),
+                            one_line_fix: "按 gate 的拒绝原因补上缺的那一项证据；不要重写整份文件"
+                                .to_string(),
+                        },
+                    ));
+                }
             }
-        }
-        // 用户要求（2026-11-15）：**不保留原来的 harness 到下一轮**。
-        // 编排器会把精英复制成起点，模型"无进展终止"时文件仍是精英原文；
-        // witness 只标注不拦截，那种纯复制品会白烧一整份 fuzz 预算，这里直接剔除。
-        let mut admitted = admitted;
-        // fresh_entry 模式（精英过大→重新生成不同入口）：补丁类约束让路，
-        // 否则合法的全新 harness 会被 unchanged/op_dropped 全拒掉。
-        let fresh_entry = self.ctx.env.root().join("state/fresh_entry.json").is_file();
-        // 剪枝轮：本轮任务明确允许删除"已饱和族"的调用 → append-only 类门降为警告。
-        let prune_round = self
-            .ctx
-            .env
-            .root()
-            .join("state/prune_allowed.json")
-            .is_file();
-        if prune_round {
-            tracing::info!(
-                step = "gate:prune_round",
-                "本轮是剪枝轮：op_dropped / elite_lines_preserved 降为警告"
-            );
-        }
-        if fresh_entry {
-            tracing::info!(
-                step = "gate:fresh_entry",
-                "本轮是'重新生成不同入口'模式，跳过 unchanged/op_dropped 检查"
-            );
-        }
-        let elite_src_path = if fresh_entry {
-            None
-        } else {
-            read_elite(&self.ctx.env.root()).map(|e| e.source_path)
-        };
-        if let Some(ep) = elite_src_path.as_ref() {
-            // **精英路径落在本轮 harnesses/ 里时不能比**（2026-11-21 实测）：
-            // 上一轮失败的 elite.json 会记着 `<base>/r1/harnesses/harness_0001.c`，
-            // 而重置 r1 后新一轮把 harness 写到**同一个路径** → 拿文件跟自己比，
-            // 永远"与精英完全相同" → 整轮被判 gate 隔离 → no_campaign → failed。
-            // 实测代价：63 万 token 白烧。真正的复用判断由 `FF_ELITE_HARNESS`
-            // （driver 只在精英文件存在时才设）负责，这里只做"内容没改动"检查。
-            if elite_points_at_current_round(ep, self.ctx.env.root()) {
-                tracing::warn!(
-                    elite = %ep.display(),
-                    "elite.json 指向本轮自己的 harness 目录（上一轮残留）→ 跳过 unchanged_from_elite 检查"
+            // 用户要求（2026-11-15）：**不保留原来的 harness 到下一轮**。
+            // 编排器会把精英复制成起点，模型"无进展终止"时文件仍是精英原文；
+            // witness 只标注不拦截，那种纯复制品会白烧一整份 fuzz 预算，这里直接剔除。
+            admitted = admitted_now;
+            // fresh_entry 模式（精英过大→重新生成不同入口）：补丁类约束让路，
+            // 否则合法的全新 harness 会被 unchanged/op_dropped 全拒掉。
+            let fresh_entry = self.ctx.env.root().join("state/fresh_entry.json").is_file();
+            // 剪枝轮：本轮任务明确允许删除"已饱和族"的调用 → append-only 类门降为警告。
+            let prune_round = self
+                .ctx
+                .env
+                .root()
+                .join("state/prune_allowed.json")
+                .is_file();
+            if prune_round {
+                tracing::info!(
+                    step = "gate:prune_round",
+                    "本轮是剪枝轮：op_dropped / elite_lines_preserved 降为警告"
                 );
-            } else if let Ok(elite_text) = std::fs::read_to_string(ep) {
-                let want = normalize_c_src(&elite_text);
-                // 只有继承精英的那一槽受 append-only / unchanged 约束；
-                // 其余槽是"从零写"，用精英做子序列/行保持检查会把它们全部误杀。
-                let elite_id = self.elite_slot.lock().ok().and_then(|g| g.clone());
-                let before = admitted.len();
+            }
+            if fresh_entry {
+                tracing::info!(
+                    step = "gate:fresh_entry",
+                    "本轮是'重新生成不同入口'模式，跳过 unchanged/op_dropped 检查"
+                );
+            }
+            let elite_src_path = if fresh_entry {
+                None
+            } else {
+                read_elite(&self.ctx.env.root()).map(|e| e.source_path)
+            };
+            if let Some(ep) = elite_src_path.as_ref() {
+                // **精英路径落在本轮 harnesses/ 里时不能比**（2026-11-21 实测）：
+                // 上一轮失败的 elite.json 会记着 `<base>/r1/harnesses/harness_0001.c`，
+                // 而重置 r1 后新一轮把 harness 写到**同一个路径** → 拿文件跟自己比，
+                // 永远"与精英完全相同" → 整轮被判 gate 隔离 → no_campaign → failed。
+                // 实测代价：63 万 token 白烧。真正的复用判断由 `FF_ELITE_HARNESS`
+                // （driver 只在精英文件存在时才设）负责，这里只做"内容没改动"检查。
+                if elite_points_at_current_round(ep, self.ctx.env.root()) {
+                    tracing::warn!(
+                        elite = %ep.display(),
+                        "elite.json 指向本轮自己的 harness 目录（上一轮残留）→ 跳过 unchanged_from_elite 检查"
+                    );
+                } else if let Ok(elite_text) = std::fs::read_to_string(ep) {
+                    let want = normalize_c_src(&elite_text);
+                    // 只有继承精英的那一槽受 append-only / unchanged 约束；
+                    // 其余槽是"从零写"，用精英做子序列/行保持检查会把它们全部误杀。
+                    let elite_id = self.elite_slot.lock().ok().and_then(|g| g.clone());
+                    let before = admitted.len();
+                    admitted.retain(|k| {
+                        let id0: &String = &k.0;
+                        if Some(id0) != elite_id.as_ref() {
+                            return true;
+                        }
+                        let src = crate::lang::find_harness_source(
+                            &self.ctx.env.root().join("harnesses"),
+                            id0,
+                        );
+                        let same = src
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .map(|text| normalize_c_src(&text) == want)
+                            .unwrap_or(false);
+                        if same {
+                            // 2026-11-24：补丁与精英等价时**不再丢弃整槽**。丢弃会让本轮少一路
+                            // 算力（实测 K 从 4 掉到 3），而精英原样参赛是合法的对照臂：
+                            // 同墙钟、同判据，只是变体三态记为 `unchanged_from_elite`。
+                            tracing::info!(
+                                step = "gate:unchanged_from_elite",
+                                id = %id0,
+                                "与精英去掉注释/空白后完全相同 → 按对照臂运行（保留该 slot）"
+                            );
+                            if let Ok(mut m) = self.slot_status.lock() {
+                                m.insert(id0.clone(), "unchanged_from_elite".to_string());
+                            }
+                        }
+                        true
+                    });
+                    if admitted.len() != before {
+                        tracing::info!(
+                            step = "gate:elite_copy_dropped",
+                            dropped = before - admitted.len(),
+                            "剔除与精英相同的复制品"
+                        );
+                    }
+                    // append-only：精英的**调用序列**必须是变体的子序列。
+                    // 提示词里"禁止重写整个文件"拦不住，这里机械拦。
+                    let elite_seq = crate::evolve::call_seq(&elite_text);
+                    if !elite_seq.is_empty() {
+                        let before2 = admitted.len();
+                        admitted.retain(|k| {
+                            let id0: &String = &k.0;
+                            if Some(id0) != elite_id.as_ref() {
+                                return true;
+                            }
+                            let Some(src) = crate::lang::find_harness_source(
+                                &self.ctx.env.root().join("harnesses"),
+                                id0,
+                            ) else {
+                                return true;
+                            };
+                            let Ok(text) = std::fs::read_to_string(&src) else {
+                                return true;
+                            };
+                            // **C 不再豁免**（2026-11-25 专家复核 B2）：原来这里直接 `true`，
+                            // 于是提示词承诺的"删一个调用就判 op_dropped"在 C 目标上根本不存在。
+                            // 现在 C 与其它语言同口径：精英的调用序列必须是新文件的子序列。
+                            // 剪枝轮（明确允许删已饱和族）仍在上面豁免。
+                            let ok = if prune_round {
+                                tracing::warn!(
+                                    step = "gate:op_dropped:prune_allowed",
+                                    id = %id0,
+                                    "剪枝轮：允许删除调用"
+                                );
+                                true
+                            } else {
+                                crate::evolve::is_subsequence(
+                                    &elite_seq,
+                                    &crate::evolve::call_seq(&text),
+                                )
+                            };
+                            if !ok {
+                                tracing::warn!(
+                                    step = "gate:op_dropped",
+                                    id = %id0,
+                                    "精英已有的调用被删/被重排 → 跳过 campaign（append-only 约束）"
+                                );
+                                record_rejected(self.ctx.env.root(), id0, "op_dropped");
+                                let new_seq = crate::evolve::call_seq(&text);
+                                let missing =
+                                    elite_seq.iter().find(|c| !new_seq.contains(*c)).cloned();
+                                wave_rejects.push((
+                                    id0.clone(),
+                                    crate::revision::RejectEvidence {
+                                        judge: "op_dropped".to_string(),
+                                        detail: match &missing {
+                                            Some(m) => format!(
+                                                "精英调用 `{m}` 在新文件里缺失或被重排（append-only）"
+                                            ),
+                                            None => "精英调用序列被改动（append-only）".to_string(),
+                                        },
+                                        one_line_fix: match &missing {
+                                            Some(m) => format!(
+                                                "把 `{m}` 按原顺序加回；其它调用一个都不许删/改名/换序"
+                                            ),
+                                            None => "把精英的调用按原顺序恢复；只允许在后面追加"
+                                                .to_string(),
+                                        },
+                                    },
+                                ));
+                                if let Ok(mut m) = self.slot_status.lock() {
+                                    m.insert(id0.clone(), "op_dropped".to_string());
+                                }
+                            }
+                            ok
+                        });
+                        if admitted.len() != before2 {
+                            tracing::info!(
+                                step = "gate:op_dropped_total",
+                                dropped = before2 - admitted.len(),
+                                "剔除删改了精英操作的变体"
+                            );
+                        }
+                    }
+                    // 精英的每一行必须原样保留（允许插入，禁止改/删/重排）。
+                    // call_seq 只认调用名，改 STEPS/take/循环条件都能溜过去；行级检查堵住。
+                    if self.ctx.toolbox.lang.source_ext() == "c" {
+                        let before_lines = admitted.len();
+                        admitted.retain(|k| {
+                            let id0: &String = &k.0;
+                            if Some(id0) != elite_id.as_ref() {
+                                return true;
+                            }
+                            let Some(src) = crate::lang::find_harness_source(
+                                &self.ctx.env.root().join("harnesses"),
+                                id0,
+                            ) else {
+                                return true;
+                            };
+                            let Ok(text) = std::fs::read_to_string(&src) else {
+                                return true;
+                            };
+                            // 剪枝轮：删除是**本轮任务本身**，行保持必须让路。
+                            // 但要校验"只删了一族、且没顺手加东西"（api_set_diff）。
+                            if prune_round {
+                                let old_calls: std::collections::BTreeSet<String> =
+                                    crate::evolve::call_seq(&elite_text).into_iter().collect();
+                                let new_calls: std::collections::BTreeSet<String> =
+                                    crate::evolve::call_seq(&text).into_iter().collect();
+                                let added: Vec<&String> = new_calls.difference(&old_calls).collect();
+                                if !added.is_empty() {
+                                    tracing::warn!(
+                                        step = "gate:prune_added_apis",
+                                        id = %id0,
+                                        added = ?added.iter().take(4).collect::<Vec<_>>(),
+                                        "剪枝轮禁止新增调用"
+                                    );
+                                    return false;
+                                }
+                                // 只保留真正的库 API：harness 里 `static ... name(` 定义的是本地辅助函数
+                                //（deepen2 之类），删它不算"删族"。
+                                let is_local = |n: &str| {
+                                    let pat = format!(" {n}(");
+                                    elite_text.lines().any(|l| {
+                                        l.contains("static") && l.contains(pat.as_str())
+                                    })
+                                };
+                                let removed: Vec<&String> = old_calls
+                                    .difference(&new_calls)
+                                    .filter(|n| !is_local(n))
+                                    .collect();
+                                if removed.is_empty() {
+                                    tracing::warn!(
+                                        step = "gate:prune_noop",
+                                        id = %id0,
+                                        "剪枝轮：没有删掉任何调用"
+                                    );
+                                    if let Ok(mut m) = self.slot_status.lock() {
+                                        m.insert(id0.clone(), "prune_noop".to_string());
+                                    }
+                                    return true;
+                                }
+                                // 族聚类 = 词根交集：删掉的所有 API 必须共享至少一个词
+                                //（WebPMuxAssemble / MuxHasAlpha / MuxImageCount 都含 mux）。
+                                let mut common: Option<std::collections::BTreeSet<String>> = None;
+                                for c in &removed {
+                                    let toks: std::collections::BTreeSet<String> =
+                                        crate::evolve::name_words_pub(c).into_iter().collect();
+                                    common = Some(match common {
+                                        None => toks,
+                                        Some(prev) => prev.intersection(&toks).cloned().collect(),
+                                    });
+                                }
+                                let shared = common.map(|c| c.len()).unwrap_or(0);
+                                let fams: std::collections::BTreeSet<String> = removed
+                                    .iter()
+                                    .map(|c| crate::evolve::api_family(c))
+                                    .filter(|f| !f.is_empty())
+                                    .collect();
+                                if removed.len() > 1 && shared == 0 {
+                                    tracing::warn!(
+                                        step = "gate:prune_multi_family",
+                                        id = %id0,
+                                        families = ?fams.iter().take(4).collect::<Vec<_>>(),
+                                        "剪枝轮必须恰好删掉一个族"
+                                    );
+                                    return false;
+                                }
+                                tracing::warn!(
+                                    step = "gate:prune_ok",
+                                    id = %id0,
+                                    family = ?fams.iter().next(),
+                                    removed = removed.len(),
+                                    "剪枝轮：删除通过校验"
+                                );
+                                return true;
+                            }
+                            // 探索槽豁免：它的契约是"从零另写"，不是精英的超集。
+                            // 不豁免 → 必被 elite_lines_preserved 拒（评审 blocker B3）。
+                            let is_explore = is_explore_slot_id(self.ctx.env.root(), id0);
+                            // **从行级 append-only 降到调用序列子序列**（2026-11-19 评审 A2）。
+                            //
+                            // 为什么必须放宽：方向退役生效后模型拿到新方向（clip_f_u16fi 等），
+                            // 而"跟随新方向"必然要改动精英已有的行 —— 行级门把 4 路全隔离，
+                            // 轮次直接 failed/no_campaign（实测 11:51）。等价于：
+                            // 要么方向不换（7 轮撞同一堵墙），要么换了跑不起来。
+                            //
+                            // 子序列判定保留**全部 API 调用及其相对顺序**（输入映射不会崩），
+                            // 但允许改常量、删注释、重排非调用行 —— 这正是
+                            // "必须改常量才能到达"的分支唯一可能的入口。
+                            let elite_calls = crate::evolve::call_seq(&elite_text);
+                            let new_calls = crate::evolve::call_seq(&text);
+                            let seq_ok = crate::evolve::is_subsequence(&elite_calls, &new_calls);
+                            let lines_ok = crate::evolve::elite_lines_preserved(&elite_text, &text);
+                            // **按槽位放权**（评审 item 8 后半）：最后 2 路（k=4）可自由改写。
+                            // 不然"换方向"永远过不了 gate —— 模型换方向必然删调用，
+                            // 子序列判定也拒，实测只剩探索槽能跑、覆盖掉到 23/8193。
+                            let free_slot = is_explore
+                                || is_free_slot(self.ctx.env.root(), id0, self.planned_k_hint());
+                            // **硬约束取交集**（2026-11-25 专家复核 B2）：原来 `free_slot || seq_ok || lines_ok`
+                            // 是析取——只要"行文本没变"或"调用是子序列"任一成立就放行，比提示词承诺弱得多。
+                            // 精英槽必须满足**子序列**（调用不删、不乱序）；`lines_ok` 只作观测（模型允许改常量，
+                            // 那是换方向/加深的必要手段，见 2026-11-19 评审 A2）。
+                            let ok = free_slot || seq_ok;
+                            if !free_slot && seq_ok && !lines_ok {
+                                tracing::info!(
+                                    id = %id0,
+                                    "精英槽：调用序列保持子序列，但行文本有改动（允许：常量/注释可改）"
+                                );
+                            }
+                            if free_slot && !lines_ok {
+                                tracing::info!(
+                                    id = %id0,
+                                    "自由槽：跳过精英行保留检查（允许换方向）"
+                                );
+                            }
+                            if seq_ok && !lines_ok && !is_explore {
+                                tracing::info!(
+                                    id = %id0,
+                                    old_calls = elite_calls.len(),
+                                    new_calls = new_calls.len(),
+                                    "变体改了精英行但保留了全部调用序列（子序列判定放行）"
+                                );
+                            }
+                            if is_explore && !crate::evolve::elite_lines_preserved(&elite_text, &text) {
+                                tracing::info!(
+                                    id = %id0,
+                                    "探索槽：跳过精英行保留检查（从零另写的槽）"
+                                );
+                            }
+                            if !ok {
+                                tracing::warn!(
+                                    step = "gate:elite_lines_changed",
+                                    // 与被 op_dropped/fabricated 拒的槽位一样，必须进拒绝账本。
+                                    id = %id0,
+                                    "精英已有行被改/删/重排 → 跳过 campaign（输入映射保护）"
+                                );
+                                record_rejected(self.ctx.env.root(), id0, "elite_lines_changed");
+                                let bad_line = elite_text
+                                    .lines()
+                                    .map(|l| l.trim())
+                                    .find(|l| {
+                                        !l.is_empty()
+                                            && !l.starts_with("//")
+                                            && !l.starts_with("/*")
+                                            && !l.starts_with('*')
+                                            && !text.contains(*l)
+                                    })
+                                    .unwrap_or("")
+                                    .to_string();
+                                wave_rejects.push((
+                                    id0.clone(),
+                                    crate::revision::RejectEvidence {
+                                        judge: "elite_lines_changed".to_string(),
+                                        detail: if bad_line.is_empty() {
+                                            "精英行被改/删/重排".to_string()
+                                        } else {
+                                            format!("精英行 `{bad_line}` 被改/删/重排")
+                                        },
+                                        one_line_fix:
+                                            "恢复该行原文（常量可以改，行本身不许消失/重排）"
+                                                .to_string(),
+                                    },
+                                ));
+                                if let Ok(mut m) = self.slot_status.lock() {
+                                    m.insert(id0.clone(), "elite_lines_changed".to_string());
+                                }
+                            }
+                            ok
+                        });
+                        if admitted.len() != before_lines {
+                            tracing::info!(
+                                step = "gate:elite_lines_changed_total",
+                                dropped = before_lines - admitted.len(),
+                                "剔除改动精英行的 C 变体"
+                            );
+                        }
+                    }
+                    // C 的输入分区只是**提示**，不拒绝：硬保证是"精英行未变"（读取上界锁定）。
+                    // 之前这里写成 `retain(恒 true)` + 打印"剔除未做输入分区的变体"——
+                    // 日志在说谎（实际没剔任何人），已改成纯标注。
+                    if self.ctx.toolbox.lang.source_ext() == "c" {
+                        for k in admitted.iter() {
+                            let id0: &String = &k.0;
+                            let Some(src) = crate::lang::find_harness_source(
+                                &self.ctx.env.root().join("harnesses"),
+                                id0,
+                            ) else {
+                                continue;
+                            };
+                            let Ok(text) = std::fs::read_to_string(&src) else {
+                                continue;
+                            };
+                            if let Some(reason) = crate::evolve::c_tail_partition_violation(&text) {
+                                tracing::warn!(
+                                    step = "gate:c_tail_partition",
+                                    id = %id0,
+                                    reason = %reason,
+                                    "追加代码可能共用精英输入游标（仅标注，不拦）"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // 反造假门：**与"精英/补丁"语义无关**，必须在精英块之外。
+            // 之前它在 `if let Some(ep) = elite_src_path` 内层 → fresh_entry 模式（elite=None）
+            // 和首轮（无精英）都完全跳过（2026-11-15 webp r3 实测：整轮零拒绝记录）。
+            if self.ctx.toolbox.lang.source_ext() == "c" {
+                // 公共头里声明过的类型不算"伪造库内部状态"（2026-11-21 实测误伤）
+                let public_structs = crate::api_surface::extract_c_structs(&self.cfg.src);
+                let before_fab = admitted.len();
                 admitted.retain(|k| {
                     let id0: &String = &k.0;
-                    if Some(id0) != elite_id.as_ref() {
-                        return true;
-                    }
-                    let src = crate::lang::find_harness_source(
+                    let Some(src) = crate::lang::find_harness_source(
                         &self.ctx.env.root().join("harnesses"),
                         id0,
-                    );
-                    let same = src
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .map(|text| normalize_c_src(&text) == want)
-                        .unwrap_or(false);
-                    if same {
-                        // 2026-11-24：补丁与精英等价时**不再丢弃整槽**。丢弃会让本轮少一路
-                        // 算力（实测 K 从 4 掉到 3），而精英原样参赛是合法的对照臂：
-                        // 同墙钟、同判据，只是变体三态记为 `unchanged_from_elite`。
-                        tracing::info!(
-                            step = "gate:unchanged_from_elite",
+                    ) else {
+                        return true;
+                    };
+                    let Ok(text) = std::fs::read_to_string(&src) else {
+                        return true;
+                    };
+                    if let Some(bad) =
+                        crate::evolve::fabricated_struct_violation_with_public(&text, &public_structs)
+                    {
+                        tracing::warn!(
+                            step = "gate:fabricated_struct",
                             id = %id0,
-                            "与精英去掉注释/空白后完全相同 → 按对照臂运行（保留该 slot）"
+                            what = %bad,
+                            "手工伪造库内部 struct（本地实例/手工 malloc）→ 跳过 campaign"
                         );
+                        record_rejected(
+                            self.ctx.env.root(),
+                            id0,
+                            &format!("fabricated_struct:{bad}"),
+                        );
+                        wave_rejects.push((
+                            id0.clone(),
+                            crate::revision::RejectEvidence {
+                                judge: format!("fabricated_struct:{bad}"),
+                                detail: format!(
+                                    "手工伪造库内部对象：`{bad}`（本地实例或手工 malloc）"
+                                ),
+                                one_line_fix:
+                                    "改成 `struct X *p;` + 库 API 构造；只允许指针 + 库入口"
+                                        .to_string(),
+                            },
+                        ));
                         if let Ok(mut m) = self.slot_status.lock() {
-                            m.insert(id0.clone(), "unchanged_from_elite".to_string());
+                            m.insert(id0.clone(), "fabricated_struct".to_string());
                         }
+                        return false;
                     }
                     true
                 });
-                if admitted.len() != before {
+                if admitted.len() != before_fab {
                     tracing::info!(
-                        step = "gate:elite_copy_dropped",
-                        dropped = before - admitted.len(),
-                        "剔除与精英相同的复制品"
+                        step = "gate:fabricated_struct_total",
+                        dropped = before_fab - admitted.len(),
+                        "剔除伪造库内部 struct 的变体"
                     );
                 }
-                // append-only：精英的**调用序列**必须是变体的子序列。
-                // 提示词里"禁止重写整个文件"拦不住，这里机械拦。
-                let elite_seq = crate::evolve::call_seq(&elite_text);
-                if !elite_seq.is_empty() {
-                    let before2 = admitted.len();
-                    admitted.retain(|k| {
-                        let id0: &String = &k.0;
-                        if Some(id0) != elite_id.as_ref() {
-                            return true;
-                        }
-                        let Some(src) = crate::lang::find_harness_source(
-                            &self.ctx.env.root().join("harnesses"),
-                            id0,
-                        ) else {
-                            return true;
-                        };
-                        let Ok(text) = std::fs::read_to_string(&src) else {
-                            return true;
-                        };
-                        // **C 不再豁免**（2026-11-25 专家复核 B2）：原来这里直接 `true`，
-                        // 于是提示词承诺的"删一个调用就判 op_dropped"在 C 目标上根本不存在。
-                        // 现在 C 与其它语言同口径：精英的调用序列必须是新文件的子序列。
-                        // 剪枝轮（明确允许删已饱和族）仍在上面豁免。
-                        let ok = if prune_round {
-                            tracing::warn!(
-                                step = "gate:op_dropped:prune_allowed",
-                                id = %id0,
-                                "剪枝轮：允许删除调用"
-                            );
-                            true
-                        } else {
-                            crate::evolve::is_subsequence(
-                                &elite_seq,
-                                &crate::evolve::call_seq(&text),
-                            )
-                        };
-                        if !ok {
-                            tracing::warn!(
-                                step = "gate:op_dropped",
-                                id = %id0,
-                                "精英已有的调用被删/被重排 → 跳过 campaign（append-only 约束）"
-                            );
-                            record_rejected(self.ctx.env.root(), id0, "op_dropped");
-                            if let Ok(mut m) = self.slot_status.lock() {
-                                m.insert(id0.clone(), "op_dropped".to_string());
-                            }
-                        }
-                        ok
-                    });
-                    if admitted.len() != before2 {
-                        tracing::info!(
-                            step = "gate:op_dropped_total",
-                            dropped = before2 - admitted.len(),
-                            "剔除删改了精英操作的变体"
-                        );
-                    }
-                }
-                // 精英的每一行必须原样保留（允许插入，禁止改/删/重排）。
-                // call_seq 只认调用名，改 STEPS/take/循环条件都能溜过去；行级检查堵住。
-                if self.ctx.toolbox.lang.source_ext() == "c" {
-                    let before_lines = admitted.len();
-                    admitted.retain(|k| {
-                        let id0: &String = &k.0;
-                        if Some(id0) != elite_id.as_ref() {
-                            return true;
-                        }
-                        let Some(src) = crate::lang::find_harness_source(
-                            &self.ctx.env.root().join("harnesses"),
-                            id0,
-                        ) else {
-                            return true;
-                        };
-                        let Ok(text) = std::fs::read_to_string(&src) else {
-                            return true;
-                        };
-                        // 剪枝轮：删除是**本轮任务本身**，行保持必须让路。
-                        // 但要校验"只删了一族、且没顺手加东西"（api_set_diff）。
-                        if prune_round {
-                            let old_calls: std::collections::BTreeSet<String> =
-                                crate::evolve::call_seq(&elite_text).into_iter().collect();
-                            let new_calls: std::collections::BTreeSet<String> =
-                                crate::evolve::call_seq(&text).into_iter().collect();
-                            let added: Vec<&String> = new_calls.difference(&old_calls).collect();
-                            if !added.is_empty() {
-                                tracing::warn!(
-                                    step = "gate:prune_added_apis",
-                                    id = %id0,
-                                    added = ?added.iter().take(4).collect::<Vec<_>>(),
-                                    "剪枝轮禁止新增调用"
-                                );
-                                return false;
-                            }
-                            // 只保留真正的库 API：harness 里 `static ... name(` 定义的是本地辅助函数
-                            //（deepen2 之类），删它不算"删族"。
-                            let is_local = |n: &str| {
-                                let pat = format!(" {n}(");
-                                elite_text.lines().any(|l| {
-                                    l.contains("static") && l.contains(pat.as_str())
-                                })
-                            };
-                            let removed: Vec<&String> = old_calls
-                                .difference(&new_calls)
-                                .filter(|n| !is_local(n))
-                                .collect();
-                            if removed.is_empty() {
-                                tracing::warn!(
-                                    step = "gate:prune_noop",
-                                    id = %id0,
-                                    "剪枝轮：没有删掉任何调用"
-                                );
-                                if let Ok(mut m) = self.slot_status.lock() {
-                                    m.insert(id0.clone(), "prune_noop".to_string());
-                                }
-                                return true;
-                            }
-                            // 族聚类 = 词根交集：删掉的所有 API 必须共享至少一个词
-                            //（WebPMuxAssemble / MuxHasAlpha / MuxImageCount 都含 mux）。
-                            let mut common: Option<std::collections::BTreeSet<String>> = None;
-                            for c in &removed {
-                                let toks: std::collections::BTreeSet<String> =
-                                    crate::evolve::name_words_pub(c).into_iter().collect();
-                                common = Some(match common {
-                                    None => toks,
-                                    Some(prev) => prev.intersection(&toks).cloned().collect(),
-                                });
-                            }
-                            let shared = common.map(|c| c.len()).unwrap_or(0);
-                            let fams: std::collections::BTreeSet<String> = removed
-                                .iter()
-                                .map(|c| crate::evolve::api_family(c))
-                                .filter(|f| !f.is_empty())
-                                .collect();
-                            if removed.len() > 1 && shared == 0 {
-                                tracing::warn!(
-                                    step = "gate:prune_multi_family",
-                                    id = %id0,
-                                    families = ?fams.iter().take(4).collect::<Vec<_>>(),
-                                    "剪枝轮必须恰好删掉一个族"
-                                );
-                                return false;
-                            }
-                            tracing::warn!(
-                                step = "gate:prune_ok",
-                                id = %id0,
-                                family = ?fams.iter().next(),
-                                removed = removed.len(),
-                                "剪枝轮：删除通过校验"
-                            );
-                            return true;
-                        }
-                        // 探索槽豁免：它的契约是"从零另写"，不是精英的超集。
-                        // 不豁免 → 必被 elite_lines_preserved 拒（评审 blocker B3）。
-                        let is_explore = is_explore_slot_id(self.ctx.env.root(), id0);
-                        // **从行级 append-only 降到调用序列子序列**（2026-11-19 评审 A2）。
-                        //
-                        // 为什么必须放宽：方向退役生效后模型拿到新方向（clip_f_u16fi 等），
-                        // 而"跟随新方向"必然要改动精英已有的行 —— 行级门把 4 路全隔离，
-                        // 轮次直接 failed/no_campaign（实测 11:51）。等价于：
-                        // 要么方向不换（7 轮撞同一堵墙），要么换了跑不起来。
-                        //
-                        // 子序列判定保留**全部 API 调用及其相对顺序**（输入映射不会崩），
-                        // 但允许改常量、删注释、重排非调用行 —— 这正是
-                        // "必须改常量才能到达"的分支唯一可能的入口。
-                        let elite_calls = crate::evolve::call_seq(&elite_text);
-                        let new_calls = crate::evolve::call_seq(&text);
-                        let seq_ok = crate::evolve::is_subsequence(&elite_calls, &new_calls);
-                        let lines_ok = crate::evolve::elite_lines_preserved(&elite_text, &text);
-                        // **按槽位放权**（评审 item 8 后半）：最后 2 路（k=4）可自由改写。
-                        // 不然"换方向"永远过不了 gate —— 模型换方向必然删调用，
-                        // 子序列判定也拒，实测只剩探索槽能跑、覆盖掉到 23/8193。
-                        let free_slot = is_explore
-                            || is_free_slot(self.ctx.env.root(), id0, self.planned_k_hint());
-                        // **硬约束取交集**（2026-11-25 专家复核 B2）：原来 `free_slot || seq_ok || lines_ok`
-                        // 是析取——只要"行文本没变"或"调用是子序列"任一成立就放行，比提示词承诺弱得多。
-                        // 精英槽必须满足**子序列**（调用不删、不乱序）；`lines_ok` 只作观测（模型允许改常量，
-                        // 那是换方向/加深的必要手段，见 2026-11-19 评审 A2）。
-                        let ok = free_slot || seq_ok;
-                        if !free_slot && seq_ok && !lines_ok {
-                            tracing::info!(
-                                id = %id0,
-                                "精英槽：调用序列保持子序列，但行文本有改动（允许：常量/注释可改）"
-                            );
-                        }
-                        if free_slot && !lines_ok {
-                            tracing::info!(
-                                id = %id0,
-                                "自由槽：跳过精英行保留检查（允许换方向）"
-                            );
-                        }
-                        if seq_ok && !lines_ok && !is_explore {
-                            tracing::info!(
-                                id = %id0,
-                                old_calls = elite_calls.len(),
-                                new_calls = new_calls.len(),
-                                "变体改了精英行但保留了全部调用序列（子序列判定放行）"
-                            );
-                        }
-                        if is_explore && !crate::evolve::elite_lines_preserved(&elite_text, &text) {
-                            tracing::info!(
-                                id = %id0,
-                                "探索槽：跳过精英行保留检查（从零另写的槽）"
-                            );
-                        }
-                        if !ok {
-                            tracing::warn!(
-                                step = "gate:elite_lines_changed",
-                                // 与被 op_dropped/fabricated 拒的槽位一样，必须进拒绝账本。
-                                id = %id0,
-                                "精英已有行被改/删/重排 → 跳过 campaign（输入映射保护）"
-                            );
-                            record_rejected(self.ctx.env.root(), id0, "elite_lines_changed");
-                            if let Ok(mut m) = self.slot_status.lock() {
-                                m.insert(id0.clone(), "elite_lines_changed".to_string());
-                            }
-                        }
-                        ok
-                    });
-                    if admitted.len() != before_lines {
-                        tracing::info!(
-                            step = "gate:elite_lines_changed_total",
-                            dropped = before_lines - admitted.len(),
-                            "剔除改动精英行的 C 变体"
-                        );
-                    }
-                }
-                // C 的输入分区只是**提示**，不拒绝：硬保证是"精英行未变"（读取上界锁定）。
-                // 之前这里写成 `retain(恒 true)` + 打印"剔除未做输入分区的变体"——
-                // 日志在说谎（实际没剔任何人），已改成纯标注。
-                if self.ctx.toolbox.lang.source_ext() == "c" {
-                    for k in admitted.iter() {
-                        let id0: &String = &k.0;
-                        let Some(src) = crate::lang::find_harness_source(
-                            &self.ctx.env.root().join("harnesses"),
-                            id0,
-                        ) else {
-                            continue;
-                        };
-                        let Ok(text) = std::fs::read_to_string(&src) else {
-                            continue;
-                        };
-                        if let Some(reason) = crate::evolve::c_tail_partition_violation(&text) {
-                            tracing::warn!(
-                                step = "gate:c_tail_partition",
-                                id = %id0,
-                                reason = %reason,
-                                "追加代码可能共用精英输入游标（仅标注，不拦）"
-                            );
+            }
+            // P0-A 第 3 步：fast/full smoke（FF_GATE_SMOKE=fast|full 显式开启）。
+            // 失败槽位从白名单移除并降为 Quarantined，不占 campaign 预算。
+            let smoke_cfg = crate::gate::SmokeConfig::from_env();
+            let (admitted_smoke, smoke_failed) = crate::gate::smoke_admit(
+                &gate,
+                self.ctx.toolbox.runner.as_ref(),
+                admitted,
+                &smoke_cfg,
+            )
+            .await;
+            admitted = admitted_smoke;
+            if !smoke_failed.is_empty() {
+                if let Ok(mut m) = self.gate_summary.lock() {
+                    for rep in &smoke_failed {
+                        let label = format!("quarantined(smoke_failed: {})", rep.reason);
+                        match m.iter_mut().find(|(id, _)| id == &rep.harness_id) {
+                            Some(slot) => slot.1 = label,
+                            None => m.push((rep.harness_id.clone(), label)),
                         }
                     }
                 }
             }
-        }
-        // 反造假门：**与"精英/补丁"语义无关**，必须在精英块之外。
-        // 之前它在 `if let Some(ep) = elite_src_path` 内层 → fresh_entry 模式（elite=None）
-        // 和首轮（无精英）都完全跳过（2026-11-15 webp r3 实测：整轮零拒绝记录）。
-        if self.ctx.toolbox.lang.source_ext() == "c" {
-            // 公共头里声明过的类型不算"伪造库内部状态"（2026-11-21 实测误伤）
-            let public_structs = crate::api_surface::extract_c_structs(&self.cfg.src);
-            let before_fab = admitted.len();
-            admitted.retain(|k| {
-                let id0: &String = &k.0;
-                let Some(src) = crate::lang::find_harness_source(
-                    &self.ctx.env.root().join("harnesses"),
-                    id0,
-                ) else {
-                    return true;
-                };
-                let Ok(text) = std::fs::read_to_string(&src) else {
-                    return true;
-                };
-                if let Some(bad) =
-                    crate::evolve::fabricated_struct_violation_with_public(&text, &public_structs)
-                {
-                    tracing::warn!(
-                        step = "gate:fabricated_struct",
-                        id = %id0,
-                        what = %bad,
-                        "手工伪造库内部 struct（本地实例/手工 malloc）→ 跳过 campaign"
-                    );
-                    record_rejected(
-                        self.ctx.env.root(),
-                        id0,
-                        &format!("fabricated_struct:{bad}"),
-                    );
-                    if let Ok(mut m) = self.slot_status.lock() {
-                        m.insert(id0.clone(), "fabricated_struct".to_string());
-                    }
-                    return false;
-                }
-                true
-            });
-            if admitted.len() != before_fab {
-                tracing::info!(
-                    step = "gate:fabricated_struct_total",
-                    dropped = before_fab - admitted.len(),
-                    "剔除伪造库内部 struct 的变体"
+            for report in &smoke_failed {
+                self.record_blocked_variant(BlockedVariant::execution_failed(
+                    report.harness_id.clone(),
+                    "smoke-failed",
+                    report.reason.clone(),
+                    None,
+                ));
+                wave_rejects.push((
+                    report.harness_id.clone(),
+                    crate::revision::RejectEvidence {
+                        judge: "smoke_failed".to_string(),
+                        detail: report.reason.clone(),
+                        one_line_fix:
+                            "让空输入 / 全字节 / ≥128B 三条自检 exit=0（补 init 链或修参数越界）"
+                                .to_string(),
+                    },
+                ));
+            }
+            // ---- 验收重试（用户 2026-11-26 拍板的流程）----
+            // 有"内容性"拒因就先不结束本轮：按 5 步状态机重派这些槽，再回上面重新验收。
+            // 结构性重复（槽间复制 / 同质 / 探索没打到目标）改文件治不好，留在 dropped。
+            let mut rejects: Vec<(String, crate::revision::RejectEvidence)> =
+                std::mem::take(&mut wave_rejects);
+            rejects.retain(|(_, e)| e.retryable());
+            if rejects.is_empty() {
+                break;
+            }
+            // 唯一允许的停止闸门：全局 token 用尽（--max-round-tokens，0 = 不限）。
+            let max_tokens = self.cfg.max_round_tokens;
+            let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
+            if max_tokens > 0 && spent >= max_tokens {
+                tracing::warn!(
+                    spent,
+                    max_tokens,
+                    "全局 token 用尽：停止验收重试（唯一停止闸门）"
                 );
+                break;
             }
-        }
-        // P0-A 第 3 步：fast/full smoke（FF_GATE_SMOKE=fast|full 显式开启）。
-        // 失败槽位从白名单移除并降为 Quarantined，不占 campaign 预算。
-        let smoke_cfg = crate::gate::SmokeConfig::from_env();
-        let (admitted, smoke_failed) = crate::gate::smoke_admit(
-            &gate,
-            self.ctx.toolbox.runner.as_ref(),
-            admitted,
-            &smoke_cfg,
-        )
-        .await;
-        if !smoke_failed.is_empty() {
-            if let Ok(mut m) = self.gate_summary.lock() {
-                for rep in &smoke_failed {
-                    let label = format!("quarantined(smoke_failed: {})", rep.reason);
-                    match m.iter_mut().find(|(id, _)| id == &rep.harness_id) {
-                        Some(slot) => slot.1 = label,
-                        None => m.push((rep.harness_id.clone(), label)),
-                    }
-                }
+            let book = crate::revision::RetryBook::load(self.ctx.env.root());
+            rejects.retain(|(id, _)| !book.is_stopped(id));
+            if rejects.is_empty() {
+                break;
             }
-        }
-        for report in &smoke_failed {
-            self.record_blocked_variant(BlockedVariant::execution_failed(
-                report.harness_id.clone(),
-                "smoke-failed",
-                report.reason.clone(),
-                None,
-            ));
-        }
-        if admitted.is_empty() {
-            self.measured_zero
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return Err("所有 harness 都被 gate 隔离（见 gate/ 报告）".to_string());
-        }
+            let spawned = self.harness_revision_wave(&rejects).await;
+            if spawned == 0 {
+                break;
+            }
+            // 重新验收：compile_sweep 按 mtime + compiled 副本判新鲜，只会重编改过的槽。
+            sweep = self.compile_sweep().await;
+            for (id, error) in &sweep.failed {
+                self.record_blocked_variant(BlockedVariant::compile_failed(id.clone(), error.clone()));
+            }
+            push_compile_rejects(&mut wave_rejects, &sweep.failed);
+            let mut drops = hard_dropped.clone();
+            drops.extend(sweep.dropped.iter().cloned());
+            drops.sort();
+            drops.dedup();
+            sweep.dropped = drops.clone();
+            sweep.ready.retain(|id| !drops.contains(id));
+    }
+    if admitted.is_empty() {
+        self.measured_zero
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return Err("所有 harness 都被 gate 隔离（见 gate/ 报告）".to_string());
+    }
         // 模块归属（vendored / internal / owned）：引擎面配额的输入，只标注不删证据。
         self.write_module_ownership();
         // 语料治理（P0 第一部分）：**进 build_plans 之前**先把共享池压一次。
@@ -17983,5 +18621,39 @@ mod r2_review_tests {
         assert!(crate::gate::precondition_suspect_reason(Some(1), 0, true, false, 200).is_none());
         assert!(crate::gate::precondition_suspect_reason(Some(1), 1, true, true, 200).is_none());
         assert!(crate::gate::precondition_suspect_reason(Some(1), 1, false, false, 200).is_none());
+    }
+
+    #[test]
+    fn dir_plan_round_trips() {
+        let dir = std::env::temp_dir().join(format!("ffdirplan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = vec![
+            DirPick {
+                id: "0001".to_string(),
+                slot: 0,
+                fingerprint: "fp-a".to_string(),
+                label: "dir-a".to_string(),
+                line: "打 A 的边界".to_string(),
+                api_group: "a_*".to_string(),
+            },
+            DirPick {
+                fingerprint: "fp-b".to_string(),
+                label: "dir-b".to_string(),
+                ..Default::default()
+            },
+        ];
+        write_dir_plan_file(&dir, &entries);
+        let back = read_dir_plan(&dir);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].id, "0001");
+        assert_eq!(back[0].slot, 0);
+        assert_eq!(back[0].fingerprint, "fp-a");
+        assert_eq!(back[0].line, "打 A 的边界");
+        assert_eq!(back[0].api_group, "a_*");
+        // 池子扩容出来的候选没有归属槽位
+        assert!(back[1].id.is_empty());
+        assert_eq!(back[1].fingerprint, "fp-b");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
