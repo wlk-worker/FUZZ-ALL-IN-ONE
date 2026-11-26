@@ -144,7 +144,7 @@ pub fn build_revision_task(
             out.push_str(&total_note);
             out.push_str(&format!(
                 "1. 先打开只读基线 `{base_copy}`，把底座入口函数里那一串库调用**按原顺序原样**抄进新文件（函数名与顺序一致；实参可改）：\n\
-                 ```c\n// ===== BASE (逐字保留，顺序不变) =====\n…\n// ===== /BASE =====\n```\n\
+                 ```c\n// ===== BASE (函数名与顺序保留；实参可改) =====\n…\n// ===== /BASE =====\n```\n\
                  2. 新逻辑（新输入切分 / 新函数布局 / 新 deepen 结构 / 新参数表）一律写在 `/BASE` 之后。\n\
                  3. 想删底座调用 → 不允许（`[ELITE:free]` 除外）；常量可以改。\n\
                  4. 产物写到 `{harness}`（**不要**写回 `_base_{id}.{ext}`）。\n\
@@ -690,7 +690,7 @@ mod tests {
         assert!(t.contains("[STAGE:REWRITE]") && t.contains("[SUBMIT:3/5"), "{t}");
         assert!(t.contains("严禁整份重写"), "必须写明覆盖了系统提示哪一条: {t}");
         assert!(t.contains("重新组织"), "{t}");
-        assert!(t.contains("逐字"), "{t}");
+        assert!(t.contains("实参可改"), "{t}");
         assert!(t.contains("[TARGET:harnesses/harness_0001.c]"), "{t}");
         assert!(t.contains("[BASE-COPY:harnesses/_base_0001.c]"), "{t}");
         assert!(!t.contains("本路是 `[ELITE:free]`"), "{t}");
