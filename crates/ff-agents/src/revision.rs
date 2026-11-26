@@ -137,12 +137,13 @@ pub fn build_revision_task(
             ));
             out.push_str(
                 "## 本方向已用满 2 次修改，仍未通过 → 现在允许整份重写，但只有一种写法：**底座 + 新逻辑**\n\
-                 **任务级覆盖**：本轮 `[MODE:REWRITE]` 覆盖系统提示里的「编辑策略·严禁整份重写」——\
-                 本轮允许并要求整份重新组织（不是第三次在上一版上补一行）。\n",
+                 **任务级覆盖**：本轮 `[MODE:REWRITE]` 覆盖系统提示里的「编辑策略·严禁整份重写」\
+                 与「逐字保留」——本轮允许整份重新组织、**实参可改**；\
+                 **函数名与相对顺序不可动**（不是第三次在上一版上补一行）。\n",
             );
             out.push_str(&total_note);
             out.push_str(&format!(
-                "1. 先打开只读基线 `{base_copy}`，把底座入口函数里那一串库调用**逐字**抄进新文件：\n\
+                "1. 先打开只读基线 `{base_copy}`，把底座入口函数里那一串库调用**按原顺序原样**抄进新文件（函数名与顺序一致；实参可改）：\n\
                  ```c\n// ===== BASE (逐字保留，顺序不变) =====\n…\n// ===== /BASE =====\n```\n\
                  2. 新逻辑（新输入切分 / 新函数布局 / 新 deepen 结构 / 新参数表）一律写在 `/BASE` 之后。\n\
                  3. 想删底座调用 → 不允许（`[ELITE:free]` 除外）；常量可以改。\n\
@@ -281,10 +282,7 @@ fn submit_checklist(
 python3 - @BASE@ @TARGET@ <<'PY'
 import re,sys
 def clean(s):
-    s=re.sub(r'"(\\.|[^"\\])*"','""',s)
-    s=re.sub(r"'(\\.|[^'\\])*'","''",s)
-    s=re.sub(r'/\*.*?\*/','',s,flags=re.S)
-    s=re.sub(r'//[^\n]*','',s)
+    s=re.sub(r'/\*.*?\*/|//[^\n]*|"(\\.|[^"\\])*"|\'(\\.|[^\'\\])*\'',' ',s,flags=re.S)
     return s
 A=clean(open(sys.argv[1]).read()); B=clean(open(sys.argv[2]).read())
 def seq(s):
@@ -957,6 +955,15 @@ mod tests {
         std::fs::write(&target, "void h(void){foo(1);baz(3);}\n").unwrap();
         let out = run(&task(&base, &target));
         assert!(out.contains("APPEND-BAD"), "{out}");
+        // 注释里的撇号不许把代码吃掉（旧顺序：先剥单引号 → it's/don't 配对删掉中间代码）
+        std::fs::write(
+            &base,
+            "void h(void){foo(1);// it's ok\nbar(2);// don't touch\nbaz(3);}\n",
+        )
+        .unwrap();
+        std::fs::write(&target, "void h(void){foo(1);baz(3);}\n").unwrap();
+        let out = run(&task(&base, &target));
+        assert!(out.contains("APPEND-BAD"), "注释撇号把 bar 吃掉了: {out}");
         // [ELITE:free] 不判 append，只要求与基线不同
         let free = build_revision_task(
             "0001",
@@ -971,6 +978,9 @@ mod tests {
             "a",
             1,
         );
+        // free 路：不判 append，但必须证明"不是原样交回"
+        std::fs::write(&base, "void h(void){foo(1);bar(2);}\n").unwrap();
+        std::fs::write(&target, "void h(void){foo(1);bar(2);baz(3);}\n").unwrap();
         let out = run(&free);
         assert!(out.contains("APPEND-SKIP"), "{out}");
         assert!(out.contains("ADDED:1"), "{out}");
