@@ -206,10 +206,63 @@ pub struct Plateau {
 // 「不知道」必须和「没进展」分开——否则没测到的轮次会被记成挖干净了。
 // ------------------------------------------------------------------
 
+/// 本槽为什么停片。
+///
+/// 2026-11-26：以前 10 个停机点全压成一个 `plateau.reached: bool`，下游无法区分
+/// "挖干净了"和"崩了/撞 artifact 上限了"——而这是判断"方向是否已被充分 fuzz"的
+/// 唯一证据源（专家复核：没有 stop_reason 的任何"充分"定义都是在猜）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// 边际收敛（本片新边 < 上一片 10% 且无新 artifact）——政策判干
+    Marginal,
+    /// judge_plateau 判饱和（尾窗零边 / 速率远低于均值）
+    Saturated,
+    /// 连续 3 片零新边（慢 harness 兜底）
+    ZeroEdgeStreak,
+    /// ETR / 语料速率收敛（已测够）
+    Converged,
+    /// 跑满切片上限：预算花完了，**不代表挖干**
+    #[default]
+    SliceCeiling,
+    /// 崩溃 / 超时 / spawn 失败 / 守恒熔断
+    Interrupted,
+    /// 种子语料自崩（入口/语料问题，不是 fuzz 结论）
+    SeedSelfCrash,
+    /// 撞 artifact 上限
+    ArtifactCap,
+}
+
+impl StopReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            StopReason::Marginal => "marginal",
+            StopReason::Saturated => "saturated",
+            StopReason::ZeroEdgeStreak => "zero_edge_streak",
+            StopReason::Converged => "converged",
+            StopReason::SliceCeiling => "slice_ceiling",
+            StopReason::Interrupted => "interrupted",
+            StopReason::SeedSelfCrash => "seed_self_crash",
+            StopReason::ArtifactCap => "artifact_cap",
+        }
+    }
+
+    /// 是否属于"政策判干"（可以作为"这个方向不值得再投"的证据）。
+    pub fn is_dry(self) -> bool {
+        matches!(
+            self,
+            StopReason::Marginal
+                | StopReason::Saturated
+                | StopReason::ZeroEdgeStreak
+                | StopReason::Converged
+        )
+    }
+}
+
 /// 切片是否继续（2026-11-26 用户裁决）。
 ///
-/// - 前 `floor` 片必跑：`sufficiently_fuzzed` 要求 ≥3 片，少于 3 片的方向
-///   永远判不出"充分"，方向池就永远不消耗；
+/// - 前 `floor` 片必跑："政策判干"（见 `crate::campaign::fuzz_state`）要求
+///   **≥3 个有效片**，少于 3 片的方向永远判不出"干"，方向池就永远不消耗；
 /// - 之后只看两条，**满足任一即继续**：
 ///   ① 本片新边 ≥ 上一片新边的 10%（相对上一片的边际率）；
 ///   ② 本片出了新 artifact（崩溃不许被"省时间"省掉）。
@@ -454,6 +507,12 @@ pub struct CampaignOutcome {
     pub panic_at: Option<String>,
     pub log: PathBuf,
     pub elapsed_ms: u128,
+    /// 为什么停片（见 `StopReason`）。
+    #[serde(default)]
+    pub stop_reason: StopReason,
+    /// 参与判定的有效片数（`valid` 的片数，不是 `slices_run`）。
+    #[serde(default)]
+    pub valid_slices: u32,
 }
 
 impl CampaignOutcome {
@@ -1680,6 +1739,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
     // **P-7 守恒对账**（2026-11-24 验收 M5）：fork 父进程累计报告的崩溃次数
     // 与磁盘上真实出现的 `crash-*` 文件数对不上 = 证据正在丢失，必须熔断。
     let mut reported_crashes_total: u64 = 0;
+    // 停片原因：默认"跑满上限"，各停机点覆盖（见 StopReason 注释）。
+    let mut stop_reason = StopReason::SliceCeiling;
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
         let artifacts_before_slice = crash_artifacts_in(&spec.artifact_root);
@@ -1893,39 +1954,6 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 valid: ok_exit && coverage.is_some() && slice_execs > 0,
             });
 
-            // **边际收敛提前结束**（2026-11-26 用户裁决）：前 3 片是地板，
-            // 第 4 片起"新边 ≥ 上一片 10%"或"出了新 artifact"才继续。
-            // 实测 r4-0004：片1 8072 边 / 片2 534 / 片3 237 / 片4 9 —— 第 4 片
-            // 花 29 分钟换 9 条边（首片的 0.1%）；旧规则是"有 1 条新边就再跑一片"。
-            {
-                let completed = slice_stats.len();
-                let prev_new = if completed >= 2 {
-                    slice_stats[completed - 2].covered_new
-                } else {
-                    0
-                };
-                let new_artifacts = crash_artifacts_in(&spec.artifact_root)
-                    .saturating_sub(artifacts_before_slice);
-                if !slice_should_continue(
-                    completed,
-                    3.min(spec.slices as usize),
-                    covered_new,
-                    prev_new,
-                    new_artifacts,
-                ) {
-                    plateau.reached = true;
-                    tracing::info!(
-                        slices_run,
-                        completed,
-                        covered_new,
-                        prev_new,
-                        new_artifacts,
-                        "边际收敛：新边不足上一片 10% 且无新 artifact → 停止切片（上限 {}）",
-                        spec.slices
-                    );
-                    break;
-                }
-            }
 
             // **ADR-0001 Phase 0：观测点**（2026-11-24）。每片落一条样本，
             // 供后续反馈控制（按边际边/秒分配墙钟、ETR 判收敛）使用。
@@ -2015,6 +2043,44 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 }
             }
         }
+            // **边际收敛提前结束**（2026-11-26 用户裁决）：前 3 片是地板，
+            // 第 4 片起"新边 ≥ 上一片 10%"或"出了新 artifact"才继续。
+            // 实测 r4-0004：片1 8072 边 / 片2 534 / 片3 237 / 片4 9 —— 第 4 片
+            // 花 29 分钟换 9 条边（首片的 0.1%）；旧规则是"有 1 条新边就再跑一片"。
+            {
+                let completed = slice_stats.len();
+                // 本片新边：块被搬到 lane_sample 写完之后，原局部变量已不在作用域，
+                // 直接读刚 push 的那条（口径完全相同）。
+                let cur_new = slice_stats.last().map(|s| s.covered_new).unwrap_or(0);
+                let prev_new = if completed >= 2 {
+                    slice_stats[completed - 2].covered_new
+                } else {
+                    0
+                };
+                let new_artifacts = crash_artifacts_in(&spec.artifact_root)
+                    .saturating_sub(artifacts_before_slice);
+                if !slice_should_continue(
+                    completed,
+                    3.min(spec.slices as usize),
+                    cur_new,
+                    prev_new,
+                    new_artifacts,
+                ) {
+                    plateau.reached = true;
+                    tracing::info!(
+                        slices_run,
+                        completed,
+                        cur_new,
+                        prev_new,
+                        new_artifacts,
+                        "边际收敛：新边不足上一片 10% 且无新 artifact → 停止切片（上限 {}）",
+                        spec.slices
+                    );
+                    stop_reason = StopReason::Marginal;
+                    break;
+                }
+            }
+
         if let Some(v) = last_stat(&combined, "peak_rss_mb") {
             peak_rss_kb = peak_rss_kb.max(v.saturating_mul(1024));
         }
@@ -2044,6 +2110,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                             ),
                         );
                     }
+                    stop_reason = StopReason::Interrupted;
                     break;
                 }
             }
@@ -2075,6 +2142,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         ),
                     );
                 }
+                stop_reason = StopReason::ArtifactCap;
                 break;
             }
         }
@@ -2137,6 +2205,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         );
                         // P5 闭环：判到饱和就停，而不是继续跑满剩余切片
                         if plateau.reached {
+                            stop_reason = StopReason::ArtifactCap;
                             break;
                         }
                         continue;
@@ -2175,6 +2244,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                             &mut plateau,
                             grew_now as i64,
                         );
+                        stop_reason = StopReason::ArtifactCap;
                         break;
                     }
                     tracing::warn!(
@@ -2228,12 +2298,14 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 harness = %spec.id,
                 "首片 0 execs 且已产 artifact：判定『种子语料自崩』，提前结束该槽（避免空转剩余切片）"
             );
+            stop_reason = StopReason::SeedSelfCrash;
             break;
         }
 
         // ETR 达标 → 本 lane 提前收口（不再跑剩余切片）
         if etr_converged {
             plateau.reached = true;
+            stop_reason = StopReason::Converged;
             break;
         }
 
@@ -2296,6 +2368,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
 
         if plateau.rate_flat >= 2 {
             plateau.reached = true;
+            stop_reason = StopReason::Converged;
             break;
         }
 
@@ -2332,6 +2405,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 zero_edge_streak,
                 spec.slices
             );
+            stop_reason = StopReason::ZeroEdgeStreak;
             break;
         }
         match judge_plateau(&slice_stats) {
@@ -2346,11 +2420,18 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                     "覆盖判据v2：边际速率低于平均的 frac → 停止切片（上限 {}）",
                     spec.slices
                 );
+                stop_reason = StopReason::Saturated;
                 break;
             }
             _ => {}
         }
     }
+
+    // 崩溃 / 超时 / spawn 失败：停片原因一律记 Interrupted（永不算"挖干"）
+    if !matches!(status, CampaignStatus::Measured) {
+        stop_reason = StopReason::Interrupted;
+    }
+    let valid_slices = slice_stats.iter().filter(|s| s.valid).count() as u32;
 
     // 崩溃/超时时，"有没有测到"以有没有解析到汇总为准
     if matches!(status, CampaignStatus::Aborted | CampaignStatus::TimedOut) {
@@ -2401,6 +2482,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
             if total > 0 { top as f64 / total as f64 } else { 0.0 }
         },
         seed_self_crash,
+        stop_reason,
+        valid_slices,
         execs_at_first_crash,
         slow_units: {
             let mut v: Vec<PathBuf> = std::fs::read_dir(&spec.artifact_root)
@@ -3547,6 +3630,30 @@ mod plateau_v2_tests {
             features_new: ft,
             valid: true,
         }
+    }
+
+    #[test]
+    fn stop_reason_dry_set_is_explicit() {
+        // 政策判干的四类
+        for r in [
+            StopReason::Marginal,
+            StopReason::Saturated,
+            StopReason::ZeroEdgeStreak,
+            StopReason::Converged,
+        ] {
+            assert!(r.is_dry(), "{} 应算干", r.label());
+        }
+        // 预算跑满 / 中断 / 自崩 / 撞上限 都不算干
+        for r in [
+            StopReason::SliceCeiling,
+            StopReason::Interrupted,
+            StopReason::SeedSelfCrash,
+            StopReason::ArtifactCap,
+        ] {
+            assert!(!r.is_dry(), "{} 不该算干", r.label());
+        }
+        assert_eq!(StopReason::default(), StopReason::SliceCeiling);
+        assert_eq!(StopReason::Marginal.label(), "marginal");
     }
 
     #[test]

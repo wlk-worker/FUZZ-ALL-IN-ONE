@@ -412,6 +412,8 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             class: None,
             plateau: None,
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         };
         let body = ff_agents::campaign::render_repair(&shared);
         std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
@@ -444,8 +446,10 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             crashes: o.crashes.clone(),
             panic_at: o.panic_at.clone(),
             class: None,
-            plateau: Some(o.plateau_v2.clone()),
-            gate_reason: None,
+                plateau: Some(o.plateau_v2.clone()),
+                gate_reason: None,
+                stop_reason: Some(o.stop_reason.label().to_string()),
+                valid_slices: o.valid_slices,
         })
         .collect();
     let mut table = ff_agents::campaign::render_attribution(&shared);

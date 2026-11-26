@@ -157,6 +157,8 @@ impl CampaignRunner for CliCampaignRunner {
                 // 实测序列永远不触发（见 campaign_set::judge_plateau）。
                 plateau: Some(o.plateau_v2.clone()),
                 gate_reason: None,
+                stop_reason: Some(o.stop_reason.label().to_string()),
+                valid_slices: o.valid_slices,
             })
             .collect();
         results.extend(gate_rejected);
@@ -199,6 +201,8 @@ fn failed_result(id: &str, reason: String) -> CampaignResult {
         class: None,
         plateau: None,
         gate_reason: Some(reason),
+        stop_reason: None,
+        valid_slices: 0,
     }
 }
 

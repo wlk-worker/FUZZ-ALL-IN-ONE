@@ -11721,6 +11721,77 @@ impl RoundDispatcher {
         (head, note)
     }
 
+    /// 轮末回填方向账本（2026-11-26，专家复核后的接线点）。
+    ///
+    /// 为什么在轮末而不是验收重试里：验收重试那条路径**永远看不到 campaign 结果**，
+    /// 把"充分"判据放在那儿天然没有消费者（这就是旧 `sufficiently_fuzzed` 零调用的
+    /// 结构性原因）。这里能同时拿到 `attribution`（结果）与 `dir_plan`（槽→方向指纹）。
+    fn settle_direction_ledger(&self, results: &[CampaignResult]) {
+        let root = self.ctx.env.root();
+        let plan = read_dir_plan(root);
+        if plan.is_empty() || results.is_empty() {
+            return;
+        }
+        // 每路墙钟：来自 lane_samples（账本要能回答"这个方向跑了多久"）。
+        let mut wall: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        if let Ok(text) = std::fs::read_to_string(root.join("state/lane_samples.jsonl")) {
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let Some(id) = v
+                    .get("lane")
+                    .and_then(|l| l.get("Sp"))
+                    .and_then(|s| s.get("harness"))
+                    .and_then(|x| x.as_str())
+                else {
+                    continue;
+                };
+                let secs = v.get("elapsed_secs").and_then(|x| x.as_u64()).unwrap_or(0);
+                *wall.entry(id.to_string()).or_insert(0) += secs;
+            }
+        }
+        let mut ledger = crate::direction_state::DirectionLedger::load(root);
+        let mut settled = 0usize;
+        for r in results {
+            let Some(entry) = plan.iter().find(|e| e.id == r.id) else {
+                continue;
+            };
+            if entry.fingerprint.is_empty() {
+                continue;
+            }
+            let state = crate::campaign::fuzz_state(
+                r.state.is_measured(),
+                r.stop_reason.as_deref(),
+                r.valid_slices,
+                r.coverage,
+            );
+            ledger.settle_fuzz(
+                &entry.fingerprint,
+                state,
+                r.valid_slices,
+                r.execs,
+                r.coverage.unwrap_or(0),
+                r.plateau.clone(),
+                None,
+                None,
+                wall.get(&r.id).copied().unwrap_or(0),
+            );
+            settled += 1;
+            tracing::info!(
+                harness = %r.id,
+                direction = %entry.label,
+                fuzz = state.label(),
+                stop = r.stop_reason.as_deref().unwrap_or("-"),
+                valid_slices = r.valid_slices,
+                "方向账本回填"
+            );
+        }
+        if settled > 0 {
+            let _ = ledger.save();
+        }
+    }
+
     /// 把本轮方向池写进 `state/dir_plan.json`，并在方向账本里登记 + 领走。
     ///
     /// 领走（`lease`）是必须的：同一方向不许同时派给两个槽（重复劳动）。
@@ -11783,8 +11854,7 @@ impl RoundDispatcher {
                 }
                 match ledger.rows.get(&e.fingerprint).map(|r| r.status()) {
                     None => true,
-                    Some(DirectionStatus::Pooled) | Some(DirectionStatus::Partial) => true,
-                    _ => false,
+                    Some(s) => !s.consumed() && s != DirectionStatus::Leased,
                 }
             })
         };
@@ -11949,7 +12019,8 @@ impl RoundDispatcher {
                 }
                 NextAction::Switch => {
                     // 本方向 5 次都没过验收 = 一次也没跑起来 = 零覆盖 → 消耗（冷却）。
-                    ledger.mark_zero_hit(&pick.fingerprint);
+                    // 从未进 campaign：记 gate 拒，**不是零命中**（2026-11-26 复核）
+                    ledger.mark_gate_rejected(&pick.fingerprint);
                     let active: std::collections::BTreeSet<String> = entries
                         .iter()
                         .filter(|e| !e.id.is_empty() && e.id != *id && !book.is_stopped(&e.id))
@@ -13327,6 +13398,8 @@ impl RoundDispatcher {
                                     class: None,
                                     plateau: None,
                                     gate_reason: Some("repair_measured".to_string()),
+                                    stop_reason: None,
+                                    valid_slices: 0,
                                 };
                                 // 同 id 替换，不追加（M2：否则单槽两行、K 口径错）。
                                 match results.iter_mut().find(|r| r.id == rep.harness_id) {
@@ -13359,6 +13432,8 @@ impl RoundDispatcher {
             }
         }
         self.save_repair_failures();
+        // 轮末回填方向账本（"充分 fuzz"的唯一证据来源）。
+        self.settle_direction_ledger(&results);
         let measured_after_repair = results
             .iter()
             .filter(|r| r.state == CampaignState::Measured)
@@ -14949,6 +15024,8 @@ mod tests {
                             }),
                             plateau: None,
                             gate_reason: None,
+                            stop_reason: None,
+                            valid_slices: 0,
                         }
                     } else {
                         CampaignResult {
@@ -14963,6 +15040,8 @@ mod tests {
                             class: None,
                             plateau: None,
                             gate_reason: None,
+                            stop_reason: None,
+                            valid_slices: 0,
                         }
                     }
                 })
@@ -17145,6 +17224,8 @@ mod tests {
             class: None,
             plateau: None,
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         }];
 
         // 1) 没有 profile：unknown，绝不计数（旧版这里会默认放行）。
@@ -17243,6 +17324,8 @@ mod tests {
             class: None,
             plateau: None,
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         }];
         disp.refresh_target_deltas();
         let checks: serde_json::Value = serde_json::from_str(
@@ -17338,6 +17421,8 @@ mod tests {
             class: None,
             plateau: None,
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         }];
         // 没测到任何东西 -> unknown（不是 bootstrap）。
         disp.refresh_target_deltas();

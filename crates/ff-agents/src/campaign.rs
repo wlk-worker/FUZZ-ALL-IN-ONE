@@ -78,6 +78,12 @@ pub struct CampaignResult {
     pub plateau: Option<String>,
     /// 准入/探针侧的补充原因（gate 拒绝、慢 harness、早崩等）；成功路径为 None。
     pub gate_reason: Option<String>,
+    /// 为什么停片（`marginal` / `saturated` / `zero_edge_streak` / `converged` /
+    /// `slice_ceiling` / `interrupted` / `seed_self_crash` / `artifact_cap`）。
+    /// 这是判断"方向是否已被充分 fuzz"的唯一证据源；`None` = 旧数据。
+    pub stop_reason: Option<String>,
+    /// 参与判定的有效片数（不是 `slices_run`）。
+    pub valid_slices: u32,
 }
 
 impl CampaignResult {
@@ -120,7 +126,6 @@ impl CampaignResult {
     pub fn is_zero_mutation(&self) -> bool {
         self.corpus_files > 0 && self.amplification() < 2.0
     }
-
     /// 是否属于「结构性死路」槽：**跑了很多 exec，但一条新边都没学到**。
     ///
     /// 为什么必须与 `is_zero_mutation` 分开（2026-11-21 实测）：
@@ -302,6 +307,70 @@ pub fn render_repair(r: &CampaignResult) -> String {
     s
 }
 
+/// 一次投放的"干没干"结论（2026-11-26 用户裁决 + 专家复核）。
+///
+/// 以前用 `saturated` 标签当"充分"，实测 r4 四路 0/4 满足（3 路卡 ETR=0.755，
+/// 1 路卡 improving）——那是把"跑得高效"判成"不够充分"。现在改为看**政策为什么
+/// 停**：只有"政策判干"的停机原因 + ≥3 个有效片 + 有覆盖 才算 Dry。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuzzState {
+    /// 本次投放已被政策判定"不值得再投"（sat/marginal/zero_edge/converged）
+    Dry,
+    /// 预算花完了（跑满切片上限）——**不算干**
+    BudgetSpent,
+    /// 崩溃/超时/种子自崩/artifact 上限——**永不算干**
+    Interrupted,
+    /// 旧数据或没测到
+    Unknown,
+}
+
+impl FuzzState {
+    pub fn label(self) -> &'static str {
+        match self {
+            FuzzState::Dry => "dry",
+            FuzzState::BudgetSpent => "budget_spent",
+            FuzzState::Interrupted => "interrupted",
+            FuzzState::Unknown => "unknown",
+        }
+    }
+
+    /// 能不能据此"消费"这个方向（不再投）。
+    pub fn consumed(self) -> bool {
+        matches!(self, FuzzState::Dry)
+    }
+}
+
+/// 把一次 campaign 的结果映射成"干没干"。
+///
+/// 判据（缺一不可）：Measured ∧ 政策判干的停机原因 ∧ 有效片 ≥3 ∧ 覆盖 >0。
+/// "不知道"必须和"没进展"分开：旧数据/无覆盖一律 Unknown/Interrupted，绝不判 Dry。
+pub fn fuzz_state(
+    measured: bool,
+    stop_reason: Option<&str>,
+    valid_slices: u32,
+    coverage: Option<u64>,
+) -> FuzzState {
+    if !measured {
+        return FuzzState::Interrupted;
+    }
+    let Some(reason) = stop_reason else {
+        return FuzzState::Unknown;
+    };
+    match reason {
+        "slice_ceiling" => FuzzState::BudgetSpent,
+        "interrupted" | "seed_self_crash" | "artifact_cap" => FuzzState::Interrupted,
+        "marginal" | "saturated" | "zero_edge_streak" | "converged" => {
+            if valid_slices < 3 || coverage.unwrap_or(0) == 0 {
+                // 片数不足/零覆盖：不够"干"的证据
+                FuzzState::Unknown
+            } else {
+                FuzzState::Dry
+            }
+        }
+        _ => FuzzState::Unknown,
+    }
+}
+
 /// 归因表：每路一行，**不是并集**。
 pub fn render_attribution(results: &[CampaignResult]) -> String {
     let measured: Vec<&CampaignResult> = results.iter().filter(|r| r.state.is_measured()).collect();
@@ -466,6 +535,8 @@ mod tests {
             class: None,
             plateau: Some(plateau.to_string()),
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         };
         // **用 attribution.md 里的真实 plateau 字符串**（不是手写的 "saturated"）
         assert!(
@@ -530,6 +601,8 @@ mod tests {
             class: None,
             plateau: None,
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         }
     }
 
@@ -550,6 +623,8 @@ mod tests {
             }),
             plateau: None,
             gate_reason: None,
+            stop_reason: None,
+            valid_slices: 0,
         }
     }
 

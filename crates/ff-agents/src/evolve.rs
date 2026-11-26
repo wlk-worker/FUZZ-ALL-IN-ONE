@@ -2955,6 +2955,8 @@ mod tests {
             class: None,
             plateau: None,
             gate_reason: Some("早期崩溃: index out of bounds".to_string()),
+            stop_reason: None,
+            valid_slices: 0,
         }
     }
 
