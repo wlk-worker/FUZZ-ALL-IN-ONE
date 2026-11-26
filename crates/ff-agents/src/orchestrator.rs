@@ -865,10 +865,6 @@ impl Ctx {
                                 self.toolbox.lang.source_ext()
                             )),
                             attempts_max: 1,
-                            // 2026-11-26 复核 A1/D：提示词已要求"没有专门 init 就写第一个建状态调用、
-                            // 不要写 none"，所以这里恒为 true 与提示词一致；不再按头文件族推断
-                            //（vim 的 70 条链含 GTK/Python 噪声，按族推断会让 xdiff 这类干净族被判罚）。
-                            init_required: true,
                         })
                     } else {
                         None

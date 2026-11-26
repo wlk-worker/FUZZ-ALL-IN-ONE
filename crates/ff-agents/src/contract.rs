@@ -40,6 +40,19 @@ const INIT_FAMILIES: &[&str] = &[
     "_enable",
 ];
 
+/// **强建状态族**：用于"INIT 完整性"扫描（`_reset/_start/_enable` 不算——它们常是驱动函数）。
+const STRONG_INIT_FAMILIES: &[&str] = &[
+    "_new",
+    "_create",
+    "_init",
+    "_open",
+    "_alloc",
+    "_obtain",
+    "_set_callbacks",
+    "_register",
+    "_set_utf8",
+];
+
 /// 释放族。
 const FREE_FAMILIES: &[&str] = &["_free", "_destroy", "_close", "_release_DEFAULT"];
 
@@ -175,21 +188,14 @@ pub fn render_chain(chain: &[(String, String, String)]) -> Option<String> {
 ///    于是 `INIT: 1:fn(2)` 可以用块内文字自证）；
 /// 4. `INIT` 行号严格递增且全部小于 `DRIVE` 行号；`TEARDOWN` 可选，给了就必须可解析；
 /// 5. INIT/DRIVE 不得落在"带 size/len 早退守卫"的 if 块之后。
+/// 2026-11-26 复核 B：`none` 是否合法不再看"头文件里有没有 init 族"（vim 的 70 条链
+/// 含 GTK/Python 噪声，会把 toml/xdiff 这类干净族判罚），而是看**本 harness 源码里
+/// 有没有 init 族调用**——有就必须点名，没有才允许 `INIT: 1:none`。
 pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
-    validate_contract_impl(source, false)
+    validate_contract_impl(source)
 }
 
-/// 带"是否要求点名 INIT"的版本（2026-11-26 复核 B）：
-/// `INIT: 1:none` 原本是新的免死金牌——模型永远写 `none` 就能让 init 链约束归零。
-/// 当公开头文件里确实存在 init 族（`extract_chain` 非空）时，`none` 必须被拒绝。
-pub fn validate_contract_block_with(
-    source: &str,
-    require_init: bool,
-) -> Result<ContractCheck, String> {
-    validate_contract_impl(source, require_init)
-}
-
-fn validate_contract_impl(source: &str, require_init: bool) -> Result<ContractCheck, String> {
+fn validate_contract_impl(source: &str) -> Result<ContractCheck, String> {
     let lines: Vec<&str> = source.lines().collect();
     let total = lines.len() as u32;
     let first = lines.first().copied().unwrap_or("").trim_start();
@@ -295,37 +301,53 @@ fn validate_contract_impl(source: &str, require_init: bool) -> Result<ContractCh
         }
     }
     if check.init.is_empty() && !check.init_empty {
-        return Err("contract_missing: CONTRACT 块里没有 INIT 项（没有 init 就写 `INIT: 1:none`）".to_string());
+        return Err("contract_missing: CONTRACT 块里没有 INIT 项；把第一个建状态的调用写进 INIT（如 parse/new/open），不要留空".to_string());
     }
-    // **INIT 完整性**（2026-11-26 复核 A2）：骨架只示范 1 项、校验器只查行号真实 →
-    // 契约会退化成"随便挑一个 init 调用"。这里机械要求：源码里**每个** init 族调用
-    // （`_new/_init/_open/_obtain/_set_callbacks/_register/_reset/_start/_enable/_set_utf8`）
-    // 都必须在 INIT 里点名，否则就是链不完整。
-    let init_lines: std::collections::BTreeSet<u32> =
-        check.init.iter().map(|(_, _, ln)| *ln).collect();
+    // **INIT 完整性**（2026-11-26 复核 A2）：源码里每个建状态调用都必须在 INIT 点名。
+    // 2026-11-26 二轮复核：只扫 **DRIVE 之前** 的行——"先喂字节、后 reset/后取状态"是合法
+    // 用法（r3 0002 实测：input_write 在第 48 行、obtain_state 在 65 行），把驱动后的
+    // setup 也要求进 INIT 会与"INIT<DRIVE"死锁。跳过 extern 原型/顶层定义/注释。
+    let drive_line = check.drive.as_ref().map(|(_, ln)| *ln).unwrap_or(u32::MAX);
+    let mut init_calls: Vec<(u32, String)> = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let ln = (i + 1) as u32;
-        if ln <= block_end_line {
+        if ln <= block_end_line || ln >= drive_line {
             continue;
         }
-        let t = raw.trim();
-        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+        let code = strip_comments(raw);
+        let t = code.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("extern ") {
+            continue;
+        }
+        if is_top_level_definition(t) {
             continue;
         }
         for (name, _) in ident_calls(t) {
             let low = name.to_ascii_lowercase();
-            if !INIT_FAMILIES.iter().any(|f| low.contains(f)) {
-                continue;
-            }
-            if !init_lines.contains(&ln) {
-                return Err(format!(
-                    "contract_init_incomplete: 第 {ln} 行调用了 `{name}`（init 族）但 INIT 里没点名；把建状态的调用全部列进 INIT"
-                ));
+            // 只认"强建状态"族；`_reset/_start/_enable` 可能是驱动函数（reviewer 实测
+            // `vterm_keyboard_start_paste`），不要求进 INIT。
+            if STRONG_INIT_FAMILIES.iter().any(|f| low.contains(f)) {
+                init_calls.push((ln, name));
             }
         }
     }
-    if check.init_empty && require_init {
-        return Err("contract_init_none_not_allowed: 公开头文件里存在 init/创建族函数，不能写 `INIT: 1:none`——必须点名你实际调用的建状态函数".to_string());
+    if check.init_empty && !init_calls.is_empty() {
+        return Err(
+            "contract_init_none_not_allowed: 本 harness 在 DRIVE 之前有建状态调用，不能写 `INIT: 1:none`；把它们列进 INIT"
+                .to_string(),
+        );
+    }
+    let named: std::collections::BTreeSet<(u32, String)> = check
+        .init
+        .iter()
+        .map(|(_, n, ln)| (*ln, n.clone()))
+        .collect();
+    for (ln, name) in &init_calls {
+        if !named.contains(&(*ln, name.clone())) {
+            return Err(format!(
+                "contract_init_incomplete: 第 {ln} 行调用了 `{name}`（建状态族）但 INIT 里没点名；把第一次喂 data/size 之前的建状态调用都列进 INIT"
+            ));
+        }
     }
     let Some((_, drive_line)) = check.drive.clone() else {
         return Err("contract_missing: CONTRACT 块里没有 DRIVE 项".to_string());
@@ -366,6 +388,47 @@ fn validate_contract_impl(source: &str, require_init: bool) -> Result<ContractCh
         }
     }
     Ok(check)
+}
+
+/// 去掉行内注释（`//…` 与 `/* … */`），避免把注释里的调用当成真调用。
+fn strip_comments(line: &str) -> String {
+    let mut out = String::new();
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut in_block = false;
+    while i < b.len() {
+        if in_block {
+            if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// 顶层定义/声明：`static void harness_init(...)` / `int foo_new(...)` 这种不以 `{` 结尾
+/// 但带返回类型的行——它不是"调用"，不该被要求点名。
+fn is_top_level_definition(t: &str) -> bool {
+    let Some(open) = t.find('(') else {
+        return false;
+    };
+    let head = &t[..open];
+    // 调用形如 `foo(` 或 `foo (`；定义/声明则前面还有返回类型（含空白或 `*`）。
+    head.trim().contains(char::is_whitespace) || head.contains('*')
 }
 
 /// 一行里所有 `identifier(` 形式的调用（跳过关键字/宏噪音）。
@@ -621,10 +684,10 @@ pub fn prompt_rules() -> &'static str {
      - BAD:  `INIT: 1:foo_new(foo.h:344)`（这是头文件声明行）；\n\
      - BAD:  `INIT: 1:foo_new(src/io.c:469)`（这是库源码定义行）；\n\
      - 行号里不许出现 `:` `/` `.c` `.h`；要注明来源就写在 `*/` 之后的行尾注释。\n\
-     3. `INIT` 只放**建状态**的调用（`_new/_create/_init/_open/_obtain/_set_callbacks/_reset/_set_utf8`）；\n\
-     **源码里每一个 init 族调用都要在 INIT 里点名**（校验器会逐行对照，漏一个 = contract_init_incomplete）。\n\
-     本族没有专门的 init 函数时，把你**第一个建状态的库调用**（如 prepare/new/open）算作 INIT 1；**不要写 `none`**。\n\
-     `DRIVE` 只能 1 项（喂 `data/size` 的那行）。\n\
+     3. `INIT` 项数 = 你实际调用的**建状态**函数个数（3 个就写 1、2、3 三项），且**全部在第一次喂 data/size 之前完成**；\n\
+     第一次喂字节之后才调的 `*_reset / *_enable / *_start` 属于驱动，不要写进 INIT（写行尾注释）。\n\
+     **DRIVE 之前的每个建状态调用都必须点名**（校验器逐行对照，漏一个 = contract_init_incomplete）。\n\
+     本族没有专门 init 函数时，第一个建状态调用 = INIT 1；**不要写 `none`**。`DRIVE` 只能 1 项。\n\
      `TEARDOWN` 可选（给了就必须可解析）。`FAKED_STATE: none`（手搓了库状态就写清楚是哪个，等于放弃本族漏洞发现权）。\n\
      4. **崩溃合法性三判据**（三条全满足才允许写进 exit 的疑似漏洞）：① INIT 链完整且崩溃在 DRIVE 之后；\n\
      ② 涉及的对象/全局由库自己的 init 建立（FAKED_STATE: none）；③ 补齐前置、重编、用同一条 crash 输入重放后\n\
@@ -654,8 +717,9 @@ pub fn prompt_head() -> &'static str {
      填法（机械）：\n\
      - `__LN_x__` = **本文件**里你调用 `__FN_x__` 的那一行的行号（整数，从 1 数）。\n\
        不是头文件声明行，不是库源码行，不许出现 `:` `/` `.c` `.h`。\n\
-     - `INIT` 列出**所有**建状态的调用（`_init/_new/_open/_obtain/_set_callbacks/_reset/_set_utf8`）；\n\
-       没有专门的 init 就把第一个建状态的调用（prepare/new/open）算作 INIT 1；**不要写 `none`**。\n\
+     - `INIT` 项数 = 你实际调用的建状态函数个数（有几项写几项），且**全部在第一次喂 data/size 之前**；\n\
+       驱动中途才调的 `*_reset / *_enable / *_start` 写行尾注释，不要进 INIT。\n\
+       没有专门的 init 就把第一个建状态调用（prepare/new/open）算作 INIT 1；**不要写 `none`**。\n\
      - `DRIVE` 只能 1 项：喂 `data/size` 的那一行。\n\
      - 块就是上面这 6 行（第 1–6 行），代码从第 7 行开始；多写一行也行，行号以真实为准。\n\
      - 行号不用手数：写完在 bash 里跑下面这条，它打印真实行号并直接判 CONTRACT-OK/BAD：\n\
@@ -1025,8 +1089,25 @@ mod extra_tests {
 
 /// 2026-11-26 复核 B：`INIT: 1:none` 不能当免死金牌——头文件里存在 init 族时必须点名。
     #[test]
-    fn none_init_is_rejected_when_library_has_init_family() {
+    fn none_init_is_rejected_when_harness_has_init_calls() {
+        // DRIVE 之前有强建状态调用 → 不能写 none。
         let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:none",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_new();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_init_none_not_allowed"), "{e}");
+
+        // 没有任何建状态调用（纯 parse/free 型目标）→ none 合法，不会死锁。
+        let plain = [
             "/* CONTRACT v1",
             " * INIT: 1:none",
             " * DRIVE: foo_write(7)",
@@ -1037,30 +1118,30 @@ mod extra_tests {
             "}",
         ]
         .join("\n");
-        let e = validate_contract_block_with(&src, true).unwrap_err();
-        assert!(e.contains("contract_init_none_not_allowed"), "{e}");
-        assert!(validate_contract_block_with(&src, false).is_ok(), "无 init 族时 none 合法");
+        assert!(validate_contract_block(&plain).is_ok());
     }
 
 /// 2026-11-26 复核 A2：源码里每个 init 族调用都必须点名，否则链不完整。
     #[test]
     fn init_completeness_requires_every_init_call() {
+        // 同一函数在 DRIVE 前被调用两次、只点名一次：按 (行,函数) 对判红。
         let src = [
             "/* CONTRACT v1",
             " * INIT: 1:foo_new(7)",
-            " * DRIVE: foo_write(9)",
+            " * DRIVE: foo_write(10)",
             " */",
             "int x;",
             "void h(void){",
             "  foo_new();",
-            "  foo_reset();",
+            "  foo_new();",
+            "  int y = 0;",
             "  foo_write();",
             "}",
         ]
         .join("\n");
         let e = validate_contract_block(&src).unwrap_err();
         assert!(e.contains("contract_init_incomplete"), "{e}");
-        assert!(e.contains("foo_reset"), "{e}");
+        assert!(e.contains("第 8 行"), "{e}");
     }
 
     /// 2026-11-26 复核 A3：`// CONTRACT` 与"块以 */ 结束"矛盾，必须给出明确错误。
@@ -1069,6 +1150,64 @@ mod extra_tests {
         let e = validate_contract_block("// CONTRACT v1\n// INIT: 1:foo_new(2)\n").unwrap_err();
         assert!(e.contains("contract_unterminated"), "{e}");
         assert!(e.contains("/* CONTRACT"), "{e}");
+    }
+
+/// 2026-11-26 二轮复核：驱动之后才做的 setup（如 reset/obtain_state）是合法用法，
+    /// 不能因"INIT 必须在 DRIVE 之前"与"每个 init 调用都要点名"两条叠加而死锁。
+    #[test]
+    fn setup_after_drive_is_not_part_of_init_chain() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(7)",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_new();",
+            "  foo_write();",
+            "  foo_reset();",
+            "}",
+        ]
+        .join("\n");
+        assert!(validate_contract_block(&src).is_ok(), "驱动后的 reset 不该被判 uncond/order");
+    }
+
+    /// 2026-11-26 二轮复核 C：行尾注释里的 init 调用不能被当成真调用。
+    #[test]
+    fn trailing_comment_calls_are_ignored() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_open(7)",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_open(&x); /* foo_init() 不要重复调 */",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        assert!(validate_contract_block(&src).is_ok(), "注释里的 foo_init 不该要求点名");
+    }
+
+    /// extern 原型行不算调用（r3 0002 的 `extern void vterm_state_reset(...)`）。
+    #[test]
+    fn extern_prototypes_are_not_calls() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(8)",
+            " * DRIVE: foo_write(9)",
+            " */",
+            "int x;",
+            "extern void foo_init(struct X *);",
+            "void h(void){",
+            "  foo_new();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let r = validate_contract_block(&src);
+        assert!(r.is_ok(), "extern 原型不该要求点名: {:?}", r.err());
     }
 
     #[test]
