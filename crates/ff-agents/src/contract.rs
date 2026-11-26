@@ -510,7 +510,7 @@ fn check_site(
             "contract_line_mismatch: {kind} {name}({ln}) 落在 CONTRACT 块内（块占 1..{block_end_line} 行）；括号里要写**代码里**调用它的那一行"
         ));
     }
-    let text = lines[(ln - 1) as usize];
+    let text = strip_comments(lines[(ln - 1) as usize]);
     if !text.contains(&format!("{name}(")) {
         return Err(format!(
             "contract_line_mismatch: 第 {ln} 行不含 `{name}(`，实际是 `{}`",
@@ -737,6 +737,7 @@ pub fn prompt_head() -> &'static str {
   都是建状态调用，必须逐个点名，且**全部在第一次喂 data/size 之前**。
   驱动中途才调的 `*_reset / *_enable / *_start` 写行尾注释，不要进 INIT。
   只有 DRIVE 之前确实没有任何建状态调用（parse+free 型目标）才写 `INIT: 1:none`。
+  若你第一处喂字节早于建状态调用，说明**顺序写错了**：把 setup 前移到第一处 feed 之前，不要因此写 `none`。
 - `DRIVE` 只能 1 项 = 本 harness 里**第一处**把 `data/size` 交给库的调用（不是 helper 里更早的那次），
   且必须晚于所有 INIT 项。
 - 块就是上面这 6 行（第 1–6 行），代码从第 7 行开始；多写一行也行，行号以真实为准。
@@ -749,31 +750,51 @@ def bad(m): print('CONTRACT-BAD: '+m); sys.exit(0)
 if not L or not L[0].lstrip().startswith('/* CONTRACT'): bad('块必须从文件第 1 个字符开始，用 /* … */')
 e=next((i for i,l in enumerate(L) if '*/' in l), None)
 if e is None: bad('没有 */ 收尾')
-ini=[]; drv=None
+ini=[]; drv=None; none=False
 for k,b in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\n]*)', '\n'.join(L[:e+1])):
-    if not re.search(r'\(', b):
-        if 'none' in b.lower(): continue
-        bad(k+' 行没有 函数名(行号)')
-    for fn,arg in re.findall(r'([A-Za-z_]\w*)\s*\(([^)]*)\)', b):
+    if k=='INIT':
+        for item in b.split():
+            m=re.match(r'(\d+):([A-Za-z_]\w*)\(([^)]*)\)', item)
+            if not m:
+                if item.lower() in ('none',) or item.lower().endswith(':none'): none=True; continue
+                bad('INIT 项格式应为 序号:函数名(行号)')
+            idx,fn,arg=int(m.group(1)),m.group(2),m.group(3)
+            n=arg.strip().rsplit(':',1)[-1].strip()
+            if not n.isdigit(): bad(f'INIT {fn}({arg})：括号里必须是本文件行号')
+            n=int(n)
+            if n<=e+1 or n>len(L): bad(f'INIT {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')
+            if fn+'(' not in re.sub(r'/\*.*?\*/|//.*$','',L[n-1]): bad(f'INIT {fn}({n})：第 {n} 行不含 {fn}(')
+            ini.append((idx,n,fn))
+    elif k=='DRIVE':
+        m=re.match(r'([A-Za-z_]\w*)\s*\(([^)]*)\)', b.strip())
+        if not m: bad('DRIVE 行应为 函数名(行号)')
+        fn,arg=m.group(1),m.group(2)
         n=arg.strip().rsplit(':',1)[-1].strip()
-        if not n.isdigit(): bad(f'{k} {fn}({arg})：括号里必须是本文件行号')
+        if not n.isdigit(): bad(f'DRIVE {fn}({arg})：括号里必须是本文件行号')
         n=int(n)
-        if n<=e+1 or n>len(L): bad(f'{k} {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')
-        if fn+'(' not in L[n-1]: bad(f'{k} {fn}({n})：第 {n} 行不含 {fn}(')
-        if k=='INIT': ini.append((n,fn))
-        elif k=='DRIVE': drv=(n,fn)
-if not ini: bad('没有 INIT 项（不许写 none）')
+        if n<=e+1 or n>len(L): bad(f'DRIVE {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')
+        if fn+'(' not in re.sub(r'/\*.*?\*/|//.*$','',L[n-1]): bad(f'DRIVE {fn}({n})：第 {n} 行不含 {fn}(')
+        drv=(n,fn)
 if drv is None: bad('没有 DRIVE 项')
-if ini[-1][0]>=drv[0]: bad('INIT 必须在 DRIVE 之前')
 STRONG=('_new','_create','_init','_open','_alloc','_obtain','_set_callbacks','_register','_set_utf8')
-named={(n,fn) for n,fn in ini}
+calls=[]
 for i,l in enumerate(L[e+1:drv[0]-1], start=e+2):
     code=re.sub(r'/\*.*?\*/|//.*$','',l).strip()
     if not code or code.startswith(('#','extern ')): continue
     for fn in re.findall(r'([A-Za-z_]\w*)\s*\(', code):
-        if any(f in fn.lower() for f in STRONG) and (i,fn) not in named:
-            bad(f'第 {i} 行 {fn} 是建状态调用，但 INIT 没点名')
-for n,fn in ini+[drv]:
+        if any(f in fn.lower() for f in STRONG): calls.append((i,fn))
+named={(n,fn) for _,n,fn in ini}
+if none and not ini:
+    if calls: bad('DRIVE 之前有建状态调用，不能写 INIT: 1:none')
+    print('CONTRACT-OK'); sys.exit(0)
+if not ini: bad('没有 INIT 项（不许留空）')
+for a,b2 in zip(ini,ini[1:]):
+    if b2[0]<=a[0]: bad('INIT 序号必须递增')
+    if b2[1]<=a[1]: bad('INIT 行号必须递增')
+if ini[-1][1]>=drv[0]: bad('INIT 必须在 DRIVE 之前')
+for i,fn in calls:
+    if (i,fn) not in named: bad(f'第 {i} 行 {fn} 是建状态调用，但 INIT 没点名')
+for n,fn in [(n,fn) for _,n,fn in ini]+[drv]:
     for i,l in enumerate(L[:n-1]):
         if re.match(r'\s*if\s*\(.*(size|len|count).*\)', l) and 'return' in l: bad(f'{fn}({n}) 被第 {i+1} 行提前 return 挡住')
 print('CONTRACT-OK')
@@ -1350,6 +1371,18 @@ mod extra_tests {
         assert!(out_good.contains("CONTRACT-OK"), "OUT=[{out_good}]");
         let out_bad = run("bad.c", bad).expect("python3 可用");
         assert!(out_bad.contains("CONTRACT-BAD"), "{out_bad}");
+
+        // 零 setup 型目标：允许 none，脚本与 gate 必须同向（都 OK）。
+        let none_ok = "/* CONTRACT v1\n * INIT: 1:none\n * DRIVE: foo_parse(8)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  foo_parse();\n}\n";
+        let out_none = run("none_ok.c", none_ok).expect("python3 可用");
+        assert!(out_none.contains("CONTRACT-OK"), "{out_none}");
+        assert!(validate_contract_block(none_ok).is_ok(), "gate 必须也接受零 setup 的 none");
+
+        // 序号倒序：脚本与 gate 都必须 BAD。
+        let order_bad = "/* CONTRACT v1\n * INIT: 2:foo_new(8) 1:bar_init(7)\n * DRIVE: foo_write(9)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  bar_init();\n  foo_new();\n  foo_write();\n}\n";
+        let out_order = run("order_bad.c", order_bad).expect("python3 可用");
+        assert!(out_order.contains("CONTRACT-BAD"), "{out_order}");
+        assert!(validate_contract_block(order_bad).is_err(), "gate 必须也拒序号倒序");
         let _ = std::fs::remove_dir_all(&d);
     }
 
