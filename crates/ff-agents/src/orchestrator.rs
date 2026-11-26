@@ -7548,7 +7548,9 @@ impl RoundDispatcher {
             };
             // **库契约注入**（2026-11-26，generic）：从公开头文件抽 init/free 族，
             // 连同"崩溃合法性三判据"一起给模型——不再让每路自己重新推导 init 链。
-            let contract_note = if lang_ext == "c" {
+            // 注入门必须与校验门一致（2026-11-26 复核）：`3b77aa6` 只把校验门改成
+            // c|cc|cpp，注入门还是 `== "c"` → C++ 目标每轮都会 contract_missing 告警。
+            let contract_note = if matches!(lang_ext, "c" | "cc" | "cpp") {
                 let headers = crate::contract::header_texts(&self.ctx.src);
                 let chain = crate::contract::extract_chain(&headers);
                 let mut note = String::from("\n\n");
@@ -9117,6 +9119,11 @@ impl RoundDispatcher {
         // 改为：只保留"本 harness 至少命中过一次的文件"里的函数——那些文件至少
         // 证明接线是通的；一个都没命中才真的说明 harness 没进目标。
         let mut hit_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // **"有没有测量"与"测了没命中"是两件事**（2026-11-26 复核）：
+        // - `branches` 缺失或空数组 = 没测量（旧 profile / 还没跑出覆盖）→ 不套用过滤；
+        // - `branches` 有条目但 count 全 0 = **测了，harness 没进目标** → 必须过滤，
+        //   否则正好在最坏形态（196/86,145、7/183）下把闸门关掉。
+        let mut measured = false;
         for p in &paths {
             let Ok(text) = std::fs::read_to_string(p) else {
                 continue;
@@ -9125,6 +9132,9 @@ impl RoundDispatcher {
                 continue;
             };
             if let Some(bs) = v.get("branches").and_then(|b| b.as_array()) {
+                if !bs.is_empty() {
+                    measured = true;
+                }
                 for b in bs {
                     if b.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0 {
                         if let Some(f) = b.get("file").and_then(|x| x.as_str()) {
@@ -9134,13 +9144,16 @@ impl RoundDispatcher {
                 }
             }
         }
-        // **零命中时不套用过滤**：否则"分支列表为空/还没跑出覆盖"的新目标会被静默
-        // 清空方向（也会把只用 functions 字段的旧 profile 判死）。一旦有命中，就只保留命中文件。
-        let filter_reachable = !hit_files.is_empty();
-        if !filter_reachable {
+        let filter_reachable = measured;
+        if !measured {
             tracing::warn!(
-                "harness_reachability_low：所有 profile 里没有任何分支被命中（harness 可能没进目标）；\
-                 本轮不按文件过滤（退回旧行为）"
+                "reachability_unmeasured：profile 没有分支数据（旧 schema/尚未跑出覆盖）；\
+                 本轮不按文件过滤"
+            );
+        } else if hit_files.is_empty() {
+            tracing::warn!(
+                "harness_reachability_low：已测量但**零分支命中**（harness 没进目标）；\
+                 本轮按文件过滤 → 不发 branch guidance"
             );
         } else {
             tracing::info!(
@@ -15084,6 +15097,79 @@ mod tests {
             !ids.iter().any(|a| a.method == "thin"),
             "0 分支函数必须被排除: {ids:?}"
         );
+    }
+
+    /// 2026-11-26 复核 E-8：filter 的"测量过但零命中"路径必须真的锁住。
+    /// 旧 fixture 用 `"branches": []`（未测量）→ 永远走 fallback，过滤逻辑无人守。
+    #[test]
+    fn load_uncovered_apis_filters_by_hit_files_when_measured() {
+        let fx = fixture("reachfilter", 2);
+        let dir = fx.cfg.out.join("coverage");
+        std::fs::create_dir_all(&dir).expect("coverage");
+        std::fs::write(
+            dir.join("profile.json"),
+            serde_json::json!({
+                "functions": [
+                    {"name":"krate::A::thin","file":"/x/src/a.rs","count":3,"branches_total":0,"branches_covered":0},
+                    {"name":"krate::A::deep","file":"/x/src/a.rs","count":3,"branches_total":4,"branches_covered":1},
+                    {"name":"krate::B::never","file":"/x/src/b.rs","count":0,"branches_total":2,"branches_covered":0}
+                ],
+                "branches": [
+                    {"function":"deep","file":"/x/src/a.rs","line":3,"col":0,"count":5},
+                    {"function":"never","file":"/x/src/b.rs","line":9,"col":0,"count":0}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("profile");
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        let ids = disp.load_uncovered_apis();
+        assert!(ids.iter().any(|a| a.method == "deep"), "命中文件里的函数必须保留: {ids:?}");
+        assert!(
+            !ids.iter().any(|a| a.method == "never"),
+            "未命中文件（b.rs）里的函数必须被过滤掉: {ids:?}"
+        );
+        assert!(!ids.iter().any(|a| a.method == "thin"), "0 分支函数必须排除: {ids:?}");
+    }
+
+    /// 已测量但一条分支都没命中 → 不发 branch guidance（闸门在最坏形态要生效）。
+    #[test]
+    fn load_uncovered_apis_with_measured_zero_hits_emits_nothing() {
+        let fx = fixture("reachzero", 2);
+        let dir = fx.cfg.out.join("coverage");
+        std::fs::create_dir_all(&dir).expect("coverage");
+        std::fs::write(
+            dir.join("profile.json"),
+            serde_json::json!({
+                "functions": [
+                    {"name":"krate::A::deep","file":"/x/src/a.rs","count":3,"branches_total":4,"branches_covered":1}
+                ],
+                "branches": [
+                    {"function":"deep","file":"/x/src/a.rs","line":3,"col":0,"count":0}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("profile");
+        let disp = RoundDispatcher::new(
+            fx.cfg.clone(),
+            Arc::new(RoleLlm::new()),
+            Arc::new(FakeCmd {
+                seen: Mutex::new(Vec::new()),
+            }),
+            None,
+        )
+        .expect("disp");
+        let ids = disp.load_uncovered_apis();
+        assert!(ids.is_empty(), "零命中时不应发方向: {ids:?}");
     }
 
     #[test]

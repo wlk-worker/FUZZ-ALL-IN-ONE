@@ -394,10 +394,20 @@ mod tests {
 
     #[test]
     fn cap_is_utf8_safe() {
+        // 2026-11-26 复核：旧断言 `is_char_boundary(len)` 对任何 &str 恒真（装饰性）。
+        // 改成锁"截断后的字节数 ≤ cap 且正好落在边界（不能是半个多字节字符）"。
         let text = "崩溃发生在 mbyte.c:1615（宽字符）";
         let (cut, truncated) = cap_bytes(text, 10);
         assert!(truncated);
+        assert!(cut.len() <= 10, "截断后不能超过 cap: {}", cut.len());
         assert!(cut.is_char_boundary(cut.len()));
+        // 前缀必须是原文前缀，且不能以半个 UTF-8 续字节结尾
+        assert!(text.starts_with(cut.as_str()));
+        assert!(!cut.ends_with('\u{FFFD}'));
+        // 再多一个字符就会超 cap（说明是"最大可行前缀"，不是随便截）
+        if let Some(next) = text[cut.len()..].chars().next() {
+            assert!(cut.len() + next.len_utf8() > 10, "还能再放一个字符却没放: {cut:?}");
+        }
     }
 
     #[test]

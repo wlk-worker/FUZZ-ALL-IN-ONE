@@ -68,6 +68,63 @@ pub enum FindingTriage {
     Candidate,
 }
 
+/// 是否应把这条 finding 降为 `HarnessContract`（纯函数，可单测）。
+///
+/// 2026-11-26 复核：这是本批改动的核心卖点（"harness 违约不进漏洞账本"），
+/// 但晋升分支原本没有任何测试。把判定抽出来，让"删掉降档"必然变红。
+pub fn contract_downgrade(
+    injected: bool,
+    faked_state: bool,
+    artifact_or_skip_claim: bool,
+    attribution_harness_violation: bool,
+) -> bool {
+    // 注入靶子是地面真值实验，不受契约降档影响。
+    !injected && (faked_state || artifact_or_skip_claim || attribution_harness_violation)
+}
+
+/// 从崩溃文本判「证据种类」（纯函数，可单测）。
+///
+/// **类型擦除修正**（2026-11-26 复核）：旧实现只要文本里出现 `AddressSanitizer`
+/// 就写 `sanitizer`，把 `FaultClass::is_hard_evidence()` 已经判对的
+/// 「未知类型内存错误（`SEGV on unknown address`）」又抬回硬证据——vim r1 的
+/// 3 条契约崩溃就是这样被写成 `confirmed` 的。现在：
+/// - 说得出类型 → `sanitizer`（进硬证据白名单）；
+/// - ASan 报告但说不出类型 / 只是 leak → `sanitizer-untyped`（不进白名单）；
+/// - 库断言/致命错误 → `contract-assert`（多半是调用方违约）；
+/// - 其余 → `signal`。
+pub fn base_evidence_kind(panic_line: &str) -> &'static str {
+    let is_assert = panic_line.contains("Assertion")
+        || panic_line.contains("__assert_fail")
+        // 库自己的 fatal 处理器（2026-11-23 某 C 多媒体库实测）：
+        // `Fatal error <expr> file <path> line <n>, exiting`
+        // 这类是**契约违约/加固拦截**，不是内存破坏 → 归 contract-assert。
+        || panic_line.contains("Fatal error")
+        || panic_line.contains("assertion failed");
+    if is_assert {
+        return "contract-assert";
+    }
+    let sanitizer = panic_line.contains("AddressSanitizer")
+        || panic_line.contains("LeakSanitizer")
+        || panic_line.contains("MemorySanitizer");
+    if !sanitizer {
+        return "signal";
+    }
+    let typed_mem = matches!(
+        ff_core::crash::MemoryFault::parse(panic_line),
+        Some(m)
+            if !matches!(
+                m,
+                ff_core::crash::MemoryFault::Unknown
+                    | ff_core::crash::MemoryFault::MemoryLeak
+            )
+    );
+    if typed_mem {
+        "sanitizer"
+    } else {
+        "sanitizer-untyped"
+    }
+}
+
 /// 硬证据白名单：只有这些 evidence_kind 允许把 candidate 晋升成 confirmed。
 ///
 /// - `sanitizer`：ASan 内存错误的硬证据（double-free / UAF / buffer-overflow）；
@@ -240,41 +297,7 @@ impl Finding {
         // 库断言（`Assertion ... failed`）单独标 contract-assert：
         // 它多半是**调用方违约**（传了非法参数），不是库的内存安全缺陷；
         // 不在 HARD_EVIDENCE_KINDS 里 → 不会被升成"确定"（评审口径）。
-        let is_assert = panic_line.contains("Assertion")
-            || panic_line.contains("__assert_fail")
-            // 库自己的 fatal 处理器（2026-11-23 某 C 多媒体库实测）：
-            // `Fatal error <expr> file <path> line <n>, exiting`
-            // 这类是**契约违约/加固拦截**，不是内存破坏 → 归 contract-assert。
-            || panic_line.contains("Fatal error")
-            || panic_line.contains("assertion failed");
-        // **类型擦除修正**（2026-11-26 复核）：旧实现只要文本里出现
-        // `AddressSanitizer` 就写 `sanitizer`，把 `FaultClass::is_hard_evidence()`
-        // 已经判对的「未知类型内存错误（SEGV on unknown address）」又抬回硬证据——
-        // vim r1 的 3 条契约崩溃就是这样被写成 `confirmed` 的。
-        // 现在按 ASan 报告里**说得出类型**才给 `sanitizer`；说不出类型记
-        // `sanitizer-untyped`（不在 HARD_EVIDENCE_KINDS 里 → 最多进"待人工核查"）。
-        let typed_mem = matches!(
-            ff_core::crash::MemoryFault::parse(&panic_line),
-            Some(m)
-                if !matches!(
-                    m,
-                    ff_core::crash::MemoryFault::Unknown
-                        | ff_core::crash::MemoryFault::MemoryLeak
-                )
-        );
-        let base_kind = if is_assert {
-            "contract-assert"
-        } else if panic_line.contains("AddressSanitizer")
-            || panic_line.contains("LeakSanitizer")
-        {
-            if typed_mem {
-                "sanitizer"
-            } else {
-                "sanitizer-untyped"
-            }
-        } else {
-            "signal"
-        };
+        let base_kind = base_evidence_kind(&panic_line);
         let ub_kind = triage.ub_kind.clone();
         let evidence_kind = match triage.verdict {
             crate::triage::Verdict::Flaky => format!("{base_kind}-flaky"),
@@ -996,5 +1019,68 @@ mod tests {
             d.join(format!("findings/{id}.json")).is_file(),
             "旧记录不许被降级"
         );
+    }
+}
+
+/// 2026-11-26 复核（Reality Checker E3）：`sanitizer-untyped` 是把 vim 那 3 条
+/// 从 confirmed 摘下来的唯一机械动作，必须有测试固定它。
+#[cfg(test)]
+mod base_evidence_kind_tests {
+    use super::*;
+
+    #[test]
+    fn untyped_asan_is_not_hard_evidence() {
+        let kind = base_evidence_kind("AddressSanitizer: SEGV on unknown address 0x000000000040");
+        assert_eq!(kind, "sanitizer-untyped");
+        assert!(!is_hard_evidence_with(kind, false), "无类型 ASan 不能进 headline");
+    }
+
+    #[test]
+    fn typed_asan_is_hard_evidence() {
+        let kind = base_evidence_kind(
+            "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000",
+        );
+        assert_eq!(kind, "sanitizer");
+        assert!(is_hard_evidence_with(kind, false));
+    }
+
+    #[test]
+    fn leak_and_assert_are_not_sanitizer() {
+        assert_eq!(
+            base_evidence_kind("==1==ERROR: LeakSanitizer: detected memory leaks"),
+            "sanitizer-untyped"
+        );
+        assert_eq!(
+            base_evidence_kind("Assertion `x != NULL' failed."),
+            "contract-assert"
+        );
+        assert_eq!(
+            base_evidence_kind("Fatal error utf8_to_utf32_unsafe file x.c line 41, exiting"),
+            "contract-assert"
+        );
+        assert_eq!(base_evidence_kind("plain text without sanitizer"), "signal");
+    }
+}
+
+/// 2026-11-26 复核：降档判定必须有守门人（删掉任何一路都会红）。
+#[cfg(test)]
+mod contract_downgrade_tests {
+    use super::*;
+
+    #[test]
+    fn each_path_alone_downgrades() {
+        assert!(contract_downgrade(false, true, false, false), "FAKED_STATE");
+        assert!(contract_downgrade(false, false, true, false), "ARTIFACT/SKIP");
+        assert!(contract_downgrade(false, false, false, true), "harness-violation");
+    }
+
+    #[test]
+    fn injected_target_is_never_downgraded() {
+        assert!(!contract_downgrade(true, true, true, true));
+    }
+
+    #[test]
+    fn clean_library_bug_is_not_downgraded() {
+        assert!(!contract_downgrade(false, false, false, false));
     }
 }

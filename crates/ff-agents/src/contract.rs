@@ -252,6 +252,11 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
     if check.init.is_empty() {
         return Err("contract_missing: CONTRACT 块里没有 INIT 项".to_string());
     }
+    // **TEARDOWN 必须有可解析的行**（2026-11-26 复核）：旧实现把越界/缺失的
+    // TEARDOWN 静默丢弃，文档承诺大于实现；泄漏类缺陷正是从"没释放"来的。
+    if check.teardown.is_empty() {
+        return Err("contract_teardown_missing: CONTRACT 块里没有可解析的 TEARDOWN 行（应为 `TEARDOWN: fn(行号)`）".to_string());
+    }
     // **无条件性**（2026-11-26 复核）：最省事的作弊是把 INIT 塞进永不进入的
     // `if (size < N) return;` 之后。判据刻意窄：只看"该 if 条件里出现
     // size/len/count，且在本行之前真的 return 过"。
@@ -521,12 +526,35 @@ mod tests {
 
     #[test]
     fn drive_before_init_is_order_violation() {
-        let src = valid_source().replace("2:foo_reset(9)", "2:foo_reset(10)");
+        // 两行都真实存在、都含对应调用，只是 INIT 行号 > DRIVE 行号：
+        // 只有"INIT < DRIVE"这条检查能判红（旧版断言接受 line_mismatch，等于没锁）。
+        let src = [
+            "foo_write();",
+            "foo_new();",
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(2)",
+            " * DRIVE: foo_write(1)",
+            " * TEARDOWN: foo_free(1)",
+            " */",
+        ]
+        .join("\n");
         let e = validate_contract_block(&src).unwrap_err();
-        assert!(
-            e.contains("contract_order_violation") || e.contains("contract_line_mismatch"),
-            "{e}"
-        );
+        assert!(e.contains("contract_order_violation"), "{e}");
+    }
+
+    #[test]
+    fn teardown_missing_is_reported() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(5)",
+            " * DRIVE: foo_write(6)",
+            " */",
+            "foo_new();",
+            "foo_write();",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_teardown_missing"), "{e}");
     }
 
     #[test]
@@ -615,8 +643,9 @@ mod extra_tests {
     fn init_outside_guard_passes() {
         let src = [
             "/* CONTRACT v1",
-            " * INIT: 1:foo_new(6)",
-            " * DRIVE: foo_write(7)",
+            " * INIT: 1:foo_new(7)",
+            " * DRIVE: foo_write(8)",
+            " * TEARDOWN: foo_free(7)",
             " */",
             "void h(int size){",
             "  foo_new();",
@@ -645,6 +674,51 @@ mod extra_tests {
         assert!(!s.to_ascii_lowercase().contains("vim"));
     }
 }
+
+/// 2026-11-26 复核：`host_backfill_symbols` 原本一行未测（只测了渲染器）。
+    /// 真编译一个小归档，确认"库依赖但未定义"的符号能被抽出来；工具缺失则跳过。
+    #[test]
+    fn host_backfill_finds_undefined_symbols() {
+        let d = std::env::temp_dir().join(format!("ffhost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let c = d.join("x.c");
+        std::fs::write(
+            &c,
+            "extern int host_provided_global(void);\nint lib_call(void){ return host_provided_global(); }\n",
+        )
+        .unwrap();
+        let obj = d.join("x.o");
+        let ok = std::process::Command::new("cc")
+            .args(["-c", c.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&d);
+            return; // 没有编译器：跳过（不把环境缺失伪装成通过）
+        }
+        let lib = d.join("libx.a");
+        let ok = std::process::Command::new("ar")
+            .args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let syms = host_backfill_symbols(&[lib.clone()]);
+        assert!(
+            syms.iter().any(|s| s == "host_provided_global"),
+            "未定义符号必须被抽出: {syms:?}"
+        );
+        assert!(
+            !syms.iter().any(|s| s == "lib_call"),
+            "库内已定义的符号不该出现在宿主回填清单: {syms:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn prompt_rules_never_name_a_library() {

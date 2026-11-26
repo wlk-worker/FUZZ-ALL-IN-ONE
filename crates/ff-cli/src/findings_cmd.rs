@@ -450,6 +450,15 @@ fn build_finding(
     // **PRECONDITION-ARTIFACT / SKIP-TARGET 的机械后果**（2026-11-26 复核）：
     // 模型自己声明"这个站点是前置缺失"或"跳过该站点"后，同站点的崩溃不能当漏洞。
     let artifact_claim = harness_artifact_claim(out, harness_id, &anchor);
+    let attribution_harness =
+        triage_meta.attribution_kind.as_deref() == Some("harness-violation");
+    // 三路降档的判定抽成纯函数（有测试锁；删掉降档会红）。
+    let downgrade = ff_agents::findings::contract_downgrade(
+        injected,
+        faked_state,
+        artifact_claim,
+        attribution_harness,
+    );
     let finding_triage = if injected {
         // 注入靶子也不能绕过硬证据白名单（agent 可用 --injected 自己晋升）。
         if reproducible && hard_evidence {
@@ -457,12 +466,9 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
-    } else if (faked_state || artifact_claim) && reproducible {
-        FindingTriage::HarnessContract
-    } else if reproducible && triage_meta.attribution_kind.as_deref() == Some("harness-violation") {
-        // **harness 契约违约单独一档**（2026-11-26）：语义归因已经说是 harness 自己的
-        // 问题（缺 init/callbacks、手搓全局、对象生命周期错位……），即使 sanitizer
-        // 证据带类型也不再进 confirmed；artifact / anchor / repro 全部保留，人工可推翻。
+    } else if downgrade && reproducible {
+        // **harness 契约违约单独一档**（2026-11-26）：FAKED_STATE / ARTIFACT-SKIP /
+        // 语义归因 harness-violation 任一路成立，即降档；证据与复现全部保留。
         FindingTriage::HarnessContract
     } else if reproducible && crate_frame_in_src && verdict == "library-bug" {
         // **可复现 + 崩在库帧 + triage 判 library-bug，但证据类型不够硬**
