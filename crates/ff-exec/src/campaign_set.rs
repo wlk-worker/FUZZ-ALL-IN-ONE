@@ -206,6 +206,32 @@ pub struct Plateau {
 // 「不知道」必须和「没进展」分开——否则没测到的轮次会被记成挖干净了。
 // ------------------------------------------------------------------
 
+/// 切片是否继续（2026-11-26 用户裁决）。
+///
+/// - 前 `floor` 片必跑：`sufficiently_fuzzed` 要求 ≥3 片，少于 3 片的方向
+///   永远判不出"充分"，方向池就永远不消耗；
+/// - 之后只看两条，**满足任一即继续**：
+///   ① 本片新边 ≥ 上一片新边的 10%（相对上一片的边际率）；
+///   ② 本片出了新 artifact（崩溃不许被"省时间"省掉）。
+fn slice_should_continue(
+    completed: usize,
+    floor: usize,
+    cur_new: u64,
+    prev_new: u64,
+    new_artifacts: u64,
+) -> bool {
+    if completed < floor {
+        return true;
+    }
+    if new_artifacts > 0 {
+        return true;
+    }
+    if prev_new == 0 {
+        return cur_new > 0;
+    }
+    (cur_new as f64) >= (prev_new as f64) * 0.10
+}
+
 /// 一片的观测。全部来自该片日志，**不读 corpus 目录**（目录会因 reduce/compact 变小）。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SliceStat {
@@ -1867,6 +1893,40 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 valid: ok_exit && coverage.is_some() && slice_execs > 0,
             });
 
+            // **边际收敛提前结束**（2026-11-26 用户裁决）：前 3 片是地板，
+            // 第 4 片起"新边 ≥ 上一片 10%"或"出了新 artifact"才继续。
+            // 实测 r4-0004：片1 8072 边 / 片2 534 / 片3 237 / 片4 9 —— 第 4 片
+            // 花 29 分钟换 9 条边（首片的 0.1%）；旧规则是"有 1 条新边就再跑一片"。
+            {
+                let completed = slice_stats.len();
+                let prev_new = if completed >= 2 {
+                    slice_stats[completed - 2].covered_new
+                } else {
+                    0
+                };
+                let new_artifacts = crash_artifacts_in(&spec.artifact_root)
+                    .saturating_sub(artifacts_before_slice);
+                if !slice_should_continue(
+                    completed,
+                    3.min(spec.slices as usize),
+                    covered_new,
+                    prev_new,
+                    new_artifacts,
+                ) {
+                    plateau.reached = true;
+                    tracing::info!(
+                        slices_run,
+                        completed,
+                        covered_new,
+                        prev_new,
+                        new_artifacts,
+                        "边际收敛：新边不足上一片 10% 且无新 artifact → 停止切片（上限 {}）",
+                        spec.slices
+                    );
+                    break;
+                }
+            }
+
             // **ADR-0001 Phase 0：观测点**（2026-11-24）。每片落一条样本，
             // 供后续反馈控制（按边际边/秒分配墙钟、ETR 判收敛）使用。
             // 以前这些量只在内存里算完就丢，导致"该不该继续投这条 lane"
@@ -3487,6 +3547,23 @@ mod plateau_v2_tests {
             features_new: ft,
             valid: true,
         }
+    }
+
+    #[test]
+    fn slice_margin_rule_keeps_floor_and_crash_valve() {
+        // 前 3 片是地板：即使第 2 片就掉到 0 也要跑（否则永远判不出"充分"）
+        assert!(slice_should_continue(2, 3, 0, 1000, 0));
+        // 地板之后：≥ 上一片 10% 继续
+        assert!(slice_should_continue(3, 3, 100, 1000, 0));
+        // 掉到 9% 且无新 artifact → 停
+        assert!(!slice_should_continue(3, 3, 90, 1000, 0));
+        // 掉到 0 但有新 artifact → 继续（崩溃不许被省掉）
+        assert!(slice_should_continue(3, 3, 0, 1000, 1));
+        // 上一片 0 新边：本片只要有新边就继续，否则停
+        assert!(slice_should_continue(3, 3, 1, 0, 0));
+        assert!(!slice_should_continue(3, 3, 0, 0, 0));
+        // 恰好 10% 继续（边界不抖动）
+        assert!(slice_should_continue(3, 3, 100, 1000, 0));
     }
 
     #[test]

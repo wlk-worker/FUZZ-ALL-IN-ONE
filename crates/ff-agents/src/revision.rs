@@ -24,6 +24,8 @@ pub struct RejectEvidence {
     pub detail: String,
     /// 唯一改法（一行）。
     pub one_line_fix: String,
+    /// 上一次提交是不是被 token 上限截断的（截断 ≠ 写错，改法完全不同）。
+    pub truncated: bool,
 }
 
 impl RejectEvidence {
@@ -91,6 +93,7 @@ pub fn build_revision_task(
                 n = step.index()
             ));
             out.push_str(&total_note);
+            out.push_str(&chunked_write_block(evidence.truncated));
             out.push_str(&format!(
                 "本方向要打到的 API 组：{api_group}；方向说明：{direction_line}\n\n"
             ));
@@ -142,6 +145,7 @@ pub fn build_revision_task(
                  **函数名与相对顺序不可动**（不是第三次在上一版上补一行）。\n",
             );
             out.push_str(&total_note);
+            out.push_str(&chunked_write_block(evidence.truncated));
             out.push_str(&format!(
                 "1. 先打开只读基线 `{base_copy}`，把底座入口函数里那一串库调用**按原顺序原样**抄进新文件（函数名与顺序一致；实参可改）：\n\
                  ```c\n// ===== BASE (函数名与顺序保留；实参可改) =====\n…\n// ===== /BASE =====\n```\n\
@@ -224,6 +228,7 @@ pub fn build_switch_task(
     out.push_str(
         "## 交接（exit 必须给）\n- 新方向入口族：…\n- 第一处喂字节之前的建状态链：…\n- 实测过的坑：…\n\n",
     );
+    out.push_str(&chunked_write_block(false));
     out.push_str(&submit_checklist(id, ext, &harness, baseline_path, elite_inherit));
     out
 }
@@ -243,6 +248,20 @@ pub(crate) fn insert_contract_after_marker(body: &str, head: &str, note: &str) -
         Some((marker, rest)) => format!("{marker}\n\n{head}{rest}{note}"),
         None => format!("{body}{head}{note}"),
     }
+}
+
+/// 分段落盘（2026-11-26 用户裁决）：一版大 harness 撞 token 上限被截断，
+/// 文件不完整 → 编译失败 → 重派又写一整篇 → 再截断。
+/// 所以重试任务必须先把"写完再编译"改成"先编译骨架、再逐块追加"。
+fn chunked_write_block(truncated: bool) -> String {
+    let why = if truncated {
+        "**上一次提交就是写到一半被 token 上限截断的**（文件不完整 → 编译失败）。\n"
+    } else {
+        ""
+    };
+    format!(
+        "\n## 分段落盘（硬要求，不许整篇写完再编译）\n{why}         - 第一步只写**能编译的最小骨架**：CONTRACT + 入口 + 一条底座调用，然后立刻 `compile_and_check_harness`；\n         - 编译通过后再**逐块追加**（每块 ≤120 行），每块追加完立刻重编译；\n         - 不许先写完整篇再编译——那正是撞上限、然后整篇重写两遍的原因。\n\n"
+    )
 }
 
 fn evidence_block(e: &RejectEvidence) -> String {
@@ -601,6 +620,7 @@ mod tests {
             judge: "op_dropped".to_string(),
             detail: "精英调用 foo_new（第 41 行）缺失".to_string(),
             one_line_fix: "把 foo_new 按原顺序加回".to_string(),
+            truncated: false,
         }
     }
 
@@ -985,6 +1005,47 @@ mod tests {
         assert!(out.contains("APPEND-SKIP"), "{out}");
         assert!(out.contains("ADDED:1"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_submission_gets_a_chunked_rewrite_instruction() {
+        let truncated = RejectEvidence {
+            truncated: true,
+            ..ev()
+        };
+        let t = build_revision_task(
+            "0001",
+            "c",
+            Step::Edit2,
+            "harnesses/harness_0001.c",
+            "harnesses/_base_0001.c",
+            "d",
+            true,
+            &truncated,
+            "l",
+            "a",
+            2,
+        );
+        assert!(t.contains("被 token 上限截断"), "必须告诉模型为什么失败: {t}");
+        assert!(t.contains("能编译的最小骨架"), "{t}");
+        assert!(t.contains("逐块追加"), "{t}");
+        assert!(t.contains("不许整篇写完再编译"), "{t}");
+        // 非截断也要求分段写（这是正常写作规则，不是失败诊断）
+        let normal = edit(Step::Edit1, true);
+        assert!(normal.contains("逐块追加"), "{normal}");
+        assert!(!normal.contains("被 token 上限截断"), "{normal}");
+        let sw = build_switch_task(
+            "0002",
+            "c",
+            "d",
+            "l",
+            "a",
+            true,
+            "x",
+            "harnesses/_base_0002.c",
+            1,
+        );
+        assert!(sw.contains("逐块追加"), "{sw}");
     }
 
     #[test]

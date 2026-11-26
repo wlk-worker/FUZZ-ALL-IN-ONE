@@ -73,7 +73,10 @@ impl Stage {
         match self {
             Stage::HarnessPending => vec!["harness"],
             Stage::CampaignPending => vec!["executor"],
-            Stage::RepairPending => vec!["harness", "executor"],
+            // **2026-11-26 用户裁决**：一轮内的第二批 harness 删除。
+            // 轮内只允许"重跑同一批 harness 的 campaign"（executor）来救基础设施故障；
+            // "跑了没收获"由 decide_round 直接收轮，交给下一轮进化。
+            Stage::RepairPending => vec!["executor"],
             Stage::CoveragePending => vec!["coverage"],
             Stage::CoverageDegraded | Stage::DegradedTerminal | Stage::RoundComplete => Vec::new(),
         }
@@ -281,8 +284,10 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
         if i.has_candidate {
             // 崩到 candidate 也不等于"这一轮完成"：没有 measured、没有本轮 guidance，
             // 只允许以 degraded 收尾（findings 仍然落账本，但绝不算 complete）。
+            // **2026-11-26 用户裁决**：不再进 RepairPending 派第二批 harness ——
+            // candidate 已经是最有价值的产出，再跑一批只会稀释它；直接收轮。
             return verdict(
-                Stage::RepairPending,
+                Stage::CoverageDegraded,
                 "degraded",
                 true,
                 "candidate_crash_without_measured",
@@ -359,8 +364,12 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
                 "no_measured_variant_after_repair",
             );
         }
+        // **2026-11-26 用户裁决**：轮内不再派第二批 harness。
+        // 判据本身没变（"测到了但没有一个变体带来增益"），只是处置从
+        // "本轮再派一批" 改成 "本轮收尾、下一轮换方向" ——
+        // 第二批与轮边界是同一件事，重复做只会把本轮预算翻倍、账本覆盖掉。
         return verdict(
-            Stage::RepairPending,
+            Stage::CoverageDegraded,
             "degraded",
             true,
             "no_measured_variant",
@@ -843,7 +852,11 @@ impl Ctx {
                     // 14 个 epoch 全部「轮次耗尽」，3 路里 2 路交不出可编译产物 →
                     // k 掉到 1。Rust 侧保持原值（行为不变）。
                     max_epochs: harness_epoch_budget(self.agent_epochs, self.toolbox.lang.id()),
-                    max_token_len: 450_000,
+                    // harness 会话上限：45 万 → 60 万（2026-11-26 用户裁决）。
+                    // 实测一版大 harness 会在 45 万处被截断 → 文件不完整 → 编译失败 →
+                    // 重派又截断（每次 43–44 万 token）。提高上限是止疼药，
+                    // 真正的修法在任务文本里：先写可编译骨架、逐块追加、每块重编译。
+                    max_token_len: 600_000,
                     completion: CompletionRule::ArtifactAndVerified {
                         tool: "compile_and_check_harness",
                     },
@@ -11866,6 +11879,19 @@ impl RoundDispatcher {
         let mut set = tokio::task::JoinSet::new();
         let mut spawned = 0usize;
         for (id, ev) in rejects {
+            // 上一版是不是被 token 上限截断的（fanout 把会话结局记在 slot_outcomes）：
+            // 决定重试任务是"再交一次"还是"分段重写"。
+            let truncated = self
+                .slot_outcomes
+                .lock()
+                .ok()
+                .and_then(|m| m.get(id).cloned())
+                .map(|o| o.contains("token 上限"))
+                .unwrap_or(false);
+            let ev = crate::revision::RejectEvidence {
+                truncated,
+                ..ev.clone()
+            };
             if book.is_stopped(id) {
                 continue;
             }
@@ -12024,7 +12050,7 @@ impl RoundDispatcher {
                     &baseline,
                     &label,
                     elite_inherit,
-                    ev,
+                    &ev,
                     &line,
                     &api_group,
                     total,
@@ -12084,6 +12110,10 @@ impl RoundDispatcher {
                 match out {
                     Ok(run) => {
                         book.note_usage(&id, run.stats.total_tokens(), ms);
+                        // 重试会话的结局也要回写：下一次重试要据此判断"是不是又被截断"。
+                        if let Ok(mut m) = self.slot_outcomes.lock() {
+                            m.insert(id.clone(), run.outcome.clone());
+                        }
                         // 与 fanout 同一条记账路径：预算/全局 token 闸门都读 spent_tokens。
                         self.record(run);
                     }
@@ -12214,6 +12244,7 @@ impl RoundDispatcher {
                     rejects.push((
                         id.clone(),
                         crate::revision::RejectEvidence {
+                            truncated: false,
                             judge: "compile".to_string(),
                             detail: if first.is_empty() {
                                 "编译失败（错误原文见 gate/ 报告）".to_string()
@@ -12465,6 +12496,7 @@ impl RoundDispatcher {
                     wave_rejects.push((
                         report.key.id.clone(),
                         crate::revision::RejectEvidence {
+                            truncated: false,
                             judge: format!("gate:{}", report.admit_reason),
                             detail: format!("gate 未准入：{}", report.admit_reason),
                             one_line_fix: "按 gate 的拒绝原因补上缺的那一项证据；不要重写整份文件"
@@ -12606,6 +12638,7 @@ impl RoundDispatcher {
                                 wave_rejects.push((
                                     id0.clone(),
                                     crate::revision::RejectEvidence {
+                                        truncated: false,
                                         judge: "op_dropped".to_string(),
                                         detail: match &missing {
                                             Some(m) => format!(
@@ -12805,6 +12838,7 @@ impl RoundDispatcher {
                                 wave_rejects.push((
                                     id0.clone(),
                                     crate::revision::RejectEvidence {
+                                        truncated: false,
                                         judge: "elite_lines_changed".to_string(),
                                         detail: if bad_line.is_empty() {
                                             "精英行被改/删/重排".to_string()
@@ -12892,6 +12926,7 @@ impl RoundDispatcher {
                         wave_rejects.push((
                             id0.clone(),
                             crate::revision::RejectEvidence {
+                                truncated: false,
                                 judge: format!("fabricated_struct:{bad}"),
                                 detail: format!(
                                     "手工伪造库内部对象：`{bad}`（本地实例或手工 malloc）"
@@ -12962,6 +12997,7 @@ impl RoundDispatcher {
                 wave_rejects.push((
                     report.harness_id.clone(),
                     crate::revision::RejectEvidence {
+                        truncated: false,
                         judge: "smoke_failed".to_string(),
                         detail: report.reason.clone(),
                         one_line_fix:
@@ -16491,7 +16527,7 @@ mod tests {
     }
 
     #[test]
-    fn no_measured_variant_is_terminal_after_one_repair() {
+    fn no_measured_variant_ends_the_round() {
         let first = decide_round(RoundInputs {
             harnesses_new: true,
             measured: 1,
@@ -16505,8 +16541,13 @@ mod tests {
             repair_attempts: 0,
             ..Default::default()
         });
-        assert_eq!(first.stage, Stage::RepairPending);
+        // 收轮：degraded + continued（链继续），不再进 RepairPending 派第二批。
+        assert_eq!(first.stage, Stage::CoverageDegraded);
         assert_eq!(first.reason, "no_measured_variant");
+        assert_eq!(first.status, "degraded");
+        // RoundVerdict 没有 continued 字段：degraded + marker_eligible 就是"越过本轮"，
+        // 驱动会把它记成 advanced 并继续下一轮（不再重做本轮）。
+        assert!(first.marker_eligible, "degraded 也要写标记（下一轮进化）");
         let repaired = decide_round(RoundInputs {
             harnesses_new: true,
             measured: 1,
@@ -16627,6 +16668,14 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(v.status, "complete", "{:?}", v);
+    }
+
+    #[test]
+    fn repair_pending_no_longer_allows_a_new_harness_batch() {
+        // 轮内只允许重跑 executor；"派新 harness"属于下一轮。
+        assert_eq!(Stage::RepairPending.legal_actions(), vec!["executor"]);
+        assert!(Stage::HarnessPending.legal_actions().contains(&"harness"));
+        assert!(Stage::CampaignPending.legal_actions().contains(&"executor"));
     }
 
     #[test]
