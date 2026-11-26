@@ -176,10 +176,29 @@ pub fn render_chain(chain: &[(String, String, String)]) -> Option<String> {
 /// 4. `INIT` 行号严格递增且全部小于 `DRIVE` 行号；`TEARDOWN` 可选，给了就必须可解析；
 /// 5. INIT/DRIVE 不得落在"带 size/len 早退守卫"的 if 块之后。
 pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
+    validate_contract_impl(source, false)
+}
+
+/// 带"是否要求点名 INIT"的版本（2026-11-26 复核 B）：
+/// `INIT: 1:none` 原本是新的免死金牌——模型永远写 `none` 就能让 init 链约束归零。
+/// 当公开头文件里确实存在 init 族（`extract_chain` 非空）时，`none` 必须被拒绝。
+pub fn validate_contract_block_with(
+    source: &str,
+    require_init: bool,
+) -> Result<ContractCheck, String> {
+    validate_contract_impl(source, require_init)
+}
+
+fn validate_contract_impl(source: &str, require_init: bool) -> Result<ContractCheck, String> {
     let lines: Vec<&str> = source.lines().collect();
     let total = lines.len() as u32;
     let first = lines.first().copied().unwrap_or("").trim_start();
-    let header_ok = first.starts_with("/* CONTRACT") || first.starts_with("// CONTRACT");
+    // 2026-11-26 复核 A3：`// CONTRACT` 与"块以 `*/` 结束"自相矛盾（必然 unterminated），
+    // 所以只接受 `/* … */`，并用明确的报错把模型引回正确形式。
+    if first.starts_with("// CONTRACT") {
+        return Err("contract_unterminated: 第 1 行是 `// CONTRACT`，但块必须以 `*/` 结尾；请改用 `/* CONTRACT v1 … */`".to_string());
+    }
+    let header_ok = first.starts_with("/* CONTRACT");
     if !header_ok {
         if source.contains("CONTRACT v1") {
             return Err("contract_nested: CONTRACT 块被嵌在别的注释/行里；**必须从文件第 1 个字符开始**（`/* CONTRACT v1` 或 `// CONTRACT v1`）".to_string());
@@ -278,6 +297,36 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
     if check.init.is_empty() && !check.init_empty {
         return Err("contract_missing: CONTRACT 块里没有 INIT 项（没有 init 就写 `INIT: 1:none`）".to_string());
     }
+    // **INIT 完整性**（2026-11-26 复核 A2）：骨架只示范 1 项、校验器只查行号真实 →
+    // 契约会退化成"随便挑一个 init 调用"。这里机械要求：源码里**每个** init 族调用
+    // （`_new/_init/_open/_obtain/_set_callbacks/_register/_reset/_start/_enable/_set_utf8`）
+    // 都必须在 INIT 里点名，否则就是链不完整。
+    let init_lines: std::collections::BTreeSet<u32> =
+        check.init.iter().map(|(_, _, ln)| *ln).collect();
+    for (i, raw) in lines.iter().enumerate() {
+        let ln = (i + 1) as u32;
+        if ln <= block_end_line {
+            continue;
+        }
+        let t = raw.trim();
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue;
+        }
+        for (name, _) in ident_calls(t) {
+            let low = name.to_ascii_lowercase();
+            if !INIT_FAMILIES.iter().any(|f| low.contains(f)) {
+                continue;
+            }
+            if !init_lines.contains(&ln) {
+                return Err(format!(
+                    "contract_init_incomplete: 第 {ln} 行调用了 `{name}`（init 族）但 INIT 里没点名；把建状态的调用全部列进 INIT"
+                ));
+            }
+        }
+    }
+    if check.init_empty && require_init {
+        return Err("contract_init_none_not_allowed: 公开头文件里存在 init/创建族函数，不能写 `INIT: 1:none`——必须点名你实际调用的建状态函数".to_string());
+    }
     let Some((_, drive_line)) = check.drive.clone() else {
         return Err("contract_missing: CONTRACT 块里没有 DRIVE 项".to_string());
     };
@@ -317,6 +366,32 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
         }
     }
     Ok(check)
+}
+
+/// 一行里所有 `identifier(` 形式的调用（跳过关键字/宏噪音）。
+fn ident_calls(line: &str) -> Vec<(String, usize)> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let name = &line[start..i];
+            let mut j = i;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'(' && !matches!(name, "if" | "for" | "while" | "switch" | "return" | "sizeof") {
+                out.push((name.to_string(), start));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// 取 `fn(...)` 的 `(函数名, 括号内参数原文)`；`->` 之后的返回类型忽略。
@@ -547,7 +622,9 @@ pub fn prompt_rules() -> &'static str {
      - BAD:  `INIT: 1:foo_new(src/io.c:469)`（这是库源码定义行）；\n\
      - 行号里不许出现 `:` `/` `.c` `.h`；要注明来源就写在 `*/` 之后的行尾注释。\n\
      3. `INIT` 只放**建状态**的调用（`_new/_create/_init/_open/_obtain/_set_callbacks/_reset/_set_utf8`）；\n\
-     本族没有专门的 init 就写 `INIT: 1:none`（显式声明，不算漏写）。`DRIVE` 只能 1 项（喂 `data/size` 的那行）。\n\
+     **源码里每一个 init 族调用都要在 INIT 里点名**（校验器会逐行对照，漏一个 = contract_init_incomplete）。\n\
+     本族没有专门的 init 函数时，把你**第一个建状态的库调用**（如 prepare/new/open）算作 INIT 1；**不要写 `none`**。\n\
+     `DRIVE` 只能 1 项（喂 `data/size` 的那行）。\n\
      `TEARDOWN` 可选（给了就必须可解析）。`FAKED_STATE: none`（手搓了库状态就写清楚是哪个，等于放弃本族漏洞发现权）。\n\
      4. **崩溃合法性三判据**（三条全满足才允许写进 exit 的疑似漏洞）：① INIT 链完整且崩溃在 DRIVE 之后；\n\
      ② 涉及的对象/全局由库自己的 init 建立（FAKED_STATE: none）；③ 补齐前置、重编、用同一条 crash 输入重放后\n\
@@ -577,27 +654,42 @@ pub fn prompt_head() -> &'static str {
      填法（机械）：\n\
      - `__LN_x__` = **本文件**里你调用 `__FN_x__` 的那一行的行号（整数，从 1 数）。\n\
        不是头文件声明行，不是库源码行，不许出现 `:` `/` `.c` `.h`。\n\
-     - `INIT` 只放建状态的调用；本族没有专门的 init 就写 `INIT: 1:none`。**不许留空、不许写占位**。\n\
+     - `INIT` 列出**所有**建状态的调用（`_init/_new/_open/_obtain/_set_callbacks/_reset/_set_utf8`）；\n\
+       没有专门的 init 就把第一个建状态的调用（prepare/new/open）算作 INIT 1；**不要写 `none`**。\n\
      - `DRIVE` 只能 1 项：喂 `data/size` 的那一行。\n\
-     - 块占 1–7 行，代码从第 8 行开始：之后只允许在末尾追加，行号不会漂移。\n\
+     - 块就是上面这 6 行（第 1–6 行），代码从第 7 行开始；多写一行也行，行号以真实为准。\n\
      - 行号不用手数：写完在 bash 里跑下面这条，它打印真实行号并直接判 CONTRACT-OK/BAD：\n\
      ```bash\n\
      python3 - harnesses/harness_XXXX.c <<'PY'\n\
      import re,sys\n\
-     p=sys.argv[1]; L=open(p,encoding='utf-8',errors='replace').read().splitlines(); S='\\n'.join(L)\n\
-     m=re.search(r'/\\* CONTRACT v1(.*?)\\*/', S, re.S)\n\
-     if not m: print('CONTRACT-BAD: 缺 /* CONTRACT v1 ... */（必须从文件第 1 个字符开始）'); sys.exit(0)\n\
-     b0=S[:m.start()].count('\\n')+1; b1=b0+m.group(0).count('\\n')\n\
-     bad=0\n\
-     for k,body in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\\n]*)', m.group(1)):\n\
-         for fn,arg in re.findall(r'([A-Za-z_]\\w*)\\s*\\(([^)]*)\\)', body):\n\
-             n=arg.strip(); real=[i+1 for i,l in enumerate(L) if fn+'(' in l and not (b0<=i+1<=b1)]\n\
-             ok = n.isdigit() and int(n) in real\n\
-             bad += 0 if ok else 1\n\
-             print(('OK  ' if ok else 'BAD ')+f'{k} {fn} 写={n or \"空\"} 本文件真实行={real or \"未调用\"}')\n\
-     print('CONTRACT-BAD' if bad else 'CONTRACT-OK')\n\
+     L=open(sys.argv[1],encoding='utf-8',errors='replace').read().splitlines()\n\
+     def bad(m): print('CONTRACT-BAD: '+m); sys.exit(0)\n\
+     if not L or not L[0].lstrip().startswith('/* CONTRACT'): bad('块必须从文件第 1 个字符开始，用 /* … */')\n\
+     e=next((i for i,l in enumerate(L) if '*/' in l), None)\n\
+     if e is None: bad('没有 */ 收尾')\n\
+     ini=[]; drv=None\n\
+     for k,b in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\\n]*)', '\\n'.join(L[:e+1])):\n\
+         if not re.search(r'\\(', b):\n\
+             if 'none' in b.lower(): continue\n\
+             bad(k+' 行没有 函数名(行号)')\n\
+         for fn,arg in re.findall(r'([A-Za-z_]\\w*)\\s*\\(([^)]*)\\)', b):\n\
+             n=arg.strip().rsplit(':',1)[-1].strip()\n\
+             if not n.isdigit(): bad(f'{k} {fn}({arg})：括号里必须是本文件行号')\n\
+             n=int(n)\n\
+             if n<=e+1 or n>len(L): bad(f'{k} {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')\n\
+             if fn+'(' not in L[n-1]: bad(f'{k} {fn}({n})：第 {n} 行不含 {fn}(')\n\
+             if k=='INIT': ini.append((n,fn))\n\
+             elif k=='DRIVE': drv=(n,fn)\n\
+     if not ini: bad('没有 INIT 项（不许写 none）')\n\
+     if drv is None: bad('没有 DRIVE 项')\n\
+     if ini[-1][0]>=drv[0]: bad('INIT 必须在 DRIVE 之前')\n\
+     for n,fn in ini+[drv]:\n\
+         for i,l in enumerate(L[:n-1]):\n\
+             if re.match(r'\\s*if\\s*\\(.*(size|len|count).*\\)', l) and 'return' in l: bad(f'{fn}({n}) 被第 {i+1} 行提前 return 挡住')\n\
+     print('CONTRACT-OK')\n\
      PY\n\
      ```\n"
+
 }
 
 #[cfg(test)]
@@ -929,6 +1021,54 @@ mod extra_tests {
         .join("\n");
         let e = validate_contract_block(&src).unwrap_err();
         assert!(e.contains("contract_nested"), "{e}");
+    }
+
+/// 2026-11-26 复核 B：`INIT: 1:none` 不能当免死金牌——头文件里存在 init 族时必须点名。
+    #[test]
+    fn none_init_is_rejected_when_library_has_init_family() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:none",
+            " * DRIVE: foo_write(7)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block_with(&src, true).unwrap_err();
+        assert!(e.contains("contract_init_none_not_allowed"), "{e}");
+        assert!(validate_contract_block_with(&src, false).is_ok(), "无 init 族时 none 合法");
+    }
+
+/// 2026-11-26 复核 A2：源码里每个 init 族调用都必须点名，否则链不完整。
+    #[test]
+    fn init_completeness_requires_every_init_call() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(7)",
+            " * DRIVE: foo_write(9)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_new();",
+            "  foo_reset();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_init_incomplete"), "{e}");
+        assert!(e.contains("foo_reset"), "{e}");
+    }
+
+    /// 2026-11-26 复核 A3：`// CONTRACT` 与"块以 */ 结束"矛盾，必须给出明确错误。
+    #[test]
+    fn double_slash_header_is_rejected_with_clear_error() {
+        let e = validate_contract_block("// CONTRACT v1\n// INIT: 1:foo_new(2)\n").unwrap_err();
+        assert!(e.contains("contract_unterminated"), "{e}");
+        assert!(e.contains("/* CONTRACT"), "{e}");
     }
 
     #[test]

@@ -2129,10 +2129,11 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     ));
     // **契约合规率**（2026-11-26 复核）：从每轮 `state/contract_check.json` 与
     // `state/contract_gate.jsonl` 汇总，让"提示词改得有没有用"可审计，而不是 grep 日志。
-    let (contract_total, contract_ok_n, contract_rejected) = contract_compliance(&args.base);
+    let (contract_total, contract_ok_n, contract_none_n, contract_rejected) =
+        contract_compliance(&args.base);
     if contract_total > 0 {
         md.push_str(&format!(
-            "\n- 契约合规：{contract_ok_n}/{contract_total} 通过；软门拒绝 exits={contract_rejected}（不通过的 harness 的 findings 降为「harness 契约违约」档）\n"
+            "\n- 契约合规（最近一轮）：{contract_ok_n}/{contract_total} 点名 INIT 通过（`INIT: 1:none` 单列 {contract_none_n} 条）；软门拒绝 exits={contract_rejected}（不通过的 harness 的 findings 降为「harness 契约违约」档）\n"
         ));
     }
     md.push_str(&format!(
@@ -3531,48 +3532,58 @@ fn distinct_programs(base: &Path) -> (usize, usize) {
 }
 
 /// 被归档 attempts 的真实成本（失败轮不是免费）。
-/// 契约合规率：扫 `<base>/r*/state/contract_check.json` 与 `contract_gate.jsonl`。
-/// 返回 `(检查总数, 通过数, 软门拒绝次数)`。
-fn contract_compliance(base: &std::path::Path) -> (usize, usize, usize) {
-    let mut total = 0usize;
-    let mut ok_n = 0usize;
-    let mut rejected = 0usize;
+/// 契约合规率：**只统计最近一轮**（跨轮累计会稀释新提示词的效果），
+/// 并把 `INIT: 1:none` 单列（否则"全写 none"能把合规率刷到 100%）。
+/// 返回 `(检查总数, 通过数, 其中 none 数, 软门拒绝次数)`。
+fn contract_compliance(base: &std::path::Path) -> (usize, usize, usize, usize) {
     let Ok(rd) = std::fs::read_dir(base) else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
-    let mut rounds: Vec<std::path::PathBuf> = rd
+    let mut rounds: Vec<(u32, std::path::PathBuf)> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .map(|n| {
-                        let n = n.to_string_lossy();
-                        let rest = n.strip_prefix('r').unwrap_or("");
-                        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
-                    })
-                    .unwrap_or(false)
+        .filter(|p| p.is_dir())
+        .filter_map(|p| {
+            let n = p.file_name()?.to_string_lossy().to_string();
+            let rest = n.strip_prefix('r')?;
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some((rest.parse::<u32>().ok()?, p))
         })
         .collect();
     rounds.sort();
-    for d in rounds {
-        if let Ok(t) = std::fs::read_to_string(d.join("state/contract_check.json")) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                if let Some(arr) = v.get("checks").and_then(|x| x.as_array()) {
-                    for c in arr {
-                        total += 1;
-                        if c.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                            ok_n += 1;
-                        }
+    let Some((_, d)) = rounds.last() else {
+        return (0, 0, 0, 0);
+    };
+    let mut total = 0usize;
+    let mut ok_n = 0usize;
+    let mut none_n = 0usize;
+    if let Ok(t) = std::fs::read_to_string(d.join("state/contract_check.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+            if let Some(arr) = v.get("checks").and_then(|x| x.as_array()) {
+                for c in arr {
+                    total += 1;
+                    let ok = c.get("ok").and_then(|x| x.as_bool()) == Some(true);
+                    let empty = c.get("init_empty").and_then(|x| x.as_bool()) == Some(true);
+                    if ok && !empty {
+                        ok_n += 1;
+                    }
+                    if empty {
+                        none_n += 1;
                     }
                 }
             }
         }
-        if let Ok(t) = std::fs::read_to_string(d.join("state/contract_gate.jsonl")) {
-            rejected += t.lines().filter(|l| l.contains("\"event\":\"rejected\"")).count();
-        }
     }
-    (total, ok_n, rejected)
+    let mut rejected = 0usize;
+    if let Ok(t) = std::fs::read_to_string(d.join("state/contract_gate.jsonl")) {
+        rejected += t
+            .lines()
+            .filter(|l| l.contains("\"event\":\"rejected\""))
+            .count();
+    }
+    (total, ok_n, none_n, rejected)
 }
 
 fn attempts_tokens(base: &Path) -> (u64, usize) {
@@ -5282,8 +5293,8 @@ mod contract_compliance_tests {
             "{\"event\":\"rejected\"}\n{\"event\":\"ok\"}\n",
         )
         .unwrap();
-        let (total, ok, rejected) = contract_compliance(&base);
-        assert_eq!((total, ok, rejected), (3, 1, 1));
+        let (total, ok, none_n, rejected) = contract_compliance(&base);
+        assert_eq!((total, ok, none_n, rejected), (1, 0, 0, 1));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

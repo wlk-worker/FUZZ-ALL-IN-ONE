@@ -703,11 +703,19 @@ fn harness_artifact_claim(out: &Path, harness_id: &str, anchor: &str) -> bool {
 fn harness_contract_ok(out: &Path, harness_id: &str) -> Option<bool> {
     let text = std::fs::read_to_string(out.join("state/contract_check.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("checks")?.as_array()?.iter().find_map(|c| {
-        (c.get("harness")?.as_str()? == harness_id).then(|| {
-            c.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)
-        })
-    })
+    let checks = v.get("checks")?.as_array()?;
+    if checks.is_empty() {
+        return None;
+    }
+    if let Some(found) = checks.iter().find_map(|c| {
+        (c.get("harness")?.as_str()? == harness_id)
+            .then(|| c.get("ok").and_then(|x| x.as_bool()).unwrap_or(false))
+    }) {
+        return Some(found);
+    }
+    // 文件里有检查记录、却没有这个 harness（改名/删源都算）→ 按未通过处理，
+    // 否则"改个文件名"就是一条零代价绕过路径（2026-11-26 复核 C①）。
+    Some(false)
 }
 
 /// 该 harness 是否在 `state/faked_state.json` 里声明了 FAKED_STATE。
@@ -2531,6 +2539,31 @@ mod faked_state_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         assert!(!harness_declared_faked_state(&d, "0001"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod contract_ok_tests {
+    use super::*;
+
+    #[test]
+    fn missing_harness_in_existing_check_file_is_failure_not_none() {
+        let d = std::env::temp_dir().join(format!("ffcok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::write(
+            d.join("state/contract_check.json"),
+            r#"{"checks":[{"harness":"0001","ok":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(harness_contract_ok(&d, "0001"), Some(true));
+        // 改名/删源不能绕过降档
+        assert_eq!(harness_contract_ok(&d, "0009"), Some(false));
+        // 没有这个文件 = 没有记录，不参与降档
+        let e = d.join("empty");
+        std::fs::create_dir_all(&e).unwrap();
+        assert_eq!(harness_contract_ok(&e, "0001"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

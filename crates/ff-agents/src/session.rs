@@ -461,6 +461,8 @@ pub struct ContractGate {
     pub path: std::path::PathBuf,
     /// 最多拒绝几次（默认 1：只拒一次，第二次无论对错都放行并降档）。
     pub attempts_max: u32,
+    /// 是否要求点名 INIT（公开头文件里存在 init 族时为 true，禁止 `INIT: 1:none`）。
+    pub init_required: bool,
 }
 
 impl Default for SessionConfig {
@@ -683,10 +685,13 @@ pub struct AgentSession {
 }
 
 /// 读 harness 源文件并校验 CONTRACT 块（文件缺失也是失败）。
-fn validate_contract_file(path: &std::path::Path) -> Result<crate::contract::ContractCheck, String> {
+fn validate_contract_file(
+    path: &std::path::Path,
+    require_init: bool,
+) -> Result<crate::contract::ContractCheck, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("contract_file_missing: 读不到 {}（{e}）", path.display()))?;
-    crate::contract::validate_contract_block(&text)
+    crate::contract::validate_contract_block_with(&text, require_init)
 }
 
 /// 软门拒绝时的反馈：期望格式 + 收到的东西 + 最小改法。
@@ -1276,7 +1281,7 @@ impl AgentSession {
         // 放在 completion 判据**之后**：否则模型还没编译成功就被契约拦住，
         // 会同时收到两条拒绝理由，最容易把会话推进死循环。
         if let Some(gate) = self.cfg.contract_gate.clone() {
-            match validate_contract_file(&gate.path) {
+            match validate_contract_file(&gate.path, gate.init_required) {
                 Ok(_) => {
                     self.contract_ok = Some(true);
                     self.record_contract_gate("ok", &gate.path);
@@ -2650,7 +2655,7 @@ mod contract_gate_tests {
 
     #[test]
     fn missing_file_is_an_error_not_a_pass() {
-        let e = validate_contract_file(std::path::Path::new("/nonexistent/harness_9999.c"))
+        let e = validate_contract_file(std::path::Path::new("/nonexistent/harness_9999.c"), false)
             .unwrap_err();
         assert!(e.contains("contract_file_missing"), "{e}");
     }
