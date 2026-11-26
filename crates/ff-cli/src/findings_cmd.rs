@@ -452,13 +452,27 @@ fn build_finding(
     let artifact_claim = harness_artifact_claim(out, harness_id, &anchor);
     let attribution_harness =
         triage_meta.attribution_kind.as_deref() == Some("harness-violation");
-    // 三路降档的判定抽成纯函数（有测试锁；删掉降档会红）。
+    // **契约软门结果也是降档输入**（2026-11-26 复核）：否则"不写契约"零代价，
+    // 模型最优策略就是永远不写（免死金牌）。
+    let contract_failed = harness_contract_ok(out, harness_id) == Some(false);
+    // 降档判定抽成纯函数（有测试锁；删掉任一路会红）。
     let downgrade = ff_agents::findings::contract_downgrade(
         injected,
-        faked_state,
+        faked_state || contract_failed,
         artifact_claim,
         attribution_harness,
     );
+    let downgrade_reason = if contract_failed {
+        "harness_contract_check_failed"
+    } else if faked_state {
+        "faked_state_declared"
+    } else if artifact_claim {
+        "artifact_or_skip_claim"
+    } else if attribution_harness {
+        "attribution_harness_violation"
+    } else {
+        "none"
+    };
     let finding_triage = if injected {
         // 注入靶子也不能绕过硬证据白名单（agent 可用 --injected 自己晋升）。
         if reproducible && hard_evidence {
@@ -543,6 +557,11 @@ fn build_finding(
         binary_sha256: binary_sha,
         round_id: round_id.to_string(),
         harness_id: harness_id.to_string(),
+        downgraded_by_contract: if downgrade {
+            Some(downgrade_reason.to_string())
+        } else {
+            None
+        },
     }
 }
 
@@ -677,6 +696,18 @@ fn harness_artifact_claim(out: &Path, harness_id: &str, anchor: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// 读 `state/contract_check.json`，返回该 harness 的契约校验是否通过。
+/// `None` = 没有记录（旧轮/非 C 目标），不参与降档。
+fn harness_contract_ok(out: &Path, harness_id: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(out.join("state/contract_check.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("checks")?.as_array()?.iter().find_map(|c| {
+        (c.get("harness")?.as_str()? == harness_id).then(|| {
+            c.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)
+        })
+    })
 }
 
 /// 该 harness 是否在 `state/faked_state.json` 里声明了 FAKED_STATE。
@@ -2036,6 +2067,7 @@ mod tests {
             binary_sha256: "b".to_string(),
             round_id: "r1".to_string(),
             harness_id: id.to_string(),
+            downgraded_by_contract: None,
         };
         let text = serde_json::to_string_pretty(&finding).map_err(|e| e.to_string())?;
         std::fs::write(findings.join(format!("{id}.json")), text).map_err(|e| e.to_string())?;

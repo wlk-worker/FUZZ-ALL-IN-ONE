@@ -449,6 +449,18 @@ pub struct SessionConfig {
     /// 本字段管"模型在空转时什么时候由系统叫停"。配了它就不必再靠壁钟硬超时
     /// （`stage_budget`）来终止——那是"时间到了"，这是"没有进展"。
     pub no_progress_epochs: Option<u32>,
+    /// **契约软门**（2026-11-26 复核）：Harness 的 exit 时校验 `/* CONTRACT v1 */` 块，
+    /// 失败只拒一次（下一个 epoch 补注释即可，不需要重新探索）。
+    pub contract_gate: Option<ContractGate>,
+}
+
+/// 契约软门的配置。
+#[derive(Debug, Clone)]
+pub struct ContractGate {
+    /// harness 源文件路径（`harnesses/harness_XXXX.c`）。
+    pub path: std::path::PathBuf,
+    /// 最多拒绝几次（默认 1：只拒一次，第二次无论对错都放行并降档）。
+    pub attempts_max: u32,
 }
 
 impl Default for SessionConfig {
@@ -463,6 +475,7 @@ impl Default for SessionConfig {
             completion: CompletionRule::Artifact,
             progress_path: None,
             no_progress_epochs: None,
+            contract_gate: None,
         }
     }
 }
@@ -661,9 +674,39 @@ pub struct AgentSession {
     runner: Option<Arc<dyn SubAgentRunner>>,
     /// 由运行器注入的额外工具声明（`send_agent_task`）。
     extra_schemas: Vec<ff_core::ToolSchema>,
+    /// 契约软门已经拒绝过几次 exit。
+    contract_attempts: u32,
+    /// 契约校验结果（None = 没跑过这道门）。
+    contract_ok: Option<bool>,
+    /// 最近一次契约错误原文（落盘/回执用）。
+    contract_error: Option<String>,
+}
+
+/// 读 harness 源文件并校验 CONTRACT 块（文件缺失也是失败）。
+fn validate_contract_file(path: &std::path::Path) -> Result<crate::contract::ContractCheck, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("contract_file_missing: 读不到 {}（{e}）", path.display()))?;
+    crate::contract::validate_contract_block(&text)
+}
+
+/// 软门拒绝时的反馈：期望格式 + 收到的东西 + 最小改法。
+fn contract_rejection_text(path: &std::path::Path, err: &str) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "harness.c".to_string());
+    format!(
+        "退出被拒绝一次（契约软门）：本轮只提醒这一次，下次 exit 会直接放行。\n\
+         校验器说：{err}\n\
+         我要的是：文件第 1 个字符起 `/* CONTRACT v1` 块，且括号里是**本文件行号**：\n\
+             1:foo_new(88)  ← {name} 第 88 行写着 foo_new(\n\
+         不是头文件声明行（foo.h:344），不是库源码行（src/io.c:469）。\n\
+         最小改法：只改 CONTRACT 注释块（不要动代码），跑一次 bash 自检看到 `CONTRACT-OK`，然后再次 exit。"
+    )
 }
 
 impl AgentSession {
+
     /// 专家 agent 的会话。
     pub fn new(
         kind: AgentKind,
@@ -701,6 +744,9 @@ impl AgentSession {
             stats: SessionStats::default(),
             reasoning_log: Vec::new(),
             bash_runs: 0,
+            contract_attempts: 0,
+            contract_ok: None,
+            contract_error: None,
             last_write_epoch: None,
             last_verified_epoch: None,
             last_dispatch_epoch: None,
@@ -739,6 +785,9 @@ impl AgentSession {
             stats: SessionStats::default(),
             reasoning_log: Vec::new(),
             bash_runs: 0,
+            contract_attempts: 0,
+            contract_ok: None,
+            contract_error: None,
             last_write_epoch: None,
             last_verified_epoch: None,
             last_dispatch_epoch: None,
@@ -1136,6 +1185,42 @@ impl AgentSession {
         }
     }
 
+    /// 把契约软门事件追加到 `state/contract_gate.jsonl`（可审计，不靠日志 grep）。
+    fn record_contract_gate(&self, event: &str, path: &std::path::Path) {
+        let line = serde_json::json!({
+            "schema": "contract_gate_v1",
+            "agent": self.kind.map(|k| format!("{k:?}")),
+            "harness_file": path.file_name().map(|n| n.to_string_lossy().to_string()),
+            "event": event,
+            "attempts": self.contract_attempts,
+            "ok": self.contract_ok,
+            "error": self.contract_error,
+            "unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        let dir = self.env.root().join("state");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("contract_gate.jsonl"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default());
+        }
+    }
+
+    /// 契约软门结果：`(尝试次数, 是否通过, 错误原文)`。
+    pub fn contract_status(&self) -> (u32, Option<bool>, Option<String>) {
+        (
+            self.contract_attempts,
+            self.contract_ok,
+            self.contract_error.clone(),
+        )
+    }
+
     /// 处理 `exit`：返回 `Some` 表示真的退出了，`None` 表示被拒绝、继续跑。
     fn handle_exit(
         &mut self,
@@ -1168,6 +1253,12 @@ impl AgentSession {
             .unwrap_or(false);
 
         if forced {
+            // **force 不豁免降档**（2026-11-26 复核）：逃得掉软门、逃不掉 findings 降档。
+            if let Some(gate) = self.cfg.contract_gate.clone() {
+                self.contract_ok = Some(false);
+                self.contract_error = Some("contract_forced: 用 force 跳过契约校验".to_string());
+                self.record_contract_gate("forced", &gate.path);
+            }
             return Ok(Some(SessionOutcome::Exited {
                 reason,
                 forced: true,
@@ -1179,6 +1270,32 @@ impl AgentSession {
             self.stats.rejected_exits += 1;
             self.push_tool_result(call, &reminder);
             return Ok(None);
+        }
+
+        // **契约软门**（2026-11-26 复核）：只拒一次。
+        // 放在 completion 判据**之后**：否则模型还没编译成功就被契约拦住，
+        // 会同时收到两条拒绝理由，最容易把会话推进死循环。
+        if let Some(gate) = self.cfg.contract_gate.clone() {
+            match validate_contract_file(&gate.path) {
+                Ok(_) => {
+                    self.contract_ok = Some(true);
+                    self.record_contract_gate("ok", &gate.path);
+                }
+                Err(err) => {
+                    self.contract_ok = Some(false);
+                    self.contract_error = Some(err.clone());
+                    if self.contract_attempts < gate.attempts_max {
+                        self.contract_attempts += 1;
+                        self.stats.rejected_exits += 1;
+                        self.record_contract_gate("rejected", &gate.path);
+                        let hint = contract_rejection_text(&gate.path, &err);
+                        self.push_tool_result(call, &hint);
+                        return Ok(None);
+                    }
+                    // 已拒过：放行，但结果落盘（findings 会降档）。
+                    self.record_contract_gate("released_after_retry", &gate.path);
+                }
+            }
         }
 
         let _ = epoch;
@@ -2523,5 +2640,29 @@ mod invite_count_tests {
         assert!(counts_as_ignored_invite(&t(&["open"])));
         assert!(counts_as_ignored_invite(&t(&["find_file", "goto"])));
         assert!(!counts_as_ignored_invite(&[]), "空 epoch 由 NoProgress 规则处理");
+    }
+}
+
+/// 2026-11-26：契约软门/反馈文案的单测（不启 LLM）。
+#[cfg(test)]
+mod contract_gate_tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_is_an_error_not_a_pass() {
+        let e = validate_contract_file(std::path::Path::new("/nonexistent/harness_9999.c"))
+            .unwrap_err();
+        assert!(e.contains("contract_file_missing"), "{e}");
+    }
+
+    #[test]
+    fn rejection_text_anchors_to_this_file() {
+        let hint = contract_rejection_text(
+            std::path::Path::new("/run/harnesses/harness_0002.c"),
+            "contract_line_mismatch: 第 3 行不含 `foo(`",
+        );
+        assert!(hint.contains("contract_line_mismatch"), "{hint}");
+        assert!(hint.contains("本文件行号"), "{hint}");
+        assert!(hint.contains("只提醒这一次"), "{hint}");
     }
 }

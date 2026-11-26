@@ -856,6 +856,19 @@ impl Ctx {
                     // Harness 的退出已由 `ArtifactAndVerified` 门控（不编译成功不许 exit），
                     // 卡死由心跳处理，再加上限 `agent_epochs`，不需要空转判据。
                     max_tokens: agent_max_tokens(),
+                    // **契约软门**（2026-11-26 复核）：只在 C/C++ 上挂；失败只拒一次 exit，
+                    // 模型下一个 epoch 补一行注释即可（不需要重新探索），force 仍放行但降档。
+                    contract_gate: if matches!(self.toolbox.lang.id(), "c" | "cc" | "cpp") {
+                        Some(crate::session::ContractGate {
+                            path: self.out.join("harnesses").join(format!(
+                                "harness_{id}.{}",
+                                self.toolbox.lang.source_ext()
+                            )),
+                            attempts_max: 1,
+                        })
+                    } else {
+                        None
+                    },
             ..SessionConfig::default()
                 },
             ),
@@ -7550,6 +7563,12 @@ impl RoundDispatcher {
             // 连同"崩溃合法性三判据"一起给模型——不再让每路自己重新推导 init 链。
             // 注入门必须与校验门一致（2026-11-26 复核）：`3b77aa6` 只把校验门改成
             // c|cc|cpp，注入门还是 `== "c"` → C++ 目标每轮都会 contract_missing 告警。
+            // **P0**：骨架放任务最前面（r3 实测：放第 6 段时模型已经写完文件）。
+            let contract_head = if matches!(lang_ext, "c" | "cc" | "cpp") {
+                format!("{}\n\n", crate::contract::prompt_head())
+            } else {
+                String::new()
+            };
             let contract_note = if matches!(lang_ext, "c" | "cc" | "cpp") {
                 let headers = crate::contract::header_texts(&self.ctx.src);
                 let chain = crate::contract::extract_chain(&headers);
@@ -7593,7 +7612,7 @@ impl RoundDispatcher {
                 },
             );
             let task = format!(
-                "{scope}{elite_note}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}{contract_note}{smoke_note}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
+                "{contract_head}{scope}{elite_note}{prune_block}{required_block}{explore_block}{density_block}{task}{dir_block}{contract_note}{smoke_note}\n\n{tail}{guidance_note}{slot_api}{slot_hint}{reject_note}{large_note}{recommend_block}",
                 elite_note = elite_note,
                 tail = tail_text
             );

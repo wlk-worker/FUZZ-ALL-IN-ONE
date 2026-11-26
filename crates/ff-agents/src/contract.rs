@@ -13,6 +13,9 @@
 pub struct ContractCheck {
     /// `INIT` 项：`(序号, 函数名, 行号)`。
     pub init: Vec<(u32, String, u32)>,
+    /// 模型显式写了 `INIT: 1:none`（"本族没有专门 init"）。
+    /// 2026-11-26 复核：探索槽/无 init 的库不该被判 missing；但要和"忘了写"区分开。
+    pub init_empty: bool,
     /// `DRIVE`：驱动入口 `(函数名, 行号)`。
     pub drive: Option<(String, u32)>,
     /// `TEARDOWN` 行号（可多个）。
@@ -161,86 +164,109 @@ pub fn render_chain(chain: &[(String, String, String)]) -> Option<String> {
 
 /// 校验 harness 源码里的 `/* CONTRACT v1 ... */` 块。
 ///
-/// 规则（可机械判定，无主观项）：
-/// 1. 恰好一个块；
-/// 2. 每个 `INIT` 项写作 `序号:函数名(行号)`，行号必须落在文件内且该行含 `函数名(`；
-/// 3. `INIT` 行号严格递增，且全部小于 `DRIVE` 行号；
-/// 4. `TEARDOWN` 行号必须存在且含释放调用（不做符号校验，只查行号存在）。
+/// 规则（可机械判定，无主观项），2026-11-26 复核后：
+/// 1. **必须从文件第 1 个字符开始**；`/*` 或 `//` 都接受，但嵌在别的注释里判
+///    `contract_nested`（r3 实测：2/4 路把块写在 ` * CONTRACT v1` 下，旧实现判 missing，
+///    模型无从知道"位置"也是判据）；
+/// 2. `INIT`/`DRIVE`/`TEARDOWN` 的括号里只能是**本文件行号**：
+///    纯数字，或 `path/x.c:123` 取最后一个 `:` 后的数字（模型常用库坐标，容忍但归一）；
+///    `INIT: 1:none` = 显式声明"本族没有 init"，记 `init_empty`，不算 missing；
+/// 3. 行号必须**在本文件内、在 CONTRACT 块之外**（旧实现没排除块自身那几行，
+///    于是 `INIT: 1:fn(2)` 可以用块内文字自证）；
+/// 4. `INIT` 行号严格递增且全部小于 `DRIVE` 行号；`TEARDOWN` 可选，给了就必须可解析；
+/// 5. INIT/DRIVE 不得落在"带 size/len 早退守卫"的 if 块之后。
 pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
-    let starts: Vec<usize> = source.match_indices("/* CONTRACT").map(|(i, _)| i).collect();
-    if starts.is_empty() {
-        return Err("contract_missing: 没有 /* CONTRACT v1 */ 块".to_string());
-    }
-    if starts.len() > 1 {
-        return Err(format!(
-            "contract_duplicate: 出现 {} 个 CONTRACT 块（只允许一个）",
-            starts.len()
-        ));
-    }
-    let begin = starts[0];
-    let rest = &source[begin..];
-    let Some(end_rel) = rest.find("*/") else {
-        return Err("contract_unterminated: CONTRACT 块没有 `*/`".to_string());
-    };
-    let block = &rest[..end_rel];
     let lines: Vec<&str> = source.lines().collect();
     let total = lines.len() as u32;
+    let first = lines.first().copied().unwrap_or("").trim_start();
+    let header_ok = first.starts_with("/* CONTRACT") || first.starts_with("// CONTRACT");
+    if !header_ok {
+        if source.contains("CONTRACT v1") {
+            return Err("contract_nested: CONTRACT 块被嵌在别的注释/行里；**必须从文件第 1 个字符开始**（`/* CONTRACT v1` 或 `// CONTRACT v1`）".to_string());
+        }
+        return Err("contract_missing: 没有 /* CONTRACT v1 */ 块（必须在文件第 1 行）".to_string());
+    }
+
+    // 块范围 = 第 1 行到第一个含 `*/` 的行。
+    let mut block_end_line = 0u32;
+    for (i, l) in lines.iter().enumerate() {
+        if l.contains("*/") {
+            block_end_line = (i + 1) as u32;
+            break;
+        }
+    }
+    if block_end_line == 0 {
+        return Err("contract_unterminated: CONTRACT 块没有 `*/`".to_string());
+    }
+    let block_lines = &lines[..block_end_line as usize];
 
     let mut check = ContractCheck::default();
-    for raw in block.lines() {
-        let line = raw.trim().trim_start_matches('*').trim();
+    for (i, raw) in block_lines.iter().enumerate() {
+        let line_no = (i + 1) as u32;
+        let mut line = raw.trim();
+        if line_no == 1 {
+            line = line
+                .trim_start_matches("/*")
+                .trim_start_matches("//")
+                .trim();
+        }
+        line = line.trim_start_matches('*').trim();
         if let Some(rest) = line.strip_prefix("INIT:") {
             for item in rest.split_whitespace() {
                 let Some((idx, tail)) = item.split_once(':') else {
                     continue;
                 };
                 let Ok(idx) = idx.parse::<u32>() else { continue };
-                let (name, ln) = match tail.split_once('(') {
-                    Some((n, l)) => (n, l.trim_end_matches(')')),
-                    None => (tail, ""),
-                };
-                let Ok(ln) = ln.parse::<u32>() else {
-                    return Err(format!("contract_line_mismatch: INIT {item} 缺行号"));
-                };
-                if ln == 0 || ln > total {
-                    return Err(format!("contract_line_mismatch: INIT {item} 行号越界（共 {total} 行）"));
+                if tail.eq_ignore_ascii_case("none") || tail.starts_with("none(") {
+                    check.init_empty = true;
+                    continue;
                 }
-                if !lines[(ln - 1) as usize].contains(&format!("{name}(")) {
+                let Some((name, arg)) = parse_call(tail) else {
                     return Err(format!(
-                        "contract_line_mismatch: 第 {ln} 行不含 `{name}(`，实际是 `{}`",
-                        lines[(ln - 1) as usize].trim()
+                        "contract_line_unparsable: INIT {item} 应为 `序号:函数名(本文件行号)`"
                     ));
-                }
-                check.init.push((idx, name.to_string(), ln));
+                };
+                let Some(ln) = site_number(&arg) else {
+                    return Err(format!(
+                        "contract_line_unparsable: INIT {item} 的行号不是整数（括号里只能写本文件行号，例如 `{idx}:{name}(88)`）"
+                    ));
+                };
+                check_site(&lines, total, block_end_line, ln, &name, "INIT")?;
+                check.init.push((idx, name, ln));
             }
         } else if let Some(rest) = line.strip_prefix("DRIVE:") {
-            let rest = rest.trim();
-            let (name, ln) = match rest.split_once('(') {
-                Some((n, l)) => (n.trim(), l.trim_end_matches(')')),
-                None => (rest, ""),
+            let Some((name, arg)) = parse_call(rest.trim()) else {
+                return Err(format!(
+                    "contract_line_unparsable: DRIVE `{}` 应为 `函数名(本文件行号)`",
+                    rest.trim()
+                ));
             };
-            let Ok(ln) = ln.parse::<u32>() else {
-                return Err(format!("contract_line_mismatch: DRIVE {rest} 缺行号"));
+            let Some(ln) = site_number(&arg) else {
+                return Err(format!(
+                    "contract_line_unparsable: DRIVE {name}({arg}) 的行号不是整数（只写本文件行号）"
+                ));
             };
-            if ln == 0 || ln > total {
-                return Err("contract_line_mismatch: DRIVE 行号越界".to_string());
-            }
-            if !lines[(ln - 1) as usize].contains(&format!("{name}(")) {
-                return Err(format!("contract_line_mismatch: 第 {ln} 行不含 `{name}(`"));
-            }
-            check.drive = Some((name.to_string(), ln));
+            check_site(&lines, total, block_end_line, ln, &name, "DRIVE")?;
+            check.drive = Some((name, ln));
         } else if let Some(rest) = line.strip_prefix("TEARDOWN:") {
-            for tok in rest.split(|c: char| c == ',' || c == ' ') {
+            // 可选；给了就必须能解析。`none` 表示显式没有释放函数。
+            for tok in rest.split([',', ' ']) {
                 let tok = tok.trim();
-                if let Some(open) = tok.find('(') {
-                    if let Some(close) = tok.find(')') {
-                        if let Ok(ln) = tok[open + 1..close].parse::<u32>() {
-                            if ln > 0 && ln <= total {
-                                check.teardown.push(ln);
-                            }
-                        }
-                    }
+                if tok.is_empty() || tok.eq_ignore_ascii_case("none") {
+                    continue;
                 }
+                let Some((name, arg)) = parse_call(tok) else {
+                    return Err(format!(
+                        "contract_line_unparsable: TEARDOWN {tok} 应为 `函数名(本文件行号)` 或 `none`"
+                    ));
+                };
+                let Some(ln) = site_number(&arg) else {
+                    return Err(format!(
+                        "contract_line_unparsable: TEARDOWN {tok} 的行号不是整数"
+                    ));
+                };
+                check_site(&lines, total, block_end_line, ln, &name, "TEARDOWN")?;
+                check.teardown.push(ln);
             }
         } else if let Some(rest) = line.strip_prefix("FAKED_STATE:") {
             let v = rest.trim();
@@ -249,17 +275,34 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
             }
         }
     }
-    if check.init.is_empty() {
-        return Err("contract_missing: CONTRACT 块里没有 INIT 项".to_string());
+    if check.init.is_empty() && !check.init_empty {
+        return Err("contract_missing: CONTRACT 块里没有 INIT 项（没有 init 就写 `INIT: 1:none`）".to_string());
     }
-    // **TEARDOWN 必须有可解析的行**（2026-11-26 复核）：旧实现把越界/缺失的
-    // TEARDOWN 静默丢弃，文档承诺大于实现；泄漏类缺陷正是从"没释放"来的。
-    if check.teardown.is_empty() {
-        return Err("contract_teardown_missing: CONTRACT 块里没有可解析的 TEARDOWN 行（应为 `TEARDOWN: fn(行号)`）".to_string());
+    let Some((_, drive_line)) = check.drive.clone() else {
+        return Err("contract_missing: CONTRACT 块里没有 DRIVE 项".to_string());
+    };
+    let mut last_idx = 0;
+    let mut last_line = 0;
+    for (idx, _, ln) in &check.init {
+        if *idx <= last_idx {
+            return Err(format!(
+                "contract_order_violation: INIT 序号必须递增（{idx} 在 {last_idx} 之后）"
+            ));
+        }
+        if *ln <= last_line {
+            return Err(format!(
+                "contract_order_violation: INIT 行号必须递增（{ln} <= {last_line}）"
+            ));
+        }
+        if *ln >= drive_line {
+            return Err(format!(
+                "contract_order_violation: INIT 行号 {ln} 必须小于 DRIVE 行号 {drive_line}"
+            ));
+        }
+        last_idx = *idx;
+        last_line = *ln;
     }
-    // **无条件性**（2026-11-26 复核）：最省事的作弊是把 INIT 塞进永不进入的
-    // `if (size < N) return;` 之后。判据刻意窄：只看"该 if 条件里出现
-    // size/len/count，且在本行之前真的 return 过"。
+    // 无条件性（窄判据，见 `guarded_by_early_return`）。
     let call_lines: Vec<u32> = check
         .init
         .iter()
@@ -273,27 +316,107 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
             ));
         }
     }
-    let Some((_, drive_line)) = check.drive.clone() else {
-        return Err("contract_missing: CONTRACT 块里没有 DRIVE 项".to_string());
-    };
-    let mut last_idx = 0;
-    let mut last_line = 0;
-    for (idx, _, ln) in &check.init {
-        if *idx <= last_idx {
-            return Err(format!("contract_order_violation: INIT 序号必须递增（{idx} 在 {last_idx} 之后）"));
-        }
-        if *ln <= last_line {
-            return Err(format!("contract_order_violation: INIT 行号必须递增（{ln} <= {last_line}）"));
-        }
-        if *ln >= drive_line {
-            return Err(format!(
-                "contract_order_violation: INIT 行号 {ln} 必须小于 DRIVE 行号 {drive_line}"
-            ));
-        }
-        last_idx = *idx;
-        last_line = *ln;
-    }
     Ok(check)
+}
+
+/// 取 `fn(...)` 的 `(函数名, 括号内参数原文)`；`->` 之后的返回类型忽略。
+fn parse_call(text: &str) -> Option<(String, String)> {
+    let open = text.find('(')?;
+    let name = text[..open].trim();
+    if name.is_empty() || !name.chars().next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let after = &text[open + 1..];
+    let close = after.find(')')?;
+    Some((name.to_string(), after[..close].trim().to_string()))
+}
+
+/// 行号：纯数字，或 `path/x.c:123` 取最后一个 `:` 后的数字。
+fn site_number(arg: &str) -> Option<u32> {
+    let a = arg.trim();
+    if a.is_empty() {
+        return None;
+    }
+    if let Ok(n) = a.parse::<u32>() {
+        return Some(n);
+    }
+    let (_, tail) = a.rsplit_once(':')?;
+    tail.trim().parse::<u32>().ok()
+}
+
+/// 行号必须在本文件内、在块之外，且该行真的包含 `name(`。
+fn check_site(
+    lines: &[&str],
+    total: u32,
+    block_end_line: u32,
+    ln: u32,
+    name: &str,
+    kind: &str,
+) -> Result<(), String> {
+    if ln == 0 || ln > total {
+        return Err(format!("contract_line_mismatch: {kind} {name} 行号 {ln} 越界（共 {total} 行）"));
+    }
+    if ln <= block_end_line {
+        return Err(format!(
+            "contract_line_mismatch: {kind} {name}({ln}) 落在 CONTRACT 块内（块占 1..{block_end_line} 行）；括号里要写**代码里**调用它的那一行"
+        ));
+    }
+    let text = lines[(ln - 1) as usize];
+    if !text.contains(&format!("{name}(")) {
+        return Err(format!(
+            "contract_line_mismatch: 第 {ln} 行不含 `{name}(`，实际是 `{}`",
+            text.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// 递归收集源码树里的公开头文件文本（跳过 build/、target/、.git/）。
+///
+/// 只给 `extract_chain` 用：拿"声明原文 + 路径"，不解析 C 语义。
+/// 也收 `.pro/.inc/.def` 这类"原型清单"文件（vim 的 init 原型不在 `.h` 里）。
+pub fn header_texts(src_root: &std::path::Path) -> Vec<(String, String)> {
+    const MAX_FILES: usize = 400;
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, String)>) {
+        if depth > 4 || out.len() >= MAX_FILES {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if out.len() >= MAX_FILES {
+                return;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_dir() {
+                if matches!(name, "build" | "target" | ".git" | "deps" | "tests" | "test") {
+                    continue;
+                }
+                walk(&p, depth + 1, out);
+                continue;
+            }
+            let decl_like = name.ends_with(".h")
+                || name.ends_with(".hpp")
+                || name.ends_with(".pro")
+                || name.ends_with(".inc")
+                || name.ends_with(".def");
+            if !decl_like {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            if meta.len() == 0 || meta.len() > MAX_BYTES {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                out.push((p.display().to_string(), text));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(src_root, 0, &mut out);
+    out
 }
 
 /// 从归档里抽"库依赖但自己没定义"的符号（宿主回填层）。
@@ -410,72 +533,71 @@ fn first_site(text: &str) -> Option<String> {
 }
 
 /// 给模型的硬约束文案（generic，无库名）。
+///
+/// 2026-11-26 复核后重写：
+/// - 删掉"exit 里逐行自证"（r3 实测它被写成 800 token 的叙事，既贵又不可验）；
+/// - 行号锚定"本 harness 文件"，并给 BAD/GOOD 对照（模型在 3 种库坐标上翻车过）；
+/// - 把校验折进原本就要跑的 bash 自检（输出 `CONTRACT-OK`/`CONTRACT-BAD`）。
 pub fn prompt_rules() -> &'static str {
     "## 库契约与崩溃合法性（硬约束，与上面各段并列；冲突时以本段为准）\n\
-     1. 写代码前先写唯一一块 `/* CONTRACT v1` … `*/`：\n\
-     `INIT: 1:fn_a(行号) 2:fn_b(行号) …` / `DRIVE: 驱动函数(行号)` / `TEARDOWN: 释放函数(行号)` /\n\
-     `FAKED_STATE: none`（手搓了库状态就写清楚是哪个，等于放弃本族漏洞发现权）。\n\
-     2. INIT 行号必须真实（该行含 `函数名(`）、递增、且全部小于 DRIVE 行号；缺一项 = `contract_*`，\n\
-     该 harness 的崩溃只进“契约违约”档，不进漏洞账本。\n\
-     3. **崩溃合法性三判据**（三条全满足才允许写进 exit 的疑似漏洞）：\n\
-     ① INIT 链完整且崩溃在 DRIVE 之后；② 涉及的对象/全局由库自己的 init 建立（FAKED_STATE: none）；\n\
-     ③ 补齐前置、重编、用同一条 crash 输入重放后**仍然崩在同一 file:line**（exit 里写两行：补前/补后）。\n\
-     缺任意一条 → 记 `PRECONDITION-ARTIFACT <file:line> 缺 <哪一步>；已修：<动作>；重放 exit=0`，\n\
+     1. **文件第 1 个字符**就是 `/* CONTRACT v1`（不接受前导注释、空行、` * CONTRACT` 这种嵌套）。\n\
+     2. 括号里只能是**本 harness 文件内的行号**（正整数，从 1 数）：\n\
+     - GOOD: `INIT: 1:foo_new(88)` —— 你这份文件第 88 行写着 `foo_new(`；\n\
+     - BAD:  `INIT: 1:foo_new(foo.h:344)`（这是头文件声明行）；\n\
+     - BAD:  `INIT: 1:foo_new(src/io.c:469)`（这是库源码定义行）；\n\
+     - 行号里不许出现 `:` `/` `.c` `.h`；要注明来源就写在 `*/` 之后的行尾注释。\n\
+     3. `INIT` 只放**建状态**的调用（`_new/_create/_init/_open/_obtain/_set_callbacks/_reset/_set_utf8`）；\n\
+     本族没有专门的 init 就写 `INIT: 1:none`（显式声明，不算漏写）。`DRIVE` 只能 1 项（喂 `data/size` 的那行）。\n\
+     `TEARDOWN` 可选（给了就必须可解析）。`FAKED_STATE: none`（手搓了库状态就写清楚是哪个，等于放弃本族漏洞发现权）。\n\
+     4. **崩溃合法性三判据**（三条全满足才允许写进 exit 的疑似漏洞）：① INIT 链完整且崩溃在 DRIVE 之后；\n\
+     ② 涉及的对象/全局由库自己的 init 建立（FAKED_STATE: none）；③ 补齐前置、重编、用同一条 crash 输入重放后\n\
+     **仍然崩在同一 file:line**。缺任意一条 → 记 `PRECONDITION-ARTIFACT <file:line> 缺 <哪一步>；已修：<动作>；重放 exit=0`，\n\
      并且**禁止**把它当目标追（不要加调用/加输入/加 oracle/加循环步数）。\n\
-     4. 上一轮 guidance 里的 `file:line` 若只被“harness 前置缺失”触达（smoke 回执是\n\
-     precondition_suspect），或该 harness 的 crashes/execs ≥ 0.1，则该行不是本路目标：\n\
-     写 `SKIP-TARGET <file:line> 原因:PRECOND` 后按全局任务换入口族，不许用崩溃换覆盖率。\n\
-     5. exit 里附逐行自证：`INIT 1/N <函数名> line <行号> ok` … `DRIVE <函数名> line <行号>`，\n\
-     行号必须与 CONTRACT 块逐字一致；只写“已调用初始化”不算自证。\n"
+     5. 上一轮 guidance 里的 `file:line` 若只被“harness 前置缺失”触达（smoke 回执是 precondition_suspect），\n\
+     或该 harness 的 crashes/execs ≥ 0.1，则该行不是本路目标：写 `SKIP-TARGET <file:line> 原因:PRECOND`\n\
+     后按全局任务换入口族，不许用崩溃换覆盖率。\n\
+     6. 编译通过后、exit 前，用一条 bash 跑契约自检，输出末尾必须是 `CONTRACT-OK`（不是 `CONTRACT-BAD`）：\n\
+     `python3 - harnesses/<你的文件名>.c < 上面给出的命令`（命令在任务「第 0 步」给全）。\n"
 }
 
-/// 递归收集源码树里的公开头文件文本（跳过 build/、target/、.git/）。
+/// 任务开头要贴的"第 0 步"骨架（P0，2026-11-26 复核）。
 ///
-/// 只给 `extract_chain` 用：拿"声明原文 + 路径"，不解析 C 语义。
-pub fn header_texts(src_root: &std::path::Path) -> Vec<(String, String)> {
-    const MAX_FILES: usize = 400;
-    const MAX_BYTES: u64 = 2 * 1024 * 1024;
-    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, String)>) {
-        if depth > 4 || out.len() >= MAX_FILES {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
-            if out.len() >= MAX_FILES {
-                return;
-            }
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if p.is_dir() {
-                if matches!(name, "build" | "target" | ".git" | "deps" | "tests" | "test") {
-                    continue;
-                }
-                walk(&p, depth + 1, out);
-                continue;
-            }
-            // 头文件之外还有"原型清单"文件（`.pro`/`.inc`/`.def`）：vim 这类目标的
-            // init 原型不在 `.h` 里（实测 `src/proto/*.pro` 5,845 条声明）。
-            let decl_like = name.ends_with(".h")
-                || name.ends_with(".hpp")
-                || name.ends_with(".pro")
-                || name.ends_with(".inc")
-                || name.ends_with(".def");
-            if !decl_like {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(&p) else { continue };
-            if meta.len() == 0 || meta.len() > MAX_BYTES {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                out.push((p.display().to_string(), text));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(src_root, 0, &mut out);
-    out
+/// 放任务**最前面**而不是第 6 段：r3 实测模型读到契约段时已经写完文件；
+/// 且骨架里显式写了"本文件行号"，避免它沿用全篇的库坐标。
+pub fn prompt_head() -> &'static str {
+    "## 第 0 步：把下面 7 行原样贴成文件的**第 1 个字符**（不是第 55 行、不是塞进别的注释）\n\
+     ```c\n\
+     /* CONTRACT v1\n\
+      * INIT: 1:__FN1__(__LN1__)\n\
+      * DRIVE: __FN_DRIVE__(__LN_DRIVE__)\n\
+      * TEARDOWN: __FN_FREE__(__LN_FREE__)\n\
+      * FAKED_STATE: none\n\
+      */\n\
+     ```\n\
+     填法（机械）：\n\
+     - `__LN_x__` = **本文件**里你调用 `__FN_x__` 的那一行的行号（整数，从 1 数）。\n\
+       不是头文件声明行，不是库源码行，不许出现 `:` `/` `.c` `.h`。\n\
+     - `INIT` 只放建状态的调用；本族没有专门的 init 就写 `INIT: 1:none`。**不许留空、不许写占位**。\n\
+     - `DRIVE` 只能 1 项：喂 `data/size` 的那一行。\n\
+     - 块占 1–7 行，代码从第 8 行开始：之后只允许在末尾追加，行号不会漂移。\n\
+     - 行号不用手数：写完在 bash 里跑下面这条，它打印真实行号并直接判 CONTRACT-OK/BAD：\n\
+     ```bash\n\
+     python3 - harnesses/harness_XXXX.c <<'PY'\n\
+     import re,sys\n\
+     p=sys.argv[1]; L=open(p,encoding='utf-8',errors='replace').read().splitlines(); S='\\n'.join(L)\n\
+     m=re.search(r'/\\* CONTRACT v1(.*?)\\*/', S, re.S)\n\
+     if not m: print('CONTRACT-BAD: 缺 /* CONTRACT v1 ... */（必须从文件第 1 个字符开始）'); sys.exit(0)\n\
+     b0=S[:m.start()].count('\\n')+1; b1=b0+m.group(0).count('\\n')\n\
+     bad=0\n\
+     for k,body in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\\n]*)', m.group(1)):\n\
+         for fn,arg in re.findall(r'([A-Za-z_]\\w*)\\s*\\(([^)]*)\\)', body):\n\
+             n=arg.strip(); real=[i+1 for i,l in enumerate(L) if fn+'(' in l and not (b0<=i+1<=b1)]\n\
+             ok = n.isdigit() and int(n) in real\n\
+             bad += 0 if ok else 1\n\
+             print(('OK  ' if ok else 'BAD ')+f'{k} {fn} 写={n or \"空\"} 本文件真实行={real or \"未调用\"}')\n\
+     print('CONTRACT-BAD' if bad else 'CONTRACT-OK')\n\
+     PY\n\
+     ```\n"
 }
 
 #[cfg(test)]
@@ -529,13 +651,13 @@ mod tests {
         // 两行都真实存在、都含对应调用，只是 INIT 行号 > DRIVE 行号：
         // 只有"INIT < DRIVE"这条检查能判红（旧版断言接受 line_mismatch，等于没锁）。
         let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(7)",
+            " * DRIVE: foo_write(6)",
+            " * TEARDOWN: none",
+            " */",
             "foo_write();",
             "foo_new();",
-            "/* CONTRACT v1",
-            " * INIT: 1:foo_new(2)",
-            " * DRIVE: foo_write(1)",
-            " * TEARDOWN: foo_free(1)",
-            " */",
         ]
         .join("\n");
         let e = validate_contract_block(&src).unwrap_err();
@@ -543,8 +665,9 @@ mod tests {
     }
 
     #[test]
-    fn teardown_missing_is_reported() {
-        let src = [
+    fn teardown_missing_is_ok_but_bad_teardown_is_reported() {
+        // 2026-11-26 复核：TEARDOWN 改为可选（不是所有 C 库都有显式释放）。
+        let ok = [
             "/* CONTRACT v1",
             " * INIT: 1:foo_new(5)",
             " * DRIVE: foo_write(6)",
@@ -553,8 +676,21 @@ mod tests {
             "foo_write();",
         ]
         .join("\n");
-        let e = validate_contract_block(&src).unwrap_err();
-        assert!(e.contains("contract_teardown_missing"), "{e}");
+        assert!(validate_contract_block(&ok).is_ok(), "没有 TEARDOWN 应可过");
+
+        // 但给了就必须可解析、且行号真实。
+        let bad = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(5)",
+            " * DRIVE: foo_write(6)",
+            " * TEARDOWN: foo_free(999)",
+            " */",
+            "foo_new();",
+            "foo_write();",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&bad).unwrap_err();
+        assert!(e.contains("contract_line_mismatch"), "{e}");
     }
 
     #[test]
@@ -645,7 +781,7 @@ mod extra_tests {
             "/* CONTRACT v1",
             " * INIT: 1:foo_new(7)",
             " * DRIVE: foo_write(8)",
-            " * TEARDOWN: foo_free(7)",
+            " * TEARDOWN: none",
             " */",
             "void h(int size){",
             "  foo_new();",
@@ -718,6 +854,81 @@ mod extra_tests {
             "库内已定义的符号不该出现在宿主回填清单: {syms:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+/// 2026-11-26 复核：块内行号不能自证（旧实现 `lines[ln-1].contains(fn(` 会命中块自身）。
+    #[test]
+    fn block_self_reference_is_rejected() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(2)",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_new();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_line_mismatch"), "{e}");
+        assert!(e.contains("CONTRACT 块内"), "{e}");
+    }
+
+    /// 容错：模型写库坐标 `fn(path:line)` 时取最后一个 `:` 后的数字（r3 0003 的实际写法）。
+    #[test]
+    fn library_coordinate_is_tolerated_and_normalized() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(src/io.c:7)",
+            " * DRIVE: foo_write(8)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_new();",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let c = validate_contract_block(&src).expect("应容错并取行号");
+        assert_eq!(c.init[0].2, 7);
+    }
+
+    /// 显式 `INIT: 1:none`（探索槽/无 init 的库）不算 missing。
+    #[test]
+    fn explicit_none_init_is_accepted() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:none",
+            " * DRIVE: foo_write(7)",
+            " */",
+            "int x;",
+            "void h(void){",
+            "  foo_write();",
+            "}",
+        ]
+        .join("\n");
+        let c = validate_contract_block(&src).expect("none 应被接受");
+        assert!(c.init_empty);
+        assert!(c.init.is_empty());
+    }
+
+    /// 嵌套在别的注释里必须报 contract_nested，而不是含糊的 missing。
+    #[test]
+    fn nested_block_reports_nested() {
+        let src = [
+            "/* notes",
+            " * CONTRACT v1",
+            " * INIT: 1:foo_new(6)",
+            " * DRIVE: foo_write(7)",
+            " */",
+            "foo_new();",
+            "foo_write();",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(e.contains("contract_nested"), "{e}");
     }
 
     #[test]

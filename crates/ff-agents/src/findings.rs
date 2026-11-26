@@ -250,6 +250,10 @@ pub struct Finding {
     pub binary_sha256: String,
     pub round_id: String,
     pub harness_id: String,
+    /// 因 harness 契约未通过而降档为 `HarnessContract` 时写明原因；正常条目为 null。
+    /// （2026-11-26：让"降档"可反查，而不是只看到 tier 变了。）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downgraded_by_contract: Option<String>,
 }
 
 impl Finding {
@@ -344,6 +348,7 @@ impl Finding {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),
             harness_id: evidence.harness_id.clone(),
+            downgraded_by_contract: None,
         })
     }
 }
@@ -869,6 +874,7 @@ mod tests {
             binary_sha256: "b".to_string(),
             round_id: "r1".to_string(),
             harness_id: "0001".to_string(),
+            downgraded_by_contract: None,
         }
     }
 
