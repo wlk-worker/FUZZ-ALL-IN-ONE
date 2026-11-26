@@ -5230,6 +5230,41 @@ impl RoundDispatcher {
         );
         // **FAKED_STATE 的机械后果**（2026-11-26 复核）：该 harness 的崩溃在
         // findings 晋升时直接降为 HarnessContract（不删证据）。
+        // **ARTIFACT/SKIP 声明要有读者**（2026-11-26 复核）：从 reasoning 里抽出
+        // `PRECONDITION-ARTIFACT <site>` / `SKIP-TARGET <site>`，落盘供 findings 降档。
+        let mut claims_rows: Vec<serde_json::Value> = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(root.join("state/reasoning.jsonl")) {
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if v.get("kind").and_then(|x| x.as_str()) != Some("epoch") {
+                    continue;
+                }
+                let mut t = String::new();
+                for k in ["reasoning", "thought", "action_text"] {
+                    if let Some(x) = v.get(k).and_then(|x| x.as_str()) {
+                        t.push_str(x);
+                        t.push('\n');
+                    }
+                }
+                let c = crate::contract::parse_artifact_claims(&t);
+                if c.artifacts.is_empty() && c.skips.is_empty() {
+                    continue;
+                }
+                claims_rows.push(serde_json::json!({
+                    "harness": v.get("harness_id").and_then(|x| x.as_str()).unwrap_or(""),
+                    "artifacts": c.artifacts,
+                    "skips": c.skips,
+                    "replay_evidence": c.replay_evidence,
+                }));
+            }
+        }
+        let _ = std::fs::write(
+            root.join("state/artifact_claims.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"claims": claims_rows}))
+                .unwrap_or_default(),
+        );
         let _ = std::fs::write(
             root.join("state/faked_state.json"),
             serde_json::to_vec_pretty(&serde_json::json!({"harnesses": faked}))
@@ -7520,6 +7555,24 @@ impl RoundDispatcher {
                 if let Some(table) = crate::contract::render_chain(&chain) {
                     note.push_str(&table);
                     note.push('\n');
+                }
+                // 宿主回填层：归档里未定义的符号必须由宿主提供/初始化。
+                let libs: Vec<std::path::PathBuf> =
+                    std::fs::read_to_string(self.ctx.src.join("build/facts.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("libs").and_then(|x| x.as_array()).cloned())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(std::path::PathBuf::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                if let Some(host) =
+                    crate::contract::render_host_backfill(&crate::contract::host_backfill_symbols(&libs))
+                {
+                    note.push_str(&host);
                 }
                 note.push_str(crate::contract::prompt_rules());
                 note

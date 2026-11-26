@@ -40,6 +40,45 @@ const INIT_FAMILIES: &[&str] = &[
 /// 释放族。
 const FREE_FAMILIES: &[&str] = &["_free", "_destroy", "_close", "_release_DEFAULT"];
 
+/// 该调用行是否落在"带 size/len 守卫且提前 return"的 if 块里；返回守卫条件片段。
+///
+/// 刻意窄：只有 if 条件里出现 size/len/count，且**该守卫在本行之前真的 return 过**才算。
+/// 兼容两种写法：`if (size < 4) return;` 与 `if (size < 4) { ... return; ... }`。
+fn guarded_by_early_return(lines: &[&str], call_line: u32) -> Option<String> {
+    if call_line <= 1 || call_line as usize > lines.len() {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    // (条件, 该 if 打开时的深度, 是否已见到 return)
+    let mut guards: Vec<(String, i32, bool)> = Vec::new();
+    for raw in lines.iter().take(call_line as usize - 1) {
+        let t = raw.trim();
+        let low = t.to_ascii_lowercase();
+        if (low.starts_with("if ") || low.starts_with("if("))
+            && (low.contains("size") || low.contains("len") || low.contains("count"))
+        {
+            let cond = t.split('{').next().unwrap_or(t).trim().to_string();
+            let saw_return_same_line = low.contains("return");
+            guards.push((cond, depth, saw_return_same_line));
+        }
+        if t.contains("return") {
+            for (_, d, seen) in guards.iter_mut() {
+                if depth >= *d {
+                    *seen = true;
+                }
+            }
+        }
+        depth += t.matches('{').count() as i32;
+        depth -= t.matches('}').count() as i32;
+        guards.retain(|(_, d, _)| depth >= *d);
+    }
+    guards
+        .iter()
+        .rev()
+        .find(|(_, _, seen)| *seen)
+        .map(|(c, _, _)| c.clone())
+}
+
 /// 从一段 C 声明文本里抽 init/free 族的函数声明（`返回类型 名字(参数)`）。
 ///
 /// 只做"名字 + 声明原文"的匹配，不解析 C 语义；目的只是给模型一份**可抄的清单**。
@@ -213,6 +252,22 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
     if check.init.is_empty() {
         return Err("contract_missing: CONTRACT 块里没有 INIT 项".to_string());
     }
+    // **无条件性**（2026-11-26 复核）：最省事的作弊是把 INIT 塞进永不进入的
+    // `if (size < N) return;` 之后。判据刻意窄：只看"该 if 条件里出现
+    // size/len/count，且在本行之前真的 return 过"。
+    let call_lines: Vec<u32> = check
+        .init
+        .iter()
+        .map(|(_, _, ln)| *ln)
+        .chain(check.drive.iter().map(|(_, ln)| *ln))
+        .collect();
+    for ln in call_lines {
+        if let Some(reason) = guarded_by_early_return(&lines, ln) {
+            return Err(format!(
+                "contract_unconditional_violation: 第 {ln} 行被 `{reason}` 守卫（本行之前的 return 会跳过他）"
+            ));
+        }
+    }
     let Some((_, drive_line)) = check.drive.clone() else {
         return Err("contract_missing: CONTRACT 块里没有 DRIVE 项".to_string());
     };
@@ -234,6 +289,119 @@ pub fn validate_contract_block(source: &str) -> Result<ContractCheck, String> {
         last_line = *ln;
     }
     Ok(check)
+}
+
+/// 从归档里抽"库依赖但自己没定义"的符号（宿主回填层）。
+///
+/// 为什么需要（2026-11-26 复核）：`utf_char2cells → p_ambw` 这类
+/// "库调用了只由宿主初始化的全局"在头文件里不可见；`nm` 的
+/// `--undefined-only` 差集至少能把"必须由外部提供/初始化的符号"摆到台面上。
+/// 拿不到 nm 时返回空（不猜）。
+pub fn host_backfill_symbols(libs: &[std::path::PathBuf]) -> Vec<String> {
+    let mut missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for lib in libs {
+        let undef = nm_symbols(lib, "--undefined-only");
+        let defined = nm_symbols(lib, "--defined-only");
+        for u in undef {
+            if defined.contains(&u) {
+                continue;
+            }
+            if u.starts_with("__")
+                || u.starts_with("_Z")
+                || u.starts_with("asan")
+                || u.starts_with("ubsan")
+                || u.starts_with("sanitizer")
+                || u == "main"
+            {
+                continue;
+            }
+            missing.insert(u);
+        }
+    }
+    missing.into_iter().take(60).collect()
+}
+
+fn nm_symbols(lib: &std::path::Path, flag: &str) -> std::collections::BTreeSet<String> {
+    let Ok(out) = std::process::Command::new("nm").arg(flag).arg(lib).output() else {
+        return Default::default();
+    };
+    if !out.status.success() {
+        return Default::default();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().last())
+        .filter(|s| !s.is_empty() && s.chars().any(|c| c.is_alphabetic()))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 渲染宿主回填清单（给模型看的一段）。
+pub fn render_host_backfill(symbols: &[String]) -> Option<String> {
+    if symbols.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "### 宿主回填层（归档里未定义的符号；必须由宿主提供或初始化，否则是非法状态）\n",
+    );
+    out.push_str(&symbols.join("、"));
+    out.push_str("\n\n");
+    Some(out)
+}
+
+/// exit reason 里模型声明的契约线索。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtifactClaims {
+    /// `PRECONDITION-ARTIFACT <file:line> …`
+    pub artifacts: Vec<String>,
+    /// `SKIP-TARGET <file:line> …`
+    pub skips: Vec<String>,
+    /// 是否写了"补前/补后重放"证据（`重放 exit=0` / `重放仍崩`）。
+    pub replay_evidence: bool,
+}
+
+/// 从 exit reason / 文本里解析 `PRECONDITION-ARTIFACT` 与 `SKIP-TARGET`。
+pub fn parse_artifact_claims(text: &str) -> ArtifactClaims {
+    let mut c = ArtifactClaims::default();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("PRECONDITION-ARTIFACT") {
+            if let Some(site) = first_site(rest) {
+                c.artifacts.push(site);
+            }
+        } else if let Some(rest) = t.strip_prefix("SKIP-TARGET") {
+            if let Some(site) = first_site(rest) {
+                c.skips.push(site);
+            }
+        }
+        if t.contains("重放 exit=0") || t.contains("重放仍崩") || t.contains("Replay exit=0") {
+            c.replay_evidence = true;
+        }
+    }
+    c
+}
+
+/// 取第一个 `path:line` / `path:line:col` 形式的站点（统一去掉列号）。
+fn first_site(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let t = tok.trim_matches(|c: char| c == ',' || c == ';' || c == ')' || c == '`');
+        if !(t.contains(".c:") || t.contains(".cc:") || t.contains(".cpp:") || t.contains(".rs:")) {
+            continue;
+        }
+        let parts: Vec<&str> = t.split(':').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let numeric = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        if parts.len() >= 3 && numeric(parts[parts.len() - 1]) && numeric(parts[parts.len() - 2]) {
+            // path:line:col → path:line
+            return Some(parts[..parts.len() - 1].join(":"));
+        }
+        if numeric(parts[parts.len() - 1]) {
+            return Some(t.to_string());
+        }
+    }
+    None
 }
 
 /// 给模型的硬约束文案（generic，无库名）。
@@ -281,7 +449,14 @@ pub fn header_texts(src_root: &std::path::Path) -> Vec<(String, String)> {
                 walk(&p, depth + 1, out);
                 continue;
             }
-            if !name.ends_with(".h") && !name.ends_with(".hpp") {
+            // 头文件之外还有"原型清单"文件（`.pro`/`.inc`/`.def`）：vim 这类目标的
+            // init 原型不在 `.h` 里（实测 `src/proto/*.pro` 5,845 条声明）。
+            let decl_like = name.ends_with(".h")
+                || name.ends_with(".hpp")
+                || name.ends_with(".pro")
+                || name.ends_with(".inc")
+                || name.ends_with(".def");
+            if !decl_like {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&p) else { continue };
@@ -405,6 +580,71 @@ mod tests {
         let new_pos = rendered.find("foo_new_0").unwrap_or(0);
         assert!(new_pos < free_pos, "释放族必须排在创建族之后");
     }
+
+/// 2026-11-26 复核：无 early-return 守卫、宿主回填、ARTIFACT/SKIP 解析。
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn init_after_size_guard_is_unconditional_violation() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(9)",
+            " * DRIVE: foo_write(10)",
+            " * TEARDOWN: foo_free(11)",
+            " */",
+            "void h(int size){",
+            "  if (size < 4) return;",
+            "  {",
+            "    foo_new();",
+            "    foo_write();",
+            "    foo_free();",
+            "  }",
+            "}",
+        ]
+        .join("\n");
+        let e = validate_contract_block(&src).unwrap_err();
+        assert!(
+            e.contains("contract_unconditional_violation"),
+            "INIT 落在 size 守卫之后必须报：{e}"
+        );
+    }
+
+    #[test]
+    fn init_outside_guard_passes() {
+        let src = [
+            "/* CONTRACT v1",
+            " * INIT: 1:foo_new(6)",
+            " * DRIVE: foo_write(7)",
+            " */",
+            "void h(int size){",
+            "  foo_new();",
+            "  foo_write();",
+            "  if (size < 4) return;",
+            "}",
+        ]
+        .join("\n");
+        assert!(validate_contract_block(&src).is_ok());
+    }
+
+    #[test]
+    fn artifact_and_skip_claims_are_parsed() {
+        let text = "PRECONDITION-ARTIFACT src/mbyte.c:1615 缺 did_set_ambw；已修：补 init；重放 exit=0\n\
+                    SKIP-TARGET src/libvterm/src/encoding.c:172 原因:PRECOND\n";
+        let c = parse_artifact_claims(text);
+        assert_eq!(c.artifacts, vec!["src/mbyte.c:1615".to_string()]);
+        assert_eq!(c.skips, vec!["src/libvterm/src/encoding.c:172".to_string()]);
+        assert!(c.replay_evidence);
+    }
+
+    #[test]
+    fn host_backfill_render_is_generic() {
+        let s = render_host_backfill(&["host_init_globals".to_string()]).expect("有内容");
+        assert!(s.contains("host_init_globals"));
+        assert!(!s.to_ascii_lowercase().contains("vim"));
+    }
+}
 
     #[test]
     fn prompt_rules_never_name_a_library() {

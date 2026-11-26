@@ -447,6 +447,9 @@ fn build_finding(
     // **FAKED_STATE 的机械后果**（2026-11-26 复核）：harness 自己声明"手搓了库状态"
     // = 放弃本族漏洞发现权；它的崩溃一律降为契约档（证据保留，人工可推翻）。
     let faked_state = harness_declared_faked_state(out, harness_id);
+    // **PRECONDITION-ARTIFACT / SKIP-TARGET 的机械后果**（2026-11-26 复核）：
+    // 模型自己声明"这个站点是前置缺失"或"跳过该站点"后，同站点的崩溃不能当漏洞。
+    let artifact_claim = harness_artifact_claim(out, harness_id, &anchor);
     let finding_triage = if injected {
         // 注入靶子也不能绕过硬证据白名单（agent 可用 --injected 自己晋升）。
         if reproducible && hard_evidence {
@@ -454,7 +457,7 @@ fn build_finding(
         } else {
             FindingTriage::Candidate
         }
-    } else if faked_state && reproducible {
+    } else if (faked_state || artifact_claim) && reproducible {
         FindingTriage::HarnessContract
     } else if reproducible && triage_meta.attribution_kind.as_deref() == Some("harness-violation") {
         // **harness 契约违约单独一档**（2026-11-26）：语义归因已经说是 harness 自己的
@@ -616,6 +619,60 @@ fn arithmetic_confirmation_enabled() -> bool {
 ///   （`capacity overflow` 是库的既定 CapacityError 语义，不是 sanitizer）；
 /// - oracle-assert 只认结构化 `meta.oracle`，不从 md 文案反推；
 /// - contract-panic 仍可标注，但**不再进硬证据白名单**（见 findings::HARD_EVIDENCE_KINDS）。
+/// 该 harness 是否在 `state/artifact_claims.json` 里声明了与 `anchor` 同站点的
+/// `PRECONDITION-ARTIFACT` / `SKIP-TARGET`。
+fn harness_artifact_claim(out: &Path, harness_id: &str, anchor: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(out.join("state/artifact_claims.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let anchor = anchor.trim();
+    if anchor.is_empty() {
+        return false;
+    }
+    let tail: String = anchor
+        .rsplit('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("/");
+    let matches = |site: &str| {
+        let site = site.trim();
+        if site.is_empty() {
+            return false;
+        }
+        site.ends_with(anchor)
+            || anchor.ends_with(site)
+            || (!tail.is_empty() && site.ends_with(&tail))
+    };
+    v.get("claims")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter().any(|c| {
+                if c.get("harness").and_then(|h| h.as_str()) != Some(harness_id) {
+                    return false;
+                }
+                for key in ["artifacts", "skips"] {
+                    if let Some(list) = c.get(key).and_then(|x| x.as_array()) {
+                        if list
+                            .iter()
+                            .filter_map(|s| s.as_str())
+                            .any(|s| matches(s))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// 该 harness 是否在 `state/faked_state.json` 里声明了 FAKED_STATE。
 fn harness_declared_faked_state(out: &Path, harness_id: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(out.join("state/faked_state.json")) else {

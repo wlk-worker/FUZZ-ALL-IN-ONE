@@ -128,6 +128,12 @@ pub fn classify_claims(text: &str) -> Vec<&'static str> {
     if has("自检") && (has("通过") || has("exit=0") || has("都 exit=0")) {
         out.push("self_test_ok_claim");
     }
+    if has("PRECONDITION-ARTIFACT") {
+        out.push("precondition_artifact");
+    }
+    if has("SKIP-TARGET") {
+        out.push("skip_target");
+    }
     if has("可以 exit") || has("准备 exit") || has("收尾") {
         out.push("exit_intent");
     }
