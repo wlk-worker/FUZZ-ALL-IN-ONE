@@ -93,7 +93,7 @@ pub fn build_revision_task(
                 n = step.index()
             ));
             out.push_str(&total_note);
-            out.push_str(&chunked_write_block(evidence.truncated));
+            out.push_str(&chunked_append_block(evidence.truncated));
             out.push_str(&format!(
                 "本方向要打到的 API 组：{api_group}；方向说明：{direction_line}\n\n"
             ));
@@ -145,7 +145,7 @@ pub fn build_revision_task(
                  **函数名与相对顺序不可动**（不是第三次在上一版上补一行）。\n",
             );
             out.push_str(&total_note);
-            out.push_str(&chunked_write_block(evidence.truncated));
+            out.push_str(&chunked_rebuild_block(evidence.truncated, &base_copy, elite_inherit));
             out.push_str(&format!(
                 "1. 先打开只读基线 `{base_copy}`，把底座入口函数里那一串库调用**按原顺序原样**抄进新文件（函数名与顺序一致；实参可改）：\n\
                  ```c\n// ===== BASE (函数名与顺序保留；实参可改) =====\n…\n// ===== /BASE =====\n```\n\
@@ -228,7 +228,7 @@ pub fn build_switch_task(
     out.push_str(
         "## 交接（exit 必须给）\n- 新方向入口族：…\n- 第一处喂字节之前的建状态链：…\n- 实测过的坑：…\n\n",
     );
-    out.push_str(&chunked_write_block(false));
+    out.push_str(&chunked_rebuild_block(false, &base_copy, elite_inherit));
     out.push_str(&submit_checklist(id, ext, &harness, baseline_path, elite_inherit));
     out
 }
@@ -250,17 +250,50 @@ pub(crate) fn insert_contract_after_marker(body: &str, head: &str, note: &str) -
     }
 }
 
-/// 分段落盘（2026-11-26 用户裁决）：一版大 harness 撞 token 上限被截断，
-/// 文件不完整 → 编译失败 → 重派又写一整篇 → 再截断。
-/// 所以重试任务必须先把"写完再编译"改成"先编译骨架、再逐块追加"。
-fn chunked_write_block(truncated: bool) -> String {
-    let why = if truncated {
-        "**上一次提交就是写到一半被 token 上限截断的**（文件不完整 → 编译失败）。\n"
+/// 分段落盘 · 追加版（Edit / EAR 阶段用）。
+///
+/// Edit 阶段文件**已经存在**且 append-only 生效，所以绝不能"重建骨架"——
+/// 那会删掉底座调用，直接触发 `op_dropped`（2026-11-26 提示词复核 blocker）。
+fn chunked_append_block(truncated: bool) -> String {
+    let tail = if truncated {
+        "- **上一版是被 token 上限截断的**：文件尾部可能是半截代码。\
+         先删掉那段**你自己刚加的残片**（已有调用一行不许动），再从那里逐块追加；\
+         **不要**靠整份重写来修掉截断。\n"
     } else {
         ""
     };
     format!(
-        "\n## 分段落盘（硬要求，不许整篇写完再编译）\n{why}         - 第一步只写**能编译的最小骨架**：CONTRACT + 入口 + 一条底座调用，然后立刻 `compile_and_check_harness`；\n         - 编译通过后再**逐块追加**（每块 ≤120 行），每块追加完立刻重编译；\n         - 不许先写完整篇再编译——那正是撞上限、然后整篇重写两遍的原因。\n\n"
+        "\n## 分段落盘（硬要求；本阶段**不重建骨架**）\n{tail}\
+         - 只在文件末尾**逐块追加**（每块 ≤120 行），每块追加完立刻 `compile_and_check_harness`；\n\
+         - 禁止为了重写删掉任何已有调用（append-only 会判 `op_dropped`）。\n\n"
+    )
+}
+
+/// 分段落盘 · 重建版（Rewrite / Switch 用）。
+///
+/// 整份重建必须**先写"可编译的完整骨架"**：CONTRACT + 入口 + **全部建状态调用**
+/// + 第一处喂字节。把骨架缩成"一条调用"会让那条调用变成 `DRIVE`，后续 setup 只能
+/// 追加到它之后 —— 与契约规则"建状态必须在第一次喂字节之前"结构性冲突。
+fn chunked_rebuild_block(truncated: bool, base_copy: &str, elite_inherit: bool) -> String {
+    let start = if elite_inherit {
+        format!("只读基线 `{base_copy}`")
+    } else {
+        "你自己写的最小可编译骨架".to_string()
+    };
+    let tail = if truncated {
+        "**上一版是被 token 上限截断的**：**不要接着它的断点续写**——\
+         断点之后的代码根本不存在；从下面的骨架重建。\n"
+    } else {
+        ""
+    };
+    format!(
+        "\n## 分段落盘（硬要求；整份重建 → 先写可编译的完整骨架）\n{tail}\
+         - 第一步（骨架）：从{start}抄出**全部建状态调用 + 第一处喂字节**，\
+         按真实行号写 `INIT`，然后立刻 `compile_and_check_harness`；\n\
+         - 第二步起：新逻辑一律加在 `DRIVE` **之后**，每块 ≤120 行，每块后立刻重编译；\n\
+         - 只有确实没有任何建状态调用时才写 `INIT: 1:none`；之后在 `DRIVE` 之前新增了\
+         建状态调用，必须**同一次提交**里把 `INIT` 补上（行号递增）；\n\
+         - 不许先写完整篇再编译。\n\n"
     )
 }
 
@@ -1026,14 +1059,35 @@ mod tests {
             "a",
             2,
         );
+        // Edit 阶段：截断只能说"删残片后继续追加"，绝不能说"重建骨架"
         assert!(t.contains("被 token 上限截断"), "必须告诉模型为什么失败: {t}");
-        assert!(t.contains("能编译的最小骨架"), "{t}");
+        assert!(t.contains("不重建骨架"), "{t}");
         assert!(t.contains("逐块追加"), "{t}");
-        assert!(t.contains("不许整篇写完再编译"), "{t}");
+        assert!(t.contains("残片"), "截断时要让模型删掉尾部残片: {t}");
+        assert!(!t.contains("可编译的完整骨架"), "Edit 阶段不许要求重建: {t}");
         // 非截断也要求分段写（这是正常写作规则，不是失败诊断）
         let normal = edit(Step::Edit1, true);
         assert!(normal.contains("逐块追加"), "{normal}");
         assert!(!normal.contains("被 token 上限截断"), "{normal}");
+        // 截断 + Rewrite：明说不许接断点续写，起点是只读基线
+        let trunc_rw = build_revision_task(
+            "0003",
+            "c",
+            Step::Rewrite,
+            "harnesses/harness_0003.c",
+            "harnesses/_base_0003.c",
+            "d",
+            true,
+            &RejectEvidence {
+                truncated: true,
+                ..ev()
+            },
+            "l",
+            "a",
+            3,
+        );
+        assert!(trunc_rw.contains("不要接着它的断点续写"), "{trunc_rw}");
+        assert!(trunc_rw.contains("只读基线"), "{trunc_rw}");
         let sw = build_switch_task(
             "0002",
             "c",
@@ -1045,7 +1099,13 @@ mod tests {
             "harnesses/_base_0002.c",
             1,
         );
-        assert!(sw.contains("逐块追加"), "{sw}");
+        assert!(sw.contains("可编译的完整骨架"), "{sw}");
+        assert!(sw.contains("全部建状态调用 + 第一处喂字节"), "{sw}");
+        // Rewrite：骨架必须带 DRIVE 语义 + INIT 补登要求
+        let rw = edit(Step::Rewrite, true);
+        assert!(rw.contains("可编译的完整骨架"), "{rw}");
+        assert!(rw.contains("DRIVE"), "{rw}");
+        assert!(rw.contains("同一次提交"), "INIT 补登要求: {rw}");
     }
 
     #[test]
