@@ -135,7 +135,9 @@ pub fn sufficiently_fuzzed(
     sfi: f64,
     coverage: u64,
 ) -> bool {
-    if plateau != Some("saturated") {
+    // 真实标签形如 `saturated(窗口N片, μ下一片=1.50)`（campaign.rs），
+    // 精确相等会让 C1 永不成立（2026-11-26 复核 blocker）。
+    if !plateau.map(|p| p.starts_with("saturated")).unwrap_or(false) {
         return false;
     }
     let min_slices = env_f64("FF_DIRECTION_MIN_SLICES", 3.0) as u32;
@@ -296,20 +298,19 @@ impl DirectionLedger {
         e.status = Some(DirectionStatus::ZeroHit);
     }
 
-    /// 记录一次不充分的使用：`Partial`；累计墙钟达到一片就升级为 `Exhausted`（消耗）。
+    /// 记录一次不充分的使用：`Partial`（**不算消耗**）。
     ///
-    /// 2026-11-26 复核：防止"每个方向跑 20 分钟就换"把池子刷穿。
-    pub fn mark_partial(&mut self, fingerprint: &str, wall_secs: u64, slice_secs: u64) {
+    /// 2026-11-26 复核 blocker：旧实现"累计墙钟 ≥1 片就升级 Exhausted"：
+    /// (a) 与 C1 的 `min_slices=3` 自相矛盾（3 片之前就被消耗）；
+    /// (b) 实质给"换方向"加了一条用户明确禁止的额外限制。
+    /// 现在只记账：够不够充分由 C1 / zero_hit 判，不用墙钟替代。
+    pub fn mark_partial(&mut self, fingerprint: &str, wall_secs: u64) {
         let e = self.rows.entry(fingerprint.to_string()).or_default();
         e.fuzz_wall_secs = e.fuzz_wall_secs.saturating_add(wall_secs);
         if e.status().consumed() {
             return;
         }
-        e.status = Some(if e.fuzz_wall_secs >= slice_secs.max(1) {
-            DirectionStatus::Exhausted
-        } else {
-            DirectionStatus::Partial
-        });
+        e.status = Some(DirectionStatus::Partial);
     }
 
     /// 可领的方向（按登记顺序）。
@@ -360,7 +361,7 @@ mod tests {
 
     #[test]
     fn c1_requires_all_conditions() {
-        assert!(sufficiently_fuzzed(Some("saturated"), false, 3, 0.9, 0.1, 10));
+        assert!(sufficiently_fuzzed(Some("saturated(窗口2片, μ下一片=1.50)"), false, 3, 0.9, 0.1, 10));
         // 不是 saturated
         assert!(!sufficiently_fuzzed(Some("improving"), false, 3, 0.9, 0.1, 10));
         // 片数不足
@@ -374,23 +375,22 @@ mod tests {
     }
 
     #[test]
-    fn partial_upgrades_to_exhausted_after_one_slice() {
+    fn partial_stays_partial_and_never_consumes() {
         let dir = std::env::temp_dir().join(format!("ffdir_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = DirectionLedger::load(&dir);
         l.register("fp_a", "dir-a");
         assert!(l.lease("fp_a"));
-        l.mark_partial("fp_a", 600, 1766);
+        l.mark_partial("fp_a", 1766);
+        l.mark_partial("fp_a", 5000);
         assert_eq!(l.rows["fp_a"].status(), DirectionStatus::Partial);
-        assert!(!l.rows["fp_a"].status().consumed());
-        l.mark_partial("fp_a", 1200, 1766);
-        assert_eq!(l.rows["fp_a"].status(), DirectionStatus::Exhausted);
-        assert!(l.rows["fp_a"].status().consumed());
-        assert!(l.available().is_empty());
+        assert!(!l.rows["fp_a"].status().consumed(), "partial 不算消耗");
+        assert_eq!(l.rows["fp_a"].fuzz_wall_secs, 6766);
+        assert_eq!(l.available(), vec!["fp_a".to_string()]);
         l.save().unwrap();
         let back = DirectionLedger::load(&dir);
-        assert_eq!(back.rows["fp_a"].status(), DirectionStatus::Exhausted);
+        assert_eq!(back.rows["fp_a"].status(), DirectionStatus::Partial);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
