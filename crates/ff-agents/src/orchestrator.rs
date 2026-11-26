@@ -12032,10 +12032,16 @@ impl RoundDispatcher {
             };
             // 首行必须是 `[MODE:…]`（prompt.rs 按任务首行判编辑模式）；契约骨架紧跟
             // 标记行之后（r3 教训：骨架放到第 6 段时模型已经写完文件）。
-            let task = match body.split_once("\n\n") {
-                Some((marker, rest)) => format!("{marker}\n\n{contract_head}{rest}{contract_note}"),
-                None => format!("{body}{contract_head}{contract_note}"),
-            };
+            let task = crate::revision::insert_contract_after_marker(
+                &body,
+                &contract_head,
+                &contract_note,
+            );
+            debug_assert!(
+                task.starts_with("[MODE:"),
+                "任务首行必须是模式标记: {}",
+                task.lines().next().unwrap_or("")
+            );
             if let Ok(mut m) = self.slot_status.lock() {
                 m.insert(id.clone(), format!("retry:{}", step.label()));
             }

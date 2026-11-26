@@ -84,8 +84,10 @@ pub fn build_revision_task(
                  **禁止从零重写**（整份重写会再次触发 append-only）。\n\
                  \n\
                  **任务级收窄**（覆盖系统提示里「`[MODE:APPEND]` 禁止改写任何已有行」）：\n\
-                 - 允许改写的：非库调用行 —— 注释、常量、参数值、边界 clamp；\n\
-                 - 不许改写的：库调用行 —— 函数名不许换、不许删、相对顺序不许动，只能往后面加。\n",
+                 - 允许改写的：非库调用行（注释 / 常量 / 宏 / 边界 clamp）**以及库调用行的实参**\n\
+                 —— gate 只比对函数名与相对顺序，不比对实参；\n\
+                 - 不许改写的：库调用行的**函数名**——不许换名、不许删、相对顺序不许动；\n\
+                 新增调用只能往后加。\n",
                 n = step.index()
             ));
             out.push_str(&total_note);
@@ -97,7 +99,11 @@ pub fn build_revision_task(
                     "本路 `[ELITE:inherit]`：底座里的库调用一个都不许删/改名/换序（gate 会判 `op_dropped`）。\n\n",
                 );
             } else {
-                out.push_str("本路 `[ELITE:free]`：可以不保留底座调用，但 CONTRACT 与自检照旧。\n\n");
+                out.push_str(if c_like(ext) {
+                    "本路 `[ELITE:free]`：可以不保留底座调用，但 CONTRACT 与自检照旧。\n\n"
+                } else {
+                    "本路 `[ELITE:free]`：可以不保留底座调用，但自检照旧。\n\n"
+                });
             }
             if matches!(step, Step::EditAfterRewrite1 | Step::EditAfterRewrite2) {
                 out.push_str(&format!(
@@ -106,13 +112,19 @@ pub fn build_revision_task(
                 ));
             }
             out.push_str(&evidence_block(evidence));
-            out.push_str(
+            let contract_line = if c_like(ext) {
+                "- CONTRACT 块仍在文件第 1 个字符起；INIT 行号 = 本文件真实行号。\n"
+            } else {
+                ""
+            };
+            let handmade_line = handmade_object_rule(ext);
+            out.push_str(&format!(
                 "\n## 不许动\n\
                  - 精英已有的每个库调用：不删、不改名、不换顺序。\n\
-                 - CONTRACT 块仍在文件第 1 个字符起；INIT 行号 = 本文件真实行号。\n\
-                 - 不许手搓库对象：只允许 `struct X *` + 库 API 构造；`struct X v;` / `malloc(sizeof(struct X))` 一律不许。\n\
+                 {contract_line}\
+                 {handmade_line}\
                  - 本轮没有“行数必须变小”的要求：该加就加，不要为行数删任何东西。\n",
-            );
+            ));
             out.push_str(&format!(
                 "- 产物只写到 `{harness}`；不要改 `{base_copy}`（只读基线）。\n\n"
             ));
@@ -130,7 +142,7 @@ pub fn build_revision_task(
             );
             out.push_str(&total_note);
             out.push_str(&format!(
-                "1. 先打开只读基线 `{base_copy}`，把 `harness()` 里那一串库调用**逐字**抄进新文件：\n\
+                "1. 先打开只读基线 `{base_copy}`，把底座入口函数里那一串库调用**逐字**抄进新文件：\n\
                  ```c\n// ===== BASE (逐字保留，顺序不变) =====\n…\n// ===== /BASE =====\n```\n\
                  2. 新逻辑（新输入切分 / 新函数布局 / 新 deepen 结构 / 新参数表）一律写在 `/BASE` 之后。\n\
                  3. 想删底座调用 → 不允许（`[ELITE:free]` 除外）；常量可以改。\n\
@@ -138,14 +150,22 @@ pub fn build_revision_task(
                  本方向要打到的 API 组：{api_group}；方向说明：{direction_line}\n\n"
             ));
             if !elite_inherit {
-                out.push_str("本路是 `[ELITE:free]`：可以不抄底座，但 CONTRACT 块与自检照旧。\n\n");
+                out.push_str(if c_like(ext) {
+                    "本路是 `[ELITE:free]`：可以不抄底座，但 CONTRACT 块与自检照旧。\n\n"
+                } else {
+                    "本路是 `[ELITE:free]`：可以不抄底座，但自检照旧。\n\n"
+                });
             }
             out.push_str(&evidence_block(evidence));
-            out.push_str(
-                "\n## 仍然必须满足\n\
-                 - CONTRACT 块从第 1 个字符起；`INIT` 行号递增；`DRIVE` = 第一处喂 `data/size` 的调用。\n\
-                 - 不许手搓库对象：只允许 `struct X *` + 库 API 构造。\n\n",
-            );
+            let contract_line = if c_like(ext) {
+                "- CONTRACT 块从第 1 个字符起；`INIT` 行号递增；`DRIVE` = 第一处喂 `data/size` 的调用。\n"
+            } else {
+                ""
+            };
+            let handmade_line = handmade_object_rule(ext);
+            out.push_str(&format!(
+                "\n## 仍然必须满足\n{contract_line}{handmade_line}\n"
+            ));
             out.push_str(&submit_checklist(id, ext, target_path, baseline_path, elite_inherit));
         }
     }
@@ -168,6 +188,11 @@ pub fn build_switch_task(
     let elite = if elite_inherit { "inherit" } else { "free" };
     let harness = format!("harnesses/harness_{id}.{ext}");
     let base_copy = format!("harnesses/_base_{id}.{ext}");
+    let contract_keep = if c_like(ext) {
+        "CONTRACT 骨架 + 三条自检 + 契约自检脚本（原样复用）"
+    } else {
+        "三条自检脚本（原样复用）"
+    };
     let mut out = format!(
         "[MODE:REWRITE] [STAGE:SWITCH] [SUBMIT:1/5 本方向] [TOTAL:{total_submission}] [DIR:{new_direction_label}] [ELITE:{elite}] [TARGET:{harness}] [BASE-COPY:{base_copy}]（只读，不许改）\n\n\
          ## 本路换方向（前一个方向已用完 2 次修改 + 1 次重写 + 2 次修改）\n\
@@ -178,7 +203,7 @@ pub fn build_switch_task(
          ## 跨方向保留（与方向无关，别再重新试错）\n\
          - 输入形状约定：沿用上一版 harness 的输入切分（保持不变）\n\
          - 已验证可链接的 API：{api_group}\n\
-         - CONTRACT 骨架 + 三条自检 + 契约自检脚本（原样复用）\n\n\
+         - {contract_keep}\n\n\
          ## 明确放弃\n\
          - 上一个方向的 deepen/变体函数、参数表与常量表。\n\
          - 上一个方向被拒的判据与事实：{rejected_pattern}\n\n"
@@ -200,6 +225,23 @@ pub fn build_switch_task(
     );
     out.push_str(&submit_checklist(id, ext, &harness, baseline_path, elite_inherit));
     out
+}
+
+/// "不许手搓库对象"按语言给：C 的 `struct`/`malloc` 判据对 Rust 是噪音。
+fn handmade_object_rule(ext: &str) -> &'static str {
+    if c_like(ext) {
+        "- 不许手搓库对象：只允许 `struct X *` + 库 API 构造；`struct X v;` / `malloc(sizeof(struct X))` 一律不许。\n"
+    } else {
+        "- 不许绕过公开 API 构造库对象：只用库的公开构造函数/入口。\n"
+    }
+}
+
+/// 契约骨架必须插在**模式标记行之后**：`prompt.rs` 用任务首行判编辑模式。
+pub(crate) fn insert_contract_after_marker(body: &str, head: &str, note: &str) -> String {
+    match body.split_once("\n\n") {
+        Some((marker, rest)) => format!("{marker}\n\n{head}{rest}{note}"),
+        None => format!("{body}{head}{note}"),
+    }
 }
 
 fn evidence_block(e: &RejectEvidence) -> String {
@@ -239,10 +281,10 @@ fn submit_checklist(
 python3 - @BASE@ @TARGET@ <<'PY'
 import re,sys
 def clean(s):
-    s=re.sub(r'/\*.*?\*/','',s,flags=re.S)
-    s=re.sub(r'//[^\n]*','',s)
     s=re.sub(r'"(\\.|[^"\\])*"','""',s)
     s=re.sub(r"'(\\.|[^'\\])*'","''",s)
+    s=re.sub(r'/\*.*?\*/','',s,flags=re.S)
+    s=re.sub(r'//[^\n]*','',s)
     return s
 A=clean(open(sys.argv[1]).read()); B=clean(open(sys.argv[2]).read())
 def seq(s):
@@ -295,7 +337,7 @@ PY
         "## 提交前必须贴的 GATE-SELFCHECK（三项缺一不算提交）\n\
          ① `compile_and_check_harness(\"{id}\")` → 成功\n\
          ② 空输入 / 全字节 / ≥128B 三条 bash 自检 exit=0，贴 `execs=` 行\n\
-         ③ 与只读基线对比（本语言没有 CONTRACT 块，不要求契约自检）：\n"
+         ③ 与只读基线对比（本语言不要求契约自检）：\n"
     };
     let mut out = steps_head.replace("{id}", id);
     out.push_str(&c_extra);
@@ -933,5 +975,42 @@ mod tests {
         assert!(out.contains("APPEND-SKIP"), "{out}");
         assert!(out.contains("ADDED:1"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handmade_rule_follows_language() {
+        assert!(handmade_object_rule("c").contains("struct X *"));
+        assert!(handmade_object_rule("cpp").contains("malloc"));
+        let rust = handmade_object_rule("rs");
+        assert!(!rust.contains("struct"), "Rust 上没有手搓 struct 这回事: {rust}");
+        assert!(rust.contains("公开构造函数"), "{rust}");
+        let t = build_revision_task(
+            "0009",
+            "rs",
+            Step::Edit1,
+            "harnesses/harness_0009.rs",
+            "harnesses/_base_0009.rs",
+            "d",
+            true,
+            &ev(),
+            "l",
+            "a",
+            1,
+        );
+        assert!(!t.contains("CONTRACT 块"), "Rust 目标不该被要求 CONTRACT: {t}");
+    }
+
+    #[test]
+    fn contract_skeleton_goes_after_the_mode_marker() {
+        let body = "[MODE:REWRITE] [STAGE:SWITCH] [SUBMIT:1/5]\n\n## 正文\n";
+        let t = insert_contract_after_marker(body, "## 第 0 步：契约\n\n", "\n## 规则\n");
+        assert!(t.starts_with("[MODE:REWRITE]"), "{t}");
+        let contract_at = t.find("## 第 0 步").unwrap();
+        let body_at = t.find("## 正文").unwrap();
+        assert!(contract_at < body_at, "骨架必须在正文之前: {t}");
+        assert!(t.ends_with("## 规则\n"), "{t}");
+        // 没有空行也不能 panic / 丢内容
+        let t2 = insert_contract_after_marker("no-marker", "H", "N");
+        assert!(t2.starts_with("no-marker") && t2.contains('H') && t2.ends_with('N'), "{t2}");
     }
 }
