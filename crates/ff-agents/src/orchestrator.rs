@@ -11754,6 +11754,11 @@ impl RoundDispatcher {
         let mut ledger = crate::direction_state::DirectionLedger::load(root);
         let mut settled = 0usize;
         for r in results {
+            // campaign 层被 gate 拒的槽**没跑过 fuzz**：不参与 settle，
+            // 否则会把验收重试写好的 GateRejected 覆盖成 Interrupted（专家复核观察 ②）。
+            if r.gate_reason.is_some() && !r.state.is_measured() {
+                continue;
+            }
             let Some(entry) = plan.iter().find(|e| e.id == r.id) else {
                 continue;
             };

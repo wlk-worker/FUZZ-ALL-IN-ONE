@@ -2076,6 +2076,9 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                         "边际收敛：新边不足上一片 10% 且无新 artifact → 停止切片（上限 {}）",
                         spec.slices
                     );
+                    // 显示口径：这条 break 早于下面统一的 `plateau.slices = slices_run`，
+                    // 不补会把"跑了 4 片"显示成 3 片（专家复核观察 ①）。
+                    plateau.slices = slices_run;
                     stop_reason = StopReason::Marginal;
                     break;
                 }
