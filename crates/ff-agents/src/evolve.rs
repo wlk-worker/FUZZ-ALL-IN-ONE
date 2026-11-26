@@ -862,8 +862,63 @@ pub fn call_seq_fingerprint(src: &str) -> String {
         .join(">")
 }
 
+/// 剥掉 C 注释与字符串/字符字面量，避免把注释里的 `foo(` 当成调用。
+///
+/// 2026-11-26 复核（r3 0001 假 op_dropped）：CONTRACT 注释块里的
+/// `INIT: 1:foo_new(42)` 会被旧实现当成一次调用；模型按契约门调整 INIT 顺序 →
+/// 被判“精英调用被重排”。注释/字符串里的括号不是代码。
+fn strip_comments_and_strings(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_block = false;
+    while i < b.len() {
+        if in_block {
+            if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let quote = b[i];
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// 调用序列本身（有序）。用于"精英的操作必须被保留"的子序列检查。
 pub fn call_seq(src: &str) -> Vec<String> {
+    let cleaned = strip_comments_and_strings(src);
+    let src = cleaned.as_str();
     const SKIP: &[&str] = &[
         "if", "for", "while", "switch", "return", "sizeof", "typeof",
         "static_cast", "reinterpret_cast", "const_cast", "dynamic_cast",
@@ -2316,6 +2371,17 @@ void harness(const uint8_t *data, size_t size)
         assert!(p.contains("size_t tp = ELITE_SPAN;"), "{p}");
         assert!(p.contains("deepen_N(data, size);"), "{p}");
         assert!(p.contains("不许出现 `pos`"), "{p}");
+    }
+
+/// 2026-11-26：注释/字符串里的 `name(` 不算调用（r3 0001 假 op_dropped 的回归）。
+    #[test]
+    fn call_seq_ignores_comments_and_strings() {
+        let a = "foo_new();\nbar_reset();\nbaz();\n";
+        let b = "/* CONTRACT v1\n * INIT: 1:baz(3) 2:foo_new(9)\n */\n\
+                 // bar_reset() 在注释里\n\
+                 const char *s = \"foo_new()\";\n\
+                 foo_new();\nbar_reset();\nbaz();\n";
+        assert_eq!(call_seq(a), call_seq(b), "注释/字符串不应改变调用序列");
     }
 
     #[test]

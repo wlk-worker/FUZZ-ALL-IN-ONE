@@ -271,6 +271,11 @@ pub fn judge_plateau(stats: &[SliceStat]) -> PlateauVerdict {
         return PlateauVerdict::Insufficient("没有解析到 execs");
     }
     let lambda_mean = cov_total as f64 / execs_total as f64;
+    // **零覆盖 = 从没进过目标**，此时任何"速率低"都是假饱和（2026-11-26 复核）。
+    // 旧实现让 lambda_mean=0 走 `c_gap==0` 分支，只要跑满 5 万 execs 就判 Saturated。
+    if lambda_mean <= 0.0 {
+        return PlateauVerdict::Insufficient("零覆盖：从未命中目标，不能判饱和");
+    }
 
     // 尾部窗口 = 最近 2 片（切片时长固定，所以"每片几条边"就是速率本身）。
     let tail_from = valid.len().saturating_sub(2);
@@ -342,9 +347,29 @@ pub fn judge_plateau(stats: &[SliceStat]) -> PlateauVerdict {
         (es[es.len() / 2 - 1] as f64 + es[es.len() / 2] as f64) / 2.0
     };
     let mu_next = (c_gap as f64 + 3.0) * median / e_gap.max(1) as f64;
+    // **认证窗口 = 最近 4 片**（2026-11-26 复核）：2 片窗口的 median 恰为 e_gap/2，
+    // 于是 mu_next = (c_gap+3)*median/e_gap >= 1.5 恒成立 —— 旧实现里
+    // `certified: mu_next < 1.0` 数学上永不可达。改用 4 片窗口后，
+    // 4 片全零边时 mu ≈ 0.75，才可能达到。
+    let cert_window: &[&SliceStat] = if valid.len() >= 4 {
+        &valid[valid.len() - 4..]
+    } else {
+        window
+    };
+    let c_cert: u64 = cert_window.iter().map(|s| s.covered_new).sum();
+    let e_cert: u64 = cert_window.iter().map(|s| s.execs).sum();
+    let mut es_cert: Vec<u64> = cert_window.iter().map(|s| s.execs).collect();
+    es_cert.sort_unstable();
+    let median_cert = if es_cert.len() % 2 == 1 {
+        es_cert[es_cert.len() / 2] as f64
+    } else {
+        (es_cert[es_cert.len() / 2 - 1] as f64 + es_cert[es_cert.len() / 2] as f64) / 2.0
+    };
+    let mu_cert = (c_cert as f64 + 3.0) * median_cert / e_cert.max(1) as f64;
+    let certified = valid.len() >= 4 && c_cert == 0 && mu_cert < 1.0 && feature_quiet;
     PlateauVerdict::Saturated {
         // 认证还要再加一条：feature 也安静（否则只是边暂时没长，可能还会爆）。
-        certified: mu_next < 1.0 && feature_quiet,
+        certified,
         mu_next,
         e_gap,
         window: window.len(),
@@ -3485,6 +3510,40 @@ mod plateau_v2_tests {
                 assert!(*mu_next > 1.0 && *mu_next < 2.0, "μ={mu_next}");
             }
             other => panic!("应为 saturated 且未认证，实际 {other:?}"),
+        }
+    }
+
+/// 2026-11-26 复核：零覆盖（从没进过目标）不能被判饱和，否则"没测到"会变成"测够了"。
+    #[test]
+    fn zero_coverage_is_never_saturated() {
+        let v = judge_plateau(&[
+            s(0, 5_000_000, 0),
+            s(0, 5_000_000, 0),
+            s(0, 5_000_000, 0),
+            s(0, 5_000_000, 0),
+        ]);
+        match v {
+            PlateauVerdict::Insufficient(msg) => assert!(msg.contains("零覆盖"), "{msg}"),
+            other => panic!("零覆盖必须是 Insufficient，实际 {other:?}"),
+        }
+    }
+
+    /// 2026-11-26 复核：`certified` 需要 4 片零边尾窗（旧 2 片窗口下 μ 恒 ≥1.5）。
+    #[test]
+    fn certified_requires_four_zero_edge_slices() {
+        let v = judge_plateau(&[
+            s(4000, 1_000_000, 0),
+            s(1000, 1_000_000, 0),
+            s(0, 1_000_000, 0),
+            s(0, 1_000_000, 0),
+            s(0, 1_000_000, 0),
+            s(0, 1_000_000, 0),
+        ]);
+        match v {
+            PlateauVerdict::Saturated { certified, .. } => {
+                assert!(certified, "4 片零边应可认证");
+            }
+            other => panic!("应为 Saturated，实际 {other:?}"),
         }
     }
 
