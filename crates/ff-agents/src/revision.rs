@@ -282,8 +282,9 @@ fn chunked_rebuild_block(truncated: bool, base_copy: &str, elite_inherit: bool) 
     let skeleton = if elite_inherit {
         format!(
             "把只读基线 `{base_copy}` 的**入口函数体、它用到的 helper、以及 `#if`/`#define` 这些行逐字复制**\
-             （调用与定义的顺序一个不漏，实参可改）；`DRIVE` 指向底座里第一处喂 `data/size` 的调用；\
-             `INIT` 按**本文件真实行号**填"
+             （调用与定义的顺序一个不漏，实参可改；**不要复制底座里的 `/* CONTRACT v1 */` 注释块**\
+             ——那是上一版的行号）；`DRIVE` 指向底座里第一处喂 `data/size` 的调用；\
+             `INIT` 按**本文件真实行号**重新写"
         )
     } else {
         "只写**最小可编译骨架**：入口 + 建状态调用 + 第一处喂字节；`INIT` 按真实行号填".to_string()
@@ -1117,6 +1118,10 @@ mod tests {
         assert!(rw.contains("DRIVE"), "{rw}");
         assert!(rw.contains("同一次提交"), "INIT 补登要求: {rw}");
         assert!(rw.contains("逐字复制"), "{rw}");
+        assert!(
+            rw.contains("不要复制底座里的 `/* CONTRACT v1 */` 注释块"),
+            "CONTRACT 必须按新文件重写，不能连底座注释一起搬: {rw}"
+        );
         // free 路才用"最小骨架"，不许要求抄底座
         let rw_free = build_revision_task(
             "0004",
