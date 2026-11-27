@@ -775,7 +775,7 @@ if ty == "U" || ty == "w" || ty == "v" { return None; }   // 未定义/弱符号
 - `crates/faio-agents/src/tool.rs`（1,482 行，工具注册/沙箱只读了证据目录相关段）、`tool_rust.rs`（1,712 行）、`c_tool.rs`（1,417 行，只读 140–220）、`build_heal.rs`（1,762 行，只读函数定位）、`render.rs` / `render_profile.rs` / `prompt.rs` / `panic_table.rs` / `api_surface.rs`（点查）、`audit.rs`、`oracle.rs`、`environment.rs` 的 `ExitGate`、`session.rs` 的 600 行以后；
 - `crates/faio-cli/src/findings_cmd.rs`（2,254 行，点查）、`guidance_cmd.rs`（787 行）、`replay_cmd.rs`（1,911 行）、`repair_cmd.rs`（370 行）、`coverage_c.rs` 的 385–650 与 950 以后、`campaign_driver.rs` 的 1440–4300（只点查）、`orchestrator.rs` 的 5400–15700（点查约 1800 行）；
 - `crates/faio-store/src/store.rs` / `resume.rs` 细节、`crates/faio-testkit/*`、`crates/faio-cov/src/profile.rs`（1,176 行，只看了 `freeze/covered_by` 的签名）；
-- 仓库根的历史文档（`PROGRESS.md`、`AUDIT-2026-11-22-code-level.md`、`docs/*.md`）未作为事实来源使用（只在源码注释里被引用）。
+- 仓库根只保留构建与说明文件；按日期命名的历史笔记不再入库（归档在仓库外）。
 
 **未验证（源码里没读到直接证据）**：
 

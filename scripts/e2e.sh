@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 # 端到端验证脚本。存在的意义：强制"先重建 faio-cli 再跑"，
-# 避免再次因为旧二进制误判（见 PROGRESS.md 第 13 条坑）。
+# 避免再次因为旧二进制误判。
 #
 # 用法: scripts/e2e.sh <workspace> <crate> [workdir] [fuzz_secs] [instances]
 WS="${1:?usage: e2e.sh <workspace> <crate> [workdir] [fuzz_secs] [instances]}"
