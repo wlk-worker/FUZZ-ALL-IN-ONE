@@ -818,6 +818,42 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
     }
 }
 
+/// 无 `panicked at` 的崩溃（Rust `-C panic=abort`、C 的 SEGV / `abort()`）的归因。
+///
+/// 判据只有一条：**第一个用户帧**（ASan 帧，已过滤运行时帧）。落在 harness →
+/// harness 违约；落在其它源码 → 库契约候选。没有帧就返回 `None`（交给上层按
+/// "证据不足"处理，绝不默认判 harness）。
+///
+/// 为什么必须单独一条：这类崩溃不打印 `panicked at`，而"没有 panic 原文"很容易被
+/// 当成"harness 写错了"——真崩溃会因此被静默吞掉。
+fn abort_attribution(ev: &CrashEvidence) -> Option<Attribution> {
+    // 注意不能用 `first_user_frame_location`：它会跳过 harness 帧（那是"库锚点"的语义），
+    // 而这里要判的恰恰是"第一帧是不是 harness"。
+    let mut loc: Option<String> = None;
+    'replays: for replay in &ev.replays {
+        for text in [
+            replay.message.as_deref(),
+            replay.stack_top.as_deref(),
+            replay.raw_stderr.as_deref(),
+        ] {
+            let Some(text) = text else { continue };
+            if let Some(frame) = asan_user_frames(text).into_iter().next() {
+                loc = Some(frame);
+                break 'replays;
+            }
+        }
+    }
+    let loc = loc?;
+    if is_harness_path(&loc) {
+        return Some(Attribution::harness_violation(format!(
+            "无 panic 行；崩溃帧只在 harness：{loc}"
+        )));
+    }
+    Some(Attribution::library_contract(format!(
+        "无 panic 行（abort/信号型崩溃）；按 ASan 帧归因到库帧 {loc}"
+    )))
+}
+
 /// 语义归因：只看证据，不改变机械 Verdict。
 fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     // 1) oracle 断言失败优先：这是语义发现（库契约被违反），不是 harness 写错。
@@ -851,8 +887,23 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
             locations.first().map(String::as_str).unwrap_or("<未知>")
         ));
     }
-    // 3) 早期崩溃：没有 panic 原文也没有栈。
+    // 3) 有 ASan/abort 帧但没有 panic 行：Rust `-C panic=abort`、C 的 SEGV/abort() 都不打印
+    //    `panicked at`。位置照样能锚定——**不能因为"没有 panic 原文"就判 harness 违约**，
+    //    那是把真崩溃误伤成 harness 错（红线）。
+    if locations.is_empty() {
+        if let Some(a) = abort_attribution(ev) {
+            return a;
+        }
+    }
+    // 4) 早期崩溃：没有 panic 原文也没有栈。**被信号打断**只说明证据不足，
+    //    不能据此判 harness 违约（真崩溃会被静默吞掉）。
     if message.trim().is_empty() && locations.is_empty() {
+        let exit = ev.replays.first().map(|r| r.exit_code).unwrap_or(0);
+        if exit < 0 || exit >= 128 {
+            return Attribution::unknown(format!(
+                "被信号打断（exit={exit}）但没有可定位的原文：证据不足，进 suspected"
+            ));
+        }
         return Attribution::harness_violation("没有 panic 原文/栈（early crash），视为 harness 侧问题");
     }
     // 4) 已机械判为 harness 违约（文档契约 panic / harness 源码）。
@@ -1286,6 +1337,36 @@ mod asan_anchor_tests {
             crate_src: None,
             harness_src: None,
         }
+    }
+
+    /// abort 型（Rust `panic=abort` / C 的 SEGV）：没有 panic 行，但有 ASan 帧 →
+    /// 按帧归因到库；**不许**因为"没有 panic 原文"就判 harness 违约。
+    #[test]
+    fn abort_crash_without_panic_line_is_attributed_by_frame() {
+        let stack = "==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000\n\
+                     #0 0x5555 in decode_frame /x/src/dec/frame.c:88:7\n\
+                     #1 0x5556 in harness_0002 /x/build/harness_0002.c:12:3\n";
+        let ev = ev_with(stack);
+        let a = abort_attribution(&ev).expect("有 ASan 帧就必须给出归因");
+        assert_eq!(a.kind, AttributionKind::LibraryContract, "{a:?}");
+        assert!(a.reason.contains("frame.c:88"), "{a:?}");
+    }
+
+    /// 帧只在 harness → harness 违约（真实 harness 的 unsafe 崩了，别赖库）。
+    #[test]
+    fn abort_crash_in_harness_is_harness_violation() {
+        let stack = "==ERROR: AddressSanitizer: SEGV on unknown address\n\
+                     #0 0x5555 in uh /x/build/fuzz_targets/harness_0002.rs:33:9\n";
+        let ev = ev_with(stack);
+        let a = abort_attribution(&ev).expect("有帧");
+        assert_eq!(a.kind, AttributionKind::HarnessViolation, "{a:?}");
+    }
+
+    /// 没有帧 → 不给归因（上层按证据不足处理），不能凭空判 harness。
+    #[test]
+    fn abort_crash_without_frames_is_not_attributed() {
+        let ev = ev_with("==ERROR: libFuzzer: deadly signal\n");
+        assert!(abort_attribution(&ev).is_none());
     }
 
     /// 真实样本（2026-11-16 基准 D1，注入的 OOB 在 webp_dec.c:322）。

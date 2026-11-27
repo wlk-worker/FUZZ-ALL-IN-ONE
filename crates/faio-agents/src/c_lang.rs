@@ -230,6 +230,12 @@ impl HarnessShape for CxxLanguage {
     fn body_contract(&self) -> Option<&'static str> {
         Some(crate::c_lang::body_contract())
     }
+
+    fn inject_runtime_probe(&self, source: String) -> String {
+        // C 的"崩溃前落盘"镜像调用（见 `inject_mirror_record`）：必须注入到生成出来的 TU，
+        // 否则栈溢出时进程来不及写任何东西（2026-11-18 实测 239 次零 artifact）。
+        crate::c_lang::inject_mirror_record(source)
+    }
 }
 
 

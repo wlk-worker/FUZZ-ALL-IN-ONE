@@ -288,7 +288,8 @@ impl Gate {
         // gate 判 `source_copy_mismatch` 把**所有** harness 隔离。
         // 修法：对期望值施加同一个（幂等的）注入，再比对。
         if shape == faio_core::SourceShape::Body {
-            expected = crate::c_lang::inject_mirror_record(expected);
+            // 走语言钩子：C 注入 `ffz_mirror_record`，Rust 恒等。
+            expected = self.lang.inject_runtime_probe(expected);
         }
         let compiled = self.compiled_source(id);
         if !compiled.is_file() {

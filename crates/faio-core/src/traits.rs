@@ -141,6 +141,15 @@ pub trait HarnessShape: Send + Sync {
         None
     }
 
+    /// 编译前对生成的 wrapper 施加运行期探针注入（C：`ffz_mirror_record` 崩溃前落盘）。
+    ///
+    /// gate 用它对期望值施加**同一个**注入再比对；否则"编译源"永远比"从 body 推出的
+    /// wrapper"多一行，会判 `source_copy_mismatch` 把整批 harness 隔离
+    /// （2026-11-23 某 C 多媒体库实测）。默认恒等：没有这一层的语言什么都不做。
+    fn inject_runtime_probe(&self, source: String) -> String {
+        source
+    }
+
     /// 已编译副本是否与工具生成物逐字节一致。
     ///
     /// 纯函数（不在 faio-core 里做 I/O）：调用方负责把文件读成 `actual`。

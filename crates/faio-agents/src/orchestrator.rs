@@ -13095,6 +13095,63 @@ impl RoundDispatcher {
                     );
                 }
             }
+            // Rust 的反造假门：C 侧查"手工伪造库内部 struct"，Rust 侧查
+            // "不消费输入 / 零值内存造对象 / 空指针 / transmute 进库类型"。
+            // 在这道门之前，no-op body 能过形态门、能编译、能过空 corpus smoke——
+            // 结果是"跑成功但一行目标代码没执行"。
+            if self.ctx.toolbox.lang.source_ext() == "rs" {
+                let library_types = crate::rust_gate::public_type_names(&self.cfg.src);
+                let before_fake = admitted.len();
+                admitted.retain(|k| {
+                    let id0: &String = &k.0;
+                    let Some(src) = crate::lang::find_harness_source(
+                        &self.ctx.env.root().join("harnesses"),
+                        id0,
+                    ) else {
+                        return true;
+                    };
+                    let Ok(text) = std::fs::read_to_string(&src) else {
+                        return true;
+                    };
+                    if let Some(bad) =
+                        crate::rust_gate::fake_harness_violation_with_types(&text, &library_types)
+                    {
+                        tracing::warn!(
+                            step = "gate:fake_harness",
+                            id = %id0,
+                            judge = %bad.judge,
+                            what = %bad.detail,
+                            "假 harness（不消费输入/伪造状态）→ 跳过 campaign"
+                        );
+                        record_rejected(
+                            self.ctx.env.root(),
+                            id0,
+                            &format!("fake_harness:{}", bad.judge),
+                        );
+                        wave_rejects.push((
+                            id0.clone(),
+                            crate::revision::RejectEvidence {
+                                truncated: false,
+                                judge: format!("fake_harness:{}", bad.judge),
+                                detail: bad.detail.clone(),
+                                one_line_fix: bad.fix.clone(),
+                            },
+                        ));
+                        if let Ok(mut m) = self.slot_status.lock() {
+                            m.insert(id0.clone(), "fake_harness".to_string());
+                        }
+                        return false;
+                    }
+                    true
+                });
+                if admitted.len() != before_fake {
+                    tracing::info!(
+                        step = "gate:fake_harness_total",
+                        dropped = before_fake - admitted.len(),
+                        "剔除假 harness（不消费输入/伪造状态）"
+                    );
+                }
+            }
             // P0-A 第 3 步：fast/full smoke（FAIO_GATE_SMOKE=fast|full 显式开启）。
             // 失败槽位从白名单移除并降为 Quarantined，不占 campaign 预算。
             let smoke_cfg = crate::gate::SmokeConfig::from_env();

@@ -361,7 +361,10 @@ impl Tool for CompileHarnessTool {
         } else {
             with_arb
         };
-        let patched = register_bin(&with_overflow, &id);
+        // 先去掉重复的 `[[bin]]` 名字：历史残留/并发写会让 cargo 直接报 duplicate key，
+        // 那种失败对 agent 毫无信息量（它没写 manifest，是工具写的）。
+        let deduped = dedupe_bin_entries(&with_overflow);
+        let patched = register_bin(&deduped, &id);
         if patched != manifest_text {
             std::fs::write(&manifest, patched.as_bytes())
                 .map_err(|e| ToolError::new(format!("更新 Cargo.toml 失败: {e}")))?;
@@ -386,13 +389,45 @@ impl Tool for CompileHarnessTool {
             .map_err(ToolError::new)?;
 
         if !out.success() {
-            let diag = tail_lines(
-                &format!("{}\n{}", out.stdout, out.stderr),
-                COMPILE_DIAG_LINES,
+            let combined = format!("{}\n{}", out.stdout, out.stderr);
+            let diag = tail_lines(&combined, COMPILE_DIAG_LINES);
+            // R4：把 cargo 输出**分类**成可执行的修法，而不是让 agent 从 200 行 stderr 里猜。
+            // 这次失败同时落一份 JSON 证据（同签名停止/复盘时要能查到"当时到底报了哪一类"）。
+            let failure = classify_cargo_failure(&combined);
+            let report = json!({
+                "schema_version": 1,
+                "lang": "rust",
+                "harness_id": id,
+                "exit": out.status,
+                "timed_out": out.timed_out,
+                "kind": failure.kind,
+                "hint": failure.hint,
+                "tail": diag,
+                "logged_at": SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            });
+            let fail_path = self
+                .sb
+                .out_root()
+                .join("build")
+                .join(format!("build_failed_rust_{id}.json"));
+            if let Some(parent) = fail_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                &fail_path,
+                serde_json::to_vec_pretty(&report).unwrap_or_default(),
             );
             return Err(ToolError::new(format!(
-                "编译失败（exit={}，timed_out={}）：\n{}",
-                out.status, out.timed_out, diag
+                "编译失败（exit={}，timed_out={}）\n失败类别：{}\n修复建议：{}\n分类证据：`{}`\n诊断尾部：\n{}",
+                out.status,
+                out.timed_out,
+                failure.kind,
+                failure.hint,
+                fail_path.display(),
+                diag
             )));
         }
         // 编译返回 0 不等于真的重建了：cargo 可能因为指纹没变而直接 Finished。
@@ -411,12 +446,334 @@ impl Tool for CompileHarnessTool {
             )));
         }
         let sha = sha256_file(&bin).unwrap_or_default();
+        // R1：Rust 版 facts + "目标真的被链进来"的机械证明。
+        //
+        // C 的等价物是 `nm` 从 archive 符号 → member → call-site 的可达性证明；
+        // Rust 没有 archive 形态，等价判据是**二进制里必须出现目标 crate 的符号**
+        // （或它的调试源码引用）。实测（2026-11-27，arrayvec）：真实 harness 有 8 个
+        // `arrayvec::` 符号 + 至少 1 条 `<src>/src` 调试路径；no-op harness 两者都是 0。
+        let crate_name = target_crate_name(&manifest_text).unwrap_or_else(|| "<unknown>".to_string());
+        let proof = self.symbol_proof(&bin, &crate_name).await;
+        let facts = json!({
+            "schema_version": 1,
+            "lang": "rust",
+            "harness_id": id,
+            "crate": proof.crate_name,
+            "binary": bin.display().to_string(),
+            "binary_sha256": sha,
+            "binary_bytes": std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0),
+            "sanitizer": sanitizer,
+            "target_triple": TARGET_TRIPLE,
+            "compiled_source": target.display().to_string(),
+            "symbols": {
+                "total": proof.total_symbols,
+                "crate": proof.crate_symbols,
+                "debug_src_refs": proof.debug_str_refs,
+                "linked": proof.linked(),
+                "verifiable": proof.total_symbols > 0,
+            },
+            "built_ms": out.elapsed_ms,
+            "built_at": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        let facts_path = self
+            .sb
+            .out_root()
+            .join("build")
+            .join(format!("facts_rust_{id}.json"));
+        if let Some(parent) = facts_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &facts_path,
+            serde_json::to_vec_pretty(&facts).unwrap_or_default(),
+        );
+        // 只在 `nm` 真的能读这个二进制（ELF）时才做硬判定：
+        // 单测/假二进制（total_symbols=0）与"机器上没装 binutils"都不能变成误伤。
+        let verifiable = proof.total_symbols > 0;
+        if verifiable && !proof.linked() {
+            return Err(ToolError::new(format!(
+                "编译返回 0，但二进制里**找不到目标 crate `{}` 的任何符号**\
+                 （total_symbols={}，crate_symbols=0，debug_src_refs=0）：目标代码没有被链进来。\n\
+                 典型原因：harness 根本没调用目标（no-op），或只调了标准库。\n\
+                 事实已写 `{}`。修法：让 body 至少调用一个目标 crate 的公开入口，\
+                 并把从输入解出的值传进去。",
+                proof.crate_name,
+                proof.total_symbols,
+                facts_path.display()
+            )));
+        }
         Ok(format!(
-            "编译通过：harness_{id}（sanitizer={sanitizer}，{}ms，sha256={}）\n源码已搬到 `{}`，`[[bin]]` 已注册。",
+            "编译通过：harness_{id}（sanitizer={sanitizer}，{}ms，sha256={}）\n\
+             链接证明：目标 crate `{}` 的符号 {} 个 / 调试源码引用 {} 条（总符号 {}）\n\
+             源码已搬到 `{}`，`[[bin]]` 已注册；构建事实已写 `{}`。",
             out.elapsed_ms,
             if sha.is_empty() { "<读取失败>".to_string() } else { sha },
-            target.display()
+            proof.crate_name,
+            proof.crate_symbols,
+            proof.debug_str_refs,
+            proof.total_symbols,
+            target.display(),
+            facts_path.display()
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R1：Rust 版构建事实（facts）与"目标真的被链进来"的机械证明
+// ---------------------------------------------------------------------------
+
+/// cargo-fuzz 的固定目标三元组（`target_binary` 用的同一份布局）。
+pub const TARGET_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+/// 探测类命令的超时（`nm` / `readelf` 都很轻，但大二进制可能几秒）。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// cargo 失败的机械分类：让 agent 一眼知道该修什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildFailure {
+    pub kind: &'static str,
+    pub hint: &'static str,
+}
+
+/// 按"可执行的修法"分类 cargo 输出（只看文本，不做 I/O）。
+pub fn classify_cargo_failure(output: &str) -> BuildFailure {
+    let t = output.to_lowercase();
+    let has = |n: &str| t.contains(n);
+    if has("no such command: `fuzz`") || has("no such command: fuzz") {
+        return BuildFailure {
+            kind: "cargo_fuzz_missing",
+            hint: "安装 cargo-fuzz（`cargo install cargo-fuzz`），并确认它在 nightly 工具链的 PATH 里",
+        };
+    }
+    if has("toolchain") && (has("not installed") || has("no installed toolchains")) {
+        return BuildFailure {
+            kind: "nightly_missing",
+            hint: "`rustup toolchain install nightly`：cargo-fuzz 必须跑在 nightly 上",
+        };
+    }
+    if has("llvm-tools") {
+        return BuildFailure {
+            kind: "llvm_tools_missing",
+            hint: "`rustup component add llvm-tools-preview`：覆盖率与符号化都要它",
+        };
+    }
+    if has("failed to select a version") || has("no matching package named") {
+        return BuildFailure {
+            kind: "dependency_missing",
+            hint: "依赖不可解析：检查 `fuzz/Cargo.toml` 的版本/路径约束，或让 feature 与目标 crate 对齐",
+        };
+    }
+    if (has("does not have the feature") || has("unknown feature"))
+        || (has("feature `") && has("is not defined"))
+    {
+        return BuildFailure {
+            kind: "feature_missing",
+            hint: "目标 crate 没有这个 feature：改用默认 feature，或只开启 `Cargo.toml` 里真实存在的 feature",
+        };
+    }
+    if has("duplicate key") || has("is defined multiple times") || has("duplicated") {
+        return BuildFailure {
+            kind: "manifest_conflict",
+            hint: "`fuzz/Cargo.toml` 里有重复键/重复 `[[bin]]`：删掉重复项（工具编译前会先做一次去重）",
+        };
+    }
+    if has("undefined reference") || has("ld returned") || (has("linker") && has("error")) {
+        return BuildFailure {
+            kind: "link_error",
+            hint: "链接失败：多半缺系统库。先确认目标 crate 自己能 `cargo build`，再补 link-arg",
+        };
+    }
+    if has("could not compile") || has("error[") || has("error:") {
+        return BuildFailure {
+            kind: "compile_error",
+            hint: "编译错误：按诊断改 harness 源码（API 名字/参数/类型），不要改目标库",
+        };
+    }
+    BuildFailure {
+        kind: "unknown",
+        hint: "按 stderr 尾部定位；如果是环境问题（nightly/系统库）先修环境",
+    }
+}
+
+/// 从 `fuzz/Cargo.toml` 找出目标 crate 的标识符（`path` 依赖指向 `..`）。
+///
+/// 这是"被测目标是谁"的唯一机械来源：不猜包名、不写死库名。
+pub fn target_crate_name(manifest: &str) -> Option<String> {
+    let mut section = String::new();
+    let mut dep_table: Option<String> = None;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            dep_table = None;
+            section = line.to_string();
+            if let Some(rest) = line.strip_prefix("[dependencies.") {
+                if let Some(name) = rest.strip_suffix(']') {
+                    dep_table = Some(name.trim().to_string());
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if let Some(name) = &dep_table {
+            if line.starts_with("path") && line.contains("\"..") {
+                return Some(name.clone());
+            }
+            continue;
+        }
+        if section == "[dependencies]" {
+            if let Some(eq) = line.find('=') {
+                let name = line[..eq].trim();
+                let value = line[eq + 1..].trim();
+                if !name.is_empty() && value.contains("path") && value.contains("\"..") {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 去掉重复的 `[[bin]]` 名（保留第一份）。返回与输入同构的 manifest 文本。
+pub fn dedupe_bin_entries(manifest: &str) -> String {
+    let lines: Vec<&str> = manifest.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim() == "[[bin]]" {
+            let start = i;
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].trim_start().starts_with('[') {
+                j += 1;
+            }
+            let block = &lines[start..j];
+            let name = block.iter().find_map(|l| {
+                l.trim()
+                    .strip_prefix("name = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .map(|s| s.to_string())
+            });
+            let keep = match name {
+                Some(n) => seen.insert(n),
+                None => true,
+            };
+            if keep {
+                out.extend_from_slice(block);
+            }
+            i = j;
+            continue;
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    let mut s = out.join("\n");
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// 符号证明结果（写进 facts.json，也是"目标真被链进来"的判据）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolProof {
+    pub crate_name: String,
+    pub crate_symbols: usize,
+    pub debug_str_refs: usize,
+    pub total_symbols: usize,
+}
+
+impl SymbolProof {
+    /// 有任一证据就算"链进来了"：rustfilt 缺失时仍能靠调试源码引用判定。
+    pub fn linked(&self) -> bool {
+        self.crate_symbols > 0 || self.debug_str_refs > 0
+    }
+
+    pub fn render(&self) -> String {
+        format!(
+            "crate=`{}` symbols={} debug_src_refs={} total={} linked={}",
+            self.crate_name,
+            self.crate_symbols,
+            self.debug_str_refs,
+            self.total_symbols,
+            self.linked()
+        )
+    }
+}
+
+/// 单引号安全引用（路径里可能有空格；只用 POSIX sh 语法）。
+fn shell_quote(path: &Path) -> String {
+    let s = path.display().to_string();
+    let risky = s
+        .chars()
+        .any(|c| " '\"$()&;|<>*?[]`\\".contains(c));
+    if !risky {
+        return s;
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+impl CompileHarnessTool {
+    /// 三条证据：`nm` 总数、目标 crate 符号数（经 rustfilt 反混淆）、调试源码引用数。
+    ///
+    /// 任何一条失败都只记 0，不 panic：判据是"有证据即通过"，缺工具时退化为
+    /// 调试源码引用；两条都失败才算 no-op（fail-closed 会拦掉合法 harness，不可取）。
+    async fn symbol_proof(&self, bin: &Path, crate_name: &str) -> SymbolProof {
+        let ident = crate_name.replace('-', "_");
+        let bin_q = shell_quote(bin);
+        let mut proof = SymbolProof {
+            crate_name: ident.clone(),
+            ..SymbolProof::default()
+        };
+        let cwd = self.sb.src_root().to_path_buf();
+
+        let total = self
+            .runner
+            .run(&ShellSpec {
+                command: format!("nm --defined-only {bin_q} 2>/dev/null | wc -l"),
+                cwd: cwd.clone(),
+                timeout: PROBE_TIMEOUT,
+            })
+            .await;
+        if let Ok(out) = total {
+            proof.total_symbols = out.stdout.trim().parse().unwrap_or(0);
+        }
+
+        if !ident.is_empty() {
+            let demangled = self
+                .runner
+                .run(&ShellSpec {
+                    command: format!(
+                        "nm --defined-only {bin_q} 2>/dev/null | awk '{{print $3}}' | rustfilt | grep -c '{ident}::' || true"
+                    ),
+                    cwd: cwd.clone(),
+                    timeout: PROBE_TIMEOUT,
+                })
+                .await;
+            if let Ok(out) = demangled {
+                proof.crate_symbols = out.stdout.trim().parse().unwrap_or(0);
+            }
+        }
+
+        let src_root = shell_quote(&self.sb.src_root().join("src"));
+        let dbg = self
+            .runner
+            .run(&ShellSpec {
+                command: format!(
+                    "readelf --string-dump=.debug_str {bin_q} 2>/dev/null | grep -c '{src_root}' || true"
+                ),
+                cwd,
+                timeout: PROBE_TIMEOUT,
+            })
+            .await;
+        if let Ok(out) = dbg {
+            proof.debug_str_refs = out.stdout.trim().parse().unwrap_or(0);
+        }
+        proof
     }
 }
 
@@ -1665,6 +2022,108 @@ op 字节：0x00 push、0x01 insert
 
 }
 
+
+#[cfg(test)]
+mod build_facts_tests {
+    use super::*;
+
+    fn fuzz_manifest_table_form() -> &'static str {
+        "[package]\nname = \"demo-fuzz\"\n\n[dependencies]\narbitrary = { version = \"1\" }\n\n[dependencies.demo]\npath = \"..\"\n"
+    }
+
+    fn fuzz_manifest_inline_form() -> &'static str {
+        "[package]\nname = \"demo-fuzz\"\n\n[dependencies]\nlibfuzzer-sys = \"0.4\"\ndemo = { path = \"..\" }\n"
+    }
+
+    #[test]
+    fn target_crate_is_found_from_path_dependency() {
+        assert_eq!(
+            target_crate_name(fuzz_manifest_table_form()).as_deref(),
+            Some("demo")
+        );
+        assert_eq!(
+            target_crate_name(fuzz_manifest_inline_form()).as_deref(),
+            Some("demo")
+        );
+        // 没有 path 依赖 → 不猜
+        assert_eq!(
+            target_crate_name("[dependencies]\nlibfuzzer-sys = \"0.4\"\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_bin_entries_are_deduped_idempotently() {
+        let manifest = "[package]\nname = \"x\"\n\n[[bin]]\nname = \"harness_0001\"\npath = \"fuzz_targets/harness_0001.rs\"\n\n[[bin]]\nname = \"harness_0001\"\npath = \"fuzz_targets/harness_0001.rs\"\n\n[[bin]]\nname = \"harness_0002\"\npath = \"fuzz_targets/harness_0002.rs\"\n";
+        let once = dedupe_bin_entries(manifest);
+        assert_eq!(once.matches("name = \"harness_0001\"").count(), 1, "{once}");
+        assert_eq!(once.matches("name = \"harness_0002\"").count(), 1, "{once}");
+        assert!(once.contains("[package]"));
+        let twice = dedupe_bin_entries(&once);
+        assert_eq!(once, twice, "去重必须幂等");
+    }
+
+    #[test]
+    fn cargo_failures_are_classified() {
+        let cases: [(&str, &str); 7] = [
+            ("error: no such command: `fuzz`", "cargo_fuzz_missing"),
+            (
+                "error: toolchain 'nightly-x86_64-unknown-linux-gnu' is not installed",
+                "nightly_missing",
+            ),
+            (
+                "error: component 'llvm-tools-preview' is not installed",
+                "llvm_tools_missing",
+            ),
+            (
+                "error: failed to select a version for the requirement `serde = \"^9\"`",
+                "dependency_missing",
+            ),
+            (
+                "error: duplicate key `name` in table `bin`",
+                "manifest_conflict",
+            ),
+            (
+                "undefined reference to `SSL_new'",
+                "link_error",
+            ),
+            (
+                "error[E0432]: unresolved import `demo::nope`",
+                "compile_error",
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_cargo_failure(text).kind, want, "{text}");
+        }
+        assert_eq!(classify_cargo_failure("weird output").kind, "unknown");
+    }
+
+    #[test]
+    fn symbol_proof_requires_some_evidence() {
+        let empty = SymbolProof::default();
+        assert!(!empty.linked());
+        let by_syms = SymbolProof {
+            crate_symbols: 3,
+            ..SymbolProof::default()
+        };
+        assert!(by_syms.linked());
+        // rustfilt 缺失时，调试源码引用仍然算证据
+        let by_dbg = SymbolProof {
+            debug_str_refs: 1,
+            ..SymbolProof::default()
+        };
+        assert!(by_dbg.linked());
+    }
+
+    #[test]
+    fn shell_quote_only_quotes_when_needed() {
+        assert_eq!(shell_quote(Path::new("/tmp/bin")), "/tmp/bin");
+        assert_eq!(
+            shell_quote(Path::new("/tmp/a b/bin")),
+            "'/tmp/a b/bin'"
+        );
+    }
+}
 
 #[cfg(test)]
 mod overflow_checks_tests {
