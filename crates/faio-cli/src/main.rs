@@ -405,16 +405,6 @@ struct WorkdirArgs {
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
-    // 改名兼容：把旧 `FF_*` / `RUSTFUZZ_*` 映射成 `FAIO_*`（只补缺失的键）。
-    // 必须在任何 env 读取之前执行；子进程会继承映射后的新名字。
-    let env_aliases = faio_core::env_alias::install();
-    if !env_aliases.is_empty() {
-        tracing::warn!(
-            count = env_aliases.mapped.len(),
-            names = ?env_aliases.mapped,
-            "检测到旧环境变量名（FF_* / RUSTFUZZ_*），已映射为 FAIO_*；请更新 .env 与脚本"
-        );
-    }
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run_command(args).await,
@@ -533,8 +523,8 @@ fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FaioE
 ///
 /// 只判 pid 活性不够（2026-11-23 实测）：WSL 重启后 pid 会被重用，锁里残留的
 /// `pid=20` 可能正好是内核线程 → /proc/20 存在 → 永远判"有进程在跑"，于是崩溃过的
-/// base 再也起不来。除活性外还要核对那个 pid 到底是不是本工具 —— 名字用
-/// `faio_core::process_name` 的名字族判定，改名后（含改名前的 `ff-cli`）都能认出来。
+/// base 再也起不来。除活性外还要核对那个 pid 到底是不是本工具 —— 名字族见
+/// `faio_core::process_name`（只认当前名字，不认改名前的旧名）。
 fn lock_owner_alive(lock: &std::path::Path) -> bool {
     let Some(pid) = std::fs::read_to_string(lock).ok().and_then(|s| {
         s.trim()
@@ -570,8 +560,6 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FaioError> {
     // 表现为 verify_plan 全拒 + SpawnFailed + measured=0（2026-11-18 某 C/C++ 媒体库 实测）。
     {
         let lock = base.join(".faio.lock");
-        // **改名兼容**：改名前的轮次用 `.ff.lock`（例如正在跑的旧 campaign）。
-        let legacy = base.join(".ff.lock");
         let mut acquired = false;
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create_new(true)
@@ -592,16 +580,6 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FaioError> {
             }
             let _ = std::fs::write(&lock, format!("pid={}", std::process::id()));
             tracing::warn!("清理残留的 .faio.lock（上一个进程已不在）");
-        }
-        // 旧锁只读不写、不删除：活着的旧锁必须照样拦人，否则两个进程同时写一个 run root。
-        // 陈旧判定必须认名字族（`.ff.lock` 里记的是 `ff-cli` 的 pid）。
-        if legacy.is_file() && lock_owner_alive(&legacy) {
-            let _ = std::fs::remove_file(&lock);
-            return Err(FaioError::config(format!(
-                "同一个 --out 已有旧版本进程在跑（{}）。并发跑同一 run root 会互相覆盖；\
-                 先停掉它，或换个 --base。",
-                legacy.display()
-            )));
         }
     }
     let res = campaign_driver::run(campaign_driver::CampaignArgs {
@@ -716,9 +694,9 @@ fn init_tracing() {
 /// 从环境变量装配 LLM 客户端；缺任何一项就返回 None（回退确定性路径）。
 ///
 /// 需要的变量：
-/// - API key: `FAIO_LLM_API_KEY` → `RUSTFUZZ_LLM_API_KEY`（改名前的名字）→ `OPENAI_API_KEY`
-/// - 端点:   `FAIO_LLM_BASE_URL` → `RUSTFUZZ_LLM_BASE_URL` → `OPENAI_BASE_URL`
-/// - 模型:   `FAIO_LLM_MODEL` → `RUSTFUZZ_LLM_MODEL` → `OPENAI_MODEL`
+/// - API key: `FAIO_LLM_API_KEY` → `OPENAI_API_KEY`
+/// - 端点:   `FAIO_LLM_BASE_URL` → `OPENAI_BASE_URL`
+/// - 模型:   `FAIO_LLM_MODEL` → `OPENAI_MODEL`
 fn llm_client_from_env() -> Option<llm_generator::Client> {
     fn pick(names: &[&str]) -> Option<String> {
         names.iter().find_map(|name| {
@@ -728,16 +706,8 @@ fn llm_client_from_env() -> Option<llm_generator::Client> {
                 .filter(|v| !v.is_empty())
         })
     }
-    let base_url = pick(&[
-        "FAIO_LLM_BASE_URL",
-        "RUSTFUZZ_LLM_BASE_URL",
-        "OPENAI_BASE_URL",
-    ])?;
-    let model = pick(&[
-        "FAIO_LLM_MODEL",
-        "RUSTFUZZ_LLM_MODEL",
-        "OPENAI_MODEL",
-    ])?;
+    let base_url = pick(&faio_llm::BASE_URL_ENV_VARS)?;
+    let model = pick(&faio_llm::MODEL_ENV_VARS)?;
     let mut config = LlmConfig {
         base_url,
         model,
@@ -755,7 +725,7 @@ fn llm_client_from_env() -> Option<llm_generator::Client> {
 
 /// 从环境变量取配置；缺了就**报错**，绝不静默回退到确定性路径。
 ///
-/// 按顺序尝试多个名字：`FAIO_LLM_*` → 改名前的 `RUSTFUZZ_LLM_*` → `OPENAI_*`。
+/// 按顺序尝试多个名字（名单见 `faio_llm::BASE_URL_ENV_VARS` / `MODEL_ENV_VARS`）。
 fn require_env(names: &[&str]) -> Result<String, FaioError> {
     names
         .iter()
@@ -801,16 +771,8 @@ async fn repair_command(args: RepairCliArgs) -> Result<(), FaioError> {
         )
         .await;
     }
-    let base_url = require_env(&[
-        "FAIO_LLM_BASE_URL",
-        "RUSTFUZZ_LLM_BASE_URL",
-        "OPENAI_BASE_URL",
-    ])?;
-    let model = require_env(&[
-        "FAIO_LLM_MODEL",
-        "RUSTFUZZ_LLM_MODEL",
-        "OPENAI_MODEL",
-    ])?;
+    let base_url = require_env(&faio_llm::BASE_URL_ENV_VARS)?;
+    let model = require_env(&faio_llm::MODEL_ENV_VARS)?;
     let mut config = LlmConfig {
         base_url,
         model,
@@ -860,16 +822,8 @@ async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FaioError> {
     if args.validate_only {
         return guidance_cmd::validate_only(guidance_args);
     }
-    let base_url = require_env(&[
-        "FAIO_LLM_BASE_URL",
-        "RUSTFUZZ_LLM_BASE_URL",
-        "OPENAI_BASE_URL",
-    ])?;
-    let model = require_env(&[
-        "FAIO_LLM_MODEL",
-        "RUSTFUZZ_LLM_MODEL",
-        "OPENAI_MODEL",
-    ])?;
+    let base_url = require_env(&faio_llm::BASE_URL_ENV_VARS)?;
+    let model = require_env(&faio_llm::MODEL_ENV_VARS)?;
     let mut config = LlmConfig {
         base_url,
         model,
@@ -891,16 +845,8 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FaioError> {
             args.src.display()
         )));
     }
-    let base_url = require_env(&[
-        "FAIO_LLM_BASE_URL",
-        "RUSTFUZZ_LLM_BASE_URL",
-        "OPENAI_BASE_URL",
-    ])?;
-    let model = require_env(&[
-        "FAIO_LLM_MODEL",
-        "RUSTFUZZ_LLM_MODEL",
-        "OPENAI_MODEL",
-    ])?;
+    let base_url = require_env(&faio_llm::BASE_URL_ENV_VARS)?;
+    let model = require_env(&faio_llm::MODEL_ENV_VARS)?;
 
     let mut config = LlmConfig {
         base_url,

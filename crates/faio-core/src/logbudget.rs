@@ -224,6 +224,12 @@ pub struct LogMeter {
     stream: String,
     tier: LogTier,
     started: Instant,
+    /// 逻辑时钟（秒）：由 `feed_at` 的 `now_secs` 提供。
+    ///
+    /// 为什么不用 `started.elapsed()`：`first_drop_secs` 是"输入时间轴上的第几秒降档"，
+    /// 属于**数据**而不是"这段代码跑得多快"。原来混用墙钟，导致测试在高负载下
+    /// 抖动（同一份输入，机器忙时 loop 跑得慢 → 第 5 秒才"降档" → 断言失败）。
+    clock_secs: u64,
     bytes_total: u64,
     lines_total: u64,
     head_written: u64,
@@ -254,6 +260,7 @@ impl LogMeter {
             stream: stream.to_string(),
             tier: LogTier::Verbatim,
             started: Instant::now(),
+            clock_secs: 0,
             bytes_total: 0,
             lines_total: 0,
             head_written: 0,
@@ -295,7 +302,9 @@ impl LogMeter {
 
     fn mark_drop(&mut self) {
         if self.first_drop.is_none() {
-            self.first_drop = Some((self.bytes_total, self.started.elapsed().as_secs()));
+            // 用**输入时间轴**（`feed_at` 的 `now_secs`），不是墙钟：同一份输入
+            // 在任何负载下都必须得到同一个 `first_drop_secs`。
+            self.first_drop = Some((self.bytes_total, self.clock_secs));
         }
     }
 
@@ -350,6 +359,7 @@ impl LogMeter {
     }
 
     pub fn feed_at(&mut self, chunk: &[u8], now_secs: u64) -> FeedOut {
+        self.clock_secs = now_secs;
         self.bytes_total += chunk.len() as u64;
         self.lines_total += chunk.iter().filter(|b| **b == b'\n').count() as u64;
 

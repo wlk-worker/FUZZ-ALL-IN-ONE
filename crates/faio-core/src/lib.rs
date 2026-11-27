@@ -11,7 +11,6 @@ pub mod exitcode;
 pub mod config;
 pub mod coverage;
 pub mod crash;
-pub mod env_alias;
 pub mod error;
 pub mod evidence;
 pub mod exec;

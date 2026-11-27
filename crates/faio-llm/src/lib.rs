@@ -19,5 +19,7 @@ pub mod openai;
 pub mod replay;
 
 pub use counter::TokenCounter;
-pub use openai::OpenAiLlmClient;
+pub use openai::{
+    OpenAiLlmClient, API_KEY_ENV_VARS, BASE_URL_ENV_VARS, MODEL_ENV_VARS,
+};
 pub use replay::{RecordLlmClient, RecordedResponse, ReplayLlmClient};

@@ -39,8 +39,16 @@ pub fn http_timeout() -> Duration {
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// 按顺序尝试的环境变量名。供 [`OpenAiLlmClient::from_env`] 使用。
-pub const API_KEY_ENV_VARS: [&str; 3] =
-    ["FAIO_LLM_API_KEY", "RUSTFUZZ_LLM_API_KEY", "OPENAI_API_KEY"];
+///
+/// 第二项是 `OPENAI_*`：它不是本项目的旧名，而是 OpenAI 生态的通用约定
+/// （本机 `.env` 就用它），所以保留；改名前的 `RUSTFUZZ_LLM_*` 已不识别。
+pub const API_KEY_ENV_VARS: [&str; 2] = ["FAIO_LLM_API_KEY", "OPENAI_API_KEY"];
+
+/// 端点环境变量名（顺序同上）。`main.rs` 的 `pick` / `require_env` 共用这一份。
+pub const BASE_URL_ENV_VARS: [&str; 2] = ["FAIO_LLM_BASE_URL", "OPENAI_BASE_URL"];
+
+/// 模型环境变量名（顺序同上）。
+pub const MODEL_ENV_VARS: [&str; 2] = ["FAIO_LLM_MODEL", "OPENAI_MODEL"];
 
 /// OpenAI 兼容的 HTTP LLM 客户端。
 ///

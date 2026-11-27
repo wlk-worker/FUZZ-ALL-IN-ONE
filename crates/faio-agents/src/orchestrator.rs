@@ -3356,6 +3356,36 @@ pub fn ensure_collision_tolerance(build_sh: &std::path::Path) -> bool {
     true
 }
 
+/// build.sh 是否**已经在自己的 build 目录上持锁**（与名字标记无关）。
+///
+/// 幂等判据必须是结构：`exec <fd>>"<本 build 目录>/.build.lock"` + 有 `flock`。
+///
+/// 为什么不能用名字标记（2026-11-27 改名教训）：标记是写在**磁盘脚本**里的字符串，
+/// 改名后旧 base 的 build.sh 里留着旧标记 → 只认新标记就二次注入 → 两个 `exec 9>`
+/// 指向同一个锁文件（第二次会先关掉旧 fd，锁瞬间释放），并且 mtime 变新会让
+/// `verify_build_artifacts` 判"库比脚本旧" → 白吃一次全量重建。
+///
+/// 为什么不会误判：命中条件是"对**同一个** `.build.lock` 开过 fd 且调过 flock"，
+/// 用户自己锁 `/tmp/user.lock`、锁别的目录、或注释掉注入，都不命中。
+fn has_build_lock(text: &str, build_dir: &std::path::Path) -> bool {
+    let needle = format!("{}/.build.lock", build_dir.display());
+    let mut opened = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('#') {
+            continue; // 注释掉的注入、以及说明行都不算
+        }
+        if !opened && t.starts_with("exec ") && line.contains(&needle) {
+            opened = true;
+            continue;
+        }
+        if opened && t.starts_with("flock") {
+            return true;
+        }
+    }
+    false
+}
+
 /// 给 build.sh 注入**目录级 flock**（幂等）。
 ///
 /// 为什么必须独立成函数（2026-11-20 评审）：原来这段写在
@@ -3371,15 +3401,17 @@ pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read_to_string(build_sh) else {
         return false;
     };
-    const MARK: &str = "# FAIO_BUILD_LOCK";
-    if text.contains(MARK) {
-        return false; // 已注入（用专用标记，避免和 "flock -w 1800 9" 的字面不匹配）
-    }
+    /// 写进脚本的人读标记（**不参与幂等判定**，判定见 `has_build_lock`）。
+    const MARK: &str = "FAIO_BUILD_LOCK";
     // 锁文件落在脚本自己所在目录（build/），与 $0 无关
-    let lock_dir = build_sh
+    let lock_dir_path = build_sh
         .parent()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| ".".to_string());
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    if has_build_lock(&text, &lock_dir_path) {
+        return false; // 已注入（新脚本、改名前的脚本、用户自己锁的本目录都算）
+    }
+    let lock_dir = lock_dir_path.display().to_string();
     let mut out = String::with_capacity(text.len() + 400);
     let mut injected = false;
     for line in text.lines() {
@@ -3388,7 +3420,7 @@ pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
         // 插在第一个 `set -` 之后：此时脚本刚开始，还没 rm 任何东西
         if !injected && line.trim_start().starts_with("set -") {
             out.push_str(&format!(
-                "# FAIO_BUILD_LOCK 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
+                "# {MARK} 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
                  exec 9>\"{lock_dir}/.build.lock\" || true\n\
                  if command -v flock >/dev/null 2>&1; then\n\
                  \x20 # -w：卡死时不要让它永久占锁（其余槽位最多等 30 分钟）\n\
@@ -3409,7 +3441,8 @@ pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
             out2.push('\n');
             if !done && line.starts_with("#!") {
                 out2.push_str(&format!(
-                    "exec 9>\"{lock_dir}/.build.lock\" || true\n\
+                    "# {MARK} 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
+                     exec 9>\"{lock_dir}/.build.lock\" || true\n\
                      if command -v flock >/dev/null 2>&1; then \n\
                        flock -w 1800 9 || echo 'WARN: build.sh 等锁超时(1800s)' >&2\n\
                      else \n\
@@ -14838,6 +14871,85 @@ mod tests {
             "两个 id 内容相同必须判重：{dup:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 结构判据的反向测试：用户自己锁**别的文件** → 必须照常注入。
+    #[test]
+    fn user_own_flock_on_other_file_is_not_our_lock() {
+        let dir = std::env::temp_dir().join(format!("fflock-user{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -eu\nexec 8>/tmp/user.lock\nflock -w 60 8\n",
+        )
+        .unwrap();
+        assert!(
+            crate::orchestrator::ensure_build_lock(&sh),
+            "必须注入：用户锁的是别的文件"
+        );
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert_eq!(out.matches(".build.lock").count(), 1, "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 结构判据：被注释掉的注入不算（否则注释一次就永远不再注入）。
+    #[test]
+    fn commented_out_lock_is_not_our_lock() {
+        let dir = std::env::temp_dir().join(format!("fflock-comment{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            format!(
+                "#!/bin/bash\nset -eu\n# exec 9>\"{}/.build.lock\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(crate::orchestrator::ensure_build_lock(&sh));
+        let out = std::fs::read_to_string(&sh).unwrap();
+        // 原注释行还在（含 .build.lock 字样），所以不能数 ".build.lock"；
+        // 数**真正生效的 exec 行**：必须以 `exec ` 开头（注入块在行首）。
+        let active = out
+            .lines()
+            .filter(|l| l.trim_start() == *l && l.starts_with("exec ") && l.contains(".build.lock"))
+            .count();
+        assert_eq!(active, 1, "注入后只能有一条生效的 exec 行：\n{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **改名前的脚本必须被认成"已锁"**（本轮修复的核心）：旧 base 的 build.sh 里
+    /// 写的是改名前的标记 + 同一 build 目录的 exec/flock，只认新标记会二次注入。
+    #[test]
+    fn legacy_marker_script_counts_as_locked() {
+        let dir = std::env::temp_dir().join(format!("fflock-legacy{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            format!(
+                "#!/bin/bash\nset -euo pipefail\n\
+                 # FF_BUILD_LOCK 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
+                 exec 9>\"{}/.build.lock\" || true\n\
+                 if command -v flock >/dev/null 2>&1; then\n\
+                 \x20 flock -w 1800 9 || true\n\
+                 fi\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            !crate::orchestrator::ensure_build_lock(&sh),
+            "旧标记脚本不得二次注入"
+        );
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert_eq!(
+            out.matches(".build.lock").count(),
+            1,
+            "旧脚本被二次注入了：\n{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归：**四个标志已齐全时**也必须能注入 flock。
