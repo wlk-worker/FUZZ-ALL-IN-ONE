@@ -1365,13 +1365,17 @@ pub fn last_stage_marker(output: &str) -> Option<String> {
 /// 失败回执里"首个错误行"比单纯加长尾部更有用：autotools/make 的真错通常在
 /// `make: ***` 上方几行，和尾部 60 行可能相隔很远。取不到就 None，不猜。
 pub fn first_error_line(output: &str) -> Option<String> {
-    const PAT: [&str; 4] = ["error:", "fatal error", "No such file", "*** "];
     output.lines().find_map(|l| {
         let t = l.trim();
         if t.is_empty() {
             return None;
         }
-        if PAT.iter().any(|p| t.contains(p)) {
+        // `*** ` 只在 make 的错误行上成立（`make: *** [Makefile:42: all] Error 1`），
+        // 不能单凭三星号命中 —— 脚本/项目常打 `*** Building libfoo ***` 这类横幅，
+        // 把横幅当"首个错误行"会让模型照着装饰去修，比不给还糟（2026-11-27 复核 blocker）。
+        let make_error = t.contains(": *** ") && (t.contains("Error") || t.contains("error"));
+        let hit = t.contains("error:") || t.contains("No such file") || make_error;
+        if hit {
             Some(t.chars().take(200).collect())
         } else {
             None
@@ -1883,6 +1887,28 @@ mod tests {
             "没有 share/bison 就不许凭空造变量: {env:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_error_line_skips_banners() {
+        // 横幅不是错误行
+        assert_eq!(first_error_line("*** Building libfoo ***\n"), None);
+        assert_eq!(first_error_line("=== stage 2 ===\n"), None);
+        // 编译器/patch 错误
+        let out = "*** Building ***\nfoo.c:12: error: expected ';'\n";
+        assert!(
+            first_error_line(out).unwrap().contains("foo.c:12"),
+            "{:?}",
+            first_error_line(out)
+        );
+        // make 的错误行（有 `: *** ` 且带 Error）
+        assert!(first_error_line("make: *** [Makefile:42: all] Error 1\n")
+            .unwrap()
+            .contains("Makefile:42"));
+        // 缺文件
+        assert!(first_error_line("configure: No such file or directory: x\n").is_some());
+        // 干净输出
+        assert_eq!(first_error_line("all good\n"), None);
     }
 
     #[test]

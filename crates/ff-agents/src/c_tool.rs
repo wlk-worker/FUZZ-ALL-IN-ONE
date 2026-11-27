@@ -852,22 +852,29 @@ impl Tool for BuildScriptTool {
                 // **必须用 raw**（2026-11-27 复核）：`render()` 对 stdout/stderr 各截到**前**
                 // 225 行，拿它取"尾部"等于取开头的 configure 寒暄 —— 正好把这次要修的
                 // "模型没读到失败原因"原样保留。
-                let raw = format!(
-                    "{}\n{}",
-                    attempt.stdout_raw(),
-                    attempt.stderr_raw()
-                );
+                let out_text = attempt.stdout_raw();
+                let err_text = attempt.stderr_raw();
+                // **stderr 优先**：build.sh 常往 stdout 打进度横幅，真正的
+                // `configure: error:` 在 stderr 里；先扫 stdout 会被横幅抢先。
+                let first_err = crate::build_heal::first_error_line(err_text)
+                    .or_else(|| crate::build_heal::first_error_line(out_text))
+                    .unwrap_or_else(|| "（未匹配到 error/No such file 行，见尾部）".to_string());
+                let raw = format!("{out_text}\n{err_text}");
                 let stage = crate::build_heal::last_stage_marker(&raw)
                     .unwrap_or_else(|| "未报阶段".to_string());
-                let first_err = crate::build_heal::first_error_line(&raw)
-                    .unwrap_or_else(|| "（未匹配到 error/No such file 行，见尾部）".to_string());
                 let tail = crate::build_heal::tail_lines(&raw, 60);
+                // 超时不是编译错误：7200s 超时后 status 常是 -1，不写清会误导模型去查编译错。
+                let timeout_note = if attempt.timed_out {
+                    "（**构建超时，不是编译错误**：先看是否卡在依赖下载/configure，或换更省时的构建方式）"
+                } else {
+                    ""
+                };
                 return Err(ToolError::new(format!(
-                    "构建脚本失败（exit={}，最后阶段：{stage}）。\n\
+                    "构建脚本失败{timeout_note}（exit={}，耗时 {}ms，最后阶段：{stage}）。\n\
                      脚本不完整也可以调用本工具：失败只代表这一版还没跑通，不作为最终判定。\n\
                      首个错误行：{first_err}\n\
                      ---- 输出尾部（最后 60 行）----\n{tail}",
-                    attempt.status
+                    attempt.status, attempt.elapsed_ms
                 )));
             }
             disabled.extend(changed);
