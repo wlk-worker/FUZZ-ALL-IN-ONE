@@ -499,7 +499,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // 错误走 stderr（日志），退出码非零；stdout 留给 status 等正常输出。
-            tracing::error!(%error, "ff: command failed");
+            tracing::error!(%error, "faio: command failed");
             // **3 = 需要人**（环境被宿主权限挡住），与"代码/目标失败"的 1 分开：
             // 脚本据此决定"去修机器"还是"去改代码"。见 `FaioError::EnvBlocked`。
             match &error {
@@ -1776,7 +1776,7 @@ mod tests {
 
     #[test]
     fn parses_run_with_defaults() -> Result<(), String> {
-        let cli = Cli::try_parse_from(["ff", "run", "--crate", "smallvec"])
+        let cli = Cli::try_parse_from(["faio", "run", "--crate", "smallvec"])
             .map_err(|error| error.to_string())?;
         let Command::Run(args) = cli.command else {
             return Err("expected run subcommand".to_string());
@@ -1792,7 +1792,7 @@ mod tests {
     #[test]
     fn parses_run_with_explicit_flags() -> Result<(), String> {
         let cli = Cli::try_parse_from([
-            "ff",
+            "faio",
             "run",
             "--crate",
             "arrayvec",
@@ -1819,13 +1819,13 @@ mod tests {
 
     #[test]
     fn parses_resume_and_status() -> Result<(), String> {
-        let resume = Cli::try_parse_from(["ff", "resume", "--workdir", "/tmp/r"])
+        let resume = Cli::try_parse_from(["faio", "resume", "--workdir", "/tmp/r"])
             .map_err(|error| error.to_string())?;
         match resume.command {
             Command::Resume(args) => assert_eq!(args.workdir, PathBuf::from("/tmp/r")),
             other => return Err(format!("expected resume, got {other:?}")),
         }
-        let status = Cli::try_parse_from(["ff", "status"]).map_err(|error| error.to_string())?;
+        let status = Cli::try_parse_from(["faio", "status"]).map_err(|error| error.to_string())?;
         match status.command {
             Command::Status(args) => assert_eq!(args.workdir, PathBuf::from(".")),
             other => return Err(format!("expected status, got {other:?}")),
@@ -1835,7 +1835,7 @@ mod tests {
 
     #[test]
     fn run_requires_crate() {
-        assert!(Cli::try_parse_from(["ff", "run"]).is_err());
+        assert!(Cli::try_parse_from(["faio", "run"]).is_err());
     }
 
     #[test]
