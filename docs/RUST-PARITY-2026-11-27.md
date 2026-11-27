@@ -115,6 +115,26 @@ faio campaign --crate arrayvec --src /home/wlk/targets/arrayvec \
 | 崩溃 | 0（arrayvec 0.7.8 该轮未出洞；triage/归因走单测，未在真实轮次触发） |
 | 构建失败回炉 | `build/build_failed_rust_0004.json`（`compile_error`，E0624 私有方法）→ 5 步状态机 `edit2`/`rewrite` → 最终编译通过并 measured |
 
+### 4.1 最终二进制的第二次端到端（`~/runs/faio-rust-smoke2`，含真实崩溃）
+
+第一次跑的二进制还带着"空指针误伤"和"rustfilt 依赖 PATH"两个缺陷；修完后的最终二进制
+又完整跑了一轮，结果更硬：
+
+| 证据 | 值 |
+|---|---|
+| `round_verdict.json` | `status=complete`、`coverage_status=ok`、`reason=bootstrap_round` |
+| 4 路 measured | 0001 12.28M execs / 174 edges；0002 18.95M / 68；0003 10.49M / 214；0004 88k / 221 且 618 artifacts（撞 artifact 上限停） |
+| 合计 | 41.8M execs / 677 edges；`products.crashes=619` |
+| `facts_rust_*.json` | 4/4 `linked=true`（crate 引用 20/8/12/19） |
+| `gate/*.json` | 4/4 admitted |
+| 假 harness | **0 次误判**（第一次的 `null_pointer` 误伤已修，回归测试锁住） |
+| triage | `crash_reports/harness_0004_triage.md`：`candidate` / 归因 `library-contract` / oracle `Invariant`（"len <= capacity"）/ 3 次重放全 exit=77 / 复现命令齐全 |
+| coverage | 分母冻结 + 每路 branch 覆盖（174/68/214/221） |
+| guidance | 4 份 `harness_0004_s{1..4}_guidance.md` |
+
+这就是"Rust 崩溃能被归因"的实证：panic 位置 + oracle 类别 + 3/3 复现 + 可执行复现命令，
+没有被丢成 harness 错误，也没有直接当"确定漏洞"（停在 candidate，进疑似账本）。
+
 单元测试：`cargo test --workspace` = **1102 passed / 0 failed**（新增 22 条：反造假 9、facts 6、
 abort 归因 3、符号证明/去重/分类 4）。
 
