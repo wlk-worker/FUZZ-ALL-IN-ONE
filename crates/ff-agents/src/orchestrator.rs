@@ -5699,8 +5699,19 @@ impl RoundDispatcher {
                             );
                             return Ok(());
                         }
+                        // **如实分类 + 带日志尾部**（2026-11-27 现场）：
+                        // 旧文案"无可关闭的可选后端"会把"工具链缺数据目录"也归到这里，
+                        // 而且把真正的 stderr（bison: …/m4sugar.m4: cannot open）整段丢掉——
+                        // 下游无论是重试日志、Builder 回炉任务还是人工，都没有信息可用。
+                        let tail: String = {
+                            let lines: Vec<&str> = log.lines().collect();
+                            let from = lines.len().saturating_sub(30);
+                            lines[from..].join("\n")
+                        };
                         return Err(format!(
-                            "build.sh 失败（exit={}，第 {attempt} 次尝试，无可关闭的可选后端）",
+                            "build.sh 失败（exit={}，第 {attempt} 次尝试，未命中任何自愈策略：\
+                             没有可关闭的可选后端 / 不是 FORTIFY 撞名 / 不是自检误判 / 产物仍不可用）\n\
+                             ---- 构建日志尾部（最后 30 行）----\n{tail}",
                             o.status
                         ));
                     }
@@ -5948,6 +5959,58 @@ impl RoundDispatcher {
             return Err(format!(
                 "Builder 退出但没有产出 {}：harness 无法编译，本轮终止（不再空烧 K 路 token）",
                 script.display()
+            ));
+        }
+
+        // **P0-3（2026-11-27 现场）：从未成功过（无 facts.json）时，先按 Builder 原样的
+        // 脚本跑一次**（环境推导 / 自愈都在 `run_build_script_healing` 里），失败就把
+        // 诊断交回 Builder 修一次。
+        //
+        // 旧行为恰好相反：先注入 flock/collision/UBSan（`脚本 mtime=now`）再"必须重跑"，
+        // 对**从未验证过**的脚本来说，这次强制重跑就是它的第一次验证——一旦失败，
+        // 全函数三个校验点全部硬失败，Builder 再也拿不到修复机会。
+        // 注入的唯一目的本来只是让"已成功的产物"新于脚本；没有产物时不成立。
+        if !facts.is_file() {
+            let first = self.run_build_script_healing(&script, 1800).await;
+            if first.is_ok() && facts.is_file() {
+                verify_build_artifacts(&self.ctx.src, true, true)?;
+                return Ok(());
+            }
+            let diag = match &first {
+                Ok(()) => "build.sh 退出码 0，但没有产出 build/facts.json（脚本尾部缺少写它的那一步）"
+                    .to_string(),
+                Err(e) => e.clone(),
+            };
+            let marker = self
+                .ctx
+                .env
+                .root()
+                .join("state/build_failed_repair_attempted");
+            if !marker.is_file() {
+                let _ = std::fs::write(&marker, b"1");
+                tracing::warn!(
+                    step = "builder:repair",
+                    "首次构建失败：把诊断交回 Builder 修一次（本 round 只一次）"
+                );
+                let task = format!(
+                    "为 `{}` 修 build/build.sh。源码树：{}。\n\n\
+                     上一次构建**失败**，机器给的诊断如下（必须先解决它，不要绕开）：\n\n{diag}\n\n\
+                     只改 build/build.sh（必要时补依赖的构建步骤），不要改被测源码；\
+                     修完用 run_and_check_build_script 自验证通过再退出。",
+                    self.ctx.crate_name,
+                    self.ctx.src.display()
+                );
+                let tb = self.ctx.llm.tokens_used();
+                self.ctx.run_agent(AgentKind::Builder, &task, "build").await?;
+                let used = self.ctx.llm.tokens_used().saturating_sub(tb);
+                self.ctx.llm.exempt_round_tokens(used);
+                if self.run_build_script_healing(&script, 1800).await.is_ok() && facts.is_file() {
+                    verify_build_artifacts(&self.ctx.src, true, true)?;
+                    return Ok(());
+                }
+            }
+            return Err(format!(
+                "构建脚本从未成功：{diag}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该改什么）"
             ));
         }
         // Builder 刚写出来的脚本：先注入锁，再过 UBSan 校正

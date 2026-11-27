@@ -172,6 +172,82 @@ fn dep_prefix_roots(build_dir: &Path) -> Vec<PathBuf> {
     dedup_paths(out)
 }
 
+/// 依赖树里的"数据目录前缀"（工具的数据文件，不是库的头/库）。
+///
+/// 判据只有一条：这个前缀里**有 `share/`**（或 Debian 解包形态的 `usr/share/`）。
+/// 与 `dep_prefix_roots` 分开：库前缀要求 `include/`，而工具数据目录完全没有头文件，
+/// 混在一起会让"解包了 bison 却没有 include/"的形状永远推导不出来。
+fn dep_share_roots(build_dir: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 5] = ["CMakeFiles", "cmake-build", "cov", ".git", "CMakeTmp"];
+    fn walk(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if SKIP.contains(&name) {
+                continue;
+            }
+            if p.join("share").is_dir() {
+                out.push(p.join("share"));
+            }
+            if p.join("usr/share").is_dir() {
+                out.push(p.join("usr/share"));
+            }
+            walk(&p, depth - 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(build_dir, 5, &mut out);
+    for cand in [build_dir.join("share"), build_dir.join("usr/share")] {
+        if cand.is_dir() {
+            out.push(cand);
+        }
+    }
+    dedup_paths(out)
+}
+
+/// 工具链数据目录 → 环境变量。
+///
+/// 只按**目录存在性**推导，不出现任何目标库的名字：
+/// - `share/bison/m4sugar` 存在 → `BISON_PKGDATADIR`：bison 的 datadir 是**编译期写死**
+///   的（`/usr/share/bison`），从 PATH 推不出来。把 bison 解包到非系统前缀
+///   （无 root 时唯一可行办法）后，不设它就会报
+///   `cannot open …/m4sugar/m4sugar.m4` —— 2026-11-27 tcpreplay r1 就死在这一行。
+/// - `share/aclocal` 存在 → `ACLOCAL_PATH`：环境清洗会剥掉宿主前缀变量，
+///   而解包出来的 aclocal 宏目录属于"这个项目的依赖"，必须补回。
+fn toolchain_env(share_roots: &[PathBuf]) -> Vec<String> {
+    let mut env: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for share in share_roots {
+        if share.join("bison/m4sugar").is_dir() {
+            let dir = share.join("bison");
+            let v = format!(
+                "BISON_PKGDATADIR={}",
+                sh_quote(&dir.display().to_string())
+            );
+            if seen.insert(v.clone()) {
+                env.push(v);
+            }
+        }
+        if share.join("aclocal").is_dir() {
+            let v = format!(
+                "ACLOCAL_PATH={}\"${{ACLOCAL_PATH:+:$ACLOCAL_PATH}}\"",
+                sh_quote(&share.join("aclocal").display().to_string())
+            );
+            if seen.insert(v.clone()) {
+                env.push(v);
+            }
+        }
+    }
+    env
+}
+
 fn dedup_paths(v: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -266,6 +342,11 @@ pub fn env_assignments(build_dir: &Path) -> Vec<String> {
             sh_quote(&join_path_list(&pc))
         ));
     }
+    // **工具链数据目录**（bison datadir / aclocal 宏目录）：与"库前缀"是两回事，
+    // 没有 include/ 也必须能推导（2026-11-27 现场：builder 把 bison 解包到 deps 里，
+    // 只加了 PATH，于是 bison 找不到自己的 m4sugar）。
+    let shares = dep_share_roots(build_dir);
+    env.extend(toolchain_env(&shares));
     env
 }
 
@@ -1717,6 +1798,47 @@ mod tests {
     }
 
     /// 通用化回归：依赖前缀发现不再假定 `deps/*/usr`。
+    #[test]
+    #[test]
+    fn toolchain_datadir_is_derived_from_unpacked_tool_prefix() {
+        // 现场形状：build/deps/tools/root/usr/{bin,share/bison/m4sugar}
+        // 没有 include/，所以旧的"库前缀"推导永远不会命中。
+        let d = tmpdir("tooldatadir");
+        let share = d.join("deps/tools/root/usr/share");
+        std::fs::create_dir_all(share.join("bison/m4sugar")).unwrap();
+        std::fs::create_dir_all(share.join("aclocal")).unwrap();
+        std::fs::write(share.join("bison/m4sugar/m4sugar.m4"), "m4").unwrap();
+        let env = env_assignments(&d);
+        assert!(
+            env.iter()
+                .any(|e| e.starts_with("BISON_PKGDATADIR=") && e.contains("bison")),
+            "必须从 share/bison/m4sugar 推出 BISON_PKGDATADIR: {env:?}"
+        );
+        assert!(
+            env.iter().any(|e| e.starts_with("ACLOCAL_PATH=")),
+            "aclocal 宏目录要补回 ACLOCAL_PATH: {env:?}"
+        );
+        // 导出到脚本里也必须带 `export ` 前缀（覆盖率脚本自己拼 clang 命令行）
+        let lines = env_export_lines(&d);
+        assert!(
+            lines.iter().any(|l| l.starts_with("export BISON_PKGDATADIR=")),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn toolchain_env_is_empty_without_share_dirs() {
+        let d = tmpdir("tooldatadir_empty");
+        std::fs::create_dir_all(d.join("deps/x/usr/include")).unwrap();
+        let env = env_assignments(&d);
+        assert!(
+            !env.iter().any(|e| e.starts_with("BISON_PKGDATADIR=")),
+            "没有 share/bison 就不许凭空造变量: {env:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn dep_prefix_roots_finds_any_layout() {
         let d = tmpdir("prefix");

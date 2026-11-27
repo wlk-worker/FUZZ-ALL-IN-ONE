@@ -1445,6 +1445,8 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // 且不吃轮次编号；业务失败（zero_measured / no_new_harness …）
         // 各有自己的 streak 预算，不在此列。
         let mut infra_attempt = 0u32;
+        // 上一次构建失败的**错误签名**：签名不变说明重试没有新信息，不必再烧一轮。
+        let mut last_build_sig: Option<String> = None;
         let ok = loop {
             infra_attempt += 1;
             // **无条件清掉上一 attempt 的 verdict**（2026-11-21 评审 P2）：
@@ -1500,33 +1502,61 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     summary,
                 });
             }
-            match attempt {
-                Ok(v) => break v,
-                Err(e) => {
-                    // 看门狗/启动失败也要落 report（缺测记 null），并且留下机器可读的 verdict。
-                    let _ = write_report(&args);
-                    let reason = round_failure_reason(&out);
-                    if should_retry_round(&reason, infra_attempt) {
-                        // 构建脚本这一轮没跑通：保留现场（不删 out），先重试本轮。
-                        // **不吃轮次编号**，因为这一轮根本没有任何测量结果。
+            // **`Ok(false)`（正常退出但退出码非 0）也是失败**（2026-11-27 现场）：
+            // 旧实现只把 `Err`（超时/看门狗/启动失败）当失败，`Ok(false)` 直接 break，
+            // 于是 `build_failed` 的重试分支永远走不到。
+            let (child_ok, spawn_err) = match attempt {
+                Ok(v) => (v, None),
+                Err(e) => (false, Some(e)),
+            };
+            if !child_ok {
+                // 失败都要落 report（缺测记 null），并读回机器可读 verdict。
+                let _ = write_report(&args);
+            }
+            let reason = if child_ok {
+                String::new()
+            } else {
+                round_failure_reason(&out)
+            };
+            match decide_attempt(child_ok, &reason, infra_attempt) {
+                AttemptVerdict::Done => break true,
+                AttemptVerdict::Retry => {
+                    // 构建脚本这一轮没跑通：保留现场（不删 out），先重试本轮。
+                    // **不吃轮次编号**，因为这一轮根本没有任何测量结果。
+                    // **同签名不再重试**：再跑一次同样的脚本只会得到同样的错，
+                    // 那不是"重试"，是烧 token（终止依据是证据，不是次数）。
+                    if last_build_sig.as_deref() == Some(reason.as_str()) {
                         println!(
-                            "[campaign] R{n} 构建失败（{}），第 {infra_attempt}/{BUILD_RETRIES} 次重试本轮",
+                            "[campaign] R{n} 构建失败且错误签名未变（{}），停止重试本轮",
                             reason.lines().next().unwrap_or("")
                         );
-                        continue;
+                        break false;
                     }
-                    let verdict = serde_json::json!({
-                        "status": "timeout",
-                        "reason": if reason.is_empty() {
-                            format!("agent-round 超时或被看门狗终止：{e}")
-                        } else {
-                            reason
-                        },
-                        "stage": "Timeout",
-                        "marker_eligible": false,
-                    });
-                    let _ = ff_store::atomic_write_json(&out.join("round_verdict.json"), &verdict);
-                    return Err(e);
+                    println!(
+                        "[campaign] R{n} 构建失败（{}），第 {infra_attempt}/{BUILD_RETRIES} 次重试本轮",
+                        reason.lines().next().unwrap_or("")
+                    );
+                    last_build_sig = Some(reason.clone());
+                    continue;
+                }
+                AttemptVerdict::Fail => {
+                    // 超时/看门狗/启动失败：留下机器可读的 verdict 再抛原始错误。
+                    if let Some(e) = spawn_err {
+                        let verdict = serde_json::json!({
+                            "status": "timeout",
+                            "reason": if reason.is_empty() {
+                                format!("agent-round 超时或被看门狗终止：{e}")
+                            } else {
+                                reason
+                            },
+                            "stage": "Timeout",
+                            "marker_eligible": false,
+                        });
+                        let _ =
+                            ff_store::atomic_write_json(&out.join("round_verdict.json"), &verdict);
+                        return Err(e);
+                    }
+                    break false;
                 }
             }
         };
@@ -3958,12 +3988,39 @@ fn regressed_beyond_noise(cand: u64, old: u64) -> bool {
     drop > (old / 100).saturating_add(4)
 }
 
+/// 一次 attempt 失败之后该做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptVerdict {
+    /// 本轮成功（agent-round 返回 0）
+    Done,
+    /// 构建/基础设施类失败：保留现场、重试本轮（不吃轮次编号）
+    Retry,
+    /// 业务失败或重试预算用完：按失败轮处理
+    Fail,
+}
+
 /// 这一轮的失败值不值得重试（构建/基础设施类，且没超过重试预算）。
 ///
 /// 单独抽出来是为了可测：原来的重试逻辑埋在 async 循环里，只能靠"跑一次 campaign"
 /// 验证，而每错一次就是 50 万 token（2026-11-21 评审要求补 driver 级测试）。
 fn should_retry_round(reason: &str, attempt: u32) -> bool {
     reason.starts_with("build_failed") && attempt <= BUILD_RETRIES
+}
+
+/// **重试判定必须同时覆盖 `Ok(false)`**（2026-11-27 现场）：
+/// `run_ff_env` 把"子进程正常跑完但退出码非 0"映射成 `Ok(false)`——构建失败
+/// 恰恰就是这种"最健康的进程、最坏的结局"。旧实现只在 `Err`（超时/看门狗/启动失败）
+/// 分支里调 `should_retry_round`，于是 `build_failed` 的重试路径是**死代码**：
+/// tcpreplay r1 明明写了 `build_failed: …`，却一次都没重试就退出整条 campaign。
+fn decide_attempt(child_ok: bool, reason: &str, attempt: u32) -> AttemptVerdict {
+    if child_ok {
+        return AttemptVerdict::Done;
+    }
+    if should_retry_round(reason, attempt) {
+        AttemptVerdict::Retry
+    } else {
+        AttemptVerdict::Fail
+    }
 }
 
 fn round_failure_reason(out: &std::path::Path) -> String {
@@ -4707,6 +4764,31 @@ mod tests {
 
     /// 驱动级回归（评审 P0）：构建失败的前两次必须重试，第三次放弃；
     /// 其它原因一次都不重试。
+    #[test]
+    fn decide_attempt_covers_nonzero_exit_not_just_timeout() {
+        // 这是 2026-11-27 现场的核心：`Ok(false)`（正常退出、退出码非 0）
+        // 必须和 `Err` 一样进入重试判定。
+        assert_eq!(
+            decide_attempt(false, "build_failed: build.sh 失败（exit=2）", 1),
+            AttemptVerdict::Retry
+        );
+        assert_eq!(
+            decide_attempt(false, "build_failed: x", 2),
+            AttemptVerdict::Retry
+        );
+        // 预算用完 → 不再重试
+        assert_eq!(
+            decide_attempt(false, "build_failed: x", 3),
+            AttemptVerdict::Fail
+        );
+        // 业务失败不重试（各 streak 自己管）
+        assert_eq!(
+            decide_attempt(false, "zero_measured", 1),
+            AttemptVerdict::Fail
+        );
+        assert_eq!(decide_attempt(true, "", 1), AttemptVerdict::Done);
+    }
+
     #[test]
     fn build_failed_retries_twice_then_gives_up() {
         assert!(should_retry_round("build_failed: build.sh 失败（exit=1）", 1));
