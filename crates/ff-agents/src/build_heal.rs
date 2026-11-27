@@ -1342,6 +1342,32 @@ pub fn record_heals(build_dir: &Path, disabled: &[String]) -> std::io::Result<()
 }
 
 /// 拼一份诊断日志：命令输出（build.sh 失败时会 tail 关键日志）+ `<build>/*.log` 的尾部。
+/// 构建输出里的"最后一条阶段标记"（脚本自己打的 `[build.sh] …` / `===> …` / `>>> …`）。
+///
+/// 只用于给失败**定性**（"死在哪个阶段"），不参与任何判定；取不到就返回 None。
+/// 不按库名/构建系统匹配：只认这三种通用的阶段前缀。
+pub fn last_stage_marker(output: &str) -> Option<String> {
+    const PAT: [&str; 3] = ["[build.sh]", "===>", ">>>"];
+    output.lines().rev().find_map(|l| {
+        let t = l.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if PAT.iter().any(|p| t.starts_with(p)) {
+            Some(t.chars().take(160).collect())
+        } else {
+            None
+        }
+    })
+}
+
+/// 取输出的最后 `n` 行（失败回执用；整段输出塞回模型既贵又淹没有效信息）。
+pub fn tail_lines(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let from = lines.len().saturating_sub(n.max(1));
+    lines[from..].join("\n")
+}
+
 pub fn diagnostic_log(output: &str, build_dir: &Path, since: std::time::SystemTime) -> String {
     let mut s = String::from(output);
     let mut files: Vec<PathBuf> = std::fs::read_dir(build_dir)
@@ -1837,6 +1863,21 @@ mod tests {
             "没有 share/bison 就不许凭空造变量: {env:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stage_marker_and_output_tail_are_bounded() {
+        let out = "[build.sh] fetching deps\nerror: boom\n[build.sh] building lib\nbison: cannot open x\nline2\nline3";
+        assert_eq!(
+            last_stage_marker(out).as_deref(),
+            Some("[build.sh] building lib"),
+            "取最后一条阶段标记"
+        );
+        assert!(tail_lines(out, 2).ends_with("line2\nline3"), "{}", tail_lines(out, 2));
+        // 行数不足时原样返回；n=0 也至少给一行（不许把回执变成空）
+        assert_eq!(tail_lines("a\nb", 999), "a\nb");
+        assert_eq!(tail_lines("a\nb", 0), "b");
+        assert_eq!(last_stage_marker("no markers here"), None);
     }
 
     #[test]

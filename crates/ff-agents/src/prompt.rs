@@ -661,6 +661,50 @@ mod tests {
     }
 
     #[test]
+    fn builder_prompt_asks_for_an_early_verification_on_the_first_draft() {
+        let p = builder_prompt_c("demo", "/src");
+        let sec = p
+            .split("# 怎么自验证")
+            .nth(1)
+            .expect("必须有自验证一节");
+        assert!(
+            sec.contains("第一版就要跑一次"),
+            "早验证必须写成时序约束（第一版就跑），而不是只写\"必须成功才能退出\": {sec}"
+        );
+        assert!(sec.contains("只有真跑才会出现"), "{sec}");
+        // 旧的存在性约束已删除：exit 闸会用自己的话拒绝并回灌理由，写两处会漂移。
+        assert!(!p.contains("必须它返回成功才能退出"), "{p}");
+    }
+
+    #[test]
+    fn builder_prompt_names_no_concrete_tool_or_library() {
+        // 铁律：提示词里出现工具名/库名 = 案例总结，不是规则。案例的归宿是诊断或 fixture。
+        let p = builder_prompt_c("demo", "/src");
+        for t in [
+            "bison",
+            "flex",
+            "m4sugar",
+            "aclocal",
+            "autoconf",
+            "automake",
+            "pkg-config",
+            "libpcap",
+            "tcpreplay",
+        ] {
+            assert!(!p.contains(t), "库/工具特例不属于提示词: {t}\n{p}");
+        }
+    }
+
+    #[test]
+    fn builder_prompt_has_no_token_budget_number() {
+        // 模型看不见自己的 token 消耗；写数字只会让它猜。阈值走环境变量/编排层。
+        let p = builder_prompt_c("demo", "/src");
+        for t in ["600000", "600,000", "600 000", "60 万", "60万"] {
+            assert!(!p.contains(t), "提示词里不该出现 token 预算数字: {t}");
+        }
+    }
+
+    #[test]
     fn seed_prompt_does_not_cap_length_or_delete_crashes() {
         let p = seed_prompt("demo", "/src", "/out");
         assert!(!p.contains("3 的整数倍"), "{p}");
@@ -826,6 +870,11 @@ CMakeCache.txt:
 
 # 怎么自验证
 
+**build.sh 的第一版就要跑一次**：只做到「装依赖 / configure / 编一两个 TU」就够，立刻
+`run_and_check_build_script`。早跑不是为了通过判定，是为了暴露只有真跑才会出现的错误
+（工具的数据目录、configure 决策、缺的 `.pc`）：这些读源码看不见，攒到最后就没有第二次机会。
+红不是倒退——它把「环境错」和「脚本写错」分开，此后每一步只修一类。
+
 写完用 `run_and_check_build_script` 跑一次。它会：
 1. 执行 `build/build.sh`（cwd = 源码根，超时 7200s）；
 2. 用 `nm` 检查静态库里真的有 `__sanitizer_cov` 符号；没有就判插桩失败。
@@ -835,8 +884,6 @@ CMakeCache.txt:
    另外：`set -o pipefail` 下 `nm ... | grep -q xxx` 会因 grep 提前退出让 nm 吃 SIGPIPE(141)，
    整条管道判失败（实测：符号有 448 个却报"没有"）。用 `grep -c` 再判断数量。
 3. 读回 `build/facts.json` 并做类型校验。
-
-**必须它返回成功才能退出**。失败就按它的错误改脚本，不要绕过。
 
 # 边界
 

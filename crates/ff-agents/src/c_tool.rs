@@ -846,10 +846,17 @@ impl Tool for BuildScriptTool {
             // 关不掉 / 已经关到上限 → 如实失败（错误里带输出，LLM 才修得动）
             if changed.is_empty() || disabled.len() + changed.len() > crate::build_heal::MAX_DISABLED_BACKENDS
             {
+                // **失败回执要可执行**（2026-11-27）：脚本不完整也可以调用本工具，
+                // 失败只代表这一版没跑通，不作为最终判定；回执给"最后阶段 + 输出尾部"。
+                let rendered = attempt.render();
+                let stage = crate::build_heal::last_stage_marker(&rendered)
+                    .unwrap_or_else(|| "未报阶段".to_string());
+                let tail = crate::build_heal::tail_lines(&rendered, 40);
                 return Err(ToolError::new(format!(
-                    "构建脚本失败（exit={}）。\n{}",
-                    attempt.status,
-                    attempt.render()
+                    "构建脚本失败（exit={}，最后阶段：{stage}）。\n\
+                     脚本不完整也可以调用本工具：失败只代表这一版还没跑通，不作为最终判定。\n\
+                     ---- 输出尾部（最后 40 行）----\n{tail}",
+                    attempt.status
                 )));
             }
             disabled.extend(changed);

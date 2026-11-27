@@ -648,6 +648,8 @@ pub struct AgentSession {
     reasoning_log: Vec<crate::reasoning::EpochReasoning>,
     /// 本会话执行过多少次 `bash`（门控/诊断用：C harness 的三条自检都靠它）。
     bash_runs: u32,
+    /// 连续多少次 bash 之后仍没有一次验证（确定性 nudge 用，验证后清零）。
+    bash_streak_since_verify: u32,
     /// 最近一次写盘成功的轮次。
     last_write_epoch: Option<u32>,
     /// 最近一次"验证类工具"成功的轮次。
@@ -747,6 +749,7 @@ impl AgentSession {
             stats: SessionStats::default(),
             reasoning_log: Vec::new(),
             bash_runs: 0,
+            bash_streak_since_verify: 0,
             contract_attempts: 0,
             contract_ok: None,
             contract_error: None,
@@ -788,6 +791,7 @@ impl AgentSession {
             stats: SessionStats::default(),
             reasoning_log: Vec::new(),
             bash_runs: 0,
+            bash_streak_since_verify: 0,
             contract_attempts: 0,
             contract_ok: None,
             contract_error: None,
@@ -1141,6 +1145,27 @@ impl AgentSession {
                     tokens: total,
                 });
             }
+            // **预算检查点**（2026-11-27 现场）：Builder 花掉 ≥50% 预算却从未验证 →
+            // 停下并交回编排器。`Stopped` 而不是 `Exited`：它**没有**完成任务；
+            // 编排器（c7fe133）会走"首次构建失败 → 回炉 Builder"的路径。
+            // 依据：本轮 604,997/600,000 撞线时，唯一一次构建验证的结果模型根本没读到。
+            // 这是"钱花到一半还没验证"的机械事实，不是次数上限。
+            if builder_verify_checkpoint(
+                self.kind,
+                self.last_verified_epoch.is_some(),
+                self.stats.total_tokens(),
+                self.cfg.max_token_len,
+                builder_checkpoint_frac(),
+            ) {
+                return Ok(SessionOutcome::Stopped {
+                    reason: format!(
+                        "budget_checkpoint_no_verify: 已用 {}/{} token 且从未跑过构建验证，交回编排器重派",
+                        self.stats.total_tokens(),
+                        self.cfg.max_token_len
+                    ),
+                    epochs: self.stats.epochs,
+                });
+            }
             if let Some(outcome) = no_progress {
                 return Ok(outcome);
             }
@@ -1250,10 +1275,13 @@ impl AgentSession {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // **Builder 的 `force` 不豁免完成闸**（2026-11-27）：构建脚本必须真的验证通过；
+        // 否则模型在预算压力下用 force 退出，编排器只看到一个"脚本在、产物无"的现场。
         let forced = args
             .get("force")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && !matches!(self.kind, Some(AgentKind::Builder));
 
         if forced {
             // **force 不豁免降档**（2026-11-26 复核）：逃得掉软门、逃不掉 findings 降档。
@@ -1561,6 +1589,28 @@ impl AgentSession {
         }
         self.push_tool_result(call, &text);
 
+        // **确定性 nudge**（2026-11-27 现场）：连续 N 次 bash 且从未验证 →
+        // 在本次 observation 末尾插一行。不依赖模型"记得"——本轮 80%/60% 两条软提醒
+        // 都发过了，模型照样把唯一一次构建验证留到最后一个 epoch。
+        if call.name == "bash" {
+            self.bash_streak_since_verify = self.bash_streak_since_verify.saturating_add(1);
+        } else if is_verification_tool(&call.name) {
+            self.bash_streak_since_verify = 0;
+        }
+        let nudge_at = builder_nudge_bash();
+        if matches!(self.kind, Some(AgentKind::Builder))
+            && self.last_verified_epoch.is_none()
+            && self.bash_streak_since_verify == nudge_at
+        {
+            if let Some(ChatMessage::Tool { content, .. }) = self.history.last_mut() {
+                content.push_str(&format!(
+                    "\n[编排器] 你已经连续 {nudge_at} 个动作在 bash 探查，但还没有一次构建验证返回。\n\
+                     装依赖 / configure / 编一两个 TU 就足以暴露只有真跑才会出现的错误；\n\
+                     先跑一次 run_and_check_build_script，再继续补全。"
+                ));
+            }
+        }
+
         // Manager 的观察必须带"阶段 + 合法动作 + 已完成"，否则它会重复派活。
         if call.name == "observe_current_states" {
             if let Some(runner) = self.runner.clone() {
@@ -1610,6 +1660,43 @@ impl AgentSession {
 
 use std::sync::Arc;
 
+
+/// 连续多少个 bash 之后在 observation 里注入一次"先跑构建验证"的提醒。
+///
+/// 0 = 关闭。阈值走环境变量是为了不同目标能调，而不是把数字写进提示词
+///（模型数不清自己的 token，写数字只会让它猜）。
+fn builder_nudge_bash() -> u32 {
+    std::env::var("FF_BUILDER_NUDGE_BASH")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(6)
+}
+
+/// 预算检查点的阈值比例（服务启动时读一次，避免每 epoch 读环境变量）。
+fn builder_checkpoint_frac() -> f64 {
+    std::env::var("FF_VERIFY_CHECKPOINT_FRAC")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|f| *f > 0.0 && *f < 1.0)
+        .unwrap_or(0.5)
+}
+
+/// 是否该以"从未验证却已花掉大半预算"为由结束 Builder 会话。
+///
+/// 只有 Builder + 从未验证 + 已用比例 ≥ frac 三条同时成立才停。
+/// 非 Builder（Harness/Coverage/Seed/Manager）完全不受影响。
+fn builder_verify_checkpoint(
+    kind: Option<AgentKind>,
+    verified: bool,
+    total_tokens: u64,
+    max_tokens: u64,
+    frac: f64,
+) -> bool {
+    matches!(kind, Some(AgentKind::Builder))
+        && !verified
+        && max_tokens > 0
+        && (total_tokens as f64) >= (max_tokens as f64) * frac
+}
 
 /// 哪些工具的成功表示"验证状态变化"（NoProgress 的第二种进展来源）。
 ///
@@ -1756,6 +1843,70 @@ mod timeout_budget_tests {
 ";
         assert!(!guidance_text_ok(few));
     }
+
+#[cfg(test)]
+mod builder_budget_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_only_fires_for_unverified_builder_over_half_budget() {
+        // 三条同时成立才停：Builder + 从未验证 + 已用 ≥ 阈值
+        assert!(builder_verify_checkpoint(
+            Some(AgentKind::Builder),
+            false,
+            301_000,
+            600_000,
+            0.5
+        ));
+        // 验证过 → 不停（哪怕花得更多）
+        assert!(!builder_verify_checkpoint(
+            Some(AgentKind::Builder),
+            true,
+            599_000,
+            600_000,
+            0.5
+        ));
+        // 没到阈值 → 不停
+        assert!(!builder_verify_checkpoint(
+            Some(AgentKind::Builder),
+            false,
+            299_000,
+            600_000,
+            0.5
+        ));
+        // 非 Builder（Harness/Coverage/Seed/Manager）完全不受影响
+        for k in [
+            Some(AgentKind::Harness),
+            Some(AgentKind::Coverage),
+            Some(AgentKind::Seed),
+            None,
+        ] {
+            assert!(!builder_verify_checkpoint(k, false, 599_000, 600_000, 0.5));
+        }
+        // 未设预算（0）不能除零/误停
+        assert!(!builder_verify_checkpoint(
+            Some(AgentKind::Builder),
+            false,
+            100,
+            0,
+            0.5
+        ));
+    }
+
+    #[test]
+    fn checkpoint_fraction_defaults_inside_unit_interval() {
+        let f = builder_checkpoint_frac();
+        assert!(f > 0.0 && f < 1.0, "{f}");
+    }
+
+    #[test]
+    fn nudge_threshold_is_positive_by_default() {
+        // 0 = 关闭；默认值必须 ≥1（否则这条确定性提醒永不触发）
+        if std::env::var("FF_BUILDER_NUDGE_BASH").is_err() {
+            assert!(builder_nudge_bash() >= 1);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
