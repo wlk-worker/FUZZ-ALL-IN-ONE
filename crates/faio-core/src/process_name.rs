@@ -8,11 +8,12 @@
 //! **只认当前名字，不认改名前的旧名**（2026-11-27 用户裁决：不做兼容）。
 //! 改二进制名时，`Cargo.toml` 的 `[[bin]]` 与这里必须同批改。
 
-/// 本工具的可执行文件名。
+/// 本工具的可执行文件名（**只认实际存在的 bin**）。
 ///
-/// `fuzz-all-in-one` 是安装期软链的名字（`ln -sf faio fuzz-all-in-one`），
-/// 通过它启动时 `comm` 就是这个名字，所以也必须认。
-pub const BINARY_NAMES: &[&str] = &["faio", "fuzz-all-in-one"];
+/// 2026-11-27 复核：这里不留"以后可能叫的名字"——没有 `[[bin]]`、没有安装脚本
+/// 创造的名字一旦写进来，就再没人敢删（`fuzz-all-in-one` 已按此移除）。
+/// 真加了安装期软链时，把名字加到这里，并补一条单测。
+pub const BINARY_NAMES: &[&str] = &["faio"];
 
 /// `comm`（内核会截断到 15 字符）或可执行文件名是否属于本工具。
 ///
@@ -57,7 +58,6 @@ mod tests {
         assert!(exe_name_is_ours("faio-cli"));
         // 自调用快照与临时副本
         assert!(exe_name_is_ours("faio.tmp.1234"));
-        assert!(exe_name_is_ours("fuzz-all-in-one"));
     }
 
     #[test]

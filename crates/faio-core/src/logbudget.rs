@@ -15,7 +15,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
 
 pub const DEFAULT_SOFT_CAP: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_HEAD: u64 = 8 * 1024 * 1024;
@@ -223,7 +222,6 @@ pub struct LogMeter {
     caps: LogCaps,
     stream: String,
     tier: LogTier,
-    started: Instant,
     /// 逻辑时钟（秒）：由 `feed_at` 的 `now_secs` 提供。
     ///
     /// 为什么不用 `started.elapsed()`：`first_drop_secs` 是"输入时间轴上的第几秒降档"，
@@ -259,7 +257,6 @@ impl LogMeter {
             caps,
             stream: stream.to_string(),
             tier: LogTier::Verbatim,
-            started: Instant::now(),
             clock_secs: 0,
             bytes_total: 0,
             lines_total: 0,
@@ -342,7 +339,7 @@ impl LogMeter {
             self.evidence_block = false;
         }
         if (anchor.is_some() || continuation) && self.marker.len() < MAX_TRACKED {
-            let secs = self.started.elapsed().as_secs();
+            let secs = self.clock_secs;
             let e = self
                 .marker
                 .entry(key.clone())
@@ -350,7 +347,7 @@ impl LogMeter {
             e.0 += 1;
         }
         if self.templates.len() < MAX_TRACKED || self.templates.contains_key(&key) {
-            let secs = self.started.elapsed().as_secs();
+            let secs = self.clock_secs;
             let e = self.templates.entry(key).or_insert((0, secs));
             e.0 += 1;
         } else {

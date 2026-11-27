@@ -3356,31 +3356,44 @@ pub fn ensure_collision_tolerance(build_sh: &std::path::Path) -> bool {
     true
 }
 
-/// build.sh 是否**已经在自己的 build 目录上持锁**（与名字标记无关）。
+/// build.sh 是否**已经对 `.build.lock` 持锁**（与名字标记无关）。
 ///
-/// 幂等判据必须是结构：`exec <fd>>"<本 build 目录>/.build.lock"` + 有 `flock`。
+/// 判据是结构：`exec <fd>>"…/.build.lock"` + **同一个 fd** 上出现 `flock <fd>`。
 ///
 /// 为什么不能用名字标记（2026-11-27 改名教训）：标记是写在**磁盘脚本**里的字符串，
 /// 改名后旧 base 的 build.sh 里留着旧标记 → 只认新标记就二次注入 → 两个 `exec 9>`
 /// 指向同一个锁文件（第二次会先关掉旧 fd，锁瞬间释放），并且 mtime 变新会让
 /// `verify_build_artifacts` 判"库比脚本旧" → 白吃一次全量重建。
 ///
-/// 为什么不会误判：命中条件是"对**同一个** `.build.lock` 开过 fd 且调过 flock"，
-/// 用户自己锁 `/tmp/user.lock`、锁别的目录、或注释掉注入，都不命中。
-fn has_build_lock(text: &str, build_dir: &std::path::Path) -> bool {
-    let needle = format!("{}/.build.lock", build_dir.display());
-    let mut opened = false;
+/// 为什么**只认后缀 `.build.lock`、不认绝对路径**（2026-11-27 复核发现）：
+/// 把 base 复制/移动到别的目录是"封存原件、拿副本干活"的最自然做法，脚本里那行
+/// `exec 9>"/old/path/…/.build.lock"` 的绝对路径会失效 → 判"没锁" → 二次注入。
+/// 锁的语义是"这个脚本串行化了"，与本机路径无关。
+///
+/// 为什么要求 **fd 一致**：脚本里 `exec 9>"…/.build.lock"` 但 `flock 5` 锁的是别的
+/// 文件时，本目录其实没被保护；只看"出现过 flock"会误判成已锁 → k 路并发互删。
+fn has_build_lock(text: &str) -> bool {
+    let mut opened_fd: Option<String> = None;
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with('#') {
             continue; // 注释掉的注入、以及说明行都不算
         }
-        if !opened && t.starts_with("exec ") && line.contains(&needle) {
-            opened = true;
+        if opened_fd.is_none() && t.starts_with("exec ") && line.contains(".build.lock") {
+            // `exec 9>"…"` / `exec 9>>"…"` / `exec 9>…`：取 `exec ` 后的连续数字
+            let fd: String = t["exec ".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !fd.is_empty() {
+                opened_fd = Some(fd);
+            }
             continue;
         }
-        if opened && t.starts_with("flock") {
-            return true;
+        if let Some(fd) = &opened_fd {
+            if t.starts_with("flock") && t.split_whitespace().any(|tok| tok == fd.as_str()) {
+                return true;
+            }
         }
     }
     false
@@ -3403,15 +3416,14 @@ pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
     };
     /// 写进脚本的人读标记（**不参与幂等判定**，判定见 `has_build_lock`）。
     const MARK: &str = "FAIO_BUILD_LOCK";
-    // 锁文件落在脚本自己所在目录（build/），与 $0 无关
-    let lock_dir_path = build_sh
-        .parent()
-        .map(|d| d.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    if has_build_lock(&text, &lock_dir_path) {
-        return false; // 已注入（新脚本、改名前的脚本、用户自己锁的本目录都算）
+    if has_build_lock(&text) {
+        return false; // 已注入（新脚本、改名前的脚本、复制/移动过的旧 base、用户自己锁的本目录都算）
     }
-    let lock_dir = lock_dir_path.display().to_string();
+    // 锁文件落在脚本自己所在目录（build/），与 $0 无关
+    let lock_dir = build_sh
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| ".".to_string());
     let mut out = String::with_capacity(text.len() + 400);
     let mut injected = false;
     for line in text.lines() {
@@ -14873,7 +14885,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 结构判据的反向测试：用户自己锁**别的文件** → 必须照常注入。
+    /// 复核发现（2026-11-27）：**绝对路径会随 base 复制/移动失效** → 必须按
+    /// `.build.lock` 后缀认，否则"复制 base 再跑"会二次注入并触发全量重建。
+    #[test]
+    fn moved_base_lock_still_counts_as_locked() {
+        let dir = std::env::temp_dir().join(format!("fflock-moved{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        // 脚本里的路径指向一个已经不存在的旧 base（模拟复制/移动）
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -euo pipefail\n\
+             # FF_BUILD_LOCK 同一 build 目录只允许一个 build.sh 在跑（防并发互删）\n\
+             exec 9>\"/home/wlk/runs/old-base/src/build/.build.lock\" || true\n\
+             if command -v flock >/dev/null 2>&1; then\n\
+             \x20 flock -w 1800 9 || true\n\
+             fi\n",
+        )
+        .unwrap();
+        assert!(
+            !crate::orchestrator::ensure_build_lock(&sh),
+            "旧路径的锁块也必须被认成已锁（base 被复制/移动过）"
+        );
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert_eq!(out.matches(".build.lock").count(), 1, "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fd 不一致不算锁：`exec 9>….build.lock` 但 `flock 5` 锁的是别的文件。
+    #[test]
+    fn lock_on_another_fd_is_not_our_lock() {
+        let dir = std::env::temp_dir().join(format!("fflock-fd{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sh = dir.join("build.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\nset -eu\n\
+             exec 9>\"${BUILD_DIR}/.build.lock\"\n\
+             exec 5>/tmp/user.lock\n\
+             flock -w 60 5\n",
+        )
+        .unwrap();
+        assert!(
+            crate::orchestrator::ensure_build_lock(&sh),
+            "flock 锁的是 fd5，不是 fd9 → 必须注入"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 结构判据的反向测试：用户自己锁**别的文件** → 必须照常注入。    /// 结构判据的反向测试：用户自己锁**别的文件** → 必须照常注入。
     #[test]
     fn user_own_flock_on_other_file_is_not_our_lock() {
         let dir = std::env::temp_dir().join(format!("fflock-user{}", std::process::id()));
