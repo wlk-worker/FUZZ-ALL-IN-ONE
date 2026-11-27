@@ -1,5 +1,7 @@
 # RustFuzz：单机无人值守的模糊测试编排系统
 
+> 面向 **Rust 与 C/C++** 两种语言后端；项目最初为 Rust 而写，当前重心在 C/C++（Rust 后端仍在，未完成最新打磨，见 §3.4）。
+
 > 项目说明（v1，2026-11-27）
 >
 > 目标读者：需要向别人完整讲清"这个项目是什么、怎么实现、为什么这么做"的人。
@@ -10,7 +12,7 @@
 
 ## 1. 三分钟版：它是什么
 
-RustFuzz 是一个**跑在一台机器上、可以整夜无人值守**的模糊测试编排系统。给它一个开源库的源码目录，它会自己完成：
+RustFuzz 是一个**跑在一台机器上、可以整夜无人值守**的模糊测试编排系统。给它一个 **C/C++ 或 Rust 库**的源码目录，它会自己完成：
 
 1. **构建带插桩的库**（ASan + UBSan + 覆盖率），不要求这个库已经适配 libFuzzer；
 2. **生成 harness**（把库的公开入口接成 `LLVMFuzzerTestOneInput`），并**机械验收**它是不是真的在调用库、真的能被数据驱动；
@@ -23,6 +25,8 @@ RustFuzz 是一个**跑在一台机器上、可以整夜无人值守**的模糊�
 规模：8 个 Rust crate、约 **9.3 万行**代码、**121** 个源文件、**422** 个提交、**1079** 个测试、35 篇设计/验收文档。
 
 产物：`base/report.md`、`base/findings-report.md`、每一轮的 `rN/round_report.md`、`rN/crash_reports/*_triage.{json,md}`、`rN/state/lane_samples.jsonl`、以及可复现的 `crash-*` 输入。
+
+**语言范围**：本项目的第一个目标是 Rust（逐行复刻 Python 版 FuzzAgent 的状态机思想，见 `docs/rust-fuzzagent-spec.md`）；后来 C/C++ 成为主战场（构建系统更杂、harness 更容易造假、真实漏洞更多）。两种后端共享同一套编排核心，只在"工具工厂 + 提示词 + 构建/验收"三处不同。
 
 ---
 
@@ -134,6 +138,25 @@ ff-cli campaign --crate tcpreplay --src <源码> --base <运行目录> --lang c 
   state/                       # campaign 级状态
   report.md  findings-report.md
 ```
+
+### 3.4 两种语言后端：Rust 是初代，C/C++ 是当前重点
+
+语言差异被收敛到两个窄接口里（`ff-core`）：
+
+- `LanguageAdapter`：检测项目、构建命令、实例命令、覆盖率命令、日志解析；
+- `HarnessShape`（dyn-safe 的窄口）：判定 harness 形态、把 body 包成完整源码、编译校验、期望的产物形态。
+
+两者都有 **fail-closed 默认实现**：没显式实现的语言会被 gate 判 `MissingEntry`，而不是被当成"可准入"放行。
+
+| | Rust 后端（初代） | C/C++ 后端（当前重点） |
+|---|---|---|
+| 构建 | `cargo +nightly fuzz build --sanitizer=address`，产物在 `fuzz/target/.../release/` | Builder 写 `build/build.sh` + `facts.json`，clang 静态库 + libFuzzer 链接 |
+| harness | agent 写 body，工具注入入口；统一 `arbitrary` 输入协议 | agent 写完整 `harness_XXXX.c`；`/* CONTRACT v1 */` 行号校验 + 三条自检 |
+| 语言工具 | `tool_rust`（`compile_and_check_harness` 等） | `c_tool`（同样名字，实现不同） |
+| 编排核心 | 完全相同：Stage / gate / campaign_set / coverage / evidence / 预算 / 日志 | 相同 |
+| 状态 | 可用，工程与测试在位；**未随最新 C 专项机制完全对齐** | 当前主线，最新机制（日志封顶、build 回炉、CONTRACT、伪造 struct 检测）都先在这里落地 |
+
+历史与现状：`docs/rust-fuzzagent-spec.md` 是"把 Python FuzzAgent 原样搬到 Rust"的规格；C/C++ 是后来加的第二语言，因为真实需求集中在"没有现成 harness 的大型 C 库"。**这也是为什么当前文档、事故修复和真实证据几乎都是 C/C++ 的——不代表 Rust 被移除，而是 Rust 这一侧还没做最后一轮完善。**
 
 ---
 
@@ -328,6 +351,7 @@ FF_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
 | 日志上限 | 同目标切片写了 99.4 GB stderr → 落盘 16.0 MB；正常日志 13 MB/3.4 MB 逐字节保留 |
 | vim（早前） | 391M execs，发现 libvterm 两处 ASan（stack-use-after-scope、stack-buffer-overflow）、一处 NULL deref、一处 UBSan |
 | gpac（早前） | 多个轮次，日志刷屏的早期形态（3.3 GB/2.6 GB），促成了本次日志上限 |
+| Rust 后端（早前） | 工具链与回放测试在位（`tool_rust`、`replay` 的 smallvec 用例），但**近期没有完整的 Rust campaign 结果**；这是当前未完善的部分 |
 
 ---
 
@@ -352,18 +376,20 @@ FF_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
 - **"为什么用 LLM？"** 因为每个库的构建系统和入口都不一样，模板覆盖不了；LLM 做"读源码 + 写适配层"的泛化，代码做机械验收。
 - **"LLM 写错怎么办？"** 编译门、CONTRACT 门、三条自检、伪造 struct 检测、5 步重试；错了会被挡在 campaign 之前，不会污染"没崩溃"的结论。
 - **"怎么避免误报？"** 三次重放 + 归因（报告位置必须在库内且不是 harness 文件）+ 同一站点去重；归因不确定的进 suspected，不静默丢。
+- **"只做 C/C++ 吗？"** 不是。最初就是为 Rust 写的（`docs/rust-fuzzagent-spec.md` 是 Python FuzzAgent 的逐行复刻），后来 C/C++ 成为主战场；两条后端共享同一套编排核心，Rust 侧还在补最新机制。
 - **"能无人值守吗？"** 能：单实例锁、心跳看门狗、token 预算、日志封顶、失败归档、可续跑；真实跑过整夜。
 
 ---
 
 ## 10. 局限与下一步
 
-1. **harness 质量仍依赖 LLM**：机械门能挡住"假 harness"，但挡不住"能跑但打不深"；覆盖率 guidance 是主要补偿手段。
-2. **覆盖率 guidance 可能为零**：本轮 tcpreplay 连续两轮 `coverage_degraded_zero_guidance`，说明"覆盖率→guidance"的链路在大型 C 项目上还不稳定（下一轮会继续修）。
-3. **归因仍是启发式**：`library-contract` 的判据是"报告位置在库内"；更深的"是不是合法 API 序列"仍要人工复核。
-4. **性能影响未实测**：日志管道的 A/B exec/s 差（目标 ≤2%）还没有在真实目标上量；fork=4 的端到端也还没在新 sink 下跑过一片。
-5. **磁盘预算与文档不一致**：代码轮级 1.5 GiB，`docs/disk-budget-wsl2.md` 仍写 512 MiB/轮；需要一次性对齐。
-6. **24 片配置的轮预算上界**仍需要一条闭合测试（当前只有准入收窄 + finalize 记账）。
+1. **Rust 后端未完善**：Rust 是初代目标（规格在 `docs/rust-fuzzagent-spec.md`），但最新的 C 专项机制（日志写端封顶、build 失败回炉、CONTRACT 行号校验、伪造 struct 检测）还没有在 Rust 路径上逐条验证；Rust 的 coverage/guidance 链路也还没按 C 的强度打磨。
+2. **harness 质量仍依赖 LLM**：机械门能挡住"假 harness"，但挡不住"能跑但打不深"；覆盖率 guidance 是主要补偿手段。
+3. **覆盖率 guidance 可能为零**：本轮 tcpreplay 连续两轮 `coverage_degraded_zero_guidance`，说明"覆盖率→guidance"的链路在大型 C 项目上还不稳定（下一轮会继续修）。
+4. **归因仍是启发式**：`library-contract` 的判据是"报告位置在库内"；更深的"是不是合法 API 序列"仍要人工复核。
+5. **性能影响未实测**：日志管道的 A/B exec/s 差（目标 ≤2%）还没有在真实目标上量；fork=4 的端到端也还没在新 sink 下跑过一片。
+6. **磁盘预算与文档不一致**：代码轮级 1.5 GiB，`docs/disk-budget-wsl2.md` 仍写 512 MiB/轮；需要一次性对齐。
+7. **24 片配置的轮预算上界**仍需要一条闭合测试（当前只有准入收窄 + finalize 记账）。
 
 ---
 
@@ -382,6 +408,10 @@ FF_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
 | 覆盖率 | `crates/ff-cov/` |
 | 归因/报告 | `crates/ff-cli/src/findings_cmd.rs`、`crates/ff-agents/src/triage.rs` |
 | 磁盘预算 | `docs/disk-budget-wsl2.md`（部分待更新） |
+| Rust 规格（初代目标） | `docs/rust-fuzzagent-spec.md` |
+| 语言接缝 | `crates/ff-core/src/traits.rs`、`crates/ff-agents/src/lang.rs` |
+| Rust 工具 | `crates/ff-agents/src/tool_rust.rs` |
+| C/C++ 工具 | `crates/ff-agents/src/c_lang.rs`、`c_tool.rs` |
 | C/C++ 方案 | `docs/2026-11-13-c-cpp-plan-synthesis.md` |
 | 系统总览（旧） | `docs/README-system.md` |
 
