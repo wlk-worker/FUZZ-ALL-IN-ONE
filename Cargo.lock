@@ -291,12 +291,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-agents"
+name = "faio-agents"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "ff-core",
- "ff-cov",
+ "faio-core",
+ "faio-cov",
  "serde",
  "serde_json",
  "sha2",
@@ -305,17 +305,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-cli"
+name = "faio-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
- "ff-agents",
- "ff-core",
- "ff-cov",
- "ff-exec",
- "ff-llm",
- "ff-store",
+ "faio-agents",
+ "faio-core",
+ "faio-cov",
+ "faio-exec",
+ "faio-llm",
+ "faio-store",
  "serde",
  "serde_json",
  "sha2",
@@ -325,7 +325,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-core"
+name = "faio-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -336,10 +336,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-cov"
+name = "faio-cov"
 version = "0.1.0"
 dependencies = [
- "ff-core",
+ "faio-core",
  "serde",
  "serde_json",
  "thiserror",
@@ -347,10 +347,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-exec"
+name = "faio-exec"
 version = "0.1.0"
 dependencies = [
- "ff-core",
+ "faio-core",
  "hex",
  "libc",
  "serde",
@@ -361,11 +361,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-llm"
+name = "faio-llm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "ff-core",
+ "faio-core",
  "hex",
  "reqwest",
  "serde",
@@ -377,11 +377,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-store"
+name = "faio-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "ff-core",
+ "faio-core",
  "hex",
  "serde",
  "serde_json",
@@ -391,15 +391,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "ff-testkit"
+name = "faio-testkit"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "ff-core",
- "ff-cov",
- "ff-exec",
- "ff-llm",
- "ff-store",
+ "faio-core",
+ "faio-cov",
+ "faio-exec",
+ "faio-llm",
+ "faio-store",
  "serde_json",
  "tokio",
 ]

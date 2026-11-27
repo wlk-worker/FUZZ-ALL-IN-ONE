@@ -1,0 +1,22 @@
+[package]
+name = "faio-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 只依赖 faio-core 的契约（trait + 类型）与通用库。
+# store/exec/cov/llm 的具体实现由集成层注入，本 crate 不 import 它们的类型，
+# 因此这里不声明对它们的依赖（避免编译期被并行开发的实现绑死）。
+[dependencies]
+faio-core.workspace = true
+# 方向有效性判定需要 CoverageProfile / BranchCov（faio-cov 只依赖 faio-core，无循环）。
+faio-cov.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

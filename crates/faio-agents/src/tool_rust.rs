@@ -1,0 +1,1713 @@
+//! Rust 专用工具：编译 harness、跑 campaign、观察状态、落 guidance。
+//!
+//! 这些工具是 FuzzAgent 里 `compile_and_check_harness` / `run_fuzz_target` /
+//! `observe_current_states` / `generate_coverage_guidance_report` 的 Rust 版。
+//!
+//! 约定：
+//! - agent 只能在 `harnesses/` 里写源码；把源码搬进 `fuzz/fuzz_targets/`、
+//!   注册 `[[bin]]`、编译，全部由**工具**做。这样 agent 的写入面被白名单钉死。
+//! - 编译/运行失败不是 panic：失败输出作为 `Err(ToolError)` 回灌，session 负责记账。
+//! - 工具自己写 `fuzzers/fuzzer_<id>/run.json`，这是"本轮到底跑了什么"的唯一凭据。
+
+use crate::tool::{str_arg, FileSandbox, ShellSpec, Tool, ToolError, ToolRegistry};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::tool::CommandRunner;
+
+/// 编译超时（FuzzAgent 1200s）。
+pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(1200);
+/// 跑 fuzz 的超时基准（FuzzAgent 3900s）。
+pub const FUZZ_TIMEOUT: Duration = Duration::from_secs(3900);
+/// 编译失败时回灌的输出行数。
+const COMPILE_DIAG_LINES: usize = 80;
+
+fn safe_id(raw: &str) -> Result<String, ToolError> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(ToolError::new("harness_id 不能为空"));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ToolError::new(format!(
+            "harness_id 只能含字母数字下划线和短横线，收到 `{id}`"
+        )));
+    }
+    Ok(id.to_string())
+}
+
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
+/// `harnesses/harness_<id>.rs` 是否存在。
+pub fn harness_source_path(sb: &FileSandbox, id: &str) -> PathBuf {
+    sb.out_root().join("harnesses").join(format!("harness_{id}.rs"))
+}
+
+/// fuzz 目标的二进制路径（cargo fuzz 的固定布局）。
+fn target_binary(sb: &FileSandbox, id: &str) -> PathBuf {
+    sb.src_root()
+        .join("fuzz/target/x86_64-unknown-linux-gnu/release")
+        .join(format!("harness_{id}"))
+}
+
+// ---------------------------------------------------------------------------
+// compile_and_check_harness
+// ---------------------------------------------------------------------------
+
+pub struct CompileHarnessTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl CompileHarnessTool {
+    pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { sb, runner }
+    }
+}
+
+/// 把 `[[bin]]` 注册进 fuzz 的 Cargo.toml（幂等）。
+pub fn register_bin(manifest: &str, id: &str) -> String {
+    let needle = format!("name = \"harness_{id}\"");
+    if manifest.contains(&needle) {
+        return manifest.to_string();
+    }
+    let mut out = manifest.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\n[[bin]]\nname = \"harness_{id}\"\npath = \"fuzz_targets/harness_{id}.rs\"\ntest = false\ndoc = false\n"
+    ));
+    out
+}
+
+/// `FAIO_OVERFLOW_CHECKS=1` 时在 `fuzz/Cargo.toml` 打开 `[profile.release] overflow-checks`。
+///
+/// 为什么需要它：harness 用 `cargo fuzz build`（release），Rust 的整数溢出在 release
+/// 默认**回绕**而不是 panic；只有打开 overflow-checks，溢出才是可机械判定的崩溃
+/// （对标 UBSan 的 integer-overflow）。这决定 `image.rs:373`、`lex.rs:380` 这类
+/// candidate 能不能进证据链——是产品口径选择，不是代码 bug。
+pub fn overflow_checks_enabled(raw: Option<&str>) -> bool {
+    let Some(v) = raw else { return false };
+    let v = v.trim();
+    !(v.is_empty()
+        || v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off"))
+}
+
+/// 幂等地把 `overflow-checks = true` 写进 `[profile.release]`。
+pub fn ensure_overflow_checks(manifest: &str) -> String {
+    // 已有显式设置（true 或 false）就尊重它：重复插入同名键会让 TOML 解析失败。
+    if manifest
+        .lines()
+        .any(|l| l.trim().starts_with("overflow-checks"))
+    {
+        return manifest.to_string();
+    }
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in manifest.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && line.trim() == "[profile.release]" {
+            out.push_str("overflow-checks = true\n");
+            inserted = true;
+        }
+    }
+    if !inserted {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("\n[profile.release]\noverflow-checks = true\n");
+    }
+    out
+}
+
+/// 保证 `fuzz/Cargo.toml` 里有 `arbitrary` 依赖。
+///
+/// 统一输入协议用 Rust Fuzzing Authority 的 `arbitrary`（cargo-fuzz 生态标准），
+/// 不自己发明帧格式；`libfuzzer-sys` 本身也依赖它。
+pub fn ensure_arbitrary_dep(manifest: &str) -> String {
+    let has = manifest.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("arbitrary") && t.contains('=')
+    });
+    if has {
+        return manifest.to_string();
+    }
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in manifest.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && line.trim() == "[dependencies]" {
+            out.push_str("arbitrary = { version = \"1\", features = [\"derive\"] }\n");
+            inserted = true;
+        }
+    }
+    if !inserted {
+        out.push_str("\n[dependencies]\narbitrary = { version = \"1\", features = [\"derive\"] }\n");
+    }
+    out
+}
+
+/// 源码形态（第 2 步 wrapper 协议的单一判据）。
+///
+/// 定义在 `faio_core::traits`——`gate` 与 `orchestrator` 要按它分流，换语言时
+/// 不应该改这两个模块。这里是 re-export，保持既有调用方（`crate::tool_rust::SourceShape`）可用。
+pub use faio_core::SourceShape;
+
+/// 判断 harness 源码属于哪种形态（去注释/字符串后判定，防注释绕过）。
+pub fn detect_shape(source: &str) -> SourceShape {
+    let stripped = crate::gate::strip_comments_and_strings(source);
+    if stripped.contains("fuzz_target!") {
+        return SourceShape::LegacyFuzzTarget;
+    }
+    if stripped.contains("fn harness") && stripped.contains("Unstructured") {
+        return SourceShape::Body;
+    }
+    SourceShape::MissingEntry
+}
+
+/// 工具生成的入口层：agent 拿不到 `data`，`Unstructured` 由函数签名强制。
+///
+/// 这是第 2 步的核心：协议正确性不再靠字符串检查，而靠**类型系统**——
+/// body 里写 `data[i]` 根本编译不过（`data` 不在作用域里）。
+pub fn wrap_body(body: &str) -> String {
+    format!(
+        "#![no_main]\n// 本文件由 ff 工具根据 harnesses/ 下的 body 生成；agent 不写这一层。\n\
+         use libfuzzer_sys::fuzz_target;\n\n\
+         /// 统一输入协议 v1：每 3 字节一条记录（op, a, b），不足 3 字节的尾部忽略。\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct Op {{\n    pub code: u8,\n    pub a: u8,\n    pub b: u8,\n}}\n\n\
+         pub fn next_op(u: &mut arbitrary::Unstructured<'_>) -> Option<Op> {{\n    \
+         if u.len() < 3 {{\n        return None;\n    }}\n    \
+         let rec: [u8; 3] = u.arbitrary().ok()?;\n    \
+         Some(Op {{ code: rec[0], a: rec[1], b: rec[2] }})\n}}\n\n\
+         {body}\n\n\
+         fuzz_target!(|data: &[u8]| {{\n    \
+         let mut u = arbitrary::Unstructured::new(data);\n    \
+         harness(&mut u);\n}});\n"
+    )
+}
+
+/// 工具根据 body 形态应写出的 compiled 副本（gate 与 compile sweep 共用同一口径）。
+///
+/// gate 判断"编译源 == 工具生成物"；sweep 判断"二进制是否新鲜"时也必须用同一口径，
+/// 否则 agent 自己写 `build.sh` 覆写 `fuzz/fuzz_targets/` 后，mtime 会让它永远不被纠正。
+pub fn expected_compiled(source_text: &str) -> Option<String> {
+    match detect_shape(source_text) {
+        SourceShape::Body => Some(wrap_body(source_text)),
+        SourceShape::LegacyFuzzTarget => Some(source_text.to_string()),
+        SourceShape::MissingEntry => None,
+    }
+}
+
+/// compiled 副本是否等于工具生成物（防止旁路写者用语义不同的 wrapper 冒充）。
+pub fn compiled_source_matches(src_root: &Path, id: &str, source_text: &str) -> bool {
+    let Some(expected) = expected_compiled(source_text) else {
+        return false;
+    };
+    let path = src_root
+        .join("fuzz/fuzz_targets")
+        .join(format!("harness_{id}.rs"));
+    std::fs::read(&path)
+        .map(|bytes| bytes == expected.as_bytes())
+        .unwrap_or(false)
+}
+
+/// 是否使用了工具提供的 canonical 记录解码器（`next_op`）。
+///
+/// 只有 canonical body 才允许吃共享种子/共享 corpus；否则跨协议污染。
+pub fn is_canonical_body(source: &str) -> bool {
+    detect_shape(source) == SourceShape::Body
+        && crate::gate::strip_comments_and_strings(source).contains("next_op(")
+}
+
+/// 形态不合格时回灌给 agent 的契约（带最小示例，避免只报“找不到入口”）。
+pub fn body_contract() -> &'static str {
+    r#"harness 必须只写一个函数（工具会生成 fuzz_target! 入口），签名固定：
+
+pub fn harness(u: &mut arbitrary::Unstructured<'_>) {
+    // u 是任意字节：可能为空、可能不是 UTF-8、可能不是任何已知格式。
+    // 需要什么就自己从 u 里解码；目标要 &[u8] 就把整段交给它。
+}
+
+不要写 `fuzz_target!`、`#![no_main]`、`fn main` 或 `use libfuzzer_sys`；
+不要用 `data[i]`——入口层由工具生成，body 里没有 `data`。
+工具提供的 `next_op` 只是可选的 3 字节 helper，用不用由你决定。"#
+}
+
+/// 并发 harness 会话会同时 read-modify-write `fuzz/Cargo.toml`；
+/// 用 `<manifest>.lock` 做互斥，避免 lost-update 丢 `[[bin]]`（M6）。
+struct ManifestLock {
+    path: std::path::PathBuf,
+}
+
+impl ManifestLock {
+    fn acquire(manifest: &std::path::Path) -> Self {
+        let path = manifest.with_extension("toml.lock");
+        for _ in 0..250 {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(_) => return Self { path },
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        tracing::warn!(lock = %path.display(), "manifest 锁等待超时：继续写（可能并发冲突）");
+        Self { path }
+    }
+}
+
+impl Drop for ManifestLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[async_trait]
+impl Tool for CompileHarnessTool {
+    fn name(&self) -> &'static str {
+        "compile_and_check_harness"
+    }
+
+    fn description(&self) -> &str {
+        "把一个 harness 编译成可 fuzz 的二进制。工具自动把 harnesses/harness_<id>.rs \
+         拷进 fuzz/fuzz_targets/、注册 [[bin]]，再跑 `cargo +nightly fuzz build`（ASan）。\
+         编译失败会回传编译器诊断。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "harness_id": { "type": "string", "description": "harness 编号，例如 0001" },
+                "sanitizer": { "type": "string", "description": "可选：address(默认) / none / memory" }
+            },
+            "required": ["harness_id"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let id = safe_id(&str_arg(args, "harness_id")?)?;
+        let sanitizer = args
+            .get("sanitizer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("address")
+            .to_string();
+
+        let source = harness_source_path(&self.sb, &id);
+        if !source.is_file() {
+            return Err(ToolError::new(format!(
+                "找不到 harness 源码 `{}`。先把它写进 harnesses/。",
+                source.display()
+            )));
+        }
+        let body = std::fs::read_to_string(&source)
+            .map_err(|e| ToolError::new(format!("读取 `{}` 失败: {e}", source.display())))?;
+
+        let fuzz_dir = self.sb.src_root().join("fuzz");
+        let manifest = fuzz_dir.join("Cargo.toml");
+        if !manifest.is_file() {
+            return Err(ToolError::new(format!(
+                "源码树里没有 fuzz bundle（缺 `{}`）。若走 faio campaign，工具会自动 bootstrap；\
+                 若直接调试，请先在源码树执行 `cargo +nightly fuzz init`。",
+                manifest.display()
+            )));
+        }
+        let target = fuzz_dir.join("fuzz_targets").join(format!("harness_{id}.rs"));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::new(format!("建目录失败: {e}")))?;
+        }
+        let shape = detect_shape(&body);
+        let compiled = match shape {
+            SourceShape::Body => wrap_body(&body),
+            SourceShape::LegacyFuzzTarget => {
+                if !body.contains("Unstructured") {
+                    return Err(ToolError::new(
+                        "旧写法 harness 也必须使用 `arbitrary::Unstructured` 解码；建议改成 body 形态（只写 `pub fn harness(&mut Unstructured)`）。",
+                    ));
+                }
+                body.clone()
+            }
+            SourceShape::MissingEntry => {
+                return Err(ToolError::new(body_contract()));
+            }
+        };
+        std::fs::write(&target, compiled.as_bytes())
+            .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", target.display())))?;
+
+        let _lock = ManifestLock::acquire(&manifest);
+        let manifest_text = std::fs::read_to_string(&manifest)
+            .map_err(|e| ToolError::new(format!("读 Cargo.toml 失败: {e}")))?;
+        let with_arb = ensure_arbitrary_dep(&manifest_text);
+        let overflow = overflow_checks_enabled(std::env::var("FAIO_OVERFLOW_CHECKS").ok().as_deref());
+        let with_overflow = if overflow {
+            ensure_overflow_checks(&with_arb)
+        } else {
+            with_arb
+        };
+        let patched = register_bin(&with_overflow, &id);
+        if patched != manifest_text {
+            std::fs::write(&manifest, patched.as_bytes())
+                .map_err(|e| ToolError::new(format!("更新 Cargo.toml 失败: {e}")))?;
+        }
+
+        // 删旧二进制：cargo 指纹若判定"无变化"会直接 Finished，
+        // 那样我们会把上一轮的二进制当成本轮产物（实测踩过：run.json 记了旧二进制的结果）。
+        let stale = target_binary(&self.sb, &id);
+        if stale.exists() {
+            let _ = std::fs::remove_file(&stale);
+        }
+        let out = self
+            .runner
+            .run(&ShellSpec {
+                command: format!(
+                    "cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}"
+                ),
+                cwd: fuzz_dir.clone(),
+                timeout: COMPILE_TIMEOUT,
+            })
+            .await
+            .map_err(ToolError::new)?;
+
+        if !out.success() {
+            let diag = tail_lines(
+                &format!("{}\n{}", out.stdout, out.stderr),
+                COMPILE_DIAG_LINES,
+            );
+            return Err(ToolError::new(format!(
+                "编译失败（exit={}，timed_out={}）：\n{}",
+                out.status, out.timed_out, diag
+            )));
+        }
+        // 编译返回 0 不等于真的重建了：cargo 可能因为指纹没变而直接 Finished。
+        // 先删旧二进制再编译（保证不会拿到上一轮的产物），再校验产物比源码新。
+        let bin = target_binary(&self.sb, &id);
+        let target_mtime = std::fs::metadata(&target)
+            .and_then(|m| m.modified())
+            .map_err(|e| ToolError::new(format!("读源码时间失败: {e}")))?;
+        let bin_mtime = std::fs::metadata(&bin)
+            .and_then(|m| m.modified())
+            .map_err(|e| ToolError::new(format!("编译返回 0 但没有二进制 `{}`（stale build）: {e}", bin.display())))?;
+        if bin_mtime < target_mtime {
+            return Err(ToolError::new(format!(
+                "编译返回 0 但二进制 `{}` 比源码旧：cargo 没有真正重建，拒绝把旧二进制当成新产物。",
+                bin.display()
+            )));
+        }
+        let sha = sha256_file(&bin).unwrap_or_default();
+        Ok(format!(
+            "编译通过：harness_{id}（sanitizer={sanitizer}，{}ms，sha256={}）\n源码已搬到 `{}`，`[[bin]]` 已注册。",
+            out.elapsed_ms,
+            if sha.is_empty() { "<读取失败>".to_string() } else { sha },
+            target.display()
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run_fuzz_target
+// ---------------------------------------------------------------------------
+
+/// 一次 campaign 的统计。写进 run.json，也是归因的凭据。
+///
+/// **三态**（审计裁决要求）：`stats_present=false` 表示进程在打印汇总之前就退出了
+/// （崩溃 / 超时 / 被杀）。此时 execs / coverage / features 写 `null`，**不能写 0**——
+/// `0` 是"测到零"，`null` 是"没测到"，机器读 run.json 时必须能区分。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CampaignReport {
+    pub harness_id: String,
+    pub stats_present: bool,
+    pub execs: Option<u64>,
+    pub coverage: Option<u64>,
+    pub features: Option<u64>,
+    pub corpus_files: u64,
+    pub crashes: u64,
+    pub elapsed_s: u64,
+    pub timed_out: bool,
+    pub exit: i32,
+    pub binary_sha256: Option<String>,
+}
+
+impl CampaignReport {
+    pub fn render(&self) -> String {
+        fn n(v: Option<u64>) -> String {
+            match v {
+                Some(x) => x.to_string(),
+                None => "未测量".to_string(),
+            }
+        }
+        format!(
+            "harness_{} 跑完：execs={} cov={} ft={} corpus={} crashes={} exit={} 用时={}s{}{}",
+            self.harness_id,
+            n(self.execs),
+            n(self.coverage),
+            n(self.features),
+            self.corpus_files,
+            self.crashes,
+            self.exit,
+            self.elapsed_s,
+            if self.timed_out { "（超时被杀）" } else { "" },
+            if self.stats_present {
+                ""
+            } else {
+                "（汇总未输出：进程提前退出，统计记为 null 而不是 0）"
+            }
+        )
+    }
+}
+
+// 解析实现统一在 faio-core::fuzzlog（M9）；这里只保留对外类型与薄包装。
+pub use faio_core::fuzzlog::FinalStats;
+
+/// 从 libFuzzer 输出里解析汇总。解析不到返回全 `None`，**不猜、不补 0**。
+pub fn parse_final_stats(output: &str) -> FinalStats {
+    faio_core::fuzzlog::final_stats(output)
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&bytes);
+    Some(hex_encode(&hasher.finalize()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub struct RunFuzzTargetTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl RunFuzzTargetTool {
+    pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { sb, runner }
+    }
+}
+
+fn count_ext_local(dir: &Path, ext: &str) -> usize {
+    match std::fs::read_dir(dir) {
+        Ok(it) => it
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x == ext).unwrap_or(false))
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+fn count_campaigns_local(out_root: &Path) -> usize {
+    match std::fs::read_dir(out_root.join("fuzzers")) {
+        Ok(it) => it
+            .flatten()
+            .filter(|e| e.path().join("run.json").is_file())
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+fn count_files(dir: &Path) -> u64 {
+    match std::fs::read_dir(dir) {
+        Ok(it) => it.flatten().filter(|e| e.path().is_file()).count() as u64,
+        Err(_) => 0,
+    }
+}
+
+#[async_trait]
+impl Tool for RunFuzzTargetTool {
+    fn name(&self) -> &'static str {
+        "run_fuzz_target"
+    }
+
+    fn description(&self) -> &str {
+        "对一个已编译的 harness 起 libFuzzer campaign。工具负责语料目录、artifact 目录、\
+         超时与统计落盘（fuzzers/fuzzer_<id>/run.json）。不要绕过它直接起 fuzzer。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "harness_id": { "type": "string", "description": "harness 编号" },
+                "max_total_time_s": { "type": "integer", "description": "可选：本轮跑多少秒，默认 120" }
+            },
+            "required": ["harness_id"]
+        })
+    }
+
+    fn mutates_files(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let id = safe_id(&str_arg(args, "harness_id")?)?;
+        let budget = args
+            .get("max_total_time_s")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120)
+            .max(1);
+
+        // 只允许跑本流水线的 harness：源码必须存在（防止模型自己 bash 编一个野靶来跑）
+        let source = harness_source_path(&self.sb, &id);
+        if !source.is_file() {
+            return Err(ToolError::new(format!(
+                "没有 `harnesses/harness_{id}.rs`，不允许跑这个 target。\
+                 必须用本流水线编译出来的 harness（先 write_file + compile_and_check_harness）。"
+            )));
+        }
+        let bin = target_binary(&self.sb, &id);
+        if !bin.is_file() {
+            return Err(ToolError::new(format!(
+                "找不到已编译的 `{}`。先调用 compile_and_check_harness。",
+                bin.display()
+            )));
+        }
+
+        // 证据完整性：二进制必须比源码新。旧二进制会把上一轮的结果算到这一轮头上。
+        let src_mtime = std::fs::metadata(&source)
+            .and_then(|m| m.modified())
+            .map_err(|e| ToolError::new(format!("读 harness 源码时间失败: {e}")))?;
+        let bin_mtime = std::fs::metadata(&bin)
+            .and_then(|m| m.modified())
+            .map_err(|e| ToolError::new(format!("读二进制时间失败: {e}")))?;
+        if bin_mtime < src_mtime {
+            return Err(ToolError::new(format!(
+                "拒绝运行：二进制 `{}` 比 harness 源码旧（源码改了但没重新编译）。\
+                 先把 compile_and_check_harness 再跑一遍。",
+                bin.display()
+            )));
+        }
+
+        let work = self.sb.out_root().join("fuzzers").join(format!("fuzzer_{id}"));
+        let corpus = work.join("fuzzing_corpus");
+        let artifacts = work.join("crashes");
+        let logs = work.join("logs");
+        for d in [&corpus, &artifacts, &logs] {
+            std::fs::create_dir_all(d)
+                .map_err(|e| ToolError::new(format!("建目录 `{}` 失败: {e}", d.display())))?;
+        }
+
+        let binary_sha256 = sha256_file(&bin);
+        let started = SystemTime::now();
+        let out = self
+            .runner
+            .run(&ShellSpec {
+                command: format!(
+                    "{} -max_total_time={} -print_final_stats=1 -artifact_prefix={}/ {}",
+                    bin.display(),
+                    budget,
+                    artifacts.display(),
+                    corpus.display()
+                ),
+                cwd: self.sb.src_root().join("fuzz"),
+                timeout: Duration::from_secs(budget + 300).min(FUZZ_TIMEOUT),
+            })
+            .await
+            .map_err(ToolError::new)?;
+
+        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        // 崩溃早退时 libFuzzer 不会打印汇总 → 全部记为 None（未测量），不是 0。
+        let stats = parse_final_stats(&combined);
+        let crashes = count_files(&artifacts);
+        let elapsed = stats
+            .elapsed_s
+            .unwrap_or_else(|| started.elapsed().map(|d| d.as_secs()).unwrap_or(0));
+
+        let report = CampaignReport {
+            harness_id: id.clone(),
+            stats_present: stats.present(),
+            execs: stats.execs,
+            coverage: stats.coverage,
+            features: stats.features,
+            corpus_files: count_files(&corpus),
+            crashes,
+            elapsed_s: elapsed,
+            timed_out: out.timed_out,
+            exit: out.status,
+            binary_sha256: binary_sha256.clone(),
+        };
+
+        let json_path = work.join("run.json");
+        let payload = json!({
+            "harness_id": report.harness_id,
+            // present / missing：机器读这个字段决定能不能用 execs/coverage 做归因
+            "stats": if report.stats_present { "present" } else { "missing" },
+            "execs": report.execs,
+            "coverage": report.coverage,
+            "features": report.features,
+            "corpus_files": report.corpus_files,
+            "crashes": report.crashes,
+            "elapsed_s": report.elapsed_s,
+            "timed_out": report.timed_out,
+            "exit": report.exit,
+            "binary_sha256": report.binary_sha256,
+            "logged_at": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        });
+        std::fs::write(&json_path, serde_json::to_vec_pretty(&payload).unwrap_or_default())
+            .map_err(|e| ToolError::new(format!("写 run.json 失败: {e}")))?;
+        // 崩溃早退时 elapsed 可能为 0，日志名带 exit 码以免互相覆盖
+        let _ = std::fs::write(
+            logs.join(format!("campaign_exit{}_{elapsed}s.log", report.exit)),
+            combined.as_bytes(),
+        );
+
+        let head = tail_lines(&combined, 12);
+        Ok(format!(
+            "{}\n统计已落到 `{}`。\n最后 12 行输出：\n{}",
+            report.render(),
+            json_path.display(),
+            head
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// observe_current_states（Manager 专用）
+// ---------------------------------------------------------------------------
+
+pub struct ObserveStatesTool {
+    sb: FileSandbox,
+}
+
+impl ObserveStatesTool {
+    pub fn new(sb: FileSandbox) -> Self {
+        Self { sb }
+    }
+
+    /// 结构化状态：这是 Manager 没有 bash 之后唯一的"眼睛"，必须覆盖
+    /// build / harness / campaign(跑没跑、崩没崩) / crash 数 / 覆盖快照 / guidance。
+    fn status_summary(&self) -> String {
+        let root = self.sb.out_root();
+        let build_dir = root.join("build");
+        let build_files = count_files(&build_dir);
+        let build_script = build_dir.join("build.sh").is_file();
+        // 只认 .rs 会让 C/C++ 项目里 Manager 永远看到 harnesses: []，从而反复重派 harness。
+        // lang::list_harnesses 同时认 .rs/.c/.cc/.cpp。
+        let mut harnesses: Vec<String> = crate::lang::list_harnesses(&root.join("harnesses"))
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .collect();
+        harnesses.sort();
+        let guidances: Vec<String> = list_names(&root.join("coverage_guidance"), "md", "");
+        let repairs: Vec<String> = list_names(&root.join("crash_reports"), "md", "repair_");
+
+        let mut campaigns = String::new();
+        let mut crash_total = 0u64;
+        if let Ok(it) = std::fs::read_dir(root.join("fuzzers")) {
+            let mut dirs: Vec<PathBuf> = it.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for dir in dirs {
+                let id = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let crashes = count_files(&dir.join("crashes"));
+                crash_total += crashes;
+                let (stats, cov, execs, exit) = match std::fs::read_to_string(dir.join("run.json")) {
+                    Ok(text) => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+                        (
+                            v.get("stats")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("unknown")
+                                .to_string(),
+                            show_num(&v, "coverage"),
+                            show_num(&v, "execs"),
+                            show_num(&v, "exit"),
+                        )
+                    }
+                    Err(_) => (
+                        "not-run".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                    ),
+                };
+                campaigns.push_str(&format!(
+                    "\n  - {id}: stats={stats} cov={cov} execs={execs} exit={exit} crashes={crashes}"
+                ));
+            }
+        }
+        if campaigns.is_empty() {
+            campaigns.push_str("\n  （还没有任何 campaign）");
+        }
+
+        // campaign-set 只写 attribution.md、不写每槽 run.json。
+        // 不读它的话，观察者会以为"本轮没跑过 campaign"（实测踩过：agent 自己纠正了陈旧状态）。
+        let attribution = root.join("attribution.md");
+        if attribution.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&attribution) {
+                let head: String = text.lines().take(14).collect::<Vec<_>>().join("\n");
+                campaigns.push_str(&format!(
+                    "\n  （来自 attribution.md，实时读取）\n{head}"
+                ));
+            }
+        }
+
+        format!(
+            "\n[结构化状态]\n\
+             build/: {build_files} 个文件{}；harnesses/: {:?}；guidance/: {:?}；repair 指令：{}\n\
+             campaigns:{campaigns}\n\
+             crash 文件合计：{crash_total}",
+            if build_script { "（含 build.sh）" } else { "（缺 build.sh）" },
+            harnesses,
+            guidances,
+            repairs.join(",")
+        )
+    }
+}
+
+fn show_num(v: &serde_json::Value, key: &str) -> String {
+    match v.get(key) {
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Null) => "null(未测量)".to_string(),
+        Some(other) => other.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn list_names(dir: &Path, ext: &str, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(ext) && name.starts_with(prefix) {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 目录树的紧凑渲染（最多两层的文件列表 + 大小）。
+pub fn render_tree(root: &Path) -> String {
+    let mut out = String::new();
+    let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
+    if let Ok(it) = std::fs::read_dir(root) {
+        for e in it.flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            }
+        }
+    }
+    for dir in dirs {
+        let mut files: Vec<(String, u64)> = Vec::new();
+        if let Ok(it) = std::fs::read_dir(&dir) {
+            for e in it.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    files.push((
+                        p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                        size,
+                    ));
+                }
+            }
+        }
+        files.sort();
+        let rel = dir
+            .strip_prefix(root)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| dir.display().to_string());
+        let label = if rel.is_empty() { ".".to_string() } else { rel };
+        out.push_str(&format!("\n[{label}/] {} 个文件", files.len()));
+        for (name, size) in files.iter().take(40) {
+            out.push_str(&format!("\n  {name} ({size}B)"));
+        }
+        if files.len() > 40 {
+            out.push_str(&format!("\n  …还有 {} 个", files.len() - 40));
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl Tool for ObserveStatesTool {
+    fn name(&self) -> &'static str {
+        "observe_current_states"
+    }
+
+    fn description(&self) -> &str {
+        "观察产物目录现状：每个目录有几个文件、最近一次 campaign 的统计。派活前后都该看。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    async fn invoke(&self, _args: &Value) -> Result<String, ToolError> {
+        let mut out = format!("产物根目录：{}", self.sb.out_root().display());
+        out.push_str(&self.status_summary());
+        out.push_str(&render_tree(self.sb.out_root()));
+
+        // 直接给结论，不要让模型自己去数
+        let n_harness = count_ext_local(&self.sb.out_root().join("harnesses"), "rs");
+        let n_campaign = count_campaigns_local(self.sb.out_root());
+        let n_guidance = count_ext_local(&self.sb.out_root().join("coverage_guidance"), "md");
+        let mut missing = Vec::new();
+        if n_harness == 0 {
+            missing.push("没有 harness 源码（派 harness）");
+        }
+        if n_campaign == 0 {
+            missing.push("没有跑过 campaign（派 executor）");
+        }
+        if n_guidance == 0 {
+            missing.push("没有 guidance 报告（派 coverage）");
+        }
+        out.push_str(&format!(
+            "\n\n[本轮缺口] harnesses={n_harness} campaigns={n_campaign} guidances={n_guidance} → {}",
+            if missing.is_empty() {
+                "三项都齐了".to_string()
+            } else {
+                missing.join("；")
+            }
+        ));
+        // 最近的 campaign 统计
+        let mut runs: Vec<PathBuf> = Vec::new();
+        let fuzzers = self.sb.out_root().join("fuzzers");
+        if let Ok(it) = std::fs::read_dir(&fuzzers) {
+            for e in it.flatten() {
+                let p = e.path().join("run.json");
+                if p.is_file() {
+                    runs.push(p);
+                }
+            }
+        }
+        runs.sort();
+        for p in runs.iter().rev().take(3) {
+            if let Ok(text) = std::fs::read_to_string(p) {
+                out.push_str(&format!("\n\n最近 campaign `{}`：\n{}", p.display(), text));
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// generate_coverage_guidance_report（CoverageAnalyzer 专用）
+// ---------------------------------------------------------------------------
+
+pub struct GuidanceReportTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl GuidanceReportTool {
+    pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { sb, runner }
+    }
+}
+
+/// guidance 里的一条"可复核断言"：某个具体输入会 / 不会让这个 harness 崩。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceClaim {
+    pub bytes: Vec<u8>,
+    pub expects_crash: bool,
+    pub line: String,
+}
+
+const NO_CRASH_WORDS: &[&str] = &[
+    "到不了", "不可达", "不会触发", "不触发", "不崩", "无法到达", "不复现", "不会崩溃", "不能触发",
+];
+const CRASH_WORDS: &[&str] = &["复现", "崩溃", "触发", "panic", "crash", "崩"];
+
+fn claim_direction(line: &str) -> Option<bool> {
+    if NO_CRASH_WORDS.iter().any(|w| line.contains(w)) {
+        return Some(false);
+    }
+    if CRASH_WORDS.iter().any(|w| line.contains(w)) {
+        return Some(true);
+    }
+    None
+}
+
+/// 把一段文本解析成字节序列（每字节两位十六进制，可带 0x 前缀）。
+fn parse_bytes(span: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for tok in span.split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '+') {
+        let t = tok.trim();
+        let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+        if t.len() == 2 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            out.push(u8::from_str_radix(t, 16).ok()?);
+        } else if !out.is_empty() {
+            break;
+        }
+    }
+    if out.is_empty() || out.len() > 64 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// 反引号里的字节序列（形如 `` `00 14` `` / `` `0a` ``）。
+fn bytes_from_backticks(line: &str) -> Option<Vec<u8>> {
+    let parts: Vec<&str> = line.split('`').collect();
+    let mut i = 1;
+    while i < parts.len() {
+        if let Some(b) = parse_bytes(parts[i]) {
+            return Some(b);
+        }
+        i += 2;
+    }
+    None
+}
+
+/// 行内连续两个以上的两位十六进制 token（形如 `00 14`）。
+fn bytes_from_hex_run(line: &str) -> Option<Vec<u8>> {
+    let mut run: Vec<u8> = Vec::new();
+    for tok in line.split_whitespace() {
+        let t = tok.trim_matches(|c: char| !c.is_ascii_hexdigit());
+        if t.len() == 2 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(b) = u8::from_str_radix(t, 16) {
+                run.push(b);
+                continue;
+            }
+        }
+        if run.len() >= 2 {
+            return Some(run);
+        }
+        run.clear();
+    }
+    if run.len() >= 2 {
+        return Some(run);
+    }
+    None
+}
+
+/// 从 guidance 正文里抽出"输入 X 会/不会触发 Y"这类断言。
+///
+/// 只认能落到具体字节的句子：既要出现方向词（复现/崩溃/到不了…），
+/// 又要在反引号里或行内给出字节序列。纯 API 清单、行号引用不会被当成断言。
+pub fn extract_claims(content: &str) -> Vec<EvidenceClaim> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let expects = match claim_direction(line) {
+            Some(v) => v,
+            None => continue,
+        };
+        if let Some(bytes) = bytes_from_backticks(line).or_else(|| bytes_from_hex_run(line)) {
+            out.push(EvidenceClaim {
+                bytes,
+                expects_crash: expects,
+                line: line.trim().to_string(),
+            });
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl Tool for GuidanceReportTool {
+    fn name(&self) -> &'static str {
+        "generate_coverage_guidance_report"
+    }
+
+    fn description(&self) -> &str {
+        "把本轮覆盖引导写成 coverage_guidance/harness_<id>_guidance.md。\
+         内容必须能直接被下一个 harness 用：目标 API 组、必需 helper、期望参数值/序列。\
+         如果正文里声称某个具体输入会/不会崩，写入前会实际用二进制跑一遍；对不上会被拒绝。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "harness_id": { "type": "string", "description": "被分析的 harness 编号" },
+                "slot": { "type": "integer", "description": "第几路（1 起）。多路 guidance 必须一槽一文件" },
+                "content": { "type": "string", "description": "guidance 正文（markdown，必须含 目标 API 组/必需 helper/期望参数值 三节）" }
+            },
+            "required": ["harness_id", "slot", "content"]
+        })
+    }
+
+    fn mutates_files(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let id = safe_id(&str_arg(args, "harness_id")?)?;
+        let content = str_arg(args, "content")?;
+
+        // ---- 证据门：声称的输入必须实际跑过 ----
+        let claims = extract_claims(&content);
+        let mut verdicts: Vec<String> = Vec::new();
+        if !claims.is_empty() {
+            let bin = target_binary(&self.sb, &id);
+            if !bin.is_file() {
+                return Err(ToolError::new(format!(
+                    "证据门：正文里有 {} 条关于具体输入的断言，但找不到二进制 `{}`，无法复核。",
+                    claims.len(),
+                    bin.display()
+                )));
+            }
+            let tmp = std::env::temp_dir().join(format!("ff-claim-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp)
+                .map_err(|e| ToolError::new(format!("建临时目录失败: {e}")))?;
+            for (i, claim) in claims.iter().enumerate() {
+                let input = tmp.join(format!("claim_{i}.bin"));
+                std::fs::write(&input, &claim.bytes)
+                    .map_err(|e| ToolError::new(format!("写临时输入失败: {e}")))?;
+                let out = self
+                    .runner
+                    .run(&ShellSpec {
+                        command: format!("{} {}", bin.display(), input.display()),
+                        cwd: self.sb.src_root().join("fuzz"),
+                        timeout: Duration::from_secs(60),
+                    })
+                    .await
+                    .map_err(ToolError::new)?;
+                let crashed = out.status != 0 || out.timed_out;
+                let ok = crashed == claim.expects_crash;
+                verdicts.push(format!(
+                    "  [{}] 输入 `{}`：正文声称{}，实测 exit={} → {}",
+                    if ok { "OK" } else { "矛盾" },
+                    hex_encode(&claim.bytes),
+                    if claim.expects_crash {
+                        "会崩"
+                    } else {
+                        "不会崩"
+                    },
+                    out.status,
+                    if ok { "一致" } else { "**不一致**" }
+                ));
+                if !ok {
+                    verdicts.push(format!("      原文：{}", claim.line));
+                }
+            }
+            let contradicted = verdicts.iter().any(|v| v.contains("矛盾"));
+            if contradicted {
+                return Err(ToolError::new(format!(
+                    "证据门拒绝写入：guidance 里有与实测矛盾的断言。逐条实测结果：\n{}\n\
+                     请先修正结论（删掉错的、改成实测结果），再重新生成。",
+                    verdicts.join("\n")
+                )));
+            }
+        }
+
+        // slot 必填：多路 guidance 必须一槽一文件，写成同一个文件就没法归因
+        let slot = match args.get("slot").and_then(|v| v.as_u64()) {
+            Some(n) if n >= 1 => n,
+            _ => {
+                return Err(ToolError::new(
+                    "缺少 `slot`（>=1）：多路 guidance 必须一槽一文件",
+                ))
+            }
+        };
+        let rel = format!("coverage_guidance/harness_{id}_s{slot}_guidance.md");
+        let path = self.sb.resolve_write(&rel)?;
+        if !crate::session::guidance_text_ok(&content) {
+            return Err(ToolError::new(
+                "guidance 正文不合格：必须含 `## 目标 API 组`、`## 必需 helper`、`## 期望参数值` 三节，\
+                 且目标 API 组里至少有 3 个反引号包裹的真实 API 名。请先读源码确认签名后重写。",
+            ));
+        }
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|e| ToolError::new(format!("写 `{}` 失败: {e}", path.display())))?;
+        let tail = if verdicts.is_empty() {
+            "正文没有关于具体输入的断言，未触发证据门。".to_string()
+        } else {
+            format!("证据门放行 {} 条断言：\n{}", claims.len(), verdicts.join("\n"))
+        };
+        Ok(format!(
+            "已写入 `{}`（{} 字节）。\n{tail}",
+            path.display(),
+            content.len()
+        ))
+    }
+}
+
+/// 把 Rust 专用工具注册进注册表（只在该 agent 白名单里才生效）。
+pub fn install(reg: &mut ToolRegistry, sb: &FileSandbox, runner: Arc<dyn CommandRunner>) {
+    reg.insert(Arc::new(CompileHarnessTool::new(sb.clone(), Arc::clone(&runner))));
+    reg.insert(Arc::new(RunFuzzTargetTool::new(sb.clone(), Arc::clone(&runner))));
+    reg.insert(Arc::new(ObserveStatesTool::new(sb.clone())));
+    reg.insert(Arc::new(GuidanceReportTool::new(sb.clone(), Arc::clone(&runner))));
+}
+
+/// 供 `Toolbox` 内部使用：按名字造 Rust 专用工具。
+pub fn make(
+    name: &str,
+    sb: &FileSandbox,
+    runner: &Arc<dyn CommandRunner>,
+) -> Option<Arc<dyn Tool>> {
+    let tool: Arc<dyn Tool> = match name {
+        "compile_and_check_harness" => {
+            Arc::new(CompileHarnessTool::new(sb.clone(), Arc::clone(runner)))
+        }
+        "run_fuzz_target" => Arc::new(RunFuzzTargetTool::new(sb.clone(), Arc::clone(runner))),
+        "observe_current_states" => Arc::new(ObserveStatesTool::new(sb.clone())),
+        "generate_coverage_guidance_report" => {
+            Arc::new(GuidanceReportTool::new(sb.clone(), Arc::clone(runner)))
+        }
+        _ => return None,
+    };
+    Some(tool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_compiled_rejects_foreign_wrapper() {
+        let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) { let _ = u; }\n";
+        let expected = expected_compiled(body).expect("body");
+        assert!(expected.contains("fuzz_target!"));
+
+        let root = std::env::temp_dir().join(format!("ff-compiled-{}", std::process::id()));
+        let dir = root.join("fuzz/fuzz_targets");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("harness_0001.rs");
+        std::fs::write(&path, &expected).expect("write");
+        assert!(compiled_source_matches(&root, "0001", body));
+
+        // 语义不同的外来 wrapper（多一行长度守卫）必须被判为不一致。
+        let foreign =
+            expected.replace("harness(&mut u);", "if data.len() < 3 { return; }\n    harness(&mut u);");
+        std::fs::write(&path, &foreign).expect("write");
+        assert!(!compiled_source_matches(&root, "0001", body));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    use crate::environment::AgentKind;
+    use crate::environment::Environment;
+    use crate::tool::ShellOutput;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// 通用假 runner：可按顺序返回不同结果；可选地在 `fuzz build` 时"造出"二进制。
+    struct FakeRunner {
+        replies: Mutex<VecDeque<(i32, String, String)>>,
+        seen: Mutex<Vec<ShellSpec>>,
+        create_binary: bool,
+    }
+
+    impl FakeRunner {
+        fn ok() -> Self {
+            Self {
+                replies: Mutex::new(VecDeque::new()),
+                seen: Mutex::new(Vec::new()),
+                create_binary: false,
+            }
+        }
+
+        fn creating_binary() -> Self {
+            Self {
+                create_binary: true,
+                ..Self::ok()
+            }
+        }
+
+        fn with_replies(replies: Vec<(i32, String, String)>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                seen: Mutex::new(Vec::new()),
+                create_binary: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CommandRunner for FakeRunner {
+        async fn run(&self, spec: &ShellSpec) -> Result<ShellOutput, String> {
+            self.seen.lock().expect("seen").push(spec.clone());
+            if self.create_binary {
+                if let Some(id) = spec
+                    .command
+                    .split_whitespace()
+                    .last()
+                    .and_then(|t| t.strip_prefix("harness_"))
+                {
+                    let bin = spec
+                        .cwd
+                        .join("target/x86_64-unknown-linux-gnu/release")
+                        .join(format!("harness_{id}"));
+                    std::fs::create_dir_all(bin.parent().expect("parent")).expect("dir");
+                    std::fs::write(&bin, "#!/bin/true\n").expect("bin");
+                }
+            }
+            let (status, stdout, stderr) = self
+                .replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .unwrap_or((0, String::new(), String::new()));
+            Ok(ShellOutput {
+                status,
+                stdout,
+                stderr,
+                timed_out: false,
+                elapsed_ms: 1,
+                truncated: false,
+            })
+        }
+    }
+
+    struct Fx {
+        env: Environment,
+        src: PathBuf,
+    }
+
+    fn fixture(tag: &str) -> Fx {
+        let base = std::env::temp_dir().join(format!("ff-rust-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("arrayvec");
+        std::fs::create_dir_all(src.join("fuzz/fuzz_targets")).expect("fuzz dir");
+        std::fs::write(
+            src.join("fuzz/Cargo.toml"),
+            "[package]\nname = \"arrayvec-fuzz\"\n",
+        )
+        .expect("manifest");
+        let env = Environment::new(base.join("out"));
+        env.ensure_layout().expect("layout");
+        Fx { env, src }
+    }
+
+    fn sb(fx: &Fx, kind: AgentKind) -> FileSandbox {
+        FileSandbox::new(fx.env.clone(), kind, fx.src.clone())
+    }
+
+    fn write_binary(fx: &Fx, id: &str) {
+        let bin = fx
+            .src
+            .join("fuzz/target/x86_64-unknown-linux-gnu/release")
+            .join(format!("harness_{id}"));
+        std::fs::create_dir_all(bin.parent().expect("parent")).expect("dir");
+        std::fs::write(&bin, "#!/bin/true\n").expect("bin");
+    }
+
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // ---------------- compile_and_check_harness ----------------
+
+    #[tokio::test]
+    async fn compile_copies_registers_and_builds() {
+        let fx = fixture("compile");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(
+            harness_source_path(&sandbox, "0001"),
+            "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { let _ = u.arbitrary::<u8>(); let _ = arrayvec::ArrayVec::<u8, 4>::new(); }\n",
+        )
+        .expect("harness");
+        let runner = Arc::new(FakeRunner::creating_binary());
+        let tool = CompileHarnessTool::new(sandbox.clone(), runner.clone());
+        let out = tool
+            .invoke(&json!({"harness_id": "0001"}))
+            .await
+            .expect("compile ok");
+        assert!(out.contains("编译通过"), "{out}");
+        assert!(out.contains("sha256="), "编译通过要带上二进制哈希: {out}");
+        let target = fx.src.join("fuzz/fuzz_targets/harness_0001.rs");
+        assert!(target.is_file(), "源码必须被搬进 fuzz_targets");
+        let compiled = std::fs::read_to_string(&target).expect("target");
+        assert!(compiled.contains("fuzz_target!(|data: &[u8]|"), "工具必须生成入口: {compiled}");
+        assert!(compiled.contains("harness(&mut u);"), "入口必须调用 body: {compiled}");
+        assert!(compiled.contains("pub fn harness"), "body 必须原样拼接: {compiled}");
+        assert!(!compiled.contains("fn main"), "不得生成 fn main: {compiled}");
+        let manifest = std::fs::read_to_string(fx.src.join("fuzz/Cargo.toml")).expect("m");
+        assert!(manifest.contains("name = \"harness_0001\""), "{manifest}");
+        let spec = runner.seen.lock().expect("seen")[0].clone();
+        assert!(
+            spec.command.contains("cargo +nightly fuzz build"),
+            "{}",
+            spec.command
+        );
+        assert!(spec.command.contains("--sanitizer=address"), "{}", spec.command);
+        assert_eq!(spec.cwd, fx.src.join("fuzz"));
+    }
+
+    #[tokio::test]
+    async fn compile_is_idempotent_on_manifest() {
+        let first = register_bin("[package]\n", "0002");
+        let second = register_bin(&first, "0002");
+        assert_eq!(first, second);
+        assert_eq!(first.matches("[[bin]]").count(), 1);
+    }
+
+    #[test]
+    fn arbitrary_dependency_is_added_once() {
+        let m = "[package]\nname = \"x\"\n\n[dependencies]\nlibfuzzer-sys = \"0.4\"\n";
+        let once = ensure_arbitrary_dep(m);
+        assert!(once.contains("arbitrary = { version = \"1\""), "{once}");
+        assert_eq!(once.matches("arbitrary =").count(), 1);
+        assert_eq!(ensure_arbitrary_dep(&once), once, "幂等");
+        // 已有 [dependencies.tinyvec] 时不能插错位置
+        let m2 = "[dependencies]\nlibfuzzer-sys = \"0.4\"\n\n[dependencies.tinyvec]\npath = \"..\"\n";
+        let out = ensure_arbitrary_dep(m2);
+        assert!(out.find("arbitrary =").unwrap() < out.find("[dependencies.tinyvec]").unwrap());
+    }
+
+    #[tokio::test]
+    async fn compile_failure_returns_diagnostics() {
+        let fx = fixture("fail");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0003"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) { oops }\n").expect("h");
+        let runner = Arc::new(FakeRunner::with_replies(vec![(
+            101,
+            String::new(),
+            "error[E0425]: cannot find value `oops`".to_string(),
+        )]));
+        let tool = CompileHarnessTool::new(sandbox, runner);
+        let err = tool
+            .invoke(&json!({"harness_id": "0003"}))
+            .await
+            .expect_err("应失败");
+        assert!(err.0.contains("编译失败"), "{err}");
+        assert!(err.0.contains("E0425"), "诊断必须回灌: {err}");
+    }
+
+    #[tokio::test]
+    async fn compile_refuses_when_binary_was_not_really_rebuilt() {
+        let fx = fixture("stale");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0004"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("h");
+        // runner 返回 0 但不产二进制：cargo 说 Finished，实际什么都没重建
+        let runner = Arc::new(FakeRunner::ok());
+        let tool = CompileHarnessTool::new(sandbox, runner);
+        let err = tool
+            .invoke(&json!({"harness_id": "0004"}))
+            .await
+            .expect_err("应拒绝");
+        assert!(err.0.contains("stale build") || err.0.contains("没有二进制"), "{err}");
+    }
+
+    // ---------------- 统计解析（三态） ----------------
+
+    #[tokio::test]
+    async fn parse_final_stats_reads_cov_and_execs() {
+        let text = "\
+#12345\treduce\tcov: 120 ft: 340 corp: 12/345b exec/s: 1200
+Done 900000 runs in 120 second(s)
+stat::number_of_executed_units: 900000
+";
+        let stats = parse_final_stats(text);
+        assert_eq!(stats.execs, Some(900000));
+        assert_eq!(stats.coverage, Some(120));
+        assert_eq!(stats.features, Some(340));
+        assert_eq!(stats.elapsed_s, Some(120));
+        assert!(stats.present());
+    }
+
+    #[tokio::test]
+    async fn parse_stats_returns_none_when_summary_missing() {
+        // 崩溃早退：只有 crash 行，没有 Done / cov 汇总
+        let text = "== ERROR: libFuzzer: deadly signal\nSUMMARY: libFuzzer: deadly signal\n";
+        let stats = parse_final_stats(text);
+        assert_eq!(stats, FinalStats::default());
+        assert!(!stats.present(), "没测到 ≠ 测到 0");
+        assert_eq!(stats.execs, None);
+        assert_eq!(stats.coverage, None);
+    }
+
+    // ---------------- run_fuzz_target ----------------
+
+    #[tokio::test]
+    async fn run_writes_run_json_with_present_stats() {
+        let fx = fixture("run");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0001"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
+        tick();
+        write_binary(&fx, "0001");
+        let artifacts = fx.env.root().join("fuzzers/fuzzer_0001/crashes");
+        std::fs::create_dir_all(&artifacts).expect("artifacts");
+        std::fs::write(artifacts.join("crash-abc"), "boom").expect("crash");
+
+        let runner = Arc::new(FakeRunner::with_replies(vec![(
+            0,
+            "#100\tDONE\tcov: 77 ft: 130 corp: 5/100b\nDone 42000 runs in 60 second(s)\n".to_string(),
+            String::new(),
+        )]));
+        let tool = RunFuzzTargetTool::new(sandbox, runner.clone());
+        let out = tool
+            .invoke(&json!({"harness_id": "0001", "max_total_time_s": 60}))
+            .await
+            .expect("run");
+        assert!(out.contains("cov=77"), "{out}");
+        assert!(out.contains("crashes=1"), "{out}");
+
+        let json_path = fx.env.root().join("fuzzers/fuzzer_0001/run.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(json_path).expect("json"))
+            .expect("parse");
+        assert_eq!(v["stats"], "present");
+        assert_eq!(v["coverage"], 77);
+        assert_eq!(v["execs"], 42000);
+        assert_eq!(v["crashes"], 1);
+        assert_eq!(v["binary_sha256"].as_str().map(|s| s.len()), Some(64));
+        let spec = runner.seen.lock().expect("seen")[0].clone();
+        assert!(spec.command.contains("-max_total_time=60"), "{}", spec.command);
+    }
+
+    #[tokio::test]
+    async fn crashed_campaign_records_null_not_zero() {
+        let fx = fixture("crashed");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0007"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
+        tick();
+        write_binary(&fx, "0007");
+        let artifacts = fx.env.root().join("fuzzers/fuzzer_0007/crashes");
+        std::fs::create_dir_all(&artifacts).expect("artifacts");
+        std::fs::write(artifacts.join("crash-0a"), "\x0a").expect("crash");
+
+        let runner = Arc::new(FakeRunner::with_replies(vec![(
+            77,
+            "== ERROR: libFuzzer: deadly signal\nSUMMARY: libFuzzer: deadly signal\n".to_string(),
+            String::new(),
+        )]));
+        let tool = RunFuzzTargetTool::new(sandbox, runner);
+        let out = tool
+            .invoke(&json!({"harness_id": "0007", "max_total_time_s": 30}))
+            .await
+            .expect("run");
+        assert!(out.contains("未测量"), "渲染必须说未测量而不是 0: {out}");
+
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.env.root().join("fuzzers/fuzzer_0007/run.json")).expect("j"),
+        )
+        .expect("parse");
+        assert_eq!(v["stats"], "missing");
+        assert!(v["execs"].is_null(), "没测到必须是 null: {v}");
+        assert!(v["coverage"].is_null(), "没测到必须是 null: {v}");
+        assert_eq!(v["exit"], 77);
+        assert_eq!(v["crashes"], 1);
+    }
+
+    #[tokio::test]
+    async fn run_refuses_binary_older_than_source() {
+        let fx = fixture("stalerefuse");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        write_binary(&fx, "0008");
+        tick();
+        std::fs::write(harness_source_path(&sandbox, "0008"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
+        let runner = Arc::new(FakeRunner::ok());
+        let tool = RunFuzzTargetTool::new(sandbox, runner);
+        let err = tool
+            .invoke(&json!({"harness_id": "0008"}))
+            .await
+            .expect_err("应拒绝");
+        assert!(err.0.contains("比 harness 源码旧"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_without_binary_fails_with_hint() {
+        let fx = fixture("nobin");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        std::fs::write(harness_source_path(&sandbox, "0009"), "use arbitrary::Unstructured;\npub fn harness(_u: &mut Unstructured) {}\n").expect("src");
+        let tool = RunFuzzTargetTool::new(sandbox, Arc::new(FakeRunner::ok()));
+        let err = tool
+            .invoke(&json!({"harness_id": "0009"}))
+            .await
+            .expect_err("应失败");
+        assert!(err.0.contains("compile_and_check_harness"), "{err}");
+    }
+
+    // ---------------- guidance + 证据门 ----------------
+
+    fn guidance_fixture(tag: &str, id: &str) -> (Fx, FileSandbox) {
+        let fx = fixture(tag);
+        let sandbox = sb(&fx, AgentKind::Coverage);
+        write_binary(&fx, id);
+        (fx, sandbox)
+    }
+
+    #[tokio::test]
+    async fn guidance_report_lands_in_its_own_dir() {
+        let (fx, sandbox) = guidance_fixture("guide", "0001");
+        let tool = GuidanceReportTool::new(sandbox, Arc::new(FakeRunner::ok()));
+        let out = tool
+            .invoke(&json!({"harness_id": "0001", "slot": 1, "content": "## 目标 API 组\n- `try_push`、`push`、`pop`\n## 必需 helper\n- x\n## 期望参数值\n- 1\n"}))
+            .await
+            .expect("guidance");
+        assert!(out.contains("已写入"), "{out}");
+        assert!(out.contains("未触发证据门"), "{out}");
+        assert!(fx
+            .env
+            .root()
+            .join("coverage_guidance/harness_0001_s1_guidance.md")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn guidance_from_wrong_agent_is_rejected() {
+        let fx = fixture("guidedenied");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        let tool = GuidanceReportTool::new(sandbox, Arc::new(FakeRunner::ok()));
+        let err = tool
+            .invoke(&json!({ "harness_id": "0001", "slot": 1, "content": "x"}))
+            .await
+            .expect_err("应越界");
+        assert!(err.0.contains("越界写入被拒绝"), "{err}");
+    }
+
+    #[test]
+    fn claims_are_extracted_only_when_bytes_are_explicit() {
+        let content = "\
+最短可复现 remove panic 输入：`00 14`
+`0a` 到不了 remove，不崩
+arrayvec.rs:464 retain 在本轮没被覆盖
+op 字节：0x00 push、0x01 insert
+";
+        let claims = extract_claims(content);
+        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert_eq!(claims[0].bytes, vec![0x00, 0x14]);
+        assert!(claims[0].expects_crash);
+        assert_eq!(claims[1].bytes, vec![0x0a]);
+        assert!(!claims[1].expects_crash);
+    }
+
+    #[tokio::test]
+    async fn evidence_gate_rejects_false_crash_claim() {
+        let (fx, sandbox) = guidance_fixture("gate-false", "0001");
+        // 正文声称 00 14 能复现 panic，但实测 exit=0（这正是 round4 coverage agent 的错误）
+        let runner = Arc::new(FakeRunner::with_replies(vec![(0, String::new(), String::new())]));
+        let tool = GuidanceReportTool::new(sandbox, runner);
+        let err = tool
+            .invoke(&json!({
+                "harness_id": "0001",
+                "slot": 1,
+                "content": "最短可复现 remove panic 输入：`00 14`"
+            }))
+            .await
+            .expect_err("应拒绝");
+        assert!(err.0.contains("证据门拒绝写入"), "{err}");
+        assert!(err.0.contains("不一致"), "{err}");
+        assert!(
+            !fx.env
+                .root()
+                .join("coverage_guidance/harness_0001_s1_guidance.md")
+                .exists(),
+            "被拒绝的 guidance 不能落盘"
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_gate_accepts_true_crash_claim() {
+        let (_fx, sandbox) = guidance_fixture("gate-true", "0001");
+        let runner = Arc::new(FakeRunner::with_replies(vec![(77, String::new(), String::new())]));
+        let tool = GuidanceReportTool::new(sandbox, runner);
+        let out = tool
+            .invoke(&json!({ "harness_id": "0001", "slot": 1,
+                "content": "## 目标 API 组\n- `remove`、`swap_remove`、`insert`\n## 必需 helper\n- push\n## 期望参数值\n- `0a` 能复现 array_string.rs:374 的 panic"
+            }))
+            .await
+            .expect("应放行");
+        assert!(out.contains("证据门放行 1 条断言"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn evidence_gate_rejects_false_no_crash_claim() {
+        let (_fx, sandbox) = guidance_fixture("gate-nocrash", "0001");
+        // 正文声称 0a 到不了 remove；实测 exit=77（崩了）→ 必须拒绝
+        let runner = Arc::new(FakeRunner::with_replies(vec![(77, String::new(), String::new())]));
+        let tool = GuidanceReportTool::new(sandbox, runner);
+        let err = tool
+            .invoke(&json!({ "harness_id": "0001", "slot": 1,
+                "content": "## 目标 API 组\n- `remove`、`swap_remove`、`insert`\n## 必需 helper\n- push\n## 期望参数值\n- `0a` 到不了 remove"
+            }))
+            .await
+            .expect_err("应拒绝");
+        assert!(err.0.contains("证据门拒绝写入"), "{err}");
+    }
+
+    // ---------------- observe ----------------
+
+    #[tokio::test]
+    async fn observe_states_lists_dirs_and_last_run() {
+        let fx = fixture("observe");
+        let sandbox = sb(&fx, AgentKind::Harness);
+        let run_dir = fx.env.root().join("fuzzers/fuzzer_0001");
+        std::fs::create_dir_all(&run_dir).expect("fuzzer dir");
+        std::fs::write(run_dir.join("run.json"), "{\"coverage\": 42}").expect("run.json");
+        let tool = ObserveStatesTool::new(sandbox);
+        let out = tool.invoke(&json!({})).await.expect("observe");
+        assert!(out.contains("fuzzers/"), "{out}");
+        assert!(out.contains("\"coverage\": 42"), "{out}");
+        assert!(out.contains("[本轮缺口]"), "必须直接给结论: {out}");
+    }
+    #[test]
+    fn wrapper_emits_canonical_decoder_and_detects_body() {
+        let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    while let Some(op) = next_op(u) { let _ = op.code; }\n}\n";
+        let wrapped = wrap_body(body);
+        assert!(wrapped.contains("pub fn next_op"), "{wrapped}");
+        assert!(wrapped.contains("pub struct Op"), "{wrapped}");
+        assert!(wrapped.contains("let rec: [u8; 3]"), "{wrapped}");
+        assert!(wrapped.contains("u.len() < 3"), "空输入必须终止 next_op: {wrapped}");
+        assert!(wrapped.contains("fuzz_target!(|data: &[u8]|"), "{wrapped}");
+        assert!(is_canonical_body(body));
+        let noncanonical = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) { let _ = u.arbitrary::<u8>(); }\n";
+        assert!(!is_canonical_body(noncanonical));
+    }
+
+}
+
+
+#[cfg(test)]
+mod overflow_checks_tests {
+    use super::*;
+
+    #[test]
+    fn env_switch_parses_truthy_values() {
+        assert!(!overflow_checks_enabled(None));
+        for v in ["", "0", "false", "OFF", " off "] {
+            assert!(!overflow_checks_enabled(Some(v)), "{v} 不该打开");
+        }
+        for v in ["1", "true", "on", " yes "] {
+            assert!(overflow_checks_enabled(Some(v)), "{v} 应该打开");
+        }
+    }
+
+    #[test]
+    fn appends_profile_release_when_absent() {
+        let m = "[package]\nname = \"tiff-fuzz\"\n";
+        let got = ensure_overflow_checks(m);
+        assert!(got.contains("[profile.release]"));
+        assert!(got.contains("overflow-checks = true"));
+        // 幂等
+        assert_eq!(ensure_overflow_checks(&got), got);
+    }
+
+    #[test]
+    fn inserts_into_existing_profile_release() {
+        let m = "[package]\nname = \"x\"\n\n[profile.release]\nlto = true\n";
+        let got = ensure_overflow_checks(m);
+        assert_eq!(got.matches("[profile.release]").count(), 1, "不能重复建表: {got}");
+        assert!(got.contains("overflow-checks = true"));
+        assert!(got.contains("lto = true"), "原有键必须保留: {got}");
+        let lines: Vec<&str> = got.lines().collect();
+        let i = lines.iter().position(|l| l.trim() == "[profile.release]").expect("表");
+        assert_eq!(lines[i + 1].trim(), "overflow-checks = true");
+    }
+
+    #[test]
+    fn respects_existing_overflow_checks_line() {
+        let m = "[profile.release]\noverflow-checks = false\n";
+        let got = ensure_overflow_checks(m);
+        // 已经有显式设置时不去覆盖（尊重调用方/目标 crate 的选择）
+        assert_eq!(got.matches("overflow-checks").count(), 1);
+    }
+}

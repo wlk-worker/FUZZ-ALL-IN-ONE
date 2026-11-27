@@ -7,6 +7,6 @@ case "$first" in
 esac
 if ! printf '%s' "$first" | grep -qE '^(feat|fix|chore|docs|test|refactor|perf|build|ci|integrate)(\([a-z0-9_-]+\))?: .+'; then
   echo "REJECT: bad commit message: $first" >&2
-  echo "expected: feat(ff-store): add atomic commit" >&2
+  echo "expected: feat(faio-store): add atomic commit" >&2
   exit 1
 fi

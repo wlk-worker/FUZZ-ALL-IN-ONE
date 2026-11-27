@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ff-core",
-    "crates/ff-store",
-    "crates/ff-exec",
-    "crates/ff-cov",
-    "crates/ff-llm",
-    "crates/ff-agents",
-    "crates/ff-cli",
-    "crates/ff-testkit",
+    "crates/faio-core",
+    "crates/faio-store",
+    "crates/faio-exec",
+    "crates/faio-cov",
+    "crates/faio-llm",
+    "crates/faio-agents",
+    "crates/faio-cli",
+    "crates/faio-testkit",
 ]
 
 [workspace.package]
@@ -18,13 +18,13 @@ rust-version = "1.80"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-ff-core = { path = "crates/ff-core" }
-ff-store = { path = "crates/ff-store" }
-ff-exec = { path = "crates/ff-exec" }
-ff-cov = { path = "crates/ff-cov" }
-ff-llm = { path = "crates/ff-llm" }
-ff-agents = { path = "crates/ff-agents" }
-ff-testkit = { path = "crates/ff-testkit" }
+faio-core = { path = "crates/faio-core" }
+faio-store = { path = "crates/faio-store" }
+faio-exec = { path = "crates/faio-exec" }
+faio-cov = { path = "crates/faio-cov" }
+faio-llm = { path = "crates/faio-llm" }
+faio-agents = { path = "crates/faio-agents" }
+faio-testkit = { path = "crates/faio-testkit" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

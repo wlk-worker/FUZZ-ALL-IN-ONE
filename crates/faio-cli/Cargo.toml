@@ -1,0 +1,32 @@
+[package]
+name = "faio-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 只依赖 faio-core 契约 + faio-agents 编排入口；store/exec/cov/llm 的具体实现
+# 由集成层通过 faio-agents 注入，CLI 不直接 import。
+
+# 可执行文件名与包名解耦：包名 faio-cli（`-p faio-cli`），二进制叫 faio。
+# 为什么不是 fuzz-all-in-one：Linux comm 只有 15 字符，那个名字正好踩上限，
+# 而锁的陈旧判定要读 /proc/<pid>/comm。
+[[bin]]
+name = "faio"
+path = "src/main.rs"
+
+[dependencies]
+
+faio-core.workspace = true
+faio-agents.workspace = true
+async-trait.workspace = true
+faio-cov.workspace = true
+faio-exec.workspace = true
+faio-store.workspace = true
+faio-llm.workspace = true
+serde.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
