@@ -98,8 +98,8 @@ tail 从 64 起且不出现 `pos` → 追加代码不可能读精英段。因此
 一行回归：
 
 ```bash
-cargo test -p ff-agents --lib elite_lines_preserved
-cargo test -p ff-agents --lib c_tail_partition
+cargo test -p faio-agents --lib elite_lines_preserved
+cargo test -p faio-agents --lib c_tail_partition
 ```
 
 ### 4.2 覆盖档案级：先统一口径
@@ -119,7 +119,7 @@ python3 -c 'import json,sys; L=lambda p:{(b["file"],b["line"],b["col"]) for b in
 
 但这仍是**不同 corpus** 的比较，只能说明“这一路没覆盖”，不能单独证明
 “输入映射被扰动”。要证明映射，必须用**同一份 corpus** 重放精英和变体：
-两者对同一批输入的库分支集合必须满足 `elite ⊆ variant`。当前 `ff coverage`
+两者对同一批输入的库分支集合必须满足 `elite ⊆ variant`。当前 `faio coverage`
 按槽位自己的 corpus 跑，所以这条检查要等 coverage 增加 `--corpus` 覆盖参数，
 或先把精英 corpus 复制到临时槽位再跑。
 
@@ -128,4 +128,4 @@ python3 -c 'import json,sys; L=lambda p:{(b["file"],b["line"],b["col"]) for b in
 1. `build_plans` 对所有“有精英父代”的变体继承精英 corpus（不再只给逐字节复制体）；
 2. C 槽位写 tail bootstrap seed；
 3. `loss` 剔除 `build/harness_*` 行号平移，新增 `loss_all` / `loss_harness`；
-4. 未改 `ff coverage` 的 corpus 选择；同 corpus 差分重放是下一步。
+4. 未改 `faio coverage` 的 corpus 选择；同 corpus 差分重放是下一步。

@@ -26,12 +26,12 @@ else
   echo "  首次构建：$WORK"
 fi
 
-cd /home/wlk/rustfuzz || exit 1
+cd /home/wlk/fuzz-all-in-one || exit 1
 source scripts/llm-env.sh 2>/dev/null || true
-export FF_STALL_SECS=1800 FF_SEED_ACCEPT_SECS=120 FF_HEARTBEAT_STALE_SECS=1800
+export FAIO_STALL_SECS=1800 FAIO_SEED_ACCEPT_SECS=120 FAIO_HEARTBEAT_STALE_SECS=1800
 
 TOTAL=$(( ROUNDS * (FUZZ + 240) ))
-setsid ./target/release/ff-cli campaign \
+setsid ./target/release/faio campaign \
   --crate webp-cve4863 --src "$WORK" --base "$BASE" --lang c \
   --k "$K" --fuzz-secs "$FUZZ" --slices 2 --total-secs "$TOTAL" \
   --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \

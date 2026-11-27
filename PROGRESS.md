@@ -14,7 +14,7 @@
 ## LLM 路径（2026-11-06 23:00 实测通过）
 
 ```
-ff-cli run --crate smallvec --rounds 1 --fuzz-secs 3 --instances 1
+faio-cli run --crate smallvec --rounds 1 --fuzz-secs 3 --instances 1
 exit=0  rounds=1 targets=5 crashes=0 gaps=5 execs=15,318,357
 actions=[build×5, coverage×5, done×1, fuzz×5, harness×6, recon×1, report×1]
 覆盖率: 117/167 = 70.1%（5 个 target 全部编译成功）
@@ -43,10 +43,10 @@ LLM 日志: 生成了新画像 attempt=0 tokens=1178 / 1880 / 1405 / 1629 / 2103
 
 ```bash
 set -a; . ~/FuzzAgent/.env; set +a      # 或自己 export 三个变量
-ff-cli run --crate <name> --rounds 2 --fuzz-secs 300 --instances 3 --workdir ~/run-x
+faio-cli run --crate <name> --rounds 2 --fuzz-secs 300 --instances 3 --workdir ~/run-x
 ```
 
-需要的变量：`OPENAI_API_KEY`（或 `RUSTFUZZ_LLM_API_KEY`）、`OPENAI_BASE_URL`、`OPENAI_MODEL`。
+需要的变量：`OPENAI_API_KEY`（或 `FAIO_LLM_API_KEY`）、`OPENAI_BASE_URL`、`OPENAI_MODEL`。
 缺任何一项就自动退回确定性路径，不会报错。
 
 ## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑## 已知坑（踩过一次就别再踩）
@@ -58,7 +58,7 @@ ff-cli run --crate <name> --rounds 2 --fuzz-secs 300 --instances 3 --workdir ~/r
 5. crates.io 镜像必须写 `sparse+https://rsproxy.cn/index/`，少 `sparse+` 前缀会被当 git 仓库 fetch 而失败。
 6. `pkill -f <脚本名>` 会匹配到自己的命令行 → 自杀（exit 15）。
 7. **绝不用 PTY** 跑子进程：命令结束标记丢失会死锁（FuzzAgent 上卡死 57 分钟）。输出直接落文件。
-8. 源码放 WSL ext4（`~/rustfuzz`），**不要放 `/mnt/c`**：9p 文件系统会让编译慢 5~10 倍。
+8. 源码放 WSL ext4（`~/fuzz-all-in-one`），**不要放 `/mnt/c`**：9p 文件系统会让编译慢 5~10 倍。
 9. 覆盖率"曲线平坦"**不等于**饱和：libFuzzer 的 feature 是 edge + 分桶计数，corpus 会继续长。判饱和要多信号 AND，且 <100 万 exec 视为表达力不足。
 10. **通过 `wsl ... bash -lc "..."` 内联传命令时，绝不能带反引号或 `$VAR`**：PowerShell 会先展开它们。一律写成脚本文件再执行。
 
@@ -66,16 +66,16 @@ ff-cli run --crate <name> --rounds 2 --fuzz-secs 300 --instances 3 --workdir ~/r
 
 ```
 工具链   WSL ~/.cargo + ~/.rustup (rustc 1.101.0-nightly)
-源码     WSL ~/rustfuzz
+源码     WSL ~/fuzz-all-in-one
 target   /tmp/target-<builder>
 ```
 
-13. **改完依赖后必须 `cargo build -p ff-cli` 再跑**：`cargo test` 只编测试，不重建 bin。
-    已经因为旧二进制误判过两次（一次是 ff-exec 修好但 CLI 还是旧的，一次是 ff-cov 修好但 CLI 还是旧的）。
-    跑 e2e 的脚本里必须显式 `cargo build -p ff-cli`，并打印二进制时间戳自证。
+13. **改完依赖后必须 `cargo build -p faio-cli` 再跑**：`cargo test` 只编测试，不重建 bin。
+    已经因为旧二进制误判过两次（一次是 faio-exec 修好但 CLI 还是旧的，一次是 faio-cov 修好但 CLI 还是旧的）。
+    跑 e2e 的脚本里必须显式 `cargo build -p faio-cli`，并打印二进制时间戳自证。
 
 14. **ad-hoc 测试脚本必须显式设 `CARGO_TARGET_DIR=/tmp/target-lead`**，否则
-    `cargo build` 去 `~/rustfuzz/target`、而脚本执行的是 `/tmp/target-lead` 的旧二进制。
+    `cargo build` 去 `~/fuzz-all-in-one/target`、而脚本执行的是 `/tmp/target-lead` 的旧二进制。
     这是同一个"旧二进制"坑的第 4 次变体。
 
 ## 里程碑标记
@@ -110,12 +110,12 @@ Lead 在集成时统一扫一遍 `\%TEMP\%\ff-staging` 和 `\%TEMP\%\ffb*`，发
 
 - 内核: Linux 6.6.87.2-microsoft-standard-WSL2 / Ubuntu 22.04.5 LTS
 - 逻辑核: 32；内存: 15884MB；swap: 4096MB
-- workspace 成员: 8 个（ff-core/store/exec/cov/llm/agents/cli/testkit）；另有 crates/ff-agent/ 孤儿目录未纳入成员
+- workspace 成员: 8 个（faio-core/store/exec/cov/llm/agents/cli/testkit）；另有 crates/ff-agent/ 孤儿目录未纳入成员
 - 靶子: 2 个 (smallvec, arrayvec)
 - 工具链: 1.101.0-nightly / cargo-fuzz 0.13.2
 - crates 镜像: sparse+https://rsproxy.cn/index/
 - LLM 凭据: **缺失**（OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL 均未设置）
-- M0 状态: ff-core traits + ff-llm openai/replay 已改（未提交），测试 163 通过 / 0 失败
+- M0 状态: faio-core traits + faio-llm openai/replay 已改（未提交），测试 163 通过 / 0 失败
 
 
 ### LLM 凭据（2026-11-07T10:39:47+08:00）
@@ -125,7 +125,7 @@ Lead 在集成时统一扫一遍 `\%TEMP\%\ff-staging` 和 `\%TEMP\%\ffb*`，发
 
 ## M1 完成（2026-11-07T10:43:34+08:00）
 
-- 新增 `crates/ff-agents/src/environment.rs`：目录布局、越界写拒绝（含 `..` 逃逸）、退出产物门控。
+- 新增 `crates/faio-agents/src/environment.rs`：目录布局、越界写拒绝（含 `..` 逃逸）、退出产物门控。
 - 门控是纯词法路径规范化 + 本轮新增文件计数，不依赖外部状态。
 - 测试 7 条：布局创建 / 合法写 / 越界写 / 路径逃逸 / 空手退出被拒 / 有产物放行 / 假 LLM 四步流程。
 - 假 LLM 流程验证：越界写→observation 含「越界写入被拒绝」；空手 exit→含「退出被拒绝」；写对后再 exit→接受。
@@ -134,28 +134,28 @@ Lead 在集成时统一扫一遍 `\%TEMP\%\ff-staging` 和 `\%TEMP\%\ffb*`，发
 ## M2 完成：Manager + 3 个 agent 跑通一轮（2026-11-07T11:41:40+08:00）
 
 ### 新增代码（只加不改，未重写任何已有 crate）
-- `crates/ff-agents/src/session.rs`（1051 行）：`AgentSession` = FuzzAgent `BaseAgent` 等价物。
+- `crates/faio-agents/src/session.rs`（1051 行）：`AgentSession` = FuzzAgent `BaseAgent` 等价物。
   独立历史、`MAX_AGENT_EPOCHS`、原生 function calling、**可被拒绝的 exit**、
   token 两级处理（80% 注入收尾提醒 / 100% 强制终止）、工具白名单拒绝、错误回灌。
   完成判据两种：`Artifact`（目录有新产物）与 `ArtifactAndVerified{tool}`
   （最后一次写之后必须成功跑过该工具——改完不重建不许走）。
-- `crates/ff-agents/src/tool.rs`（1087 行）：`Tool` trait + 白名单注册表 + 文件沙箱
+- `crates/faio-agents/src/tool.rs`（1087 行）：`Tool` trait + 白名单注册表 + 文件沙箱
   （写走 Environment 门控，读限源码树与产物目录）+ 文件导航（open/goto/scroll，
   WINDOW=100 OVERLAP=2）+ find_file/search_file + bash（120s 超时，225 行截断）。
-- `crates/ff-agents/src/tool_rust.rs`（884 行）：`compile_and_check_harness`
+- `crates/faio-agents/src/tool_rust.rs`（884 行）：`compile_and_check_harness`
   （搬源码进 fuzz/fuzz_targets、注册 [[bin]]、`cargo +nightly fuzz build --sanitizer=address`）、
   `run_fuzz_target`（语料/artifact 目录、超时、统计解析、`run.json` 落盘）、
   `observe_current_states`（含"本轮缺口"结论）、`generate_coverage_guidance_report`。
-- `crates/ff-agents/src/orchestrator.rs`（707 行）：`RoundDispatcher` = Manager 的
+- `crates/faio-agents/src/orchestrator.rs`（707 行）：`RoundDispatcher` = Manager 的
   `send_agent_task` 执行者（同步阻塞）；Manager 无 exit/无 bash；本轮目标 = harness+compile+
   campaign+guidance，达成即 `GoalReached`。
-- `crates/ff-agents/src/prompt.rs`（170 行）：Manager / Harness / Executor / Coverage 四套提示词。
-- `crates/ff-cli/src/runner.rs`（73 行）+ `ff agent-round` 子命令：tokio 子进程、并发读管道、
+- `crates/faio-agents/src/prompt.rs`（170 行）：Manager / Harness / Executor / Coverage 四套提示词。
+- `crates/faio-cli/src/runner.rs`（73 行）+ `faio agent-round` 子命令：tokio 子进程、并发读管道、
   超时 `start_kill`、独立进程组。**缺 LLM 凭据直接报错，不回退确定性路径。**
 
 ### 测试
 - `cargo test --workspace`：**200 passed / 0 failed / 3 ignored**（M1 结束时 170）。
-- ff-agents 单测 73 条，包含：白名单越界、gate 拒绝退出、token 两级、
+- faio-agents 单测 73 条，包含：白名单越界、gate 拒绝退出、token 两级、
   "改完必须重新验证"、编排级"假 LLM 四角色 + 假 runner 跑完整一轮"、轮次耗尽不臆造完成。
 
 ### 真实 LLM 跑轮记录（arrayvec 0.7.8，qwen3.8-flash）
@@ -243,13 +243,13 @@ arm 20 需要 0x14）得出"`0a` 到不了 remove、最短复现是 `00 14`"，�
 ## M3 部分完成：K 路 campaign 并发 + 归因（2026-11-07T12:18:29+08:00）
 
 ### 新增
-- `crates/ff-exec/src/campaign_set.rs`（K 路并发引擎，与 executor 分工明确）：
+- `crates/faio-exec/src/campaign_set.rs`（K 路并发引擎，与 executor 分工明确）：
   - `executor` = 同一个 harness 起 N 实例共享 corpus（实测覆盖率死的，32 路吃 14.8 GB）；
   - `campaign_set` = **K 个不同 harness × 各 1 进程 × 各自 corpus 快照**，各自判 plateau；
   - 硬上限 `MAX_CAMPAIGNS = 12`；每路 6 片默认，连续 2 片无新增语料即判 plateau；
   - 一路崩溃收敛成 `CampaignStatus::Aborted`，**槽位释放、不参与归因**；
   - 覆盖统计是 `Option`：进程在汇总前退出 = `None`（未测量），不是 0。
-- `ff campaign-set` 子命令（不花 LLM 钱）：编译全部 harness → 建独立 corpus 快照 →
+- `faio campaign-set` 子命令（不花 LLM 钱）：编译全部 harness → 建独立 corpus 快照 →
   并发跑 → 轮末合并 corpus → 写 `attribution.md/json` + 每个崩溃槽位的 `crash_reports/repair_<id>.md`。
 - **panic 回灌通道**：Repair 指令只给事实（panic 位置、artifact、日志、覆盖缺失），
   **不做因果裁决**；要求 Harness Generator 自己读源码判断，并用下一轮 campaign 自证修复。
@@ -297,7 +297,7 @@ arm 20 需要 0x14）得出"`0a` 到不了 remove、最短复现是 `00 14`"，�
 ### 做了什么
 - **`harness` 一次派活扇出 K 路并行会话**：每路独立历史、独立 id、独立编译，
   互不共享上下文；任务里固定写明"你是第 i/K 路、harness_id=`XXXX`、exit 里声明 API 组"。
-- **`executor` 派活 = K 路 campaign**（经 `CampaignRunner` 缝，ff-agents 不依赖 ff-exec）：
+- **`executor` 派活 = K 路 campaign**（经 `CampaignRunner` 缝，faio-agents 不依赖 faio-exec）：
   - 先做**编译清扫**：缺二进制或二进制比源码旧的 harness 重新编译，失败记"编译淘汰"；
   - 再并发跑 campaign-set；归因表 + 每个失败槽的 Repair 指令落盘。
 - **预算闸门**：`RoundConfig.max_round_tokens`（默认 1.5M）。到线时 Manager 收到
@@ -340,7 +340,7 @@ k2b 归因表（真实落盘）：
 ## M3.5 完成 + 门通过（2026-11-07T13:09:35+08:00）
 
 ### 三件事（审计要求的最小集）
-1. **panic 站点表**（`crates/ff-agents/src/panic_table.rs`）：静态扫描 crate 源码，
+1. **panic 站点表**（`crates/faio-agents/src/panic_table.rs`）：静态扫描 crate 源码，
    列出 `panic!` / `panic_oob!` / `assert!` / `assert_eq!` / `unreachable!` 站点，
    标注所在函数与"文档是否承诺 panic"。每轮落盘 `panic_sites.md`。
 2. **崩溃按表分类**：`ContractPanic`（落在已登记站点）/ `HarnessCode`（落在 harness 源文件）/
@@ -388,11 +388,11 @@ harnesses=2 campaigns=2 measured=2 guidances=1 tokens=655,217（上限 1,200,000
 ## M4 完成：六级覆盖 + K 条具体 guidance（2026-11-07T13:28:34+08:00）
 
 ### 六级覆盖（插桩，不是转述）
-- `ff-cov/src/profile.rs`：解析 `llvm-cov export`，只保留 `<src>/src/` 下的函数与分支；
+- `faio-cov/src/profile.rs`：解析 `llvm-cov export`，只保留 `<src>/src/` 下的函数与分支；
   **注意**：branch 数据必须带 `RUSTFLAGS=-Zcoverage-options=branch`，否则 `branches` 为空——
   这时工具明确报"没有 branch 数据"，不把 0 当成"全未覆盖"。
 - 六级：`project / module / file / api / function / branch`，全部落在 `digest.md`。
-- `ff coverage --src --out`：`cargo fuzz coverage`（branch 插桩）→ `llvm-cov export` →
+- `faio coverage --src --out`：`cargo fuzz coverage`（branch 插桩）→ `llvm-cov export` →
   **过 `rustfilt` demangle**（实测 `-Xdemangler` 对 export 不生效）→ profile.json + digest.md +
   coverage_report.md。
 
@@ -404,7 +404,7 @@ harness_0002: branch 17/17 (100%)   function 133/134
 分文件：arrayvec.rs 27/47（未覆盖 20）、arrayvec_impl.rs 4/5、array_string.rs 0/0。
 
 ### K 条 guidance（一槽一会话、并行）
-`ff guidances --src --out --harness 0001 --k 8`
+`faio guidances --src --out --harness 0001 --k 8`
 - **分组由代码定**：从 digest 的 `## api` 取未覆盖 API 名，轮转分给 K 个 slot；
   API 组不相交是**构造出来的**，不是靠模型自觉。
 - 每个 slot 一个独立会话、独立上下文，只写自己那一份。
@@ -463,7 +463,7 @@ slot8 array_string.rs:208 arrayvec.rs:179 arrayvec_impl.rs:39
   `***Panics***`，不是 `# Panics`——上一版按后者找，所以 22/22 全"未标注"）；
 - 函数名补全（`pub(crate) fn` / `unsafe fn` / `async fn` 等前缀）。
 
-实测（`ARRAYVEC_SRC=~/targets/arrayvec cargo test -p ff-agents --lib scan_real -- --ignored`）：
+实测（`ARRAYVEC_SRC=~/targets/arrayvec cargo test -p faio-agents --lib scan_real -- --ignored`）：
 ```
 站点数：14
 arrayvec.rs:311  panic_oob!  try_insert   文档承诺=是
@@ -497,7 +497,7 @@ slot 1 try_insert（2）  slot 2 pop（1）  slot 3 pop_at（1）  slot 4 swap_p
 ## M5 完成：崩溃三分类 + 机械锚定 + panic 回灌（2026-11-07T13:52+08:00）
 
 ### 先补审计指出的产物缺口
-- `ff panic-table` 新增：重新生成并落盘 `panic_sites.md` + `panic_sites.meta.md`（含 sha256）。
+- `faio panic-table` 新增：重新生成并落盘 `panic_sites.md` + `panic_sites.meta.md`（含 sha256）。
   实测 m35-gate2 与 m3-campaign-set 都重写为 **14 条**，`arrayvec.rs:311` 与
   `array_string.rs:374` 文档承诺=**是**，sha `570128e2…`。旧 22 条那份被覆盖。
 - `run_round` 现在**每轮开始**就写 panic 表并记 sha，`RoundReport` 里带 `panic_table_sha=…`，
@@ -509,7 +509,7 @@ slot 1 try_insert（2）  slot 2 pop（1）  slot 3 pop_at（1）  slot 4 swap_p
 - coverage 提示词从"不要读"改成"定点读"：按 blocker 的 `file:line` `goto` ±30 行，
   单次 40–80 行，一次分析 1–3 个窗口。
 
-### triage 的四条硬规则（写死在 `ff-agents/src/triage.rs`，不交给 LLM）
+### triage 的四条硬规则（写死在 `faio-agents/src/triage.rs`，不交给 LLM）
 1. **机械锚定**：`HarnessError` 必须给 `文件:行`（契约站点或 harness 源码行）；
    `LibraryBug` 必须有可执行复现命令；`Flaky` 必须有三次重放的退出码/栈顶对比。
 2. **重放必须 3 次**（少于 3 次直接拒绝）。
@@ -520,7 +520,7 @@ slot 1 try_insert（2）  slot 2 pop（1）  slot 3 pop_at（1）  slot 4 swap_p
 否则按 panic 表分类：契约站点/harness 源码 → `HarnessError`；表外 → `Candidate`。
 栈顶比较前会归一化线程 id `(700)` 与 `0x…` 地址——不归一化会把确定性崩溃误判成 flaky（实测踩过）。
 
-### 实测（`ff triage`，3 次同二进制同输入重放）
+### 实测（`faio triage`，3 次同二进制同输入重放）
 ```
 harness_0007 → harness-error  锚点 /home/wlk/targets/arrayvec/src/arrayvec.rs:311（ContractPanic）
 harness_0008 → harness-error  锚点 fuzz_targets/harness_0008.rs:6（harness 自身源文件）
@@ -658,7 +658,7 @@ repair 会话（275,861 tokens，17 轮，**未主动 exit**）改出的关键 d
 **诚实结论**：它对"无 guidance 随机 harness"是深的（1e5 未命中），但对 LLM 生成器
 不是深的（第 1 轮就命中）——所以它仍然不能当进化基准（`rounds_to_find` 恒为 1）。
 
-### 最小化（`ff minimize`）
+### 最小化（`faio minimize`）
 `tmin` 把结果落在 `fuzz/artifacts/<target>/minimized-from-<sha>`（不是就地写），已适配。
 实测：202 B（原 2 B + 200 B 填充）→ **2 B**，三次重放 exit=77、栈顶一致。
 
@@ -692,7 +692,7 @@ findings_real=0  candidate=0  unclassified=0
 
 ### 2. CoveragePending 空转（已修）
 阶段机会派 coverage agent，但没人先算六级覆盖 —— guidance 因此是"零源码读取版"。
-修法：派 coverage 之前先自调用 `ff coverage`，必须有 `coverage/denominator.json`
+修法：派 coverage 之前先自调用 `faio coverage`，必须有 `coverage/denominator.json`
 才继续（测试/嵌入场景跳过，避免自调用炸测试进程）。
 
 ### 3. 结论撤回
@@ -701,10 +701,10 @@ findings_real=0  candidate=0  unclassified=0
 
 ### 仍未做（产品化）
 - `campaign --rounds N` 多轮驱动器（guidance 前递 + 分母复用 + 每轮提交）
-- 断点续跑（ff-store 的 COMMIT/resume 已存在，agent-round 没接）
+- 断点续跑（faio-store 的 COMMIT/resume 已存在，agent-round 没接）
 - smoke / campaign 两档 preset
 
-## 产品入口 `ff campaign`（2026-11-07T19:43:08+08:00）
+## 产品入口 `faio campaign`（2026-11-07T19:43:08+08:00）
 
 一条命令跑多轮：guidance 前递（只进 inputs/prev_guidance）、分母第 1 轮冻结后续复用、
 每轮必跑 coverage、每轮落账本、**断点续跑**（有 round_report.md 即跳过）、汇总 report.md。
@@ -729,7 +729,7 @@ D9/D10 未接产品链路、empty_mutation 被覆盖、K 归因不落盘、准�
 - B3/D1：rustdoc 用 `impl.items` 定位 owner、`sig` 渲染参数/返回；解析失败返回空回退行扫描；
   测试改成真实 JSON 形状
 - B4：`render()` 恢复 `llm_error` / `k_requested` / `slot_status`（消费端在读）
-- B5/D19：`spawn` + `kill_on_drop` + `start_kill` + `wait`；`FF_ROUND_TIMEOUT_SECS` 可压测
+- B5/D19：`spawn` + `kill_on_drop` + `start_kill` + `wait`；`FAIO_ROUND_TIMEOUT_SECS` 可压测
 - B6：confirmed* 必须锚点在 crate 源内、输入非空、3 次重放一致；历史假记录重跑时撤销
 - M1/M2/M3：产品链路写 triage JSON（含 crate_frame）、empty_mutation 不再被覆盖、K 原因落盘
 - M4：准入用真空文件；空输入崩在 crate 源内放行、崩在 harness 拒绝
@@ -748,7 +748,7 @@ transcripts/index.jsonl 有 r1/r2 全量轨迹；.ff_src_sha 与源树 sha 一�
 elite.json covered_branches=12 与覆盖报告 12/15 对齐（D5 用真实数据验证）
 ```
 
-D19 实测：`FF_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 ff-cli 进程、report.md 落盘、
+D19 实测：`FAIO_ROUND_TIMEOUT_SECS=20` 时子命令被杀、无残留 faio-cli 进程、report.md 落盘、
 不写完成标记（`~/runs/accept-timeout3`）。
 
 仍未实测：>=2h 无人值守长跑；真实 K 钳制事件（本轮 `k_actual=2` 无钳制）；
@@ -824,7 +824,7 @@ sanitizer / oracle-assert，算术溢出 panic 不在其中。是否把它单列
 | `lex.rs:119`（2 条） | slice index out of bounds | **exit=77，3/3 重放**（与 overflow-checks 无关） | 公开 API `push_mathml` / `write_mathml`（宏展开路径）可达 → **DoS panic**；不是内存安全 |
 
 结论：
-- **不要**开 `FF_CONFIRM_ARITHMETIC`：那等于把 9 条"发布版无害"的记录算成 confirmed；
+- **不要**开 `FAIO_CONFIRM_ARITHMETIC`：那等于把 9 条"发布版无害"的记录算成 confirmed；
 - 只有 `lex.rs:119` 有真实发布版影响（DoS）。要进 headline，应新增 `panic-dos` 类，
   判据 = crate 帧 + 3/3 重放 + **公开入口可达**（harness 只用 `push_mathml`/`write_mathml`/`Parser`），
   去重后 1 条（pulldown-latex）。
@@ -838,7 +838,7 @@ sanitizer / oracle-assert，算术溢出 panic 不在其中。是否把它单列
 每轮的 `guidance_consumed` 只说明"目标站点里有几个下轮翻绿"，无法排除
 "不管给不给引导，这些站点都会被覆盖"。所以先做同轮对照，再决定要不要上静态 briefing。
 
-### 机制（`FF_AUDIT_GUIDANCE=1`，默认关）
+### 机制（`FAIO_AUDIT_GUIDANCE=1`，默认关）
 
 - 同轮**按难度配对**分两臂：先按「入口是否从未被合成（`EntryNotSynthesized`）+
   未覆盖分支数」排序，再两两配对；每对一份 Real 一份 Placebo（偶数对 Real→Placebo，

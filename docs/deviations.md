@@ -6,7 +6,7 @@
 ## D1. Manager 的白名单里没有 `bash`
 
 **原实现**：`ManagerAgent` 的工具含 `bash`（`config.yaml`）。
-**本实现**：`MANAGER_TOOLS` 不含 `bash`（`crates/ff-agents/src/tool.rs`）。
+**本实现**：`MANAGER_TOOLS` 不含 `bash`（`crates/faio-agents/src/tool.rs`）。
 
 **依据**（实测，2026-11-07 arrayvec 三/四轮）：Manager 拿 bash 自己 `cat`/`grep` 源码，
 10 轮烧掉 85k tokens，一次都没推进派活；砍掉 bash 后同一任务 4–5 轮完成。
@@ -91,7 +91,7 @@ run.json 把旧结果记到新 harness 头上。
 跨 harness 的任何比较（包括"该退休了"这种分配决策）都是错的。
 **残余**：并集分母仍小于"理论全量"（从未被任何 harness 实例化的泛型单态化不在内）；
 要彻底解决需要一次"链接全部"的参照构建，列为后续工作。
-断言：`ff coverage` 输出的两份 digest 的 project 分母必须相同（实测同为 35）。
+断言：`faio coverage` 输出的两份 digest 的 project 分母必须相同（实测同为 35）。
 
 ## D9. 分配器按"未覆盖分支数"排序，排除 0/0
 
@@ -107,7 +107,7 @@ run.json 把旧结果记到新 harness 头上。
 ## D10. 崩溃判定机械锚定（不交给 LLM）
 
 **原实现**（M2）：崩溃只写 `Aborted + panic 位置`，不判定归属。
-**本实现**：`ff_agents::triage` 把判定规则写死——必须 3 次同二进制同输入重放；
+**本实现**：`faio_agents::triage` 把判定规则写死——必须 3 次同二进制同输入重放；
 一次不崩或归一化栈顶不同 → `Flaky`；否则按 panic 表：契约站点/harness 源文件 →
 `HarnessError`，表外 → `Candidate`。`Candidate` 的 repair 文本禁止"加 guard 吞掉"，
 且必须保留复现命令；修复后自证 = `Measured && execs >= 1e4`。
@@ -141,15 +141,15 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 ## D12. Phase 2 补齐：预算 / 双层执行 / NoProgress / blocker 驱动 guidance（2026-11-09）
 
 **本实现**：
-- `ff-core/budget.rs`：`BudgetPlan` 纯算术（零 I/O）。全局层拿本轮 60%，SP 池 40%；
+- `faio-core/budget.rs`：`BudgetPlan` 纯算术（零 I/O）。全局层拿本轮 60%，SP 池 40%；
   `GLOBAL_FORK=8`；SP 上限 `2000 execs/s`、硬顶 20M；`is_enabled/sp_enabled` 显式。
   不变量：两层 corpus 绝不混用、SP 预算随 k 单调不增、切片秒数之和受本轮/剩余总预算约束、
-  零预算零轮次返回禁用计划。断言：`cargo test -p ff-core`（8 条 budget 测试）。
-- `ff-exec`：`CampaignSpec.fork/independent_corpus/max_execs`；`fuzz_argv` 是唯一 argv 构造点
+  零预算零轮次返回禁用计划。断言：`cargo test -p faio-core`（8 条 budget 测试）。
+- `faio-exec`：`CampaignSpec.fork/independent_corpus/max_execs`；`fuzz_argv` 是唯一 argv 构造点
   （`-fork=N` 只给共享全局层且 N>1；SP/独立 corpus 永不 `-fork`；`max_execs` 写成 `-runs=N`）。
-  `ff-cli/campaign_runner.rs` 把 `CampaignPlan` 的三个字段原样转给执行层。
-- 产品接线：`ff agent-round` 在 `--fuzz-secs >= 60` 时启用 `RoundConfig::with_budget(plan_budget(..))`，
-  于是 `ff campaign` 每轮的全局层真用 `-fork=8`、SP 层用短预算；`<60s` 与所有单测仍走旧单层路径
+  `faio-cli/campaign_runner.rs` 把 `CampaignPlan` 的三个字段原样转给执行层。
+- 产品接线：`faio agent-round` 在 `--fuzz-secs >= 60` 时启用 `RoundConfig::with_budget(plan_budget(..))`，
+  于是 `faio campaign` 每轮的全局层真用 `-fork=8`、SP 层用短预算；`<60s` 与所有单测仍走旧单层路径
   逐字节不变（`budget=None`）。
 - `CompletionRule::NoProgress { epochs }`：progress = 本 agent 产物快照 `(mtime,len)` 变化
   或验证类工具成功；连续 N 个 epoch 无进展 → `SessionOutcome::NoProgress`（正常终止，不是失败/耗尽）。
@@ -160,14 +160,14 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 **诚实边界**：
 - SP 的"独立 binary"目前复用各槽已有的 variant harness + 各自 corpus，没有为每个 SP 重新生成
   单独 harness；预算比例 60/40 与 2000 execs/s 是可调启发式，测试只断言不变量，不做机器标定。
-- `ff campaign-set`/`repair` 直接构造 `CampaignSpec` 的地方仍用默认 `fork=0`；双层只在
-  `ff campaign`→`agent-round` 路径生效。
+- `faio campaign-set`/`repair` 直接构造 `CampaignSpec` 的地方仍用默认 `fork=0`；双层只在
+  `faio campaign`→`agent-round` 路径生效。
 - NoProgress 的进展判据继承 `ExitGate` 的 `(mtime,len)` 限制：同一 mtime tick 内等长重写可能漏判。
 
 ## D13. Phase 3 补齐：oracle 契约 / 归因分离 / 文档化 panic / 去重 / replay（2026-11-09）
 
 **本实现**：
-- `ff-agents/oracle.rs`：单一契约 `// ORACLE:<kind>` + canonical 断言消息；`OracleFailure`、
+- `faio-agents/oracle.rs`：单一契约 `// ORACLE:<kind>` + canonical 断言消息；`OracleFailure`、
   `parse_oracle_failures`、`is_oracle_failure`、`markers_in_source`；兼容 Rust "panicked at 上一行、
   消息在下一行" 的位置继承。`render.rs` 仍用既有断言字符串，未跨界回接。
 - `triage.rs`：`Verdict` 保持纯机械（3 次同栈 / anchor）；新增
@@ -179,16 +179,16 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
   "调用方违约"的 panic 会落在 undocumented；verdict 仍机械，归因只作语义提示，不直接晋升。
 - `findings`：硬证据白名单 = `sanitizer | contract-panic | oracle-assert`；`evidence_kind`
   兜底从旧 `contract-panic` 改为 `panic`（普通 panic 不再一律当硬证据）。
-- 去重：复用 `ff_store::ledger::crash_signature`；`ff findings --dedupe` 幂等，重复项改名
-  `.json.deduped` 保留审计；`ff findings` 每次也做维护性去重。
-- `ff replay --crate --src --base --fix-commit --hours`：git 取 fix commit 的新增测试行 →
+- 去重：复用 `faio_store::ledger::crash_signature`；`faio findings --dedupe` 幂等，重复项改名
+  `.json.deduped` 保留审计；`faio findings` 每次也做维护性去重。
+- `faio replay --crate --src --base --fix-commit --hours`：git 取 fix commit 的新增测试行 →
   字面量种子（启发式，≤128 个，按内容去重）→ `git archive` 父提交只读快照 → `cargo fuzz build`
   → 逐 seed `-runs=1` → `scenario_fingerprint`（有序 op 名归一）去重 → `replay/report.json`。
   hit 必须"crash 日志 + 可抽栈"，`evidence_kind="replay"`，**不写 confirmed**。
 
 **诚实边界**：
 - replay 命中会**额外**写 `<base>/crash_reports/harness_<id>_triage.{md,json}`（同一二进制、
-  同一输入重放 3 次后才判定），因此 `ff findings --out <base> --dedupe` 能把它当正常 crash
+  同一输入重放 3 次后才判定），因此 `faio findings --out <base> --dedupe` 能把它当正常 crash
   证据收录；report 里 `triage_written` 记实际落盘数。`findings/index.json` 的合并仍只在文件
   存在时发生（生产没有该文件，正常路径走 triage 落盘）。
 - replay 的执行段（pre-fix 构建 + seed 重放）尚未端到端实跑；跑不起来会写 `runs=0` 与 reasons，
@@ -201,7 +201,7 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 
 ## D14. 首次 smoke 实测与两处修复（2026-11-09）
 
-**怎么跑的**：`ff campaign --crate arrayvec --total-secs 420 --k 2 --fuzz-secs 60
+**怎么跑的**：`faio campaign --crate arrayvec --total-secs 420 --k 2 --fuzz-secs 60
 --agent-epochs 16 --manager-epochs 14 --max-round-tokens 900000`，两轮实际完成，
 合计 486,735 tokens；smallvec 同参数首轮因预算门槛被正确拒绝（见下）。
 
@@ -218,8 +218,8 @@ K 因 `PER_SLOT=350k` 恒为 1、`attribution.cov`(edges) / `elite.covered_branc
 **修复**：
 1. `coverage_cmd::rustfilt_path()`：`RUSTFILT` 覆盖 → `$HOME/.cargo/bin/rustfilt` → PATH；
    缺失时降级为不 demangle 并显式 WARN（不再静默把整槽 coverage 判死）。
-   修复后对 smoke-arr2/r1 重跑 `ff coverage`：固定分母 30 条分支站点，两路 9/30。
-2. `k_actual`：只有存在精英槽（`FF_ELITE_HARNESS` 生效）时才排除 slot 0；首轮计入全部
+   修复后对 smoke-arr2/r1 重跑 `faio coverage`：固定分母 30 条分支站点，两路 9/30。
+2. `k_actual`：只有存在精英槽（`FAIO_ELITE_HARNESS` 生效）时才排除 slot 0；首轮计入全部
    新方向，目标与 `k_effective` 同口径。
 3. `send_agent_task` 增派活日志（stage/legal/allowed/失败原因），否则"子 agent 没跑"
    只能靠猜；smallvec 首轮失败正是靠它定位到"剩余预算 < 350000/路"。
@@ -324,7 +324,7 @@ token 闸门与报告不同源、guidance 消费被高估、失败轮重试污�
   `library-bug` 也必须带硬证据（它只是一个 md 字符串，不能直通 confirmed）。
 - `read_triage_meta` 删除 md 回退，只读结构化 JSON；campaign 的 triage JSON 补写
   `attribution_kind` / `attribution_reason` / `oracle` / `source=orchestrator`，
-  `ff triage` 写 `source=triage-cmd`。
+  `faio triage` 写 `source=triage-cmd`。
 - sanitizer 证据要求 `source` 为结构化产者；无签名 md 里的 ASan 文本降级为 `panic`。
 - `parse_harness_id` 白名单 `[A-Za-z0-9_-]{1,64}`，挡住 md 标题 `../` 穿越写盘。
 - `bash` 工具拒绝操作 `crash_reports` / `findings/` / `gate/`（证据目录只由工具写）。
@@ -352,7 +352,7 @@ token 闸门与报告不同源、guidance 消费被高估、失败轮重试污�
 - `Gate::admit` 改用 `tool_rust::expected_compiled`（与 compile sweep 同一份实现）。
 - 新增 `Gate::persist`：覆盖前若 key 不同先 archive；admit_all/witness 的隔离报告都走它。
 
-**仍未修（下一批）**：首轮 `want=k-1` 与全有或全无的 fallback；`FF_GATE_SMOKE` 默认关闭；
+**仍未修（下一批）**：首轮 `want=k-1` 与全有或全无的 fallback；`FAIO_GATE_SMOKE` 默认关闭；
 `catch_unwind` 挡不住 libFuzzer deadly signal；`#[track_caller]` panic 归属；replay/triage
 没有读端；并集覆盖未计算；`fuzz/Cargo.toml` 未纳入 gate key；report.md 仍未汇总 68k 差额；
 R1 是旧二进制产物，跨轮比较需标 baseline。
@@ -368,7 +368,7 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
   1 个真实方向 + 1 个 fallback 不再整体丢弃；测试断言首轮 k=2 全为 CoverageGap。
 
 **smoke 默认开启（架构 F3 / 验收 T7）**
-- `SmokeConfig` 默认 `Fast`（5s、min 1000 execs），`FF_GATE_SMOKE=off` 才关闭；
+- `SmokeConfig` 默认 `Fast`（5s、min 1000 execs），`FAIO_GATE_SMOKE=off` 才关闭；
   `smoke` 字段不再允许 null 准入。
 - `run_smoke` 的“测到了”判据改为 `execs.is_some()`（空 corpus 短跑没有 cov: 行），
   fake runner 也输出 final stats。
@@ -384,7 +384,7 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
   backtrace 的 crate 帧做 panic_table 分类，库前置条件 assert 不再被判成 HarnessCode。
 
 **replay 读端（AppSec C1）**
-- `ff findings` 汇总 `replay/triage/*.json` 的 candidate 到
+- `faio findings` 汇总 `replay/triage/*.json` 的 candidate 到
   `findings/replay_candidates.json`，与 headline 完全隔离，不再产生孤儿证据。
 
 **仍未做（需要协议/产品决策）**
@@ -536,7 +536,7 @@ R1 是旧二进制产物，跨轮比较需标 baseline。
 **4. complete 门槛（R4）**
 - 纯精英轮（`k_actual==0 && k_target>1`）不再 complete → `elite_only_no_variant`。
 - 有上一轮 guidance 时，complete 需要分支增益 `>0`；`0` → `zero_guidance_gain`，
-  `unknown` → `guidance_gain_unmeasured`。只有显式 `FF_ALLOW_ZERO_GAIN=1` 才放行。
+  `unknown` → `guidance_gain_unmeasured`。只有显式 `FAIO_ALLOW_ZERO_GAIN=1` 才放行。
 
 **5. 证据自证（R5/P0）**
 - `findings` 不再相信 `crash_reports/*.md` 的结论：本进程读 gate 记录的

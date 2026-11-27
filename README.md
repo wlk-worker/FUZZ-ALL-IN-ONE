@@ -1,6 +1,6 @@
-# RustFuzz
+# FUZZ-ALL-IN-ONE
 
-RustFuzz 是一个面向本地源码的覆盖率引导模糊测试框架，用 Rust 实现。它在单机上编排测试轮次，把 harness（测试入口）的构建、libFuzzer 执行、覆盖率采集和崩溃记录串成一条流水线。轮次状态和报告保存在本地，便于检查运行进度和审阅结果。
+FUZZ-ALL-IN-ONE 是一个面向本地源码的覆盖率引导模糊测试框架，用 Rust 实现。它在单机上编排测试轮次，把 harness（测试入口）的构建、libFuzzer 执行、覆盖率采集和崩溃记录串成一条流水线。轮次状态和报告保存在本地，便于检查运行进度和审阅结果。
 
 项目的轮次编排参考了 FuzzAgent。项目最初面向 Rust（`cargo-fuzz`），当前重心在 C/C++（Clang + libFuzzer）；两条后端共享同一套编排核心，Rust 侧仍在补齐最新机制。大语言模型负责提出测试入口、种子和覆盖率引导建议。构建、执行、覆盖率计算和结果分类由本地工具与程序规则完成。
 
@@ -19,20 +19,20 @@ RustFuzz 是一个面向本地源码的覆盖率引导模糊测试框架，用 R
 在 Linux 或 WSL2 中准备 Rust nightly、Cargo 和系统 C 工具链（含链接器），然后在终端运行以下命令。CLI 在 WSL2 上完成了构建验证。
 
 ```bash
-git clone https://github.com/wlk-worker/rustfuzz.git
-cd rustfuzz
-cargo build --locked -p ff-cli
-cargo run --locked -p ff-cli -- --help
+git clone https://github.com/wlk-worker/fuzz-all-in-one.git
+cd fuzz-all-in-one
+cargo build --locked -p faio-cli
+cargo run --locked -p faio-cli -- --help
 ```
 
-Cargo 包名与生成的可执行文件名都是 `ff-cli`。使用默认 Cargo 构建目录时，调试版本位于 `target/debug/ff-cli`。
+Cargo 包名是 `faio-cli`，可执行文件名是 `faio`。使用默认 Cargo 构建目录时，调试版本位于 `target/debug/faio`。
 
 ### 离线组件测试
 
 以下测试覆盖领域契约、磁盘状态、覆盖率处理和内存测试替身。它们可以在无模型凭证的环境中运行，Cargo 依赖缓存齐备时可加 `--offline`。
 
 ```bash
-cargo test --locked -p ff-core -p ff-store -p ff-cov -p ff-testkit
+cargo test --locked -p faio-core -p faio-store -p faio-cov -p faio-testkit
 ```
 
 ## 如何阅读运行产物
@@ -56,26 +56,26 @@ cargo test --locked -p ff-core -p ff-store -p ff-cov -p ff-testkit
 
 | Crate | 职责 |
 | --- | --- |
-| [`ff-cli`](crates/ff-cli) | 命令行参数、语言选择、多轮运行和报告汇总。 |
-| [`ff-agents`](crates/ff-agents) | 轮次编排、语言工具适配、harness 校验及结果分类。 |
-| [`ff-core`](crates/ff-core) | 领域类型、状态机和跨 crate 接口。 |
-| [`ff-exec`](crates/ff-exec) | 子进程执行、并发调度、超时回收和执行统计。 |
-| [`ff-cov`](crates/ff-cov) | LCOV 和 LLVM 覆盖率解析、覆盖档案和缺口统计。 |
-| [`ff-store`](crates/ff-store) | 文件布局、原子写入、事件日志和恢复索引。 |
-| [`ff-llm`](crates/ff-llm) | OpenAI 兼容模型客户端、调用计数及响应录制和回放。 |
-| [`ff-testkit`](crates/ff-testkit) | 供离线测试使用的确定性内存替身。 |
+| [`faio`](crates/faio-cli) | 命令行参数、语言选择、多轮运行和报告汇总。 |
+| [`faio-agents`](crates/faio-agents) | 轮次编排、语言工具适配、harness 校验及结果分类。 |
+| [`faio-core`](crates/faio-core) | 领域类型、状态机和跨 crate 接口。 |
+| [`faio-exec`](crates/faio-exec) | 子进程执行、并发调度、超时回收和执行统计。 |
+| [`faio-cov`](crates/faio-cov) | LCOV 和 LLVM 覆盖率解析、覆盖档案和缺口统计。 |
+| [`faio-store`](crates/faio-store) | 文件布局、原子写入、事件日志和恢复索引。 |
+| [`faio-llm`](crates/faio-llm) | OpenAI 兼容模型客户端、调用计数及响应录制和回放。 |
+| [`faio-testkit`](crates/faio-testkit) | 供离线测试使用的确定性内存替身。 |
 
 - 语言适配的接口与构建系统设计见 [C/C++ 语言适配的架构评估](docs/2026-11-13-c-cpp-extension-architecture.md)。
-- 原子写入、轮次提交与恢复约定见 [文件状态和测试替身设计](docs/acceptance-ff-store.md)。
+- 原子写入、轮次提交与恢复约定见 [文件状态和测试替身设计](docs/acceptance-faio-store.md)。
 - 构建缓存和运行产物的存储说明见 [WSL2 磁盘预算与产物管理](docs/disk-budget-wsl2.md)。
 
 ## 运行边界
 
-RustFuzz 用于测试你拥有或获准测试的源码。目标构建脚本、harness 和本地工具以启动 RustFuzz 的用户权限执行。工作目录用于组织文件，操作系统级隔离由运行环境提供。接入模型服务时，模型请求可能包含源码片段、构建诊断和覆盖率摘要。
+FUZZ-ALL-IN-ONE 用于测试你拥有或获准测试的源码。目标构建脚本、harness 和本地工具以启动 FUZZ-ALL-IN-ONE 的用户权限执行。工作目录用于组织文件，操作系统级隔离由运行环境提供。接入模型服务时，模型请求可能包含源码片段、构建诊断和覆盖率摘要。
 
 ## 贡献
 
-欢迎提交 Issue 或 Pull Request。报告 RustFuzz 自身的问题时，请附上操作系统、工具链版本、仓库提交号、失败阶段和脱敏日志。提交覆盖率、调度或状态恢复的变更时，请说明验证方式。
+欢迎提交 Issue 或 Pull Request。报告 FUZZ-ALL-IN-ONE 自身的问题时，请附上操作系统、工具链版本、仓库提交号、失败阶段和脱敏日志。提交覆盖率、调度或状态恢复的变更时，请说明验证方式。
 
 ## 许可证
 

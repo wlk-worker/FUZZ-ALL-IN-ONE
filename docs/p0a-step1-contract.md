@@ -2,7 +2,7 @@
 
 > 签字决策：**A1 / B1 / C2**。本文只覆盖**第 1 步**：准入白名单 + `gate/<id>.json` + 策略面（B1 阈值 + 软/硬语义）。
 > **不改 harness 写法**（wrapper 是第 2 步）；不改 `findings` 15 字段门；不改 `triage` verdict；不改 `campaign_set` plateau。
-> 仓库：`/home/wlk/rustfuzz`，HEAD `1d540df`。本文不含实现。
+> 仓库：`/home/wlk/fuzz-all-in-one`，HEAD `1d540df`。本文不含实现。
 
 ---
 
@@ -12,7 +12,7 @@
 2. `gate/<id>.json` 成为准入的唯一凭据；缺文件→重签发，坏文件→隔离后重签发，旧 key→进 history。
 3. `Dropped`（`repair_failures >= max`）在 `admit_all` 处被显式排除，并覆写 gate 文件为 `quarantined`。
 4. corpus 只从**上一轮同 harness** 的 `fuzzers/fuzzer_<id>/corpus` 回灌；全局 `corpus_merged` 默认不读。
-5. `ff campaign-set` 与 `agent-round` 走同一个 `admit_all`，没有第二个准入实现。
+5. `faio campaign-set` 与 `agent-round` 走同一个 `admit_all`，没有第二个准入实现。
 6. B1 策略可配置：`fast` 永远软失败（不改 `admitted`），`full` 才做权威判定（第 3 步启用）。
 
 **第 1 步不做**：fast/full smoke 的权威拒绝、`fault_kind` 归因、wrapper、`CampaignPlan` 之外的 schema 变更、`findings.gate_key`。
@@ -22,7 +22,7 @@
 ## 1. `GateReport` 数据模型与 schema
 
 ```rust
-// crates/ff-agents/src/gate.rs
+// crates/faio-agents/src/gate.rs
 pub const GATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ pub enum GateStage {
     Compiled,         // 二进制新于源码
     Admitted,         // 可进 campaign
     Quarantined,      // 不可进 campaign（缺二进制/旧二进制/Dropped/full 拒绝）
-    Ungated,          // FF_GATE=off
+    Ungated,          // FAIO_GATE=off
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,7 +120,7 @@ pub struct GateReport {
 |---|---|---|---|
 | `structural_ok` | Admitted | true | 源码+二进制+sha 齐全 |
 | `legacy_admitted` | Admitted | true | `fuzz_target!` 旧写法，`evidence_eligible=false` |
-| `gate_disabled` | Ungated | true | `FF_GATE=off`，`evidence_eligible=false` |
+| `gate_disabled` | Ungated | true | `FAIO_GATE=off`，`evidence_eligible=false` |
 | `fast_soft_fail` | Admitted | true | 见 `soft_fails`；**第 1 步唯一允许的"失败但放行"** |
 | `missing_source` | Quarantined | false | `harnesses/harness_<id>.rs` 不存在 |
 | `missing_binary` | Quarantined | false | 编译产物不存在 |
@@ -162,13 +162,13 @@ impl GateStore {
 | `schema_version < 当前` | 视为 Missing，重写当前版本（不读旧字段） |
 | 写失败（磁盘满/权限） | `admit` 返回 `GateError::Io`；**该槽不得进入 campaign**（宁缺勿假） |
 
-**幂等键**：`ArtifactKey.hash()` = sha256(规范化 JSON)。任何一项变化都换 key：源码、二进制、`seeds/accepted.json`、协议版本、策略 hash。切换 `FF_GATE_PROBE` 会换 `policy_hash` → 全部重签发；CI 用 `FF_GATE_PROBE=off` 时 gate 文件与产品目录互不影响（目录不同）。
+**幂等键**：`ArtifactKey.hash()` = sha256(规范化 JSON)。任何一项变化都换 key：源码、二进制、`seeds/accepted.json`、协议版本、策略 hash。切换 `FAIO_GATE_PROBE` 会换 `policy_hash` → 全部重签发；CI 用 `FAIO_GATE_PROBE=off` 时 gate 文件与产品目录互不影响（目录不同）。
 
 ---
 
 ## 3. 函数级改动清单
 
-### 3.1 新增 `crates/ff-agents/src/gate.rs`
+### 3.1 新增 `crates/faio-agents/src/gate.rs`
 
 | 项 | 签名 | 行为 |
 |---|---|---|
@@ -182,7 +182,7 @@ impl GateStore {
 | `Gate::verify_plan` | `fn(plan: &CampaignPlan, root: &Path) -> Result<(), String>` | 校验 gate 文件存在、key 的 id 与 binary_sha 与 plan 一致；不一致返回可读原因 |
 | `GateStore::load/save/archive` | 见 §2 | 原子写、corrupt/future 隔离 |
 
-### 3.2 `crates/ff-agents/src/orchestrator.rs`
+### 3.2 `crates/faio-agents/src/orchestrator.rs`
 
 | 函数 | 现状 | 改为 |
 |---|---|---|
@@ -195,7 +195,7 @@ impl GateStore {
 | `RoundReport` (:120–149) | 无 gate 字段 | 加 `gate: Vec<(String,String)>`、`gate_disabled: bool`、`gate_conflicts: usize`；`render()` 加三行（§6） |
 | `repair` 块 (:1627–1657) | 直接 `results.push(CampaignResult{...})` | `repairer.repair` 成功后先 `gate.admit(rep.harness_id)`；`!admitted` 则跳过并记 `gate_reason` |
 
-### 3.3 `crates/ff-agents/src/campaign.rs`
+### 3.3 `crates/faio-agents/src/campaign.rs`
 
 ```rust
 pub struct CampaignPlan { /* 现有字段 */ pub gate_key: String }
@@ -205,7 +205,7 @@ pub struct CampaignResult { /* 现有字段 */ pub gate_reason: Option<String> }
 - `CampaignPlan` 只有 1 个构造点（`orchestrator.rs:1272`）。
 - `CampaignResult` 有 10 个字面量构造点（`orchestrator.rs:1641/2125/2142`、`campaign.rs:237/252`、`campaign_runner.rs:102`、`campaign_cmd.rs:208/232` 等），机械补 `gate_reason: None`；修复块补实际原因。
 
-### 3.4 `crates/ff-cli/src/campaign_runner.rs`
+### 3.4 `crates/faio-cli/src/campaign_runner.rs`
 
 `run_set` 现在有两件事：G1 空输入探针 + 转 `CampaignSpec`。
 
@@ -217,7 +217,7 @@ pub struct CampaignResult { /* 现有字段 */ pub gate_reason: Option<String> }
 
 > 这解决了"慢 harness 被误杀"：20s 超时从 hard reject 改为 warn+放行；真正的 hang 由 libFuzzer 的 `-timeout`（默认 25s）在 campaign 里变成 crash artifact，走 triage。
 
-### 3.5 `crates/ff-cli/src/campaign_cmd.rs`（`ff campaign-set`）
+### 3.5 `crates/faio-cli/src/campaign_cmd.rs`（`faio campaign-set`）
 
 | 改动 | 规则 |
 |---|---|
@@ -225,11 +225,11 @@ pub struct CampaignResult { /* 现有字段 */ pub gate_reason: Option<String> }
 | `--base-corpus` 默认 | `None` → 每 harness 自己的 `fuzzers/fuzzer_<id>/corpus`（若存在）；显式传入仍覆盖（文档标注"全局语料，慎用"） |
 | 轮末合并 | 写 `corpus_merged/<id>/` 子目录；**不再写/读扁平 `corpus_merged/`** |
 
-### 3.6 `crates/ff-cli/src/campaign_driver.rs`
+### 3.6 `crates/faio-cli/src/campaign_driver.rs`
 
 - 启动 rN 时把 `prev_round: Some(<base>/r(N-1))` 传给 Orchestrator 配置（新字段 `corpus_prev_round: Option<PathBuf>`）；不改 guidance 前递逻辑。
 
-### 3.7 `crates/ff-cli/src/main.rs`
+### 3.7 `crates/faio-cli/src/main.rs`
 
 - `agent-round` 命令构造 Orchestrator 时注入 `Gate::new(env, runner, AdmissionPolicy::from_env())`；不加 CLI 参数（env 足够）。
 
@@ -253,7 +253,7 @@ fn corpus_source(&self, id: &str) -> Option<PathBuf> {
 | r2+，`prev_round/r1/fuzzers/fuzzer_0001/corpus` 存在 | 复制进 `r2/fuzzers/fuzzer_0001/corpus`（同 harness） |
 | 同 harness 上轮 corpus 不存在 | **不回灌**；只灌 `seeds/accepted.json[id]` 的种子 |
 | 全局 `corpus_merged/` 存在 | **默认忽略**；`tracing::warn` 一次，报告记 `legacy_corpus_ignored=true` |
-| `FF_LEGACY_CORPUS=1` | 允许读扁平 `corpus_merged/`（一次性迁移），报告记 `legacy_corpus=true`，`evidence_eligible` 不变但 P-gate 报告标注 |
+| `FAIO_LEGACY_CORPUS=1` | 允许读扁平 `corpus_merged/`（一次性迁移），报告记 `legacy_corpus=true`，`evidence_eligible` 不变但 P-gate 报告标注 |
 | `campaign-set --base-corpus` 显式指定 | 按指定目录复制（覆盖默认），报告记 `base_corpus=explicit` |
 
 **为什么禁止全局并集**：0001/0002 的种子互崩已经证明跨协议污染；corpus 并集是同一问题的放大版。归因也要求"这个新分支是谁跑出来的"可回答。
@@ -297,16 +297,16 @@ gate_conflicts=0
 
 | env | 默认 | 作用 | 硬/软 |
 |---|---|---|---|
-| `FF_GATE` | `on` | `off` → 全部 `Ungated`，`evidence_eligible=false` | 硬开关 |
-| `FF_GATE_PROBE` | `fast` | `off` / `fast` / `full`（full 第 3 步才生效） | — |
-| `FF_GATE_FAST_SECS` | `45` | fast 空输入时长 | 软 |
-| `FF_GATE_FAST_MIN_EXECS` | `100000` | 低于此值只记 `slow`/`no_stats` | **软** |
-| `FF_GATE_SLOW_EPS` | `100` | `exec_per_s` 低于此值记 `slow` | **软** |
-| `FF_GATE_PROBE_GRACE_S` | `60` | probe 硬超时 = fast_secs + grace | 硬（只杀 probe） |
-| `FF_GATE_ALLOW_LEGACY` | `1` | 允许旧 `fuzz_target!`，`evidence_eligible=false` | 硬（可关） |
-| `FF_GATE_MAX_REPAIR_FAILURES` | `3` | Dropped 阈值 | 硬 |
-| `FF_LEGACY_CORPUS` | `0` | 允许读扁平 `corpus_merged` | 硬（可开） |
-| `FF_GATE_FULL_MIN_EXECS` | `1000000` | 第 3 步 full 的**权威**下限 | 硬（第 3 步） |
+| `FAIO_GATE` | `on` | `off` → 全部 `Ungated`，`evidence_eligible=false` | 硬开关 |
+| `FAIO_GATE_PROBE` | `fast` | `off` / `fast` / `full`（full 第 3 步才生效） | — |
+| `FAIO_GATE_FAST_SECS` | `45` | fast 空输入时长 | 软 |
+| `FAIO_GATE_FAST_MIN_EXECS` | `100000` | 低于此值只记 `slow`/`no_stats` | **软** |
+| `FAIO_GATE_SLOW_EPS` | `100` | `exec_per_s` 低于此值记 `slow` | **软** |
+| `FAIO_GATE_PROBE_GRACE_S` | `60` | probe 硬超时 = fast_secs + grace | 硬（只杀 probe） |
+| `FAIO_GATE_ALLOW_LEGACY` | `1` | 允许旧 `fuzz_target!`，`evidence_eligible=false` | 硬（可关） |
+| `FAIO_GATE_MAX_REPAIR_FAILURES` | `3` | Dropped 阈值 | 硬 |
+| `FAIO_LEGACY_CORPUS` | `0` | 允许读扁平 `corpus_merged` | 硬（可开） |
+| `FAIO_GATE_FULL_MIN_EXECS` | `1000000` | 第 3 步 full 的**权威**下限 | 硬（第 3 步） |
 
 **慢 harness 不被误杀的三条保证**
 
@@ -347,7 +347,7 @@ gate_conflicts=0
 | 8 | `gate::tests::legacy_not_evidence` | body 含 `fuzz_target!` | `legacy=true`、`evidence_eligible=false`、仍 admitted |
 | 9 | `gate::tests::fast_soft_fail_admits` | fake probe 返回 crash | `admitted=true`、`admit_reason=fast_soft_fail`、`soft_fails=["crash"]` |
 | 10 | `gate::tests::slow_harness_labeled` | probe `exec_per_s=10`、`timed_out=true` | admitted 仍 true；`soft_fails` 含 `slow`/`timeout` |
-| 11 | `gate::tests::gate_off_ungated` | `FF_GATE=off` | 全部 `Ungated`、`evidence_eligible=false`、报告 `gate_disabled=true` |
+| 11 | `gate::tests::gate_off_ungated` | `FAIO_GATE=off` | 全部 `Ungated`、`evidence_eligible=false`、报告 `gate_disabled=true` |
 | 12 | `orchestrator::tests::build_plans_only_admitted` | harnesses 有 0001/0002，admitted=[0001] | plans.len()==1 |
 | 13 | `orchestrator::tests::build_plans_excludes_dropped` | 0007 有 fresh 二进制 + admitted 文件，`repair_failures=3` | plans 不含 0007 |
 | 14 | `orchestrator::tests::corpus_prev_round_same_harness` | r1/fuzzer_0001/corpus 有 A；r1/fuzzer_0002/corpus 有 B | r2 的 0001 corpus 只含 A |
@@ -361,7 +361,7 @@ gate_conflicts=0
 | 22 | `campaign_cmd::tests::campaign_set_filters_by_gate` | 2 个 harness，1 个 quarantined | 只跑 1 个；`admission.md` 有记录 |
 | 23 | `gate::tests::schema_v1_roundtrip` | serde 序列化→反序列化 | 字段全等；`fault_kind=None` |
 
-**CI 约定**：单测一律 `FF_GATE_PROBE=off`（避免 45s 真跑）；probe 行为用 fake `SmokeRunner` 覆盖。
+**CI 约定**：单测一律 `FAIO_GATE_PROBE=off`（避免 45s 真跑）；probe 行为用 fake `SmokeRunner` 覆盖。
 
 ---
 
@@ -369,19 +369,19 @@ gate_conflicts=0
 
 | 步 | 内容 | 回滚 | 验收 |
 |---|---|---|---|
-| 1a | `gate.rs`（schema/store/policy）+ `build_plans(admitted)` | 删 `gate.rs`，恢复旧 `build_plans` 签名 | `cargo test -p ff-agents gate::` + `cargo test -p ff-agents orchestrator::tests::build_plans` |
-| 1b | `compile_sweep` 返回 `SweepOutcome` + `admit_all` 接线 + repair 补 admit | 恢复 `compile_sweep` 元组与 `run_campaign_set` 旧序 | `cargo test -p ff-agents orchestrator::tests::` |
+| 1a | `gate.rs`（schema/store/policy）+ `build_plans(admitted)` | 删 `gate.rs`，恢复旧 `build_plans` 签名 | `cargo test -p faio-agents gate::` + `cargo test -p faio-agents orchestrator::tests::build_plans` |
+| 1b | `compile_sweep` 返回 `SweepOutcome` + `admit_all` 接线 + repair 补 admit | 恢复 `compile_sweep` 元组与 `run_campaign_set` 旧序 | `cargo test -p faio-agents orchestrator::tests::` |
 | 1c | corpus 规则（`corpus_source` + 禁止全局） | 恢复 `build_plans` 的 `corpus_merged` 块 | 单测 #14/#15 |
-| 1d | `campaign-set` 过滤 + `round_report` 三行 | 恢复 `campaign_cmd` 循环与 `RoundReport` 旧字段 | `cargo test -p ff-cli campaign_` + 单测 #18/#22 |
-| 全局 | `FF_GATE=off` 运行期熔断 | 无需回滚 | `FF_GATE=off cargo test --workspace` 全绿 |
+| 1d | `campaign-set` 过滤 + `round_report` 三行 | 恢复 `campaign_cmd` 循环与 `RoundReport` 旧字段 | `cargo test -p faio-cli campaign_` + 单测 #18/#22 |
+| 全局 | `FAIO_GATE=off` 运行期熔断 | 无需回滚 | `FAIO_GATE=off cargo test --workspace` 全绿 |
 
 **总验收**：
 
 ```bash
-cargo test -p ff-agents gate::
-cargo test -p ff-agents orchestrator::tests::
-cargo test -p ff-cli campaign_runner::
-cargo test -p ff-cli campaign_cmd::
+cargo test -p faio-agents gate::
+cargo test -p faio-agents orchestrator::tests::
+cargo test -p faio-cli campaign_runner::
+cargo test -p faio-cli campaign_cmd::
 cargo test --workspace
 ```
 
@@ -389,7 +389,7 @@ cargo test --workspace
 
 ```bash
 # 用 campaign-set 验证：2 个 harness，1 个故意删掉二进制
-target/debug/ff-cli campaign-set --src ~/targets/tinyvec-accept --out /tmp/gate-smoke \
+target/debug/faio campaign-set --src ~/targets/tinyvec-accept --out /tmp/gate-smoke \
   --slices 1 --slice-secs 30
 # 检查：/tmp/gate-smoke/gate/*.json；admission.md 只列 quarantined；corpus 不跨 harness
 ```
@@ -401,12 +401,12 @@ target/debug/ff-cli campaign-set --src ~/targets/tinyvec-accept --out /tmp/gate-
 | 风险 | 对策 |
 |---|---|
 | `CampaignResult` 加字段波及 10 处构造 | 机械补 `gate_reason: None`；编译器兜底；单独一个 commit |
-| `CampaignPlan` 加字段破坏 ff-cli 测试 | 只有 1 个构造点；先改构造点再改消费方 |
+| `CampaignPlan` 加字段破坏 faio-cli 测试 | 只有 1 个构造点；先改构造点再改消费方 |
 | `run_set` 探针与 gate 结论冲突 | 记录 `gate_conflicts`；执行期以探针为准（安全），准入期以 gate 为准（策略） |
 | `seed_pass` 前移导致 pre-campaign 更慢 | 它本来就在 campaign 前；只多一次 `admit` 结构检查（probe=fast 时 +45s/槽，并行） |
 | gate 文件与 `run.json` 双账本 | gate 只管准入，`run.json` 只管 campaign 统计；不交叉写；报告引用 key 不复制数值 |
 | `policy_hash` 变化导致全量重签发 | 可接受；CI 与产品目录分离；报告显式写 `policy_hash` |
-| Legacy 放行导致 `evidence_eligible=false` 的槽仍占预算 | 报告可见；第 2 步 wrapper 后默认拒绝 Legacy（`FF_GATE_ALLOW_LEGACY=0`） |
+| Legacy 放行导致 `evidence_eligible=false` 的槽仍占预算 | 报告可见；第 2 步 wrapper 后默认拒绝 Legacy（`FAIO_GATE_ALLOW_LEGACY=0`） |
 | 磁盘满时 gate 写失败 | `GateError::Io` → 该槽不进 campaign；宁缺勿假 |
 
 ---
@@ -424,7 +424,7 @@ target/debug/ff-cli campaign-set --src ~/targets/tinyvec-accept --out /tmp/gate-
 ## 13. 签收标准（第 1 步）
 
 - 单测 #1–#23 全绿；`cargo test --workspace` 不减少现有通过数。
-- `FF_GATE=off` 下全绿（熔断可用）。
+- `FAIO_GATE=off` 下全绿（熔断可用）。
 - 手工验收：`campaign-set` 中 1 个 quarantined 槽不跑，`admission.md` 与 `gate/*.json` 一致。
 - 报告可审计：`round_report.md` 有 `gate:`/`gate_disabled=`/`gate_conflicts=`，且与 `gate/*.json` 的 `key.hash()` 对得上。
 - **不验收**：能不能挖洞（那是 P-gate）；fast/full 的权威拒绝（第 3 步）。

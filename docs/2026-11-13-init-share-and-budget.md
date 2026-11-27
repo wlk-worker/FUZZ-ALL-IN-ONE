@@ -42,7 +42,7 @@
 - `completion` 管"退出时要不要过门控"；
 - 新字段管"模型空转时什么时候由系统叫停"。
 
-Harness 配 6 个 epoch、Coverage 5、Seed 4（`FF_AGENT_NO_PROGRESS_EPOCHS` 可覆盖）。
+Harness 配 6 个 epoch、Coverage 5、Seed 4（`FAIO_AGENT_NO_PROGRESS_EPOCHS` 可覆盖）。
 "进展"= 产物目录变化 或 编译类工具成功。
 
 ### C1b 心跳从"无条件 ticker"改成"真实进展信号"
@@ -55,14 +55,14 @@ Harness 配 6 个 epoch、Coverage 5、Seed 4（`FF_AGENT_NO_PROGRESS_EPOCHS` �
 - 心跳只在 `agent_progress.jsonl` mtime 变化时才刷新（= 上一个 epoch 的工具真的跑完了）；
 - `stall_after_s` 按最后动作分级：`compile_and_check_harness` → 1200s、`run_fuzz_target` → 3900s、其它 600s；
 - `stale_running_session` 读心跳里的 `stall_after_s`，不再用全局固定 120s；
-- 会话硬超时改成绝对上限 4h（`FF_AGENT_ABS_CEIL_SECS`），只作最后防线。
+- 会话硬超时改成绝对上限 4h（`FAIO_AGENT_ABS_CEIL_SECS`），只作最后防线。
 
 ### C2 SP 层预算不再被均分到"连 init 都跑不完"
 
 `budget.rs` 新增 `SP_MIN_SECS = 60` 和 `affordable_sp_count()`：
 分不到 60s 就**减少路数**，而不是把每路压成 37s。
 
-`ff campaign --slices` 贯通到双层路径（此前 `run_double_layer` 两层都写死 `slices: 1`，
+`faio campaign --slices` 贯通到双层路径（此前 `run_double_layer` 两层都写死 `slices: 1`，
 所以 `--slices` 在 `fuzz_secs >= 60` 时完全无效）。切片 = 把该层总秒数切开，不增加预算。
 
 ### C3 libFuzzer 参数补全
@@ -72,8 +72,8 @@ Harness 配 6 个 epoch、Coverage 5、Seed 4（`FF_AGENT_NO_PROGRESS_EPOCHS` �
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `-timeout` | 片长的一半，夹在 [30,1200] | 此前从未传过，默认 1200s > 片长，`timeout-*` artifact 一次都没产出 |
-| `-max_len` | 不传（libFuzzer 默认 4096） | `FF_FUZZ_MAX_LEN` 可配 |
-| `-rss_limit_mb` | 不传（默认 2048） | `FF_FUZZ_RSS_MB` 可配 |
+| `-max_len` | 不传（libFuzzer 默认 4096） | `FAIO_FUZZ_MAX_LEN` 可配 |
+| `-rss_limit_mb` | 不传（默认 2048） | `FAIO_FUZZ_RSS_MB` 可配 |
 
 ### C5 崩溃种子通道
 
@@ -82,7 +82,7 @@ Harness 配 6 个 epoch、Coverage 5、Seed 4（`FF_AGENT_NO_PROGRESS_EPOCHS` �
 并在 `SeedAcceptance.crashed` 记账。
 
 诚实说明：`-merge=1` 会静默跳过崩溃输入且不报告跳过了哪些，所以**批量验收模式看不见**
-崩溃种子；要拿到这个信号必须 `FF_SEED_ACCEPT=single`。
+崩溃种子；要拿到这个信号必须 `FAIO_SEED_ACCEPT=single`。
 
 ### C6 归因表新增"有效变异（Z1）"一节
 
@@ -100,8 +100,8 @@ Harness 配 6 个 epoch、Coverage 5、Seed 4（`FF_AGENT_NO_PROGRESS_EPOCHS` �
 
 ### 3.1 单元测试
 
-`cargo test --workspace` = **505 passed / 0 failed**（ff-agents 274、ff-cli 92、
-ff-core 26、ff-cov 29、ff-exec 37、ff-llm 23、ff-store 16、ff-testkit 7、doc 1）。
+`cargo test --workspace` = **505 passed / 0 failed**（faio-agents 274、faio-cli 92、
+faio-core 26、faio-cov 29、faio-exec 37、faio-llm 23、faio-store 16、faio-testkit 7、doc 1）。
 
 ### 3.2 smoke（arrayvec，k=4，fuzz 60s）
 
@@ -138,7 +138,7 @@ C1a 最初给 Harness 配了 `no_progress_epochs = 6`。r1 实测 **12 路 harne
 
 ## 4. 还没做
 
-- **语料治理没有根治**：压缩默认是开的（`FF_CORPUS_COMPACT=0` 才关），但每轮
+- **语料治理没有根治**：压缩默认是开的（`FAIO_CORPUS_COMPACT=0` 才关），但每轮
   `copy_corpus` 仍把上一轮全集回灌，压缩完下一轮又长回去。真正的解是"只在压缩后的
   集合上生长"，需要一个跨轮语料上限 + 继承裁剪，没做。
 - `planned_rounds` 里的 `+240` 秒固定开销仍是硬编码（影响轮数估算，不影响实际跑多久）。

@@ -1,9 +1,9 @@
-# 把 RustFuzz 扩展到 C/C++ 的架构评估
+# 把 FUZZ-ALL-IN-ONE 扩展到 C/C++ 的架构评估
 
 日期：2026-11-13　范围：`crates/*`（8 crate，50k 行）
-必读已读：`ff-core/src/traits.rs`、`ff-agents/src/lang.rs`、`ff-agents/src/tool.rs`、`ff-agents/src/gate.rs`，
+必读已读：`faio-core/src/traits.rs`、`faio-agents/src/lang.rs`、`faio-agents/src/tool.rs`、`faio-agents/src/gate.rs`，
 并追踪了调用方（`orchestrator.rs` / `tool_rust.rs` / `campaign_set.rs` / `fuzzlog.rs` / `triage.rs` /
-`api_surface.rs` / `prompt.rs` / `ff-cli/adapter.rs`）。
+`api_surface.rs` / `prompt.rs` / `faio-cli/adapter.rs`）。
 
 ---
 
@@ -15,7 +15,7 @@
 `compile_timeout()` 一个标量同时表达"编库"和"链接"，就说明这一层不存在。
 
 **判断二：执行侧已经是语言无关的，复用率被低估。**
-`ff-exec::campaign_set::fuzz_argv` 拼的是 libFuzzer argv，`ff_core::fuzzlog::final_stats` 解析的是
+`faio-exec::campaign_set::fuzz_argv` 拼的是 libFuzzer argv，`faio_core::fuzzlog::final_stats` 解析的是
 libFuzzer 的 `#N cov: ft:` 文本，`Environment::LAYOUT` 就是原始 C/C++ FuzzAgent 的 `$OUTPUT` 布局，
 gate 的状态机/key/隔离语义全部与语言无关。C/C++ 用同一个 libFuzzer、同一批 artifact 命名
 （`crash-*`/`oom-*`/`timeout-*`）——**执行、统计、语料、门控、目录契约这五块可以原样复用**。
@@ -46,29 +46,29 @@ Rust panic 模型，不是"差几个方法"。
 
 | 路径 | 入口 | 语言接缝 | 语言实现 | 状态 |
 |---|---|---|---|---|
-| `ff run`（旧） | `manager::drive` | `LanguageAdapter`（8 个方法，RPITIT，**非 dyn-safe**） | `ff-cli/adapter.rs:226` `RustAdapter` | 已非主线；`RustLanguage` 里 8 个旧方法全走默认实现（显式报错） |
-| `ff campaign`（产品） | `orchestrator` | `HarnessShape`（11 个方法，dyn-safe）+ `LangToolFactory::make` | `ff-agents/lang.rs:73` `RustLanguage` + `RustToolFactory` | 主线。**但 `ff-cli` 从不调用 `with_lang`**，`Toolbox::new` 里默认就是 Rust（`tool.rs:1009`） |
+| `faio run`（旧） | `manager::drive` | `LanguageAdapter`（8 个方法，RPITIT，**非 dyn-safe**） | `faio-cli/adapter.rs:226` `RustAdapter` | 已非主线；`RustLanguage` 里 8 个旧方法全走默认实现（显式报错） |
+| `faio campaign`（产品） | `orchestrator` | `HarnessShape`（11 个方法，dyn-safe）+ `LangToolFactory::make` | `faio-agents/lang.rs:73` `RustLanguage` + `RustToolFactory` | 主线。**但 `faio` 从不调用 `with_lang`**，`Toolbox::new` 里默认就是 Rust（`tool.rs:1009`） |
 
-**副产品债务**：Rust 有**两套** `HarnessShape` 实现——`ff-agents/lang.rs:73` 的 `RustLanguage` 和
-`ff-cli/adapter.rs:352` 的 `RustAdapter`（方法体都是转发到 `tool_rust::*`）。加 C 时如果照抄，就是四套。
+**副产品债务**：Rust 有**两套** `HarnessShape` 实现——`faio-agents/lang.rs:73` 的 `RustLanguage` 和
+`faio-cli/adapter.rs:352` 的 `RustAdapter`（方法体都是转发到 `tool_rust::*`）。加 C 时如果照抄，就是四套。
 
 ### 1.2 语言知识分布（按泄漏程度）
 
 | 位置 | 泄漏内容 | 语言无关? |
 |---|---|---|
-| `ff-core/traits.rs` | `SourceShape`、`HarnessShape`、`LanguageAdapter` | ✅ 契约本身干净；`LanguageAdapter` 的唯一 Rust 痕迹是文档 |
-| `ff-core/fuzzlog.rs` | `#N cov: X ft: Y` / `stat::*` 解析 | ✅ libFuzzer 文本，C 完全相同 |
-| `ff-core/exec.rs` | `CommandSpec` 带 `env` | ✅ 但 `CampaignSpec` 没有 env（见 G5） |
-| `ff-agents/tool.rs` | 白名单、`FileSandbox`、`Toolbox{lang,tools,runner}` | ✅ 结构完全可复用 |
-| `ff-agents/gate.rs` | `ArtifactKey{source,binary,seeds}`、`strip_comments_and_strings`、`BIN_REL` 常量 | ⚠️ 逻辑对，词法器与 key 结构是 Rust 假设 |
-| `ff-agents/tool_rust.rs` | `wrap_body`（`fuzz_target!`）、`detect_shape`（`contains("fn harness")`）、`cargo fuzz build`、`ensure_overflow_checks` | ❌ 但其中 3 个工具（跑/观察/guidance）的逻辑是通用的 |
-| `ff-agents/orchestrator.rs` | 6 处 `fuzz/target/x86_64-unknown-linux-gnu/release`、多处 `harness_{id}.rs`、`strip_suffix(".rs")` | ❌ 而 `lang.compiled_path()` 在隔壁 3008 行却用了——**同一文件两种口径** |
-| `ff-agents/prompt.rs` | "Rust 版"、`Unstructured`、`next_op`、`fuzz_target!`、`E0599` 编译错误码、`SmallVec` 示例 | ❌ |
-| `ff-agents/api_surface.rs` | rustdoc JSON schema + `pub fn` 行扫描 | ❌ 整个模块 |
-| `ff-agents/triage.rs` + `panic_table.rs` | `panicked at`、`***Panics***` 文档、`is_harness_path(".rs")`、panic 类别表 | ❌ 整个模块（ASan 只在 276 行做了一次特例） |
-| `ff-agents/seed.rs` | 收割目录 `tests/` `fixtures/` `testdata/` `assets/` `examples/` `benches/`、`include_bytes!`、`is_op_seed`（绑 `next_op`） | ⚠️ |
-| `ff-cov/*` | `llvm-cov export` JSON / lcov 解析 | ✅ 两种格式 clang 都产；但 `parse_export(text, crate_marker)` 的路径过滤 + `short_name` 去 `::` 是 Rust 味 |
-| `ff-cli/adapter.rs` | `COVERAGE_SCRIPT`（`cargo +nightly fuzz coverage` + `rustfilt`） | ❌ |
+| `faio-core/traits.rs` | `SourceShape`、`HarnessShape`、`LanguageAdapter` | ✅ 契约本身干净；`LanguageAdapter` 的唯一 Rust 痕迹是文档 |
+| `faio-core/fuzzlog.rs` | `#N cov: X ft: Y` / `stat::*` 解析 | ✅ libFuzzer 文本，C 完全相同 |
+| `faio-core/exec.rs` | `CommandSpec` 带 `env` | ✅ 但 `CampaignSpec` 没有 env（见 G5） |
+| `faio-agents/tool.rs` | 白名单、`FileSandbox`、`Toolbox{lang,tools,runner}` | ✅ 结构完全可复用 |
+| `faio-agents/gate.rs` | `ArtifactKey{source,binary,seeds}`、`strip_comments_and_strings`、`BIN_REL` 常量 | ⚠️ 逻辑对，词法器与 key 结构是 Rust 假设 |
+| `faio-agents/tool_rust.rs` | `wrap_body`（`fuzz_target!`）、`detect_shape`（`contains("fn harness")`）、`cargo fuzz build`、`ensure_overflow_checks` | ❌ 但其中 3 个工具（跑/观察/guidance）的逻辑是通用的 |
+| `faio-agents/orchestrator.rs` | 6 处 `fuzz/target/x86_64-unknown-linux-gnu/release`、多处 `harness_{id}.rs`、`strip_suffix(".rs")` | ❌ 而 `lang.compiled_path()` 在隔壁 3008 行却用了——**同一文件两种口径** |
+| `faio-agents/prompt.rs` | "Rust 版"、`Unstructured`、`next_op`、`fuzz_target!`、`E0599` 编译错误码、`SmallVec` 示例 | ❌ |
+| `faio-agents/api_surface.rs` | rustdoc JSON schema + `pub fn` 行扫描 | ❌ 整个模块 |
+| `faio-agents/triage.rs` + `panic_table.rs` | `panicked at`、`***Panics***` 文档、`is_harness_path(".rs")`、panic 类别表 | ❌ 整个模块（ASan 只在 276 行做了一次特例） |
+| `faio-agents/seed.rs` | 收割目录 `tests/` `fixtures/` `testdata/` `assets/` `examples/` `benches/`、`include_bytes!`、`is_op_seed`（绑 `next_op`） | ⚠️ |
+| `faio-cov/*` | `llvm-cov export` JSON / lcov 解析 | ✅ 两种格式 clang 都产；但 `parse_export(text, crate_marker)` 的路径过滤 + `short_name` 去 `::` 是 Rust 味 |
+| `faio-cli/adapter.rs` | `COVERAGE_SCRIPT`（`cargo +nightly fuzz coverage` + `rustfilt`） | ❌ |
 
 ### 1.3 已经天然对齐 C/C++ 的五件事（不要动）
 
@@ -84,16 +84,16 @@ Rust panic 模型，不是"差几个方法"。
 
 | # | 缺口 | 证据 | 后果 | 修在哪 |
 |---|---|---|---|---|
-| **G1** | 缺"库构建"这个原子操作：`compile_timeout` 一个标量管两件事 | `traits.rs:167`；`tool_rust.rs:380` 只有 `cargo fuzz build` | C 上要么编库和链接共用一个超时（1200s 不够编 zlib），要么塞进 bash 里不受控 | **ff-core 新契约** `LibraryBuilder` + `BuildRequest` |
-| **G2** | 缺"构建事实"：harness 怎么 include 头文件、用什么 `-D`/`-std`/`-l` | 无（Rust 不需要：cargo 自己解析依赖） | **C 侧第一号实际阻塞**：harness 连 `#include` 都编译不过。这不是"锦上添花"，是 P1 的前置 | **ff-core 新类型** `BuildFacts` |
-| **G3** | 缺"插桩有效性"证明 | `tool_rust.rs:398-412` 已经处理了等价问题（cargo 指纹导致"编译返回 0 但没重建"），用 mtime 判 | C 上更严重：`make CFLAGS=` 被项目覆盖时**静默得到未插桩的库**，coverage 恒为 0 而没有任何错误 | **ff-core** `InstrumentationProof` + 工具执行 nm/llvm-cov |
-| **G4** | `HarnessShape` 缺 4 个纯函数钩子：扩展名、方言词法器、body 契约文本、运行期 env | `source_ext`/`strip_source` 不存在；`body_contract()` 是 `tool_rust.rs:238` 的 Rust 常量 | 8 处 `.rs` 字面量；`strip_comments_and_strings`（`gate.rs:466`）**不处理 `'x'` 字符字面量**——C 里 `char c = '/';` 会把后面整段当注释，`detect_shape` 直接误判 | **ff-core**（纯函数） |
-| **G5** | 运行期环境无处投放：`CampaignSpec` 无 `env` 字段 | `campaign_set.rs:33-54`；`CommandSpec` 有 env 但 `campaign_set.rs:352` 没用 | C 必须设 `ASAN_OPTIONS=abort_on_error=1:symbolize=1:detect_leaks=0`、`UBSAN_OPTIONS=halt_on_error=1`，否则：不出 crash artifact / 无符号化栈 / 泄漏误报把 campaign 淹掉 | **ff-exec** `CampaignSpec.env` + **ff-core** `HarnessShape::fuzz_env()` |
-| **G6** | `ArtifactKey` 固定三 sha，装不下"链接进来的库" | `gate.rs:16-23,228-245` | 两个不同库构建可以产出同一个 key（source/binary/seeds 都碰巧相同不可能，但**反向更糟**：库重建导致 binary sha 变、key 变，缓存全失效、审计链断裂）；也无法回答"这个 bug 是在哪个库构建上复现的" | **ff-core** 多组件 key + `GATE_SCHEMA_VERSION` 2 |
-| **G7** | 崩溃证据语义是 Rust panic 模型 | `triage.rs:27` `panicked at`；`panic_table.rs` 766 行解析 `***Panics***`；`triage.rs:622` `is_harness_path` | C 的崩溃是 ASan 报告（`heap-use-after-free ... #0 0x.. in foo bar.c:42:3`）、SIGSEGV、UBSan。现有 4 分类里 `Unclassified` 会吞掉绝大多数 C 崩溃 | **ff-core** `CrashDialect`/`Fault`/`FaultClass`；triage 机制留 ff-agents |
+| **G1** | 缺"库构建"这个原子操作：`compile_timeout` 一个标量管两件事 | `traits.rs:167`；`tool_rust.rs:380` 只有 `cargo fuzz build` | C 上要么编库和链接共用一个超时（1200s 不够编 zlib），要么塞进 bash 里不受控 | **faio-core 新契约** `LibraryBuilder` + `BuildRequest` |
+| **G2** | 缺"构建事实"：harness 怎么 include 头文件、用什么 `-D`/`-std`/`-l` | 无（Rust 不需要：cargo 自己解析依赖） | **C 侧第一号实际阻塞**：harness 连 `#include` 都编译不过。这不是"锦上添花"，是 P1 的前置 | **faio-core 新类型** `BuildFacts` |
+| **G3** | 缺"插桩有效性"证明 | `tool_rust.rs:398-412` 已经处理了等价问题（cargo 指纹导致"编译返回 0 但没重建"），用 mtime 判 | C 上更严重：`make CFLAGS=` 被项目覆盖时**静默得到未插桩的库**，coverage 恒为 0 而没有任何错误 | **faio-core** `InstrumentationProof` + 工具执行 nm/llvm-cov |
+| **G4** | `HarnessShape` 缺 4 个纯函数钩子：扩展名、方言词法器、body 契约文本、运行期 env | `source_ext`/`strip_source` 不存在；`body_contract()` 是 `tool_rust.rs:238` 的 Rust 常量 | 8 处 `.rs` 字面量；`strip_comments_and_strings`（`gate.rs:466`）**不处理 `'x'` 字符字面量**——C 里 `char c = '/';` 会把后面整段当注释，`detect_shape` 直接误判 | **faio-core**（纯函数） |
+| **G5** | 运行期环境无处投放：`CampaignSpec` 无 `env` 字段 | `campaign_set.rs:33-54`；`CommandSpec` 有 env 但 `campaign_set.rs:352` 没用 | C 必须设 `ASAN_OPTIONS=abort_on_error=1:symbolize=1:detect_leaks=0`、`UBSAN_OPTIONS=halt_on_error=1`，否则：不出 crash artifact / 无符号化栈 / 泄漏误报把 campaign 淹掉 | **faio-exec** `CampaignSpec.env` + **faio-core** `HarnessShape::fuzz_env()` |
+| **G6** | `ArtifactKey` 固定三 sha，装不下"链接进来的库" | `gate.rs:16-23,228-245` | 两个不同库构建可以产出同一个 key（source/binary/seeds 都碰巧相同不可能，但**反向更糟**：库重建导致 binary sha 变、key 变，缓存全失效、审计链断裂）；也无法回答"这个 bug 是在哪个库构建上复现的" | **faio-core** 多组件 key + `GATE_SCHEMA_VERSION` 2 |
+| **G7** | 崩溃证据语义是 Rust panic 模型 | `triage.rs:27` `panicked at`；`panic_table.rs` 766 行解析 `***Panics***`；`triage.rs:622` `is_harness_path` | C 的崩溃是 ASan 报告（`heap-use-after-free ... #0 0x.. in foo bar.c:42:3`）、SIGSEGV、UBSan。现有 4 分类里 `Unclassified` 会吞掉绝大多数 C 崩溃 | **faio-core** `CrashDialect`/`Fault`/`FaultClass`；triage 机制留 faio-agents |
 | **G8** | API 面抽取是 rustdoc + `pub fn` | `api_surface.rs:16-28` | Harness prompt 的"只能照这里写"清单在 C 上为空 → LLM 幻觉 API 的老问题（该模块注释里记录的三类幻觉）原样复发 | **新 crate** `ff-langc`（`clang -ast-dump=json` 或 header 扫描） |
-| **G9** | 领域词汇带 Rust 前缀：`crate_id`/`crate_name`/`crate_version` | `signals.rs:8,51`；`target.rs:29-31` | 序列化兼容问题，纯命名债；**低优先**，用 `#[serde(alias)]` 平滑 | ff-core（可选） |
-| **G10** | `run_fuzz_target` / `observe_current_states` / `generate_coverage_guidance_report` 三个通用工具写在 `tool_rust.rs` 里 | `tool_rust.rs:537-1135`，路径全是 `target_binary()`=`fuzz/target/.../harness_{id}` | C 的工具工厂要重写这 3 个（~600 行），而它们只依赖 `binary_path`/`source_ext` 两个钩子 | **ff-agents** 拆出 `tool_harness.rs`（走 `&dyn HarnessShape`） |
+| **G9** | 领域词汇带 Rust 前缀：`crate_id`/`crate_name`/`crate_version` | `signals.rs:8,51`；`target.rs:29-31` | 序列化兼容问题，纯命名债；**低优先**，用 `#[serde(alias)]` 平滑 | faio-core（可选） |
+| **G10** | `run_fuzz_target` / `observe_current_states` / `generate_coverage_guidance_report` 三个通用工具写在 `tool_rust.rs` 里 | `tool_rust.rs:537-1135`，路径全是 `target_binary()`=`fuzz/target/.../harness_{id}` | C 的工具工厂要重写这 3 个（~600 行），而它们只依赖 `binary_path`/`source_ext` 两个钩子 | **faio-agents** 拆出 `tool_harness.rs`（走 `&dyn HarnessShape`） |
 
 ---
 
@@ -101,10 +101,10 @@ Rust panic 模型，不是"差几个方法"。
 
 ### 3.1 判据（一句话）
 
-> **ff-core 只放"能不能放行"的判据数据与纯函数；任何 `open`/`read`/`spawn` 留在 ff-agents。
+> **faio-core 只放"能不能放行"的判据数据与纯函数；任何 `open`/`read`/`spawn` 留在 faio-agents。
 > 语言之间只共享"判据"，不共享"步骤"。**
 
-### 3.2 ff-core：新增 / 扩展的零 I-O 契约
+### 3.2 faio-core：新增 / 扩展的零 I-O 契约
 
 #### (a) `HarnessShape` 扩展（`CONTRACT_VERSION` 2 → 3）
 
@@ -129,7 +129,7 @@ pub trait HarnessShape: Send + Sync {
     // ── 新增：必填（不给默认，让编译器把漏改点全找出来）──
     /// "rs" / "cc"。消掉 orchestrator/triage/prompt 里 8 处 ".rs" 字面量。
     fn source_ext(&self) -> &'static str;
-    /// 方言（Rust | C）。`strip_source` 有默认实现，走 ff_core::lex。
+    /// 方言（Rust | C）。`strip_source` 有默认实现，走 faio_core::lex。
     /// 修 G4 的 C 字符字面量 bug：C 的 'x' 与转义、行连接符、#if 0 必须单独处理。
     fn dialect(&self) -> Dialect;
     /// 给 prompt 与"编译失败回灌"用的 body 契约（替换 tool_rust::body_contract 常量）。
@@ -156,11 +156,11 @@ pub struct PromptProfile {
 }
 
 pub enum Dialect { Rust, C }
-/// ff-core::lex —— 纯文本函数，两个方言，可单测。
+/// faio-core::lex —— 纯文本函数，两个方言，可单测。
 pub fn strip(source: &str, d: Dialect) -> String;
 ```
 
-> **为什么 `strip_source` 进 ff-core 而不是留在 adapter**：gate（`gate.rs:466`）、`detect_shape`、
+> **为什么 `strip_source` 进 faio-core 而不是留在 adapter**：gate（`gate.rs:466`）、`detect_shape`、
 > `is_canonical_body`、triage 的 `// ORACLE:` 扫描**四处**都用它，而且它们是"准入判据"。
 > 判据进 core，adapter 只提供方言枚举。
 
@@ -273,7 +273,7 @@ pub struct ArtifactKey {
 ### 3.3 新增 crate：**只加一个** `ff-langc`
 
 ```
-ff-langc  (依赖：仅 ff-core；零 I/O；#![forbid(unsafe_code)])
+ff-langc  (依赖：仅 faio-core；零 I/O；#![forbid(unsafe_code)])
 ├── lang.rs     CxxLanguage: HarnessShape  —— wrap_body 生成 LLVMFuzzerTestOneInput，
 │               detect_shape 走 Dialect::C，compiled_path = <src>/fuzz/harness_<id>.cc
 ├── build.rs    CxxBuilder: LibraryBuilder —— 探测 Direct/Make/CMake/Autotools，
@@ -288,7 +288,7 @@ ff-langc  (依赖：仅 ff-core；零 I/O；#![forbid(unsafe_code)])
 两个只有一个实现者的 crate（架构宇航员）。等第二个语言（Go/Java）出现并且确实要复用同一套构建
 契约时再拆——那时拆是纯粹的移动操作。
 
-### 3.4 ff-agents：保留与新增
+### 3.4 faio-agents：保留与新增
 
 | 模块 | 处置 |
 |---|---|
@@ -304,35 +304,35 @@ ff-langc  (依赖：仅 ff-core；零 I/O；#![forbid(unsafe_code)])
 | `seed.rs` | 收割目录表加 `corpus/` `testdata/` `tests/` `samples/`；`is_op_seed` 的 `next_op` 改成 `lang.prompt_profile().decoder` |
 | `environment.rs` / `session.rs` / `campaign.rs` / `evolve.rs` | 不动（`evolve` 的 `ApiId{owner,method}` 对 C 是 `{header, function}`，只是数据，不改结构） |
 
-### 3.5 ff-exec / ff-cov / ff-cli
+### 3.5 faio-exec / faio-cov / faio-cli
 
-- `ff-exec`：`CampaignSpec` 加 `env: Vec<(String,String)>`（修 G5），`campaign_set.rs:352` 处塞进 `CommandSpec`。
+- `faio-exec`：`CampaignSpec` 加 `env: Vec<(String,String)>`（修 G5），`campaign_set.rs:352` 处塞进 `CommandSpec`。
   `ProcessExecutor`（旧路径）不动。
-- `ff-cov`：`profile.rs::parse_export(text, crate_marker)` 的 `crate_marker` 参数语义改成"项目源码根"
-  （现在其实已经是路径前缀语义）；`short_name` 的 `::` 处理对 C 无害；demangle 由 `ff-cli` 按语言选
+- `faio-cov`：`profile.rs::parse_export(text, crate_marker)` 的 `crate_marker` 参数语义改成"项目源码根"
+  （现在其实已经是路径前缀语义）；`short_name` 的 `::` 处理对 C 无害；demangle 由 `faio` 按语言选
   `rustfilt` / `llvm-cxxfilt`（C 的 `_Z` 前缀）。
-- `ff-cli`：`--lang rust|c ` + `detect()`（`LanguageAdapter::detect` 已存在但从未被调用）；
-  `adapter.rs` 的 `COVERAGE_SCRIPT` 收敛成 `HarnessShape::coverage_plan`，与 `ff coverage` 共用一份。
-  **不要为 C 实现 `LanguageAdapter`**：它非 dyn-safe、语义绑死 cargo-fuzz 的命名 target，而 `ff run`
+- `faio`：`--lang rust|c ` + `detect()`（`LanguageAdapter::detect` 已存在但从未被调用）；
+  `adapter.rs` 的 `COVERAGE_SCRIPT` 收敛成 `HarnessShape::coverage_plan`，与 `faio coverage` 共用一份。
+  **不要为 C 实现 `LanguageAdapter`**：它非 dyn-safe、语义绑死 cargo-fuzz 的命名 target，而 `faio run`
   已非产品路径。让它保持 fail-closed 的默认实现（现在是显式报错，正合适）。
 
 ### 3.6 依赖方向
 
 ```
-ff-core  (契约 + 纯函数：lex / fuzzlog / ids / state)
+faio-core  (契约 + 纯函数：lex / fuzzlog / ids / state)
    ▲                    ▲
    │                    │
-ff-langc ──────────────┘        （只有一个语言实现者，零 I/O，仅依赖 ff-core）
+ff-langc ──────────────┘        （只有一个语言实现者，零 I/O，仅依赖 faio-core）
    ▲
    │
-ff-agents  (Tool / 沙箱 / gate I/O / orchestrator / prompt / triage)
+faio-agents  (Tool / 沙箱 / gate I/O / orchestrator / prompt / triage)
    ▲        ▲
    │        │
-ff-exec   ff-cli  ──► ff-cov / ff-store / ff-llm / ff-testkit
+faio-exec   faio-cli  ──► faio-cov / faio-store / faio-llm / faio-testkit
 ```
 
-铁律不变：`ff-langc` **不得**依赖 `ff-agents`；`ff-core` **不得**依赖任何 crate。C 的工具工厂
-（需要 `FileSandbox`）留在 `ff-agents/tool_c.rs`，和对 Rust 的处置完全对称（`lang.rs` vs `tool_rust.rs`）。
+铁律不变：`ff-langc` **不得**依赖 `faio-agents`；`faio-core` **不得**依赖任何 crate。C 的工具工厂
+（需要 `FileSandbox`）留在 `faio-agents/tool_c.rs`，和对 Rust 的处置完全对称（`lang.rs` vs `tool_rust.rs`）。
 
 ---
 
@@ -439,11 +439,11 @@ P0 ──► P1 ──┬──► P2 ──┐
 
 | 阶段 | 内容 | 代码触点 | 依赖 | 验收（硬判据） |
 |---|---|---|---|---|
-| **P0** 语言真正可注入（1–2 周） | `HarnessShape` +4 必填/4 可选方法；`ff-core::lex`；删 `gate::strip_comments_and_strings`；orchestrator/gate/prompt/triage 全部改走 `lang`；`ff-cli --lang` + `detect` | `traits.rs`、`gate.rs:466`、`orchestrator.rs:2979/3243/4754/5164/5740`、`prompt.rs`、`lang.rs`、`adapter.rs` | — | ① `cargo test --workspace` 495 全绿；② `grep -rn 'fuzz/target/\|"\.rs"' crates/ff-agents/src crates/ff-cli/src` 只剩测试夹具；③ arrayvec 上 `ff campaign` 的 `run.json`/gate key **逐字节等价**（回归证明"抽层不改行为"） |
+| **P0** 语言真正可注入（1–2 周） | `HarnessShape` +4 必填/4 可选方法；`faio-core::lex`；删 `gate::strip_comments_and_strings`；orchestrator/gate/prompt/triage 全部改走 `lang`；`faio-cli --lang` + `detect` | `traits.rs`、`gate.rs:466`、`orchestrator.rs:2979/3243/4754/5164/5740`、`prompt.rs`、`lang.rs`、`adapter.rs` | — | ① `cargo test --workspace` 495 全绿；② `grep -rn 'fuzz/target/\|"\.rs"' crates/faio-agents/src crates/faio-cli/src` 只剩测试夹具；③ arrayvec 上 `faio campaign` 的 `run.json`/gate key **逐字节等价**（回归证明"抽层不改行为"） |
 | **P1** C 单目标闭环（2–3 周） | `ff-langc::CxxLanguage`（T0 Direct）；`tool_c.rs`：`compile_and_check_harness`（链接）；`tool_harness.rs` 拆出 3 个通用工具；`CampaignSpec.env` | 新 crate + `tool_harness.rs` + `campaign_set.rs:33` | P0 | zlib 或自带单文件 C 库：`harness 编写 → 链接 → 跑 60s → 拿到 cov/ft → 注入一个已知 OOB 得到 `crash-*` 并 3/3 复现` |
-| **P2** 库构建层（3–4 周） | `Instrumentation`/`BuildPlan`/`BuildFacts`/`LibraryBuilder`；`ff-langc::build`（Make/CMake/Autotools 探测 + 脚本生成）；`run_and_check_build_script` 工具；`instrumentation_proof` | `ff-core` 新模块、`tool_c.rs`、`environment.rs`（`build/<tier>/`） | P1 | ① zlib（CMake 与 Make 两条路径）三档插桩齐全；② 故意把 `CFLAGS` 打错 → 被 `uninstrumented` 拒绝（**负向验收**）；③ `build/<tier>/manifest.json` 可复现 |
+| **P2** 库构建层（3–4 周） | `Instrumentation`/`BuildPlan`/`BuildFacts`/`LibraryBuilder`；`ff-langc::build`（Make/CMake/Autotools 探测 + 脚本生成）；`run_and_check_build_script` 工具；`instrumentation_proof` | `faio-core` 新模块、`tool_c.rs`、`environment.rs`（`build/<tier>/`） | P1 | ① zlib（CMake 与 Make 两条路径）三档插桩齐全；② 故意把 `CFLAGS` 打错 → 被 `uninstrumented` 拒绝（**负向验收**）；③ `build/<tier>/manifest.json` 可复现 |
 | **P3** 证据语义（2–3 周） | `CrashDialect`/`Fault`/`FaultClass`；Rust 规则收进 `RustDialect`；`CxxDialect`（ASan/UBSan/信号）；`ArtifactKey.inputs` + schema 2 | `traits.rs`、`triage.rs`、`panic_table.rs`、`gate.rs:16` | P1 | 5 个标注样本（heap-overflow / UAF / assert / harness 越界 / flaky）分类准确率 ≥ 80%（对齐 `triage.rs:1072` 现有 fixture 标准）；`Candidate` 不吞崩溃的纪律保持 |
-| **P4** 覆盖与 guidance（2–3 周） | `coverage_plan` 统一 `ff coverage` 与 campaign；`ff-cov` 的 project-root 语义；`llvm-cxxfilt`；6 个 `show_*_coverage` 工具的 C 版（先做 file/func 两级） | `coverage_cmd.rs`、`adapter.rs`、`profile.rs`、`tool_c.rs` | P1（可与 P2 并行） | C 项目产出 `coverage/digest.md`，下一轮 harness 消费并提升真实覆盖（≥ 5 个 API 组） |
+| **P4** 覆盖与 guidance（2–3 周） | `coverage_plan` 统一 `faio coverage` 与 campaign；`faio-cov` 的 project-root 语义；`llvm-cxxfilt`；6 个 `show_*_coverage` 工具的 C 版（先做 file/func 两级） | `coverage_cmd.rs`、`adapter.rs`、`profile.rs`、`tool_c.rs` | P1（可与 P2 并行） | C 项目产出 `coverage/digest.md`，下一轮 harness 消费并提升真实覆盖（≥ 5 个 API 组） |
 | **P5** 巩固（持续） | 崩溃工具（`crash_debugger`/`crash_artifact_analysis`/`generate_crash_report`）；`harness_minimizer`（C 版 = `llvm-symbolizer` + 逐字节缩减）；多语言同仓 | `tool_c.rs` | P2、P3、P4 | 一个真实 CVE 复现链（已知 bug repo → seed → crash → 报告） |
 
 **关键路径**：P0 → P1 → P2。P0 是**评估结论的可执行形式**——如果 P0 做完仍然到处需要
@@ -490,7 +490,7 @@ P0 ──► P1 ──┬──► P2 ──┐
 | `HarnessShape::fuzz_env` | 新增，默认 `[]` | 非破坏 | C 实现 |
 | `HarnessShape::coverage_plan` | 新增，默认 `None` | 非破坏 | 先只给 C，Rust 后续收敛 |
 | `LangToolFactory::make` | 增加 `lang: &Arc<dyn HarnessShape>` | 4 处生产调用（`tool.rs:1063`、`orchestrator.rs:2551/2804/3027`）+ 4 处测试 | 内部 trait，成本可接受；顺带把 `"compile_and_check_harness"` 这类**字符串跨模块契约**收成 `const` 表（C 侧同名不同实现、名字散落必漏改） |
-| `LibraryBuilder` / `CrashDialect` | 新增 trait | — | 放 ff-core |
+| `LibraryBuilder` / `CrashDialect` | 新增 trait | — | 放 faio-core |
 | `CampaignSpec` | 加 `env` | 构造处 1 处 + 测试 | 默认空 = 行为不变 |
 | `ArtifactKey` | `source_sha256`→`harness_sha256` + `inputs` | gate schema 2 | 旧报告由 `rename_aside("future")` 隔离 |
 

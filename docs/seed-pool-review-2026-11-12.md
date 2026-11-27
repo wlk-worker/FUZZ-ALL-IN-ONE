@@ -77,7 +77,7 @@ T_slice = T_startup + N_materialized × unit_cost + T_fuzz
 - `T_startup` ≈ 0.27 s（httparse 快照二进制实测；30 MB 的 zune 更高）。
 - `unit_cost` = 该二进制的单输入执行代价。**免费可测**：日志里的 `#N INITED ... exec/s: X` 就是 init 吞吐，`unit_cost = 1/X`。zune X=56 → 17.8 ms；httparse X≈9,000 → 0.11 ms。
 - `T_fuzz` = `-max_total_time` 真正给 fuzz 的部分。**init 不在此预算内**（已验证：149 s 的 init 照样 exit 0）。
-- 切片硬超时是 `duration + 120 s`（`ff-exec/src/campaign_set.rs:318`），所以 init 超过 `duration+120` 的槽被记 `TimedOut`，**没超的槽被记 `Measured`**——即使它一次 fuzz 都没做（r3 的 5 路）。
+- 切片硬超时是 `duration + 120 s`（`faio-exec/src/campaign_set.rs:318`），所以 init 超过 `duration+120` 的槽被记 `TimedOut`，**没超的槽被记 `Measured`**——即使它一次 fuzz 都没做（r3 的 5 路）。
 
 代入实测：
 
@@ -255,14 +255,14 @@ evict(P):
 
 | 文件:行 | 现状 | 改法 |
 |---|---|---|
-| `crates/ff-agents/src/seed.rs:466-507` | `accept_seeds`：每 (seed,bin) 一次进程、`exit==0`、10 s 超时、串行 | 新增 `pub async fn merge_select(runner, bin, dst, src) -> MergeReport`；解析 `MERGE-OUTER` 与控制文件 `FT/COV` 行。保留 `accept_seeds` 作为 fallback（`FF_SEED_VERDICT=exit0`） |
-| `crates/ff-agents/src/seed.rs:510-520` | `write_accepted` 写 `BTreeMap<id,Vec<name>>` | 不改形状；新增 `write_selection` 写 `selection/<bin_sha>.json` + `index.jsonl`，`accepted.json` 由 selection 投影生成 |
+| `crates/faio-agents/src/seed.rs:466-507` | `accept_seeds`：每 (seed,bin) 一次进程、`exit==0`、10 s 超时、串行 | 新增 `pub async fn merge_select(runner, bin, dst, src) -> MergeReport`；解析 `MERGE-OUTER` 与控制文件 `FT/COV` 行。保留 `accept_seeds` 作为 fallback（`FAIO_SEED_VERDICT=exit0`） |
+| `crates/faio-agents/src/seed.rs:510-520` | `write_accepted` 写 `BTreeMap<id,Vec<name>>` | 不改形状；新增 `write_selection` 写 `selection/<bin_sha>.json` + `index.jsonl`，`accepted.json` 由 selection 投影生成 |
 | `orchestrator.rs:4597` | `seed_names(&seeds)` 全量 | 改为 `pool::candidates(round)` |
 | `orchestrator.rs:4603-4624` | canonical / legacy 二分 | 保留分层（canonical 只差"共享一个 dst"），但判定统一走 `merge_select` |
 | `orchestrator.rs:4629-4644` | `accept_seeds(legacy_bins)`：336 次进程 | 换成每 bin 一次 `merge_select` → 12 次 |
 | `orchestrator.rs:4648-4678` | canonical 只用 1 个二进制验收，再全量复制 | 改为每 bin 各判一次（24 次启动，仍远小于 149 s 的 init） |
 | `campaign_cmd.rs:96-118` | 同上的副本实现 | 同 M1，**与 agent-round 共用同一个函数**（避免第二套口径） |
-| `crates/ff-agents/src/campaign.rs:209-211` | "新增语料" 实际是 `corpus_files` 求和 | 顺带修：单独带出 `new_units`（`campaign_set.rs:399` 已算好，只是没往上带） |
+| `crates/faio-agents/src/campaign.rs:209-211` | "新增语料" 实际是 `corpus_files` 求和 | 顺带修：单独带出 `new_units`（`campaign_set.rs:399` 已算好，只是没往上带） |
 
 **M2｜切断 init 税（这是真正止血的一期）**
 
@@ -274,13 +274,13 @@ evict(P):
 | `orchestrator.rs:4999-5013` | 同上 | 同上 |
 | `orchestrator.rs:4772` | 全局层也用整份共享 corpus | 用该路的 selection（全局层只跑 `base.id` 一路，所以就是它的 selection） |
 | `seed.rs:329-350` | `merge_corpus` 按文件名去重 | 新增 `copy_selected(objects, names, dst)`；`merge_corpus` 保留给回退路径 |
-| `ff-exec/src/campaign_set.rs:311,318,370-383` | `prev_files`/plateau 用文件数；超时 `duration+120`；`slices=1` 时 plateau 恒不可达 | 增加 `init_units` 与 `fuzz_units`（从 `INITED` 行切分）；新增 `CampaignStatus::InitStarved`（`INITED_units >= corpus_files` 且 `T_fuzz < 0.2*duration`）；`slices<2` 时不要报"未收敛"，报 `plateau_undefined`——**否则下一轮仍会把"init 吃光预算"读成 `plateau/zero_guidance_gain`** |
+| `faio-exec/src/campaign_set.rs:311,318,370-383` | `prev_files`/plateau 用文件数；超时 `duration+120`；`slices=1` 时 plateau 恒不可达 | 增加 `init_units` 与 `fuzz_units`（从 `INITED` 行切分）；新增 `CampaignStatus::InitStarved`（`INITED_units >= corpus_files` 且 `T_fuzz < 0.2*duration`）；`slices<2` 时不要报"未收敛"，报 `plateau_undefined`——**否则下一轮仍会把"init 吃光预算"读成 `plateau/zero_guidance_gain`** |
 
 **M3｜容量与淘汰（策略层）**
 
 | 文件:行 | 改法 |
 |---|---|
-| `seed.rs` 新模块 `pool`（或 `crates/ff-agents/src/seed/pool.rs`） | `policy.json` 读取 + `cap_selection`/`cap_pool` 推导 + `evict()` + `ledger.jsonl` |
+| `seed.rs` 新模块 `pool`（或 `crates/faio-agents/src/seed/pool.rs`） | `policy.json` 读取 + `cap_selection`/`cap_pool` 推导 + `evict()` + `ledger.jsonl` |
 | 轮末（`orchestrator.rs:4999` 之后 / `campaign_cmd.rs:283` 之后） | 调 `pool::ingest` → `pool::reselection` → `pool::evict` |
 | `gate.rs:213` | **不动**。`seeds_sha()` 继续读 `seeds/accepted.json`；只要 accepted.json 仍是"本轮实际物化的 name 列表"，语义不变 |
 

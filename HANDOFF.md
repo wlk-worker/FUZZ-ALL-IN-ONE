@@ -11,7 +11,7 @@
 
 ```bash
 wsl -d Ubuntu-22.04
-cd /home/wlk/rustfuzz
+cd /home/wlk/fuzz-all-in-one
 nohup setsid bash bench/hb_v2.sh > /dev/null 2>&1 < /dev/null &
 ```
 
@@ -130,7 +130,7 @@ sudo sh -c 'echo "|/wsl-capture-crash %t %E %p %s" > /proc/sys/kernel/core_patte
 ## 测试状态（离开时的快照）
 
 ```
-ff-agents      399 passed
+faio-agents      399 passed
 campaign_driver 34 passed
 release        已构建（含全部修复）
 ```
@@ -140,6 +140,6 @@ release        已构建（含全部修复）
 ```
 · 受影响版本区间 / 影响刻画（CVE 必需字段）
 · 补丁 + 回归测试作为必交物（上游要的是"我合什么"）
-· fork 假 crash 的根治（现在靠 FF_GLOBAL_FORK=2 压制）
+· fork 假 crash 的根治（现在靠 FAIO_GLOBAL_FORK=2 压制）
 · runner::tests::timeout_reaps_child_process 在 cargo 下会挂（环境问题）
 ```

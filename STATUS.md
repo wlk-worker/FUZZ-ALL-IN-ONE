@@ -4,7 +4,7 @@
 
 - 分支 `fix/campaign-truth`；本轮修复 guidance 前递断链、审计泄漏、归因口径、算术溢出证据类。
 - `cargo test --workspace` = **495 passed / 0 failed / 3 ignored**
-  （ff-agents 267、ff-cli 89、ff-core 26、ff-exec 29、ff-cov 37、ff-store 23、ff-llm 16、ff-testkit 7、doc 1）。
+  （faio-agents 267、faio-cli 89、faio-core 26、faio-exec 29、faio-cov 37、faio-store 23、faio-llm 16、faio-testkit 7、doc 1）。
 - `cargo clippy --workspace --all-targets` = 0 error（仅 2 条历史 unused-import 警告）。
 
 ## 真实目标实测（非合成靶）
@@ -32,7 +32,7 @@ candidate 共 6 个（tiff 5、pltx 1），全部稳定复现 3/3，但被证据
    audit-2 重算：Real 本槽 6/24、Placebo 本槽 **0/20**（r1→r2），r2→r3 因断链全 0。
 4. **算术溢出证据类（opt-in）**：实测 fuzz 构建**本来就带 overflow-checks**
    （`attempt to multiply with overflow` 稳定复现），所以缺的是证据类别而不是构建口径。
-   新增 `panic-arithmetic`；`FF_CONFIRM_ARITHMETIC=1` 时才计入硬证据，默认仍是 candidate。
+   新增 `panic-arithmetic`；`FAIO_CONFIRM_ARITHMETIC=1` 时才计入硬证据，默认仍是 candidate。
 
 ## 已确认的负面结果
 
@@ -41,7 +41,7 @@ candidate 共 6 个（tiff 5、pltx 1），全部稳定复现 3/3，但被证据
 - **引导同质化**：pltx-1 r10/r11 guidance 5-gram 相似度 92%——但这是**生成**相似度，
   且消费链本身是断的，不能作为结论。
 
-## 漏洞报告（`ff report`）
+## 漏洞报告（`faio report`）
 
 campaign 结束自动写 `<base>/findings-report.md`，只有两栏：确定的漏洞 / 疑似漏洞。
 当前真实运行：
@@ -53,7 +53,7 @@ campaign 结束自动写 `<base>/findings-report.md`，只有两栏：确定的�
 
 ## 仍未做
 
-- confirmed findings = 0（图片路径的 candidate 等待 `FF_CONFIRM_ARITHMETIC` 口径决定）。
+- confirmed findings = 0（图片路径的 candidate 等待 `FAIO_CONFIRM_ARITHMETIC` 口径决定）。
 - 槽内配对 A/B 未跑（先把转发与泄漏修好；设计见 `docs/phase0-within-slot.md`，
   但该文件仍未被评审入库）。
 - 静态可达性 briefing 未实现（41 个未覆盖站点里 2 跳可达仅 12 个）。

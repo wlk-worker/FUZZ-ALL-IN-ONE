@@ -12,15 +12,15 @@
 #  * --prune 只在 $BASE 与 /dev/shm/prof 内删，且只删白名单模式。
 set -u
 
-BASE="${FF_RUNS_BASE:-/home/wlk/runs}"
-HOST_VOL="${FF_HOST_VOL:-D:}"
-BUDGET_GIB="${FF_ROUND_BUDGET_GIB:-6}"      # 每轮稳态预算
-HARD_GIB="${FF_ROUND_HARD_GIB:-12}"         # 硬顶
-HOST_RESERVE_GIB="${FF_HOST_RESERVE_GIB:-60}"
-GUEST_MAX_GB="${FF_GUEST_MAX_GB:-60}"
-PROF_TMP="${FF_PROF_TMP:-/dev/shm/prof}"
-LOG_KEEP_MIB="${FF_LOG_KEEP_MIB:-2}"
-TMP_DIRS="${FF_TMP_DIRS:-/tmp /var/tmp}"   # 回放残留常驻区，不在 runs/ 视野内
+BASE="${FAIO_RUNS_BASE:-/home/wlk/runs}"
+HOST_VOL="${FAIO_HOST_VOL:-D:}"
+BUDGET_GIB="${FAIO_ROUND_BUDGET_GIB:-6}"      # 每轮稳态预算
+HARD_GIB="${FAIO_ROUND_HARD_GIB:-12}"         # 硬顶
+HOST_RESERVE_GIB="${FAIO_HOST_RESERVE_GIB:-60}"
+GUEST_MAX_GB="${FAIO_GUEST_MAX_GB:-60}"
+PROF_TMP="${FAIO_PROF_TMP:-/dev/shm/prof}"
+LOG_KEEP_MIB="${FAIO_LOG_KEEP_MIB:-2}"
+TMP_DIRS="${FAIO_TMP_DIRS:-/tmp /var/tmp}"   # 回放残留常驻区，不在 runs/ 视野内
 MODE=''; APPLY=0
 
 while [ $# -gt 0 ]; do

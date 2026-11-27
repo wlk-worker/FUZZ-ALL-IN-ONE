@@ -1,8 +1,8 @@
-# 代码级审计报告 — rustfuzz（2026-11-22）
+# 代码级审计报告 — fuzz-all-in-one（2026-11-22）
 
-范围：`ff-exec/src/{campaign_set.rs,executor.rs}`、`ff-agents/src/{orchestrator.rs,evolve.rs}`、
-`ff-cli/src/campaign_driver.rs`，以及为判断因果而必须读到的 `ff-exec/src/process.rs`、
-`ff-core/src/fuzzlog.rs`、`ff-store`（原子写）、`ff-testkit`。
+范围：`faio-exec/src/{campaign_set.rs,executor.rs}`、`faio-agents/src/{orchestrator.rs,evolve.rs}`、
+`faio-cli/src/campaign_driver.rs`，以及为判断因果而必须读到的 `faio-exec/src/process.rs`、
+`faio-core/src/fuzzlog.rs`、`faio-store`（原子写）、`faio-testkit`。
 
 性质：**只审计，未改任何代码。** 所有 `文件:行` 均已逐条对照源码核对（引文为源码原文）。
 
@@ -32,7 +32,7 @@
 ### P0 — 会产生"看起来成功"的错误结论 / 不可逆状态损坏
 
 #### P0-1 崩溃确认把「重放起不来」「重放超时」「没复现」压成同一个结果
-- **位置**：`crates/ff-exec/src/campaign_set.rs:578-596`、`:612-628`、`:710-720`
+- **位置**：`crates/faio-exec/src/campaign_set.rs:578-596`、`:612-628`、`:710-720`
 - **证据**：
   ```rust
   .spawn()
@@ -53,7 +53,7 @@
   超时路径把已读到的 stderr 一并带回。
 
 #### P0-2 一路失败连坐其余 11 路：`??` 在中途返回会 abort 全部兄弟任务并丢弃已完成结果
-- **位置**：`crates/ff-exec/src/campaign_set.rs:404-413`；同型：`crates/ff-exec/src/executor.rs:132-137`
+- **位置**：`crates/faio-exec/src/campaign_set.rs:404-413`；同型：`crates/faio-exec/src/executor.rs:132-137`
 - **证据**：
   ```rust
   let outcome = joined
@@ -91,9 +91,9 @@
   (3) artifact 基线未知时该实例判 `Infra` 且不报告 artifact。
 
 #### P0-4 证据与台账用非原子写，且读失败当空 → 一次崩溃就永久清零
-- **位置**：`crates/ff-agents/src/evolve.rs:622-625`、`:649-651`；
-  `crates/ff-cli/src/campaign_driver.rs:1107-1110`、`:1202-1206`；
-  `crates/ff-exec/src/campaign_set.rs:1161-1168`
+- **位置**：`crates/faio-agents/src/evolve.rs:622-625`、`:649-651`；
+  `crates/faio-cli/src/campaign_driver.rs:1107-1110`、`:1202-1206`；
+  `crates/faio-exec/src/campaign_set.rs:1161-1168`
 - **证据**：
   ```rust
   // evolve.rs:622-625  读失败 ≡ 首次运行
@@ -109,14 +109,14 @@
   `campaign_round_complete.json` 是断点续跑的**唯一真相**，却在两处用 `std::fs::write`
   直接覆盖 —— 进程被 `exit(71)` 或 SIGKILL 打断就是半截 JSON → 下一轮判定"未完成" → 整轮重做
   （与事故 3 同一后果，只是触发条件不同）。
-  **仓库里已经有 `ff_store::atomic_write_json`（`crates/ff-store/src/atomic.rs:58`），
+  **仓库里已经有 `faio_store::atomic_write_json`（`crates/faio-store/src/atomic.rs:58`），
   同一文件第 1000 行也在用它**，这两处却没用 —— 是漏用，不是缺能力。
 - **最小修法**：所有 `*.json` 状态文件统一走 `atomic_write_json`（tmp + fsync + rename）；
   读侧区分 `NotFound`（合法空）与其它 IO/解析错误（保留旧文件、返回 `Err`、不得回写）；
   禁 `to_vec_pretty(..).unwrap_or_default()`（失败即写 0 字节）。
 
 #### P0-5 死代码冒充保护：文档承诺的"退役/择优/lineage"从未在生产路径执行
-- **位置**：`crates/ff-agents/src/evolve.rs:616`（`retire_dead_directions`）、
+- **位置**：`crates/faio-agents/src/evolve.rs:616`（`retire_dead_directions`）、
   `:2076`（`select_best`）、`:2084`（`lineage_line`）
 - **证据**（全工作区 grep 结果）：
   `retire_dead_directions` 只有定义，无任何调用点；`select_best`/`lineage_line` 只有测试引用。
@@ -131,7 +131,7 @@
   `plan_variants` 在过滤处跳过；要么删掉函数与规则注释，不要留无效承诺。
 
 #### P0-6 停链 streak 跨进程丢失，且存在两套语义不一致的实现
-- **位置**：`crates/ff-cli/src/campaign_driver.rs:810`、`:1190-1201`、`:1211-1225`、`:3171-3212`
+- **位置**：`crates/faio-cli/src/campaign_driver.rs:810`、`:1190-1201`、`:1211-1225`、`:3171-3212`
 - **证据**：
   ```rust
   let mut infra_streak: u32 = 0;                     // 810  硬编码 0，永不恢复
@@ -159,7 +159,7 @@
 ### P1 — 会挂死 / 白烧预算 / 误杀健康轮次
 
 #### P1-1 自死锁的修复是"注释 + 降级"，不是结构修复
-- **位置**：`crates/ff-agents/src/orchestrator.rs:4850-4879`、`:8755-8770`
+- **位置**：`crates/faio-agents/src/orchestrator.rs:4850-4879`、`:8755-8770`
 - **证据**：`stage()` 被提到锁外（4861），`k_plan` 锁改为作用域内（4879）；
   但 `round_inputs`（被 `stage()`→`evaluate_round()` 调用）把 `k_plan` 改成：
   ```rust
@@ -180,7 +180,7 @@
   (b) 收敛为**单个** `Mutex<RoundState>`（见第四节），从根上消除锁序问题。
 
 #### P1-2 加锁被藏进自由函数，调用点看不出会取锁
-- **位置**：`crates/ff-agents/src/orchestrator.rs:3562-3572`（`slot0_must_copy_elite`）
+- **位置**：`crates/faio-agents/src/orchestrator.rs:3562-3572`（`slot0_must_copy_elite`）
 - **证据**：
   ```rust
   fn slot0_must_copy_elite(
@@ -198,24 +198,24 @@
   或把该查询并进 P1-1 的快照结构。
 
 #### P1-3 毒锁被 `if let Ok(...)` 静默吞掉 → 一次 panic 后状态更新永久变 no-op
-- **位置**：`crates/ff-agents/src/orchestrator.rs` 数十处，例如 `:4879`、`:6007`、`:6011`、
+- **位置**：`crates/faio-agents/src/orchestrator.rs` 数十处，例如 `:4879`、`:6007`、`:6011`、
   `:6112`、`:6145`、`:9179-9185`、`:9454`、`:10086`、`:10289`
 - **证据**：`if let Ok(mut m) = self.slot_status.lock() { m.insert(...); }` —— `Err`（poison）分支静默丢弃；
   同类 `.lock().map(|g| g.clone()).unwrap_or_default()`（`:4572`、`:8686`、`:8698`）。
 - **为什么危险**：任一持锁线程 panic 后，该锁永久中毒，之后**所有**状态更新变成静默 no-op，
   而程序继续跑并产出"看起来正常"的报告（`slot_status` 恒空、`attribution` 恒空 → `measured=0`
-  → 判 degraded/no_campaign）。**这说明仓库自己知道怎么处理**：`ff-testkit/src/fakes.rs:26`
+  → 判 degraded/no_campaign）。**这说明仓库自己知道怎么处理**：`faio-testkit/src/fakes.rs:26`
   专门写了 `fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T>` 来统一 poison 处理，生产代码却没有。
 - **最小修法**：加一个 crate 内 `fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T>`
   （`unwrap_or_else(PoisonError::into_inner)` + `tracing::error!` 记录一次），全量替换
   `if let Ok(...)` / `.ok()` / `unwrap_or_default()` 形态。让"中毒"显式可见，而不是静默降级。
 
 #### P1-4 用 `std::env::set_var` 做**进程内**参数传递
-- **位置**：`crates/ff-agents/src/orchestrator.rs:4451`；`crates/ff-cli/src/campaign_driver.rs:714`
+- **位置**：`crates/faio-agents/src/orchestrator.rs:4451`；`crates/faio-cli/src/campaign_driver.rs:714`
 - **证据**：
   ```rust
-  std::env::set_var("FF_DISPATCH_EXECUTOR_SECS", exec_secs.to_string());  // 4451
-  std::env::set_var("FF_RUN_BASE", &args.base);                           // 714
+  std::env::set_var("FAIO_DISPATCH_EXECUTOR_SECS", exec_secs.to_string());  // 4451
+  std::env::set_var("FAIO_RUN_BASE", &args.base);                           // 714
   ```
 - **为什么危险**：
   1. **数据竞争**：两处都在 `async fn` 里改全局环境，而同进程还有 tokio 多线程 worker、
@@ -226,7 +226,7 @@
   3. **配置无单一来源**：`exec_secs` 从 `budget/campaign_budget_s/slices` 算出，却绕道环境变量
      再被 `dispatch_budget` 读回 —— 隐式耦合，无法从调用图看出。
 - **最小修法**：改成显式字段（`self.cfg.executor_dispatch_secs`，或作为参数传给
-  `run_campaign_set`）；`FF_RUN_BASE` 改为 `run_ff_env` 显式 `cmd.env(...)`（它本来就支持）
+  `run_campaign_set`）；`FAIO_RUN_BASE` 改为 `run_ff_env` 显式 `cmd.env(...)`（它本来就支持）
   + 一个 `RunPaths` 结构体在进程内传递。
 
 #### P1-5 四套互不协商的"卡死检测"，阈值互相矛盾且会误杀健康长任务
@@ -251,7 +251,7 @@
   看门狗只写 `stall.json` + `exit` 改成"通知主循环优雅收尾并落盘"。
 
 #### P1-6 看门狗：进程级 `OnceLock` 只对第一个 root 生效；库函数里 `process::exit`
-- **位置**：`crates/ff-agents/src/orchestrator.rs:3664-3669`、`:3763`
+- **位置**：`crates/faio-agents/src/orchestrator.rs:3664-3669`、`:3763`
 - **证据**：
   ```rust
   pub fn spawn_stall_watchdog(root: std::path::PathBuf) {
@@ -275,7 +275,7 @@
     = 900+1200+300 = **2400s**，然后 `worst.min(1200)` → 外层 **1200 < 内层 2400**。
     注释自认"40 分钟超时等于白等"，但改成 1200 后**变成"内层正常但外层先死"**，只是方向反了。
   - `campaign_driver.rs:388-399`（轮级 90min）vs `orchestrator.rs:3333-3340`
-    （`FF_AGENT_ABS_CEIL_SECS` 默认 **4h**）：轮级远超单会话上限，外层不再保护内层。
+    （`FAIO_AGENT_ABS_CEIL_SECS` 默认 **4h**）：轮级远超单会话上限，外层不再保护内层。
   - `campaign_set.rs:443-468`：单输入 `-timeout` 有 `clamp(30, 1200)` 下限，
     而默认片长 `duration` 是 10s（`:73-74`）→ **内层 30s > 外层 10s**，
     正好违背该处注释"必须显著小于 `-max_total_time`"。
@@ -288,7 +288,7 @@
   `enforce_min_timeout` 改名 `enforce_timeout_bounds`，同时夹上下界。
 
 #### P1-8 进程树清理：阻塞式外部 `kill` + 快照竞态 + 无 subreaper（事故 5 根因未解决）
-- **位置**：`crates/ff-cli/src/campaign_driver.rs:509-523`、`:530-561`
+- **位置**：`crates/faio-cli/src/campaign_driver.rs:509-523`、`:530-561`
 - **证据**：
   ```rust
   for p in &kids {
@@ -301,8 +301,8 @@
   ```
 - **为什么危险**：
   1. **阻塞调用在 async 上下文**：每个后代 fork+exec 一个 `/bin/kill` 并同步 `status()`，
-     期间整个 tokio worker 停摆。而 `ff-exec` 那边**已经有正确写法**
-     （`crates/ff-exec/src/process.rs:202-208` 直接 `libc::kill(-pgid, sig)`）。
+     期间整个 tokio worker 停摆。而 `faio-exec` 那边**已经有正确写法**
+     （`crates/faio-exec/src/process.rs:202-208` 直接 `libc::kill(-pgid, sig)`）。
   2. **快照竞态**：`/proc` 快照与逐 PID `kill` 之间新 fork 的进程逃逸；被 kill 的父进程退出后
      其子进程立刻被 init 收养，**PPid 链断裂**，第二次遍历就找不到了 —— 这正是
      "留下 4 小时孤儿进程"的机制。
@@ -319,21 +319,21 @@
 ### P2 — 可测试性与配置一致性
 
 #### P2-1 环境变量作为事实配置的散点（全仓 ~94 处），且"纯函数"实际读 env
-- **位置**：`campaign_set.rs:256`（`FF_PLATEAU_TAIL_FRAC`）、`:1008`（`FF_PLATEAU_RATE_FRAC`）、
+- **位置**：`campaign_set.rs:256`（`FAIO_PLATEAU_TAIL_FRAC`）、`:1008`（`FAIO_PLATEAU_RATE_FRAC`）、
   `:443-468`、`:688`、`:939`、`:1114`、`:1118`；`orchestrator.rs` 15 处；`campaign_driver.rs` 12 处；
-  `executor.rs:435`（`FF_IGNORE_CRASHES`）
+  `executor.rs:435`（`FAIO_IGNORE_CRASHES`）
 - **证据**（最尖锐的一处，自相矛盾）：
   ```rust
   /// 判据主体。纯函数（不碰 I/O），便于用真实日志做黄金用例。   // 226
   pub fn judge_plateau(stats: &[SliceStat]) -> PlateauVerdict {
       ...
-      let frac = std::env::var("FF_PLATEAU_TAIL_FRAC")           // 256 ← 在读进程全局
+      let frac = std::env::var("FAIO_PLATEAU_TAIL_FRAC")           // 256 ← 在读进程全局
   ```
 - **为什么危险**：
   1. 文档承诺的"纯函数可做黄金用例"不成立 —— 同一组用例在不同 shell 环境下结论不同，
      `campaign_set.rs:1704-1789` 的黄金测试锁的是 `0.01` 默认值，谁 `export` 了就是红/绿随机。
-  2. **两个语义重叠的旋钮**：`FF_PLATEAU_TAIL_FRAC`（v2 停止决策，256）与
-     `FF_PLATEAU_RATE_FRAC`（v1 语料速率，1008）互不影响。运维按名字调参以为放宽了收敛门，
+  2. **两个语义重叠的旋钮**：`FAIO_PLATEAU_TAIL_FRAC`（v2 停止决策，256）与
+     `FAIO_PLATEAU_RATE_FRAC`（v1 语料速率，1008）互不影响。运维按名字调参以为放宽了收敛门，
      实际说话的是另一个 —— 事故 2 的同构问题。
   3. 全是 `.parse().ok()` 静默回落默认值：**拼错数字 = 悄悄用默认值**，无告警。
 - **最小修法**：入口构造一个 `CampaignConfig`（plateau/超时/artifact 上限/确认参数），
@@ -415,9 +415,9 @@
 - **好消息**：`decide_round(i: RoundInputs) -> RoundVerdict`（`orchestrator.rs:263`）**已经是纯函数**，
   `k_clamp_reason`（`:2534`）也已纯化 —— 方向是对的。
 - **问题**：喂给它的 `round_inputs()`（`:8679-8789`）混了三件事：读盘、取 3 把锁、读环境变量
-  （`:8724` `FF_ALLOW_ZERO_GAIN`）。
+  （`:8724` `FAIO_ALLOW_ZERO_GAIN`）。
 - **目标**：`trait RoundFacts { fn measured(&self)->usize; ... }` + 一个纯 `gather(facts) -> RoundInputs`；
-  `FF_ALLOW_ZERO_GAIN` 改 `cfg.allow_zero_gain`。
+  `FAIO_ALLOW_ZERO_GAIN` 改 `cfg.allow_zero_gain`。
 - **收益**：`decide_round` 的黄金用例可以覆盖全部 Stage 转移，不再需要造文件系统。
 
 ### 4.3 停链 streak → 一个 `StopLoss` 状态机（解决 P0-6）
@@ -451,7 +451,7 @@ impl Timeouts { fn validate(&self) -> Result<(), String>; }   // debug_assert �
 入口解析一次 env，四处检测器全部读它，禁止在调用点直接 `env::var`。
 
 ### 4.7 进程树 → 交给一个专门的 owner（解决 P1-8 / 事故 5）
-统一由 `ff-exec` 负责"建组 + 记录 pgid + 回收"，驱动侧只调用
+统一由 `faio-exec` 负责"建组 + 记录 pgid + 回收"，驱动侧只调用
 `killpg`/subreaper 兜底，不再自己遍历 `/proc` 组外部命令。
 
 ### 4.8 删除死代码（解决 P0-5）
@@ -468,7 +468,7 @@ impl Timeouts { fn validate(&self) -> Result<(), String>; }   // debug_assert �
   `round_inputs`、timeout/stall 配置函数、看门狗、`k_clamp_reason`
 - `campaign_driver.rs`：`run_ff_env`/`kill_child_tree`/`descendants_of`/`heartbeat_stale`、
   marker 写入与 streak 段、`initial_streaks`
-- `ff-store/src/atomic.rs`（确认 `atomic_write_json` 存在）、`ff-testkit` 的 `lock()` helper
+- `faio-store/src/atomic.rs`（确认 `atomic_write_json` 存在）、`faio-testkit` 的 `lock()` helper
 
 **未逐行覆盖（结论不依赖，但可能有独立问题）**：
 - `orchestrator.rs` 14.5k 行中约 7k 行（`:1050-3300`、`:5000-5900` 的 prompt 组装、

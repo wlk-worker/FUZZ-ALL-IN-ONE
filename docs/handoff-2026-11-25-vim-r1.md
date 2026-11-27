@@ -1,8 +1,8 @@
 # 交接：vim 轮次阻断（2026-11-25 晚）与待决方案
 
 > 读者：压缩后的续跑上下文。**只读事实，不含猜测**；每条都能用文末命令复现。
-> 仓库 `/home/wlk/rustfuzz`，HEAD `335ae2d`，WSL Ubuntu-22.04，32 核 / 15 GB。
-> 二进制 `target/release/ff-cli`（16:58 构建）。**当前没有任何 campaign 在跑。**
+> 仓库 `/home/wlk/fuzz-all-in-one`，HEAD `335ae2d`，WSL Ubuntu-22.04，32 核 / 15 GB。
+> 二进制 `target/release/faio`（16:58 构建）。**当前没有任何 campaign 在跑。**
 > 本文经两个专家（Software Architect / Code Reviewer）复核，修正了初稿两处事实错误（见 §3.1 与 §4 的勘误）。
 
 ## 0. 一句话
@@ -15,7 +15,7 @@
 |---|---|
 | `9dc9e89` | 注释与实现对齐（11 文件，164 行，纯注释） |
 | `10f9d20` | P0-1 argv arity 状态机 / P0-2 方向口径改包含度 / P0-3 `seed_elite` 单点决定提示词 / P1-1 归属判据 / P1-2 覆盖率补齐 db 漏掉的 TU / guard 改名宏方向 / marker 指纹含编译参数 |
-| `335ae2d` | `ff-agents/src/env_guard.rs`（前缀四分类 + 权限分类 + `env_guard.jsonl`）；`c_tool` 的 `-L` 兜底改"先判来源再补"，外来前缀拒绝；`build_command` 用 `env -u` 清宿主前缀变量；`EnvBlocked` → 退出码 3；`env_digest` 进轮标记，续跑要求"源码 + 环境"都一致 |
+| `335ae2d` | `faio-agents/src/env_guard.rs`（前缀四分类 + 权限分类 + `env_guard.jsonl`）；`c_tool` 的 `-L` 兜底改"先判来源再补"，外来前缀拒绝；`build_command` 用 `env -u` 清宿主前缀变量；`EnvBlocked` → 退出码 3；`env_digest` 进轮标记，续跑要求"源码 + 环境"都一致 |
 
 测试基线：**935 passed / 0 failed**。
 
@@ -154,27 +154,27 @@ wsl -d Ubuntu-22.04 -- bash /mnt/c/Users/Lenovo/AppData/Local/Temp/run_tests3.sh
 
 **本机操作约定（踩过的坑）**
 - 仓库在 WSL；`pwsh` 里传 `bash -lc '...'` 时**不要**混用 `|` 和 `"`；复杂命令写成脚本再 `bash 脚本`。
-- 不要 `rm -rf` 仓库外目录（安全网会拦）；停 campaign 用 TERM 再 KILL，并清理 `base/.ff.lock`。
-- campaign 自调用用 `<base>/.run/ff-cli` 快照；换二进制只需重启 campaign。
+- 不要 `rm -rf` 仓库外目录（安全网会拦）；停 campaign 用 TERM 再 KILL，并清理 `base/.faio.lock`。
+- campaign 自调用用 `<base>/.run/faio` 快照；换二进制只需重启 campaign。
 
 ## 6. 代码位置索引
 
 | 位置 | 作用 |
 |---|---|
-| `crates/ff-agents/src/c_tool.rs:939` | `probe_link`（whole-archive 完整性探测，唯一调用点 `:900`，本次未调用） |
-| `crates/ff-agents/src/c_tool.rs:994-1047` | 探测失败分支（截断 + 误归因 + 可能写 facts） |
-| `crates/ff-agents/src/c_tool.rs:31-47` | `collect_libs`：只按扩展名收 `build/` 顶层 `.a` |
-| `crates/ff-agents/src/c_tool.rs:880` | `asan_symbols_in_binary: 1` 写死常量 |
-| `crates/ff-agents/src/orchestrator.rs:2038-2073` | `count_defined_symbol`（数 `U` 行） |
-| `crates/ff-agents/src/orchestrator.rs:2189-2238` | `__ubsan` 硬断言（已存在） |
-| `crates/ff-agents/src/orchestrator.rs:2122-2186` | `verify_build_artifacts`（按 mtime/size 自选归档） |
-| `crates/ff-agents/src/orchestrator.rs:5063-5077` / `5097` / `5127` / `5211` / `5225` | 同一断言的两类调用点（硬失败 vs WARN） |
-| `crates/ff-agents/src/orchestrator.rs:4732` / `4808` | `ensure_library_build`（唯一出口）/ `run_build_script_healing` |
-| `crates/ff-agents/src/orchestrator.rs:7091-7108` | "产物齐全按成功计入"（计数层修复，与本次无关） |
-| `crates/ff-agents/src/build_heal.rs:663` | `library_artifact_ok`（只看 `bin/*/lib*.a` + 首成员 san 符号） |
-| `crates/ff-agents/src/build_heal.rs:197` | `build_command`（`env -u` 清洗） |
-| `crates/ff-cli/src/campaign_driver.rs` | 轮循环 / marker / `env_digest` / `EnvBlocked` 停机 |
-| `crates/ff-agents/src/env_guard.rs` | 前缀四分类 / 权限分类 / `env_guard.jsonl` |
+| `crates/faio-agents/src/c_tool.rs:939` | `probe_link`（whole-archive 完整性探测，唯一调用点 `:900`，本次未调用） |
+| `crates/faio-agents/src/c_tool.rs:994-1047` | 探测失败分支（截断 + 误归因 + 可能写 facts） |
+| `crates/faio-agents/src/c_tool.rs:31-47` | `collect_libs`：只按扩展名收 `build/` 顶层 `.a` |
+| `crates/faio-agents/src/c_tool.rs:880` | `asan_symbols_in_binary: 1` 写死常量 |
+| `crates/faio-agents/src/orchestrator.rs:2038-2073` | `count_defined_symbol`（数 `U` 行） |
+| `crates/faio-agents/src/orchestrator.rs:2189-2238` | `__ubsan` 硬断言（已存在） |
+| `crates/faio-agents/src/orchestrator.rs:2122-2186` | `verify_build_artifacts`（按 mtime/size 自选归档） |
+| `crates/faio-agents/src/orchestrator.rs:5063-5077` / `5097` / `5127` / `5211` / `5225` | 同一断言的两类调用点（硬失败 vs WARN） |
+| `crates/faio-agents/src/orchestrator.rs:4732` / `4808` | `ensure_library_build`（唯一出口）/ `run_build_script_healing` |
+| `crates/faio-agents/src/orchestrator.rs:7091-7108` | "产物齐全按成功计入"（计数层修复，与本次无关） |
+| `crates/faio-agents/src/build_heal.rs:663` | `library_artifact_ok`（只看 `bin/*/lib*.a` + 首成员 san 符号） |
+| `crates/faio-agents/src/build_heal.rs:197` | `build_command`（`env -u` 清洗） |
+| `crates/faio-cli/src/campaign_driver.rs` | 轮循环 / marker / `env_digest` / `EnvBlocked` 停机 |
+| `crates/faio-agents/src/env_guard.rs` | 前缀四分类 / 权限分类 / `env_guard.jsonl` |
 
 ## 7. 当前状态
 

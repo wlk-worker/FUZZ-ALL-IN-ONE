@@ -12,7 +12,7 @@
 
 1. **种子崩溃判定**（`seed.rs`）：只有"信号致死（exit>=128）"或"ASan/UBSan 报报告 / Assertion"才算崩溃。
    - 排除：`exit==1`（使用错误/超时/oom）、纯 `ERROR: LeakSanitizer`（harness 没释放）
-2. **棘轮回退**（`campaign_driver.rs`）：默认口径回 `covered ∩ 分母`；`FF_RATCHET_METRIC=edges` 仅供实验。
+2. **棘轮回退**（`campaign_driver.rs`）：默认口径回 `covered ∩ 分母`；`FAIO_RATCHET_METRIC=edges` 仅供实验。
 
 ## 三、四根支柱（按"决定能不能出洞"排序）
 
@@ -20,7 +20,7 @@
 
 ```
 现状：14,757 个 artifact → 0 triage → 0 findings
-         ff findings 只读 crash_reports/harness_*_triage.md
+         faio findings 只读 crash_reports/harness_*_triage.md
          实际落盘的是 crash_reports/seed_*
 ```
 

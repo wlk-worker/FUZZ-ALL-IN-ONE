@@ -1,4 +1,4 @@
-# 磁盘预算与 WSL2 卫生方案（RustFuzz / imfuzz 单轮 83 GB 事故）
+# 磁盘预算与 WSL2 卫生方案（FUZZ-ALL-IN-ONE / imfuzz 单轮 83 GB 事故）
 
 > 对象：`/home/wlk/runs/<name>` 下的 campaign 产物；`ext4.vhdx` 位于宿主 D:
 > 结论先行：**83 GB 里 ~99% 是覆盖率回放产生的一次性 profraw，不是语料。** 语料是"受害者"不是"凶手"。
@@ -37,7 +37,7 @@ exec/s 2.5 → 300（吞吐优化）
 
 ### 0.3 47 分钟"无进展"的真实原因（可证伪）
 
-不是"回放慢"，是**内存被压穿后的换页风暴**。机器是 **32 核 / 15 GB**（`RustFuzz-项目说明.md` §2），而回放用的二进制是 `-O0 -fsanitize=address,undefined`（`imfuzz_build.sh` 第 17–18 行）：ASAN 单进程 RSS 动辄 200–600 MB，`xargs -P` 开 32 路 → 明显超额订阅。表现就是：进程都在，CPU 不高，I/O 打满，十几分钟没有一条新产物。
+不是"回放慢"，是**内存被压穿后的换页风暴**。机器是 **32 核 / 15 GB**（`FUZZ-ALL-IN-ONE-项目说明.md` §2），而回放用的二进制是 `-O0 -fsanitize=address,undefined`（`imfuzz_build.sh` 第 17–18 行）：ASAN 单进程 RSS 动辄 200–600 MB，`xargs -P` 开 32 路 → 明显超额订阅。表现就是：进程都在，CPU 不高，I/O 打满，十几分钟没有一条新产物。
 
 **验证三选一（10 分钟内可做）**：
 1. `free -m` 在卡住时看 `swap used` 和 `si/so` 是否非零 → 若是，结论成立。
@@ -62,7 +62,7 @@ exec/s 2.5 → 300（吞吐优化）
 
 1. **预算 = 准入条件，不是事后报警。** 开轮前不满足就拒绝开轮，一个字节都不写。
 2. **预算读宿主，不读 guest。** `df -h /` 在 WSL 里永远显示有空间——因为 vhdx 是薄置备的。宿主写满时 guest 仍"有空间"，这就是事故的观测盲区。**必须通过 interop 读 D: 的 FreeSpace。**
-3. **每一笔写都要过账到具体阶段。** 预算类型放 `ff-core`（已有"预算"概念），记账放 `ff-store`（已有原子写），只在三个写入点上执行：fuzzer stdout、coverage 阶段、archive。
+3. **每一笔写都要过账到具体阶段。** 预算类型放 `faio-core`（已有"预算"概念），记账放 `faio-store`（已有原子写），只在三个写入点上执行：fuzzer stdout、coverage 阶段、archive。
 
 ### 1.2 每轮额度（默认 6 GiB，硬顶 12 GiB）
 
@@ -293,10 +293,10 @@ swapFile=C:\\wsl-swap.vhdx   # 关键：swap 不能和 ext4.vhdx 放同一个盘
 |---|---|---|---|
 | 1 | profraw → `/dev/shm`，分批 200 merge 后即删 | 覆盖率阶段 1 处 | **-83 GiB/轮 → -80 GiB** |
 | 2 | `-P` 从 32 降到 `floor(0.7×RAM/RSS)`（先实测 RSS） | xargs 并发参数 | 解除 47 min 停顿 |
-| 3 | 准入四条件 + L0–L4 降级阶梯 | `ff-core` 加 `RoundDiskBudget`，`ff-store` 记账 | 不再"写满再说" |
-| 4 | merge/去重 fail-closed（失败则不许扩语料） | `ff-exec` corpus 合并 | 语料不再单调膨胀 |
-| 5 | sig 缓存 + 贪心 cover（取代 `-merge=1`） | `ff-cov` 新增 | 回放 80,244 → 3,300 |
-| 6 | `attempts/` 只留证据、日志 tail+gzip、`global_layer.json` 截断 | `ff-store` archive | -30 GiB 存量 |
+| 3 | 准入四条件 + L0–L4 降级阶梯 | `faio-core` 加 `RoundDiskBudget`，`faio-store` 记账 | 不再"写满再说" |
+| 4 | merge/去重 fail-closed（失败则不许扩语料） | `faio-exec` corpus 合并 | 语料不再单调膨胀 |
+| 5 | sig 缓存 + 贪心 cover（取代 `-merge=1`） | `faio-cov` 新增 | 回放 80,244 → 3,300 |
+| 6 | `attempts/` 只留证据、日志 tail+gzip、`global_layer.json` 截断 | `faio-store` archive | -30 GiB 存量 |
 | 7 | 宿主熔断计划任务 + 每 3 轮 compact | Windows 侧脚本 | 杜绝 EIO 死循环 |
 
 前两项做完，单轮就从 83 GiB 掉到个位数 GiB；后五项决定它能不能连续跑一周。
@@ -315,8 +315,8 @@ swapFile=C:\\wsl-swap.vhdx   # 关键：swap 不能和 ext4.vhdx 放同一个盘
 ./fuzz_disk_hygiene.sh --watch                 # 轮内看门狗，每 30 s 打印 L0–L4 与宿主下降速率
 ```
 
-环境变量：`FF_RUNS_BASE`（默认 `/home/wlk/runs`）、`FF_HOST_VOL`（默认 `D:`）、
-`FF_ROUND_BUDGET_GIB`（6）、`FF_HOST_RESERVE_GIB`（60）、`FF_GUEST_MAX_GB`（60）、`FF_PROF_TMP`（`/dev/shm/prof`）。
+环境变量：`FAIO_RUNS_BASE`（默认 `/home/wlk/runs`）、`FAIO_HOST_VOL`（默认 `D:`）、
+`FAIO_ROUND_BUDGET_GIB`（6）、`FAIO_HOST_RESERVE_GIB`（60）、`FAIO_GUEST_MAX_GB`（60）、`FAIO_PROF_TMP`（`/dev/shm/prof`）。
 
 设计要点：
 - 宿主空间通过 `powershell.exe` interop 读 `Win32_LogicalDisk.FreeSpace`；**读不到就判 UNKNOWN 并拒绝开轮**（fail-closed）。
@@ -353,7 +353,7 @@ swapFile=C:\\wsl-swap.vhdx   # 关键：swap 不能和 ext4.vhdx 放同一个盘
 | guest `/` used | **73 GB** | 虚胖比 **1.29** → 约 20 GB 是纯 slack |
 | guest `/` 的 `df` | Size 1007G，Avail **884G** | **幻觉**：宿主只剩 87 GiB，这 884 GB 一分都拿不到 |
 | `/home/wlk/runs` | **0 条** | 已经清过，但 guest 仍占 73 GB —— 删除不回收在 ext4 账面上就已发生 |
-| `/home/wlk` 明细 | `FuzzAgent/output` 3.6 GiB、`rustfuzz/target` 1.8 GiB、`miniconda3` 3.5 GiB、`.local` 2.2 GiB、`codeql` 2.1 GiB、`codeql-dbs` 2.1 GiB、`.cache` 1.6 GiB，合计 25.4 GiB | 稳态基线；`target/` 与 `output/` 是之前没被算进预算的两项 |
+| `/home/wlk` 明细 | `FuzzAgent/output` 3.6 GiB、`fuzz-all-in-one/target` 1.8 GiB、`miniconda3` 3.5 GiB、`.local` 2.2 GiB、`codeql` 2.1 GiB、`codeql-dbs` 2.1 GiB、`.cache` 1.6 GiB，合计 25.4 GiB | 稳态基线；`target/` 与 `output/` 是之前没被算进预算的两项 |
 | `/usr` `/var` `/opt` | 4.9 + 2.4 + 0.4 GiB | 系统基线 |
 | 已定位合计 | ≈ 33 GiB | 与 `df` 的 73 GB 差 **~40 GB** |
 | `/tmp` | **`du -sx /tmp` 跑 90 s 未完成** | 差额就在这里：上百万小文件（回放/脚本残留），且**完全在 `runs/` 视野之外** |

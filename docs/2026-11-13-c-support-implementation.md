@@ -10,11 +10,11 @@
 | 起始基线 | 509 passed / 0 failed |
 | 最终 | **574 passed / 0 failed** |
 | 新增测试 | **65** |
-| Rust 路径回归 | ff-agents 277→316（纯新增）、ff-cli 93→96（纯新增） |
+| Rust 路径回归 | faio-agents 277→316（纯新增）、faio-cli 93→96（纯新增） |
 
 ## 一、改了什么
 
-### ff-core（契约层，零 I/O）
+### faio-core（契约层，零 I/O）
 
 | 文件 | 内容 | 对 Rust 的影响 |
 |---|---|---|
@@ -25,7 +25,7 @@
 
 `CONTRACT_VERSION` 2 → 4。
 
-### ff-agents（实现层）
+### faio-agents（实现层）
 
 | 文件 | 内容 | 测试 |
 |---|---|---|
@@ -33,7 +33,7 @@
 | `c_crash.rs`（新） | `CDialect: CrashDialect`（ASan/UBSan 栈帧解析） | 11 |
 | `c_tool.rs`（新） | `CompileCHarnessTool` / `BuildScriptTool` / `CToolFactory` | 12 |
 
-### ff-cli（接线层）
+### faio-cli（接线层）
 
 | 文件 | 内容 | 测试 |
 |---|---|---|
@@ -46,7 +46,7 @@
 ### 1. 词法器只写一份，Rust 方言复刻现状
 
 `Dialect::Rust` **故意不处理 `'x'` 字符字面量**，与 `gate` 的现行实现逐字节一致。
-这样将来把 gate 迁到 `ff-core::lex` 时，那条等价测试就是安全证明。
+这样将来把 gate 迁到 `faio-core::lex` 时，那条等价测试就是安全证明。
 
 真正的失败模式不是 `char c = '/'`（`/` 后面跟 `'`，不是注释标记），而是：
 
@@ -112,7 +112,7 @@ C 侧比 Rust 更容易出现「命令成功但链的是上一次的 `.a`」。
 ## 四、怎么用
 
 ```bash
-ff agent-round --crate mylib --src /path/to/c-lib --out /runs/r1 --lang c
+faio agent-round --crate mylib --src /path/to/c-lib --out /runs/r1 --lang c
 ```
 
 C 侧要求源码树里存在：
@@ -133,7 +133,7 @@ C 侧要求源码树里存在：
 **问题**：`gate` / `orchestrator` / `findings` 都按 `harness_<id>.rs` 拼路径，
 C 的 `harness_0001.c` 永远找不到 → gate 判 `MissingEntry` → 一路不准入。
 
-**做法**：`ff-agents::lang` 新增
+**做法**：`faio-agents::lang` 新增
 
 ```rust
 pub const HARNESS_EXTS: &[&str] = &["rs", "c", "cc", "cpp"];   // Rust 在前
@@ -222,7 +222,7 @@ C 库 → 写 body → 编译链 ASan → 跑 libFuzzer → ASan 报告 → 结�
 ```rust
 let cov_ok = run_ff(&cov, coverage_timeout()).await.unwrap_or(false);
 if !cov_ok {
-    tracing::warn!(round = n, "ff coverage 失败/无可用槽位：本轮继续做 findings，覆盖记 null");
+    tracing::warn!(round = n, "faio coverage 失败/无可用槽位：本轮继续做 findings，覆盖记 null");
 }
 ```
 
@@ -231,7 +231,7 @@ if !cov_ok {
 
 ### 6.1 这一期改的
 
-`--lang` 从 `ff campaign` 透传到 `ff agent-round`：
+`--lang` 从 `faio campaign` 透传到 `faio agent-round`：
 
 | 位置 | 改动 |
 |---|---|
@@ -249,7 +249,7 @@ if !cov_ok {
 ### 6.2 用法
 
 ```bash
-ff campaign \
+faio campaign \
   --crate mylib \
   --src /path/to/c-lib \
   --base ~/runs/mylib-1 \
@@ -262,7 +262,7 @@ ff campaign \
 ### 6.3 完整链路现状
 
 ```
-ff campaign --lang c
+faio campaign --lang c
   ├── 工作副本 + 建 harnesses/ build/        ✅
   ├── prompt 用 C 模板                        ✅
   ├── agent 写 harness_<id>.c                 ✅
@@ -270,7 +270,7 @@ ff campaign --lang c
   ├── gate 准入（按 .c 找源码）               ✅
   ├── 跑 libFuzzer                            ✅
   ├── ASan 报告 → CDialect 归因               ✅
-  ├── ff coverage → 失败降级为 null           ⚠️ 只 warn，不阻塞
+  ├── faio coverage → 失败降级为 null           ⚠️ 只 warn，不阻塞
   ├── findings + report                       ✅
   └── 下一轮 guidance                         ⚠️ 无覆盖率 → 退化为 fallback 方向
 ```

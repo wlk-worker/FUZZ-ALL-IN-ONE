@@ -20,9 +20,9 @@ Rust 专家实测发现：`cargo-fuzz 0.13.2` 强制 `-Cdebug-assertions`，而 
 现在它是独立证据类，且**不需要 opt-in**（和算术溢出不同：溢出在 release 下是有定义
 的回绕，UB 在 release 下仍然是 UB，只是检查器不注入）。
 
-- `crates/ff-agents/src/findings.rs`：`UB_PRECONDITION_KIND` + `is_ub_precondition_panic()`
+- `crates/faio-agents/src/findings.rs`：`UB_PRECONDITION_KIND` + `is_ub_precondition_panic()`
 - `is_hard_evidence_with()` 认它
-- `crates/ff-cli/src/findings_cmd.rs`：`classify_evidence_kind` 与 `classify_output_kind`
+- `crates/faio-cli/src/findings_cmd.rs`：`classify_evidence_kind` 与 `classify_output_kind`
   各加一个分支（必须在 `panic` 之前判，因为 UB 报告也带 `panicked at`）
 
 ### (b) oracle 从死代码变成 prompt 要求
@@ -32,7 +32,7 @@ Rust 专家实测发现：`cargo-fuzz 0.13.2` 强制 `-Cdebug-assertions`，而 
 后果是：白名单里的 `oracle-assert` 实际是空的，系统只能抓「代码走错了」，抓不到
 「结果算错了」。
 
-`crates/ff-agents/src/prompt.rs::harness_prompt` 新增一节：
+`crates/faio-agents/src/prompt.rs::harness_prompt` 新增一节：
 - 四类 Kind 和**逐字**的 canonical 消息前缀
 - 三种可直接抄的形态（与 std 参照实现对比 / 往返 / 重复操作幂等）
 - 三条防假阳性硬要求：只比较 crate 自己算出的两个值、不确定就写 `ORACLE-COMMENT`
@@ -49,7 +49,7 @@ Rust 专家实测发现：`cargo-fuzz 0.13.2` 强制 `-Cdebug-assertions`，而 
 - `crate_frame_in_src`
 - evidence_kind 是 `contract-panic` 或 `panic`（算术溢出走 opt-in 的 `panic-arithmetic`）
 
-`FF_CONFIRM_DOS=0` 可整类关闭。
+`FAIO_CONFIRM_DOS=0` 可整类关闭。
 
 **它和 `confirmed` 分开计**，因为「是库违约还是调用方违约」没法完全机械判定
 （harness 手搓非法结构体是真实风险，Penetration Tester 的 FP-1）。报告里必须标
@@ -57,7 +57,7 @@ Rust 专家实测发现：`cargo-fuzz 0.13.2` 强制 `-Cdebug-assertions`，而 
 
 ### (d) 报告从两栏变三栏
 
-`crates/ff-cli/src/findings_report.rs`：
+`crates/faio-cli/src/findings_report.rs`：
 `一、确定的漏洞` / `二、可复现的 DoS（暴露面与查重待人工）` / `三、疑似漏洞`。
 
 ## 2. 验证

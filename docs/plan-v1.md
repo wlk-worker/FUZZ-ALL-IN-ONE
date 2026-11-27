@@ -1,4 +1,4 @@
-# RustFuzz 计划书 v1
+# FUZZ-ALL-IN-ONE 计划书 v1
 
 > 作者：Team Lead（协调 3 名专项成员 + Rust 重构专家）
 > 日期：2026-11-06
@@ -211,15 +211,15 @@ llvm-cov export -format=text -instr-profile=... \
 **8 个 crate，边界严格**：
 
 ```
-ff-core         领域类型、轮次状态机、错误枚举（零 I/O、不依赖 tokio）
-ff-store        磁盘布局、原子提交、索引重建
-ff-exec         唯一能 Command::new 的层：编译池、fuzz 池、超时、进程组回收
+faio-core         领域类型、轮次状态机、错误枚举（零 I/O、不依赖 tokio）
+faio-store        磁盘布局、原子提交、索引重建
+faio-exec         唯一能 Command::new 的层：编译池、fuzz 池、超时、进程组回收
 ff-harness      生成 harness 文本（prompt / render / template）
-ff-cov          llvm-cov 解析、覆盖点归一化、缺口计算
-ff-llm          DeepSeek 兼容端点客户端、重试、响应缓存
+faio-cov          llvm-cov 解析、覆盖点归一化、缺口计算
+faio-llm          DeepSeek 兼容端点客户端、重试、响应缓存
 ff-orchestrator 轮次驱动、预算、调度
-ff-cli          run / resume / status
-ff-testkit      内存 fake，跑确定性 N 轮
+faio-cli          run / resume / status
+faio-testkit      内存 fake，跑确定性 N 轮
 ```
 
 **4 个 trait 作为 seam**（每个 ≤3 方法）：`HarnessGenerator`、`CoverageAnalyzer`、`LlmClient`（再套 Replay/Record 供离线测试）、`FuzzExecutor`（编译与运行合在一起，因为共享超时/进程组/资源许可语义）。
@@ -262,7 +262,7 @@ run/crates/<id>/round-0003/
 
 | 阶段 | 内容 | 工期 | 验收 |
 |---|---|---|---|
-| **M0** 骨架 | ff-core/store/exec + 手工给 1 个 crate 跑通 build→run→coverage 解析 | 1 周 | 断电重启能续跑 |
+| **M0** 骨架 | faio-core/store/exec + 手工给 1 个 crate 跑通 build→run→coverage 解析 | 1 周 | 断电重启能续跑 |
 | **M1** 入口选择 | rustdoc JSON + syn 抽信号，自动挑 3~5 个入口 | 1~2 周 | 对 3 个 crate 产出可编译 harness，编译失败率 <30% |
 | **M2** 闭环 | 缺口 → LLM → 新 harness；终止条件与 ROI | 1~2 周 | 同一 crate 上，第 2 轮比第 1 轮多覆盖 ≥3 个函数 |
 | **M3** oracle | 入 harness 的 roundtrip/幂等/不变量断言 + 假阳性过滤 | 2~3 周 | 注入已知 panic 能被抓；正确模块 10 轮零误报 |

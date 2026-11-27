@@ -3,9 +3,9 @@
 > 状态：**待签字，未实施**。本文只做决策与迁移设计，不含代码改动。
 > 决策对象：`canonical v1`（3 字节定长记录 `code,a,b` + `next_op`）是否保留、是否改为
 > `#[derive(arbitrary::Arbitrary)] OpStream(Vec<Op>)`、何时迁移、如何回退。
-> 依据（只读证据）：`crates/ff-agents/src/tool_rust.rs:148-191`（wrap_body / is_canonical_body / body_contract）、
+> 依据（只读证据）：`crates/faio-agents/src/tool_rust.rs:148-191`（wrap_body / is_canonical_body / body_contract）、
 > `prompt.rs:78-131,196-236`、`seed.rs:22-88,126-156`、`orchestrator.rs:1348,1416,1688,1819`、
-> `ff-cli/src/campaign_cmd.rs:87,143,281`、`gate.rs:46-49,294-299`、`docs/strategy-review-2026-11-08.md` §1.3。
+> `faio-cli/src/campaign_cmd.rs:87,143,281`、`gate.rs:46-49,294-299`、`docs/strategy-review-2026-11-08.md` §1.3。
 
 ---
 
@@ -160,7 +160,7 @@ pub fn harness(ops: &[Op]);                         // ← agent 唯一可写的
 （**fail-closed**：误判必须表现为编译失败，绝不允许静默落到 V1 而拿到共享池）。
 `gate.rs` 增加 `ProtocolVersion::V2`，`ArtifactKey`/policy 字符串同步；`is_canonical_body` 只服务 V1。
 **这是唯一允许存在文本判据的地方，且判据只决定"生成哪个 wrapper"——错判的后果是编译错误，不是协议错配。**
-回退：一个开关 `FF_PROTOCOL=both|v1|v2`；切回 `v1` 即恢复现状，corpus 不受影响。
+回退：一个开关 `FAIO_PROTOCOL=both|v1|v2`；切回 `v1` 即恢复现状，corpus 不受影响。
 
 **P2｜prompt 切 V2 + V1 停共享（0.5 人日）**
 `harness_prompt` 只教 V2；`body_contract` 给一条"V1 已停止共享，请改签名"的迁移指引；`seed_prompt` 删掉
@@ -197,7 +197,7 @@ pub fn harness(ops: &[Op]);                         // ← agent 唯一可写的
 | R7 | `seed_prompt` 与"共享协议"表述矛盾（现状 `prompt.rs:206` 要求读每个 harness 解码） | 未改 prompt | P2 修掉，否则 SeedAgent 继续按私有编码写种子 | 中 |
 | R8 | 闸门缓存键与协议版本不同步 | 只加 V2 枚举没进 hash | `ArtifactKey` 已含 `protocol_version`（`gate.rs:21,29-34`），变更必须过 key 相等测试 | 低 |
 
-**回退矩阵（一句话版）**：`FF_PROTOCOL=v1` 回 V1 生成 → corpus/种子继续可用（线格式相同）；
+**回退矩阵（一句话版）**：`FAIO_PROTOCOL=v1` 回 V1 生成 → corpus/种子继续可用（线格式相同）；
 共享判据加回启发式 → 恢复旧共享行为；删 `corpus_shared/<id>/` → 回到单池；V1 wrapper 代码**至少保留 2 轮**再删，
 删掉就等于删掉回退路径。
 
@@ -231,7 +231,7 @@ pub fn harness(ops: &[Op]);                         // ← agent 唯一可写的
 1. 不改 3 字节记录宽度，不引入长度前缀，不用 `derive(Arbitrary)` 替换 `decode`。
 2. 不为"通用性"提前设计 parser/typed 协议（V3 只在真实目标出现时评估）。
 3. 不把文本 lint 变成第二套判据（它只是 V1 的过渡注释）。
-4. 不动 findings 15 字段门、`ff-store` COMMIT 语义、K 归因表格式。
+4. 不动 findings 15 字段门、`faio-store` COMMIT 语义、K 归因表格式。
 5. 不在本轮改 `smoke`/budget 行为；V2 与闸门是正交的两件事。
 
 ---

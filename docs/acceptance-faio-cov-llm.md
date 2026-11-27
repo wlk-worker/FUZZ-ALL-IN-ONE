@@ -1,14 +1,14 @@
-# 验收报告：`ff-cov` / `ff-llm`
+# 验收报告：`faio-cov` / `faio-llm`
 
 - 负责人：b3-cov-llm
 - 日期：2026-11-06
-- 工作目录：`~/rustfuzz`（WSL Ubuntu-22.04，ext4）
+- 工作目录：`~/fuzz-all-in-one`（WSL Ubuntu-22.04，ext4）
 - 独立构建目录：`CARGO_TARGET_DIR=/tmp/target-b3`
-- 契约状态：`ff-core` 与根 `Cargo.toml` **未做任何修改**（仍为 fp 契约 v1）
+- 契约状态：`faio-core` 与根 `Cargo.toml` **未做任何修改**（仍为 fp 契约 v1）
 
 ## 1. 交付物
 
-### `crates/ff-cov`
+### `crates/faio-cov`
 
 | 文件 | 内容 |
 |---|---|
@@ -18,7 +18,7 @@
 | `src/gaps.rs` | 缺口计算与启发式打分、确定性排序 |
 | `src/analyzer.rs` | `CoverageAnalyzer` 实现：按 `RawKind` 分派 |
 
-### `crates/ff-llm`
+### `crates/faio-llm`
 
 | 文件 | 内容 |
 |---|---|
@@ -33,22 +33,22 @@
 本会话的 `bash -lc` 不会自动加载 `~/.cargo/bin` 到 `PATH`，因此实际执行形式为：
 
 ```bash
-cd ~/rustfuzz
-env CARGO_TARGET_DIR=/tmp/target-b3 ~/.cargo/bin/cargo test -p ff-cov -p ff-llm
+cd ~/fuzz-all-in-one
+env CARGO_TARGET_DIR=/tmp/target-b3 ~/.cargo/bin/cargo test -p faio-cov -p faio-llm
 ```
 
 最近一次运行（全绿）：
 
 ```text
-Running unittests src/lib.rs (ff-cov)
+Running unittests src/lib.rs (faio-cov)
 running 19 tests
 test result: ok. 19 passed; 0 failed; 0 ignored
 
-Running unittests src/lib.rs (ff-llm)
+Running unittests src/lib.rs (faio-llm)
 running 18 tests
 test result: ok. 18 passed; 0 failed; 0 ignored
 
-Doc-tests ff_cov
+Doc-tests faio_cov
 test result: ok. 1 passed; 0 failed
 ```
 
@@ -62,7 +62,7 @@ test result: ok. 1 passed; 0 failed
 |---|---|---|
 | A1 lcov：`SF:` / `FN:` / `FNDA:` / `end_of_record` | 逐行状态机；`FN`/`FNDA` 按名字关联；只有 `FNDA` 没有 `FN` 时行号记 0 但保留函数；没有 `SF:` 的函数行丢弃；同一 `FNDA` 重复出现累加 | `lcov::tests::parses_normal_lcov_sample`、`function_without_fnda_counts_as_zero_hits`、`multiple_fnda_entries_accumulate` |
 | A1 llvm-cov JSON：`data[].functions[].regions[]` | region 数组第 5 位（`count`）按函数累加；文件取 region 第 6 位 `file_id` 指向 `files[].filename`；行号取首个 region 起始行；无 region 时回退函数级 `count`；多个 `data` 条目合并 | `llvmcov::tests::parses_llvm_cov_json_sample`、`falls_back_to_function_count_without_regions`、`multiple_data_entries_are_merged` |
-| 产出 `CoverageSnapshot`（`functions_total` / `functions_hit` / `functions`） | `parse_lcov` / `parse_llvm_cov_json` 统一构造；`taken_at` 留空（ff-core 零 I/O，不给本 crate 引时钟依赖） | 同上 + `empty_input_yields_empty_snapshot` |
+| 产出 `CoverageSnapshot`（`functions_total` / `functions_hit` / `functions`） | `parse_lcov` / `parse_llvm_cov_json` 统一构造；`taken_at` 留空（faio-core 零 I/O，不给本 crate 引时钟依赖） | 同上 + `empty_input_yields_empty_snapshot` |
 | A2 `gaps(snapshot, limit)`：`hits == 0` → `Gap`；`score` = 同文件已覆盖邻居比例；`callers` 空；`reachable_neighbours` 填同文件 `hits > 0` 的函数名 | `compute_gaps`：`score = 同文件 hits>0 函数名去重数 / 同文件除自己外的函数数`；按 `score` 降序 → 文件 → 行号 → 函数名 的确定性排序；`limit == 0` 返回空 | `gaps::tests::scores_and_sorts_gaps_by_covered_neighbour_ratio`、`score_is_scoped_to_same_file_only`、`respects_limit_and_empty_input`、`dedupes_reachable_neighbour_names` |
 | A3 健壮性：畸形行跳过、绝不 panic | 所有解析分支都是 `if let` / `match`；数字解析失败、无逗号、空名字、错误 region 形状均跳过；空输入不是错误（lcov 空文本 / llvm-cov 空文本或空 `data` 返回空快照） | `skips_malformed_lines_without_panicking`、`skips_region_entries_of_wrong_shape`、`keeps_commas_inside_function_names`、`handles_crlf_and_missing_end_of_record`、`invalid_json_is_reported_as_coverage_error` |
 
@@ -80,7 +80,7 @@ test result: ok. 1 passed; 0 failed
 - lib 代码零 `unwrap()` / `expect()` / `panic!`：经 grep 审计，所有命中都在 `#[cfg(test)]` 模块内（测试允许）。
 - 中文 doc 注释：所有公开类型、函数、常量、模块均有中文文档。
 - 至少 8 个单测且全部离线：实际 **37 个单元测试 + 1 个 doctest**；HTTP 相关测试只连 `127.0.0.1` 的临时端口或使用非法 URL，`Replay/Record` 只用本地临时文件，不解析外网域名。
-- `cargo test -p ff-cov -p ff-llm` 全绿。
+- `cargo test -p faio-cov -p faio-llm` 全绿。
 
 ## 4. 关键设计说明
 
@@ -132,24 +132,24 @@ score = 同文件内 hits > 0 的函数名去重数
 ## 5. 安全与约束自检
 
 - `api_key`：构造时由调用方传入，只存内存字段；不参与 `Debug`（显示 `<redacted>`）、不写日志、不写文件、不进 `tracing` 字段。
-- 写作用域：只改 `crates/ff-cov/`、`crates/ff-llm/` 与本文档；`ff-core`、根 `Cargo.toml` 未改动。
+- 写作用域：只改 `crates/faio-cov/`、`crates/faio-llm/` 与本文档；`faio-core`、根 `Cargo.toml` 未改动。
 - 未执行 `git commit`；按规矩只调用 `scripts/request-commit`，状态为 PENDING，等待 Lead 审计。
 
 ## 6. 已知限制与需要 Lead 处理的事项
 
-1. **`Cargo.lock` 需要随本轮一起提交**：`ff-llm` 为 `tokio::time::sleep` 增加了直接依赖，且多个并行 builder 同时在改各自 crate 的 manifest，`Cargo.lock` 目前是多人改动叠加的共享文件，不能由本 builder 单独 `request-commit`（会把别人的半成品 manifest 一起 stage）。请 Lead 在审计后统一提交 lockfile。
+1. **`Cargo.lock` 需要随本轮一起提交**：`faio-llm` 为 `tokio::time::sleep` 增加了直接依赖，且多个并行 builder 同时在改各自 crate 的 manifest，`Cargo.lock` 目前是多人改动叠加的共享文件，不能由本 builder 单独 `request-commit`（会把别人的半成品 manifest 一起 stage）。请 Lead 在审计后统一提交 lockfile。
 2. `callers` 为空：缺口打分暂未使用调用图，符合"没有调用图时留空"的要求。
 3. `ReplayLlmClient` 的游标是进程内共享状态（`Mutex<usize>`），按调用到达顺序分配；并发调用时顺序不确定，单测均为串行调用。
 4. 本机 nightly toolchain 未安装 `rustfmt` / `cargo-clippy` 组件（`cargo fmt`、`cargo clippy` 均报 component not installed），因此未跑格式化与 clippy；代码按 rustfmt 默认风格手工排版。
-5. `ff-cov` / `ff-llm` 的 `Cargo.toml` 里原有若干未使用依赖（如 `ff-cov` 的 `tracing`、`ff-llm` 的 `sha2`/`hex`）会触发 cargo 的 `unused dependencies` 警告；为控制改动面未删除，建议后续统一清理。
+5. `faio-cov` / `faio-llm` 的 `Cargo.toml` 里原有若干未使用依赖（如 `faio-cov` 的 `tracing`、`faio-llm` 的 `sha2`/`hex`）会触发 cargo 的 `unused dependencies` 警告；为控制改动面未删除，建议后续统一清理。
 
 ## 7. 提交请求
 
 ```bash
-~/rustfuzz/scripts/request-commit crates/ff-cov \
-  "feat(ff-cov): lcov and llvm-cov json ingestion with gap scoring"
-~/rustfuzz/scripts/request-commit crates/ff-llm \
-  "feat(ff-llm): openai-compatible client with replay backend"
+~/fuzz-all-in-one/scripts/request-commit crates/faio-cov \
+  "feat(faio-cov): lcov and llvm-cov json ingestion with gap scoring"
+~/fuzz-all-in-one/scripts/request-commit crates/faio-llm \
+  "feat(faio-llm): openai-compatible client with replay backend"
 ```
 
 结果：两条请求均为 `PENDING`，等待 Lead 审计（见 `.review/`）。

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# 端到端验证脚本。存在的意义：强制"先重建 ff-cli 再跑"，
+# 端到端验证脚本。存在的意义：强制"先重建 faio-cli 再跑"，
 # 避免再次因为旧二进制误判（见 PROGRESS.md 第 13 条坑）。
 #
 # 用法: scripts/e2e.sh <workspace> <crate> [workdir] [fuzz_secs] [instances]
@@ -14,9 +14,9 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/target-lead}"
 
-echo "== [1/3] rebuild ff-cli (强制)"
-cargo build -p ff-cli 2>&1 | tail -2
-BIN="$CARGO_TARGET_DIR/debug/ff-cli"
+echo "== [1/3] rebuild faio-cli (强制)"
+cargo build -p faio-cli 2>&1 | tail -2
+BIN="$CARGO_TARGET_DIR/debug/faio-cli"
 ls -l "$BIN" | awk '{print "   binary:", $6, $7, $8}'
 
 echo "== [2/3] run"

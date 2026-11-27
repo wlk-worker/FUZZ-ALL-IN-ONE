@@ -1,4 +1,4 @@
-# RustFuzz：单机无人值守的模糊测试编排系统
+# FUZZ-ALL-IN-ONE：单机无人值守的模糊测试编排系统
 
 > 面向 **Rust 与 C/C++** 两种语言后端；项目最初为 Rust 而写，当前重心在 C/C++（Rust 后端仍在，未完成最新打磨，见 §3.4）。
 
@@ -12,7 +12,7 @@
 
 ## 1. 三分钟版：它是什么
 
-RustFuzz 是一个**跑在一台机器上、可以整夜无人值守**的模糊测试编排系统。给它一个 **C/C++ 或 Rust 库**的源码目录，它会自己完成：
+FUZZ-ALL-IN-ONE 是一个**跑在一台机器上、可以整夜无人值守**的模糊测试编排系统。给它一个 **C/C++ 或 Rust 库**的源码目录，它会自己完成：
 
 1. **构建带插桩的库**（ASan + UBSan + 覆盖率），不要求这个库已经适配 libFuzzer；
 2. **生成 harness**（把库的公开入口接成 `LLVMFuzzerTestOneInput`），并**机械验收**它是不是真的在调用库、真的能被数据驱动；
@@ -50,7 +50,7 @@ autotools / cmake / 手写 Makefile / 混合；依赖可能没有 root 装不上
 
 一整夜的运行会暴露所有工程问题：token 烧在死路上、fuzzer 写日志写满磁盘、父进程死了留下孤儿、崩溃输入被覆盖、重跑把上一轮结果冲掉、失败轮次无法续跑……
 
-**RustFuzz 的定位就是把这四件事全部工程化。**
+**FUZZ-ALL-IN-ONE 的定位就是把这四件事全部工程化。**
 
 ---
 
@@ -59,40 +59,40 @@ autotools / cmake / 手写 Makefile / 混合；依赖可能没有 root 装不上
 ### 3.1 分层（8 个 crate）
 
 ```
-ff-core      领域类型与状态机（零 I/O、不依赖 tokio）
+faio-core      领域类型与状态机（零 I/O、不依赖 tokio）
   ├─ Stage / RoundVerdict / LaneSample / ProcessOutcome / Contract
   ├─ policy（分配、饱和、ETR、方向账本）
   └─ logbudget（日志预算纯逻辑）
 
-ff-agents    LLM 侧：Builder / Harness / Seed / Manager 会话 + orchestrator
+faio-agents    LLM 侧：Builder / Harness / Seed / Manager 会话 + orchestrator
   ├─ prompt（每种 agent 的系统提示词）
   ├─ session（epoch 循环、exit 闸、预算检查点、nudge）
   ├─ gate（验收：结构/编译/自检/伪造 struct）
   ├─ contract / revision（CONTRACT 校验、5 步重试状态机）
   └─ direction_state（方向账本 v2）
 
-ff-exec      唯一允许 spawn 子进程的层
+faio-exec      唯一允许 spawn 子进程的层
   ├─ process（超时、进程组回收、管道日志）
   ├─ logsink（有界日志捕获：head‖marker‖tail）
   ├─ campaign_set（k lane × slice 的执行引擎）
   ├─ executor（独立实例路径）
   └─ tail / corpus / mirror（尾读、artifact 分类、崩溃镜像）
 
-ff-cov       覆盖率解析（llvm-cov / 分支分母 / 并集 / 冻结）
-ff-llm       OpenAI 兼容客户端（重试、超时、token 记账）
-ff-store     原子写、ledger、marker、report（崩溃安全落盘）
-ff-cli       campaign driver（轮循环、attempt 归档、report）与子命令
-ff-testkit   测试替身（fake runner / fake llm）
+faio-cov       覆盖率解析（llvm-cov / 分支分母 / 并集 / 冻结）
+faio-llm       OpenAI 兼容客户端（重试、超时、token 记账）
+faio-store     原子写、ledger、marker、report（崩溃安全落盘）
+faio-cli       campaign driver（轮循环、attempt 归档、report）与子命令
+faio-testkit   测试替身（fake runner / fake llm）
 ```
 
-硬约束：**只有 `ff-exec` 能启动子进程**；`ff-core` 不做 I/O；所有跨 crate 的接口定义在 `traits`。
+硬约束：**只有 `faio-exec` 能启动子进程**；`faio-core` 不做 I/O；所有跨 crate 的接口定义在 `traits`。
 
 ### 3.2 一条命令的流水线
 
 ```
-ff-cli campaign --crate tcpreplay --src <源码> --base <运行目录> --lang c --preset campaign
+faio campaign --crate tcpreplay --src <源码> --base <运行目录> --lang c --preset campaign
         │
-        ├─ 加锁 .ff.lock（同一个 base 只允许一个 campaign）
+        ├─ 加锁 .faio.lock（同一个 base 只允许一个 campaign）
         ├─ 把源码拷成工作副本（源树只读），记 src-sha256
         ├─ R1: 归档旧 attempt → 起 agent-round（子进程）
         │      ├─ decide_round：现在处于哪个 Stage
@@ -112,7 +112,7 @@ ff-cli campaign --crate tcpreplay --src <源码> --base <运行目录> --lang c 
 
 ```
 <base>/
-  .ff.lock                     # 单实例锁（pid）
+  .faio.lock                     # 单实例锁（pid）
   manifest.json                # crate / 源树 sha / 版本
   src/                         # 工作副本（可写，含 build/ 产物）
   r1/ r2/ r3/                  # 每一轮
@@ -141,7 +141,7 @@ ff-cli campaign --crate tcpreplay --src <源码> --base <运行目录> --lang c 
 
 ### 3.4 两种语言后端：Rust 是初代，C/C++ 是当前重点
 
-语言差异被收敛到两个窄接口里（`ff-core`）：
+语言差异被收敛到两个窄接口里（`faio-core`）：
 
 - `LanguageAdapter`：检测项目、构建命令、实例命令、覆盖率命令、日志解析；
 - `HarnessShape`（dyn-safe 的窄口）：判定 harness 形态、把 body 包成完整源码、编译校验、期望的产物形态。
@@ -164,7 +164,7 @@ ff-cli campaign --crate tcpreplay --src <源码> --base <运行目录> --lang c 
 
 ### 4.1 入口：Stage 状态机
 
-`ff-agents::orchestrator::Stage` 决定"这一轮现在该干什么"：
+`faio-agents::orchestrator::Stage` 决定"这一轮现在该干什么"：
 
 ```
 HarnessPending    还没有可跑的 harness
@@ -300,7 +300,7 @@ GateRejected 验收被拒
      head 8 MiB ‖ 单行 marker（丢了多少/为什么）‖ tail 8 MiB ‖ 去重证据块
      头部/尾部按行对齐，read_tail(128KiB) 看到的仍是原始流的真尾部
 轮级预算 1.5 GiB（准入收窄 + finalize 计入）
-FF_LOG_CAP=0 可完全关闭（对照/调查用）
+FAIO_LOG_CAP=0 可完全关闭（对照/调查用）
 ```
 
 账本用**磁盘真值**（`fstat - base_len`）覆盖，写失败计入 `write_errors`；`nm` 等机器解析在输出被截断时 fail-closed，不会把"半份符号表"当成"没有符号"。
@@ -309,7 +309,7 @@ FF_LOG_CAP=0 可完全关闭（对照/调查用）
 
 ### 6.4 可恢复性
 
-- `.ff.lock` 防并发跑同一 base；
+- `.faio.lock` 防并发跑同一 base；
 - 失败/中断轮次归档到 `attempts/`，带源树 sha；
 - 完成标记只在真正"越过本轮"时写，所以重跑不会把失败轮当成功跳过；
 - agent 状态（`retry_state.json`、`direction_state.json`、heartbeat）落盘，进程重启可续；
@@ -318,12 +318,12 @@ FF_LOG_CAP=0 可完全关闭（对照/调查用）
 ### 6.5 关键配置（环境变量）
 
 ```
-FF_ROUND_DEADLINE_SECS / FF_COVERAGE_TIMEOUT_SECS   本轮/覆盖率超时
-FF_HEARTBEAT_STALE_SECS=300                        看门狗
-FF_SILENCE_SECS=900                                输出静默看门狗
-FF_BUILDER_NUDGE_BASH=6                            早验证提醒阈值
-FF_VERIFY_CHECKPOINT_FRAC=0.5                      未验证预算检查点
-FF_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
+FAIO_ROUND_DEADLINE_SECS / FAIO_COVERAGE_TIMEOUT_SECS   本轮/覆盖率超时
+FAIO_HEARTBEAT_STALE_SECS=300                        看门狗
+FAIO_SILENCE_SECS=900                                输出静默看门狗
+FAIO_BUILDER_NUDGE_BASH=6                            早验证提醒阈值
+FAIO_VERIFY_CHECKPOINT_FRAC=0.5                      未验证预算检查点
+FAIO_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
 ```
 
 ---
@@ -364,7 +364,7 @@ FF_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
 ### 9.2 十分钟讲法（对工程师）
 
 1. **问题**：fuzz 的瓶颈不是启动 libFuzzer，而是构建、harness、归因、无人值守。
-2. **架构**：8 个 crate；`ff-core` 纯领域、`ff-exec` 唯一 spawn、`ff-agents` 管 LLM、`ff-cli` 管轮循环。
+2. **架构**：8 个 crate；`faio-core` 纯领域、`faio-exec` 唯一 spawn、`faio-agents` 管 LLM、`faio` 管轮循环。
 3. **一轮**：Stage 状态机 → Builder（机械验证 build）→ Harness（CONTRACT + 三条自检 + 伪造 struct 检测）→ campaign（k lane × slice，边际停片）→ coverage/guidance → verdict。
 4. **证据**：artifact → 3 次重放 → triage（library-contract / harness）→ 去重 → candidate；不许静默丢。
 5. **可靠性**：预算、日志封顶、原子写、失败归档、可续跑。
@@ -397,21 +397,21 @@ FF_LOG_SOFT_CAP / HEAD / TAIL / MARKER / FLOOD_BPS / ROUND_BUDGET / CAP
 
 | 想了解 | 看这里 |
 |---|---|
-| 一轮怎么决策 | `crates/ff-agents/src/orchestrator.rs`（`Stage`、`decide_round`） |
-| 轮循环与归档 | `crates/ff-cli/src/campaign_driver.rs` |
-| 会话/预算/exit 闸 | `crates/ff-agents/src/session.rs` |
-| 提示词 | `crates/ff-agents/src/prompt.rs` |
-| CONTRACT 与重试 | `crates/ff-agents/src/contract.rs`、`revision.rs` |
-| 验收 gate | `crates/ff-agents/src/gate.rs` |
-| campaign 引擎 | `crates/ff-exec/src/campaign_set.rs` |
-| 进程与日志 | `crates/ff-exec/src/process.rs`、`logsink.rs`、`logbudget.rs`（core） |
-| 覆盖率 | `crates/ff-cov/` |
-| 归因/报告 | `crates/ff-cli/src/findings_cmd.rs`、`crates/ff-agents/src/triage.rs` |
+| 一轮怎么决策 | `crates/faio-agents/src/orchestrator.rs`（`Stage`、`decide_round`） |
+| 轮循环与归档 | `crates/faio-cli/src/campaign_driver.rs` |
+| 会话/预算/exit 闸 | `crates/faio-agents/src/session.rs` |
+| 提示词 | `crates/faio-agents/src/prompt.rs` |
+| CONTRACT 与重试 | `crates/faio-agents/src/contract.rs`、`revision.rs` |
+| 验收 gate | `crates/faio-agents/src/gate.rs` |
+| campaign 引擎 | `crates/faio-exec/src/campaign_set.rs` |
+| 进程与日志 | `crates/faio-exec/src/process.rs`、`logsink.rs`、`logbudget.rs`（core） |
+| 覆盖率 | `crates/faio-cov/` |
+| 归因/报告 | `crates/faio-cli/src/findings_cmd.rs`、`crates/faio-agents/src/triage.rs` |
 | 磁盘预算 | `docs/disk-budget-wsl2.md`（部分待更新） |
 | Rust 规格（初代目标） | `docs/rust-fuzzagent-spec.md` |
-| 语言接缝 | `crates/ff-core/src/traits.rs`、`crates/ff-agents/src/lang.rs` |
-| Rust 工具 | `crates/ff-agents/src/tool_rust.rs` |
-| C/C++ 工具 | `crates/ff-agents/src/c_lang.rs`、`c_tool.rs` |
+| 语言接缝 | `crates/faio-core/src/traits.rs`、`crates/faio-agents/src/lang.rs` |
+| Rust 工具 | `crates/faio-agents/src/tool_rust.rs` |
+| C/C++ 工具 | `crates/faio-agents/src/c_lang.rs`、`c_tool.rs` |
 | C/C++ 方案 | `docs/2026-11-13-c-cpp-plan-synthesis.md` |
 | 系统总览（旧） | `docs/README-system.md` |
 

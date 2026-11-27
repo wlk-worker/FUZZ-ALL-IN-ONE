@@ -1,12 +1,12 @@
-# ff-store / ff-testkit 验收记录
+# faio-store / faio-testkit 验收记录
 
 > 建造者：B1（b1-store）  
 > 日期：2026-11-06  
-> 验证命令：`cargo test -p ff-store -p ff-testkit`（`CARGO_TARGET_DIR=/tmp/target-b1`）
+> 验证命令：`cargo test -p faio-store -p faio-testkit`（`CARGO_TARGET_DIR=/tmp/target-b1`）
 
 ## 1. 交付内容
 
-### ff-store（磁盘状态层）
+### faio-store（磁盘状态层）
 
 | 模块 | 内容 |
 |---|---|
@@ -19,7 +19,7 @@
 
 关键行为：
 
-- 目录布局严格使用 `ff_core::state::layout` 常量；`run/crates/<crate>/round-0001/`。
+- 目录布局严格使用 `faio_core::state::layout` 常量；`run/crates/<crate>/round-0001/`。
 - 一轮的所有产物写完后，**最后**由 `RoundDir::commit()` 原子写 `COMMIT`；
   `COMMIT` 不能通过 `write_bytes/write_json` 写（路径解析直接拒绝），保证顺序不被绕过。
 - `RunStore::begin_round`：已提交轮次拒绝重开；无 `COMMIT` 的残留目录整目录删除重建。
@@ -28,7 +28,7 @@
 - 路径穿越（`..`、绝对路径、`COMMIT`）一律拒绝。
 - 索引 (`RunIndex`) 不落盘，`rebuild_index()` 从磁盘内容重建。
 
-### ff-testkit（确定性测试替身）
+### faio-testkit（确定性测试替身）
 
 | 替身 | 确定性策略 |
 |---|---|
@@ -43,7 +43,7 @@ helper：生成 harness -> build -> fuzz -> coverage -> gaps -> 落盘 progress/
 
 ## 2. 已验证（全部通过）
 
-`cargo test -p ff-store`：**14 passed / 0 failed**
+`cargo test -p faio-store`：**14 passed / 0 failed**
 
 | 测试 | 验证点 |
 |---|---|
@@ -62,7 +62,7 @@ helper：生成 harness -> build -> fuzz -> coverage -> gaps -> 落盘 progress/
 | `latest_progress_returns_highest_committed_round` | `status` 用接口只返回已提交轮次的最新 progress |
 | `atomic_write_replaces_existing_file_without_tmp_leftovers` | 覆盖写后内容正确、无临时文件残留 |
 
-`cargo test -p ff-testkit`：**7 passed / 0 failed**
+`cargo test -p faio-testkit`：**7 passed / 0 failed**
 
 | 测试 | 验证点 |
 |---|---|
@@ -76,7 +76,7 @@ helper：生成 harness -> build -> fuzz -> coverage -> gaps -> 落盘 progress/
 
 额外检查：
 
-- 所有公开项都有中文 doc 注释：`cargo rustdoc -p ff-store -p ff-testkit -- -W missing_docs` 无 missing_docs 警告；
+- 所有公开项都有中文 doc 注释：`cargo rustdoc -p faio-store -p faio-testkit -- -W missing_docs` 无 missing_docs 警告；
 - 文档内链接无 `unresolved link` 警告；
 - lib 代码（`tests.rs` 之外）无 `unwrap()` / `expect()` / `panic!` / `todo!` / `unimplemented!`
   （`unwrap_or` / `unwrap_or_else` / `unwrap_or_default` 属于安全兜底，未禁止）。
@@ -101,16 +101,16 @@ helper：生成 harness -> build -> fuzz -> coverage -> gaps -> 落盘 progress/
    的 `readdir`，可接受但未做基准。
 8. **格式与 lint 未机器检查**：本机 nightly 未安装 `rustfmt` / `clippy` 组件
    （`rustup component add` 未执行），代码按 rustfmt 风格手写；编译器警告方面，
-   `ff-store` 只有上层 `Cargo.toml` 预置的 `sha2`/`hex` 未使用依赖告警（未改 Cargo.toml），
-   `ff-testkit` 只有 `ff-exec`/`ff-cov`/`ff-llm` 未使用依赖告警。
+   `faio-store` 只有上层 `Cargo.toml` 预置的 `sha2`/`hex` 未使用依赖告警（未改 Cargo.toml），
+   `faio-testkit` 只有 `faio-exec`/`faio-cov`/`faio-llm` 未使用依赖告警。
 9. **`run_rounds` 是测试辅助，不是生产 orchestrator**。它不调度并发、不做预算控制、
-   不重试；生产编排属于 `ff-agents`。
+   不重试；生产编排属于 `faio-agents`。
 10. **Windows 未验证**。目录 fsync 通过 `File::open(dir)` 实现，仅类 Unix 可用。
 
 ## 4. 给下游的公开 API 摘要
 
 ```rust
-// ff-store
+// faio-store
 let store = RunStore::open(workdir);           // workdir = run/
 store.create()?;                                // 建 run/ 与 run/crates/
 store.write_manifest(&manifest)?;               // 原子写 manifest.json
@@ -130,5 +130,5 @@ let latest = store.latest_progress(&crate_id)?; // (RoundId, RoundState)，供 s
 ```
 
 `progress.json` 是**每轮一份**：`run/crates/<crate>/round-NNNN/progress.json`，
-内容即 `ff_core::state::RoundState` 的 serde 形态（`Stage`/`StageStatus` 为字符串，
+内容即 `faio_core::state::RoundState` 的 serde 形态（`Stage`/`StageStatus` 为字符串，
 `RoundId` 为 u32 数字，`CrateId` 为字符串）。

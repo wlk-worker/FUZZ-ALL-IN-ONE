@@ -200,18 +200,18 @@ $OUTPUT/
 | `build/build.sh` + basic/sanitizer/coverage | 生成 `build/build.sh`，内部三次 `cargo +nightly fuzz build --sanitizer={none,address,...}` | 三套插桩语义保持不变 |
 | `harnesses/harness_<id>.cpp` | `fuzz/fuzz_targets/harness_<id>.rs` | 需同步写入 `fuzz/Cargo.toml` 的 `[[bin]]` |
 | `compile_and_check_harness` | 编译该 target，回传编译器诊断 | 定时 1200s |
-| `run_fuzz_target(fuzzer_id)` | 起多实例 libFuzzer 进程（复用现有 `ff-exec`） | 3900s |
-| llvm-cov 六级 | 复用 `ff-cov`，补齐 module / api / branch_blocker | 现有只有 file/function 级 |
+| `run_fuzz_target(fuzzer_id)` | 起多实例 libFuzzer 进程（复用现有 `faio-exec`） | 3900s |
+| llvm-cov 六级 | 复用 `faio-cov`，补齐 module / api / branch_blocker | 现有只有 file/function 级 |
 | `call_chain_analysis` | 需要构造调用图 | 待定实现（FuzzAgent 用 header_analysis） |
 | `crash_debugger`（GDB） | `rust-gdb` / `gdb --args`，同样是有状态会话 | 用 `script` 风格非 PTY |
 | `harness_minimizer` | delta-debugging：删语句直到不再复现 | |
 | `search_web`（oss-fuzz） | **【偏差】** 换成 crates.io 仓库 + 已有 `fuzz/` 目录检索 | Rust 生态不在 oss-fuzz 主流里 |
 | `track_web_retrieve_progress` | 原样 | |
-| `PROJECT_VMS.create_snapshot` | 【偏差】用现有 `ff-store` 的 `COMMIT` 原子状态替代 | 目的相同（可回滚/可续跑），机制不同 |
+| `PROJECT_VMS.create_snapshot` | 【偏差】用现有 `faio-store` 的 `COMMIT` 原子状态替代 | 目的相同（可回滚/可续跑），机制不同 |
 
 ### 必须解决的六个差异
 
-1. **原生 function calling**：现有 `ff-llm` 只有纯文本 completion，必须加 `tools` / `tool_calls` / `tool_call_id`，否则整个循环语义对不上。
+1. **原生 function calling**：现有 `faio-llm` 只有纯文本 completion，必须加 `tools` / `tool_calls` / `tool_call_id`，否则整个循环语义对不上。
 2. **`exit` 拒绝机制**：`is_agent_task_completed()` 必须在 Rust 里是 agent 自己的方法，看的是**工具调用历史 + 文件系统**。
 3. **agent 快照**：每次 agent 跑完要留一个可回滚的状态点。
 4. **《TOOL_CALL>/<OBSERVATION> 模板**：注入格式必须一致，否则模型行为会漂。
@@ -224,7 +224,7 @@ $OUTPUT/
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| **R0** | `ff-llm` 支持原生 function calling（tools/tool_calls/tool_call_id） | 离线脚本化 client 跑通一次 tool call 往返 |
+| **R0** | `faio-llm` 支持原生 function calling（tools/tool_calls/tool_call_id） | 离线脚本化 client 跑通一次 tool call 往返 |
 | **R1** | `BaseAgent` 等价物：独立历史、pre/post call 钩子、`exit` 拒绝、token 两级处理、工具白名单 | 用假 LLM 验证"拒绝退出"和"token 提醒"两条路径 |
 | **R2** | 33 个工具中的 Rust 子集：12 文件工具 + bash + exit + observe_current_states + 3 个 Rust 专用（build/compile/run_fuzz） | 每个工具有单测；`run_fuzz_target` 能真跑起多实例 |
 | **R3** | 7 个 agent（白名单 + exit 判据逐条照搬）+ Manager 状态机 prompt | 空 crate 上从零走完 INITIALIZATION→EXECUTION 一轮 |
@@ -252,7 +252,7 @@ $OUTPUT/
 
 ## 11. 【实现偏差】7 个"专家"里只有 3 个是 LLM 会话
 
-产品实现（`crates/ff-agents`）与本文档第 3 节的结构对应关系：
+产品实现（`crates/faio-agents`）与本文档第 3 节的结构对应关系：
 
 | 位置 | 形态 | 为什么 |
 |---|---|---|

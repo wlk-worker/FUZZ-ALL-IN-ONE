@@ -1,4 +1,4 @@
-# rustfuzz 项目状态报告
+# fuzz-all-in-one 项目状态报告
 
 **日期**：2026-11-20
 **HEAD**：`109a0b9`
@@ -19,14 +19,14 @@ fuzzer target，而这个系统能自己读源码树、判断 API 分组、生�
 
 ```
 crates/
-  ff-core/    # 数据类型、预算、崩溃分类、构建事实（零 I/O）
-  ff-store/   # 落盘
-  ff-exec/    # 进程执行、campaign_set（fuzz/crash 确认）
-  ff-cov/     # 覆盖率解析
-  ff-llm/     # LLM 客户端
-  ff-agents/  # 编排层：orchestrator、harness 生成、triage、findings
-  ff-cli/     # 二进制入口：campaign / coverage / findings / replay
-  ff-testkit/ # 测试工具
+  faio-core/    # 数据类型、预算、崩溃分类、构建事实（零 I/O）
+  faio-store/   # 落盘
+  faio-exec/    # 进程执行、campaign_set（fuzz/crash 确认）
+  faio-cov/     # 覆盖率解析
+  faio-llm/     # LLM 客户端
+  faio-agents/  # 编排层：orchestrator、harness 生成、triage、findings
+  faio-cli/     # 二进制入口：campaign / coverage / findings / replay
+  faio-testkit/ # 测试工具
 ```
 
 ### 一轮的流水线
@@ -85,7 +85,7 @@ clang: error: no such file or directory:
 **修法**（`orchestrator.rs::ensure_build_lock`）：给 build.sh 注入目录级 flock。
 
 ```bash
-# FF_BUILD_LOCK
+# FAIO_BUILD_LOCK
 exec 9>"<build_dir>/.build.lock" || true
 if command -v flock >/dev/null 2>&1; then
   flock -w 1800 9 || echo 'WARN: 等锁超时' >&2
@@ -335,7 +335,7 @@ edges=7638, edges_fallback=null`（量纲干净，无污染）
 |---|---|---|---|
 | 1 | `zero_guidance_gain` 两连停 | 高 | 多轮演化会在这里收链，且 `retire_dead_directions`（死方向退役）**从未被调用** |
 | 2 | 可选特性自动启用 | 高 | 27 个 `WITH_*=OFF`，60 个源文件未编（全部解码器插件）→ 攻击面只有容器解析 |
-| 3 | 语料膨胀 | 中 | 13,058 个文件，每片开头全量回放；`FF_CORPUS_CAP` 全仓无设置 |
+| 3 | 语料膨胀 | 中 | 13,058 个文件，每片开头全量回放；`FAIO_CORPUS_CAP` 全仓无设置 |
 | 4 | 并行度 | 中 | 全局层与 SP 层串行；k_actual 会因"有效方向不足"降到 2 |
 | 5 | coverage 硬编码 `harness_{id}.c` | 中 | harness 若写 `.cpp`，覆盖率静默变 null |
 | 6 | `cov/lib_lock` 无陈旧锁回收 | 中 | SIGKILL 后每个槽白等 20 分钟 |
@@ -365,7 +365,7 @@ edges=7638, edges_fallback=null`（量纲干净，无污染）
 ### 启动
 
 ```bash
-cd /home/wlk/rustfuzz
+cd /home/wlk/fuzz-all-in-one
 bash bench/heif_run.sh          # 脚本里 B= 指定 base 目录
 ```
 
@@ -373,17 +373,17 @@ bash bench/heif_run.sh          # 脚本里 B= 指定 base 目录
 
 | 变量 | 作用 |
 |---|---|
-| `FF_GLOBAL_FORK` | 全局层 fork 数（默认按核数/内存自适应） |
-| `FF_RATCHET_METRIC` | `covered`（默认）/ `edges` |
-| `FF_CORPUS_CAP` | 语料上限（**当前未设**） |
-| `FF_CRASH_CONFIRM_TRIES` | 崩溃确认重放次数（默认 3） |
-| `FF_REPAIR_TIMEOUT_SECS` | repair 墙钟预算 |
+| `FAIO_GLOBAL_FORK` | 全局层 fork 数（默认按核数/内存自适应） |
+| `FAIO_RATCHET_METRIC` | `covered`（默认）/ `edges` |
+| `FAIO_CORPUS_CAP` | 语料上限（**当前未设**） |
+| `FAIO_CRASH_CONFIRM_TRIES` | 崩溃确认重放次数（默认 3） |
+| `FAIO_REPAIR_TIMEOUT_SECS` | repair 墙钟预算 |
 
 ### 判定"跑通了"的 6 条
 
 ```bash
 B=/home/wlk/runs/libheif-v11
-grep -c 'FF_BUILD_LOCK' $B/src/build/build.sh          # 期望 1
+grep -c 'FAIO_BUILD_LOCK' $B/src/build/build.sh          # 期望 1
 nm $B/src/build/libheif.a | grep -c __ubsan            # 期望 >0
 nm $B/src/build/libheif.a | grep -cE 'function_type_mismatch|dynamic_type_cache'  # 期望 0
 ls $B/r1/fuzzers/*/coverage/profile.json | wc -l       # 期望 >0
@@ -471,7 +471,7 @@ a717331 fix(build): 自愈重建后重算 ready，避免白派 Builder（省钱�
 109a0b9 chore: 修正文件权限位（文档去 x、脚本加 x）
 ```
 
-**测试**：649 项全绿（ff-core 49 / ff-agents 413 / ff-exec 55 / ff-cli 132）
+**测试**：649 项全绿（faio-core 49 / faio-agents 413 / faio-exec 55 / faio-cli 132）
 
 ---
 

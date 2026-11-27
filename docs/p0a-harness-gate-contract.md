@@ -2,7 +2,7 @@
 
 > 状态：**待评审**，未实施。本文只定义契约、数据模型、接线点与验收，不含实现。
 > 目标读者：你（决策者）+ 实现者。
-> 依据：`~/runs/accept-head5` 的失败链路（2/3 槽位在 exec=3 与 292 死于 harness 自身），以及 `crates/ff-agents` 现有的 `compile_sweep` / `build_plans` / `triage` 结构。
+> 依据：`~/runs/accept-head5` 的失败链路（2/3 槽位在 exec=3 与 292 死于 harness 自身），以及 `crates/faio-agents` 现有的 `compile_sweep` / `build_plans` / `triage` 结构。
 
 ---
 
@@ -17,7 +17,7 @@
 **非目标（本阶段不做）**
 
 - 不做共享 oracle 的完整实现（Phase 2，见 §9.3）。
-- 不改 findings 的 15 字段门、不改 `ff-store` 的 COMMIT 语义、不改 K 归因表格式。
+- 不改 findings 的 15 字段门、不改 `faio-store` 的 COMMIT 语义、不改 K 归因表格式。
 - 不引入新 fuzzer 引擎、不做 Web 检索、不增加第 5 个 LLM 会话（Crash-analyst 是 P1 的事）。
 
 ---
@@ -41,7 +41,7 @@ head5 的证据链：
 1. **产物为准，路径为辅**：闸门读 `harnesses/harness_<id>.rs` + 编译出的二进制 + 实际跑出来的统计，不信任"agent 说它编译过了"。
 2. **单一咽喉**：`run_campaign_set` 里 `build_plans` 只接受 `admitted: &[HarnessId]`；写路径检查只是 UX，不是安全边界。
 3. **判定与归因分离**：`triage` 的 verdict（HarnessError / Candidate / Flaky）保持机械；新增的 `fault_kind` 回答"是哪一类错"，允许 LLM 参与但必须带证据。
-4. **可回滚**：`FF_GATE=off` 恢复旧行为，但必须把 `gate_disabled=true` 写进报告；关闭闸门的轮次不得进入 P-gate 证据。
+4. **可回滚**：`FAIO_GATE=off` 恢复旧行为，但必须把 `gate_disabled=true` 写进报告；关闭闸门的轮次不得进入 P-gate 证据。
 5. **人工签字锚点**：共享 oracle（Phase 2）与"把 quarantined 提升为 admitted"是两个必须人工确认的动作。
 
 ---
@@ -49,7 +49,7 @@ head5 的证据链：
 ## 3. 数据模型
 
 ```rust
-// crates/ff-agents/src/gate.rs
+// crates/faio-agents/src/gate.rs
 
 pub struct HarnessId(pub String);
 
@@ -301,8 +301,8 @@ fuzz_target!(|data: &[u8]| {
 
 要真正区分"模型错"与"库错"，需要第三个独立裁判：
 
-1. harness 在 `FF_TRACE=<path>` 下把 op 序列写成 JSON（`OpTrace`）。
-2. `OracleModel`（共享、版本化、人工审过）在 ff-agents 里重放同一序列，得到期望状态。
+1. harness 在 `FAIO_TRACE=<path>` 下把 op 序列写成 JSON（`OpTrace`）。
+2. `OracleModel`（共享、版本化、人工审过）在 faio-agents 里重放同一序列，得到期望状态。
 3. 比较三方：`library_state` / `harness_model_state` / `oracle_state`。
    - oracle == library → `ModelFault`
    - oracle == harness → `LibraryContract`
@@ -334,33 +334,33 @@ fuzz_target!(|data: &[u8]| {
 | 7 | integration | 空 corpus 300s 内 `new_units=0` | `NoExploration` 软失败，可 promote，报告标注 |
 | 8 | integration | 用 bash 写文件 + bash 编译，绕过工具链 | `admit` 仍能拦下（读磁盘产物+真实 smoke） |
 | 9 | regression | head5 的 0001 / 0002 源码 | 分别判 `DecodeFault` / `ModelFault` |
-| 10 | audit | `FF_GATE=off` 跑一轮 | `manifest.gate_disabled=true`，该轮不进 P-gate |
+| 10 | audit | `FAIO_GATE=off` 跑一轮 | `manifest.gate_disabled=true`，该轮不进 P-gate |
 | 11 | audit | `gate/<id>.json` 与 `round_report` 的引用 sha | 一致；不一致则报告失败 |
 
 ---
 
 ## 12. 治理与回滚
 
-- **关闭**：`FF_GATE=off` 恢复旧行为；`manifest` 与 `round_report` 写 `gate_disabled=true`；该轮不得作为 P-gate 证据。
+- **关闭**：`FAIO_GATE=off` 恢复旧行为；`manifest` 与 `round_report` 写 `gate_disabled=true`；该轮不得作为 P-gate 证据。
 - **隔离**：被拒 harness 进 `quarantine/<id>/`（源码+报告+crash 输入），**不删除**；下一轮 Harness agent 的 prompt 带上 quarantine 报告。
 - **提升**：`ff gate promote <id> --reason "..."` 必须人工执行，写 `gate/<id>.promote.json`（谁、何时、理由），并在报告里标 `promoted=true`。
-- **回滚粒度**：新增 `crates/ff-agents/src/gate*` + 三处接线；不改 schema 的必填字段；`gate/` 是新增目录，删除即可回到旧行为（但会留下 campaign 未闸门的审计空缺）。
+- **回滚粒度**：新增 `crates/faio-agents/src/gate*` + 三处接线；不改 schema 的必填字段；`gate/` 是新增目录，删除即可回到旧行为（但会留下 campaign 未闸门的审计空缺）。
 
 ---
 
 ## 13. 文件变更清单（计划，本轮未执行）
 
-- `[NEW]` `crates/ff-agents/src/gate.rs`：`ArtifactKey` / `GateReport` / `HarnessGate` / 状态机 / 缓存。
-- `[NEW]` `crates/ff-agents/src/gate/protocol.rs`：wrapper 形状检查 + Legacy 识别。
-- `[NEW]` `crates/ff-agents/src/gate/smoke.rs`：`SmokeRunner`（复用 `CommandRunner`，进程组回收沿用 ff-exec 约定）。
-- `[NEW]` `crates/ff-agents/src/gate/attrib.rs`：机械规则 + `Attributor` 缝（LLM 实现放 P1）。
-- `[MODIFY]` `crates/ff-agents/src/tool_rust.rs`：wrapper 生成；编译成功后 `fast_check`；错误回灌 gate 报告。
-- `[MODIFY]` `crates/ff-agents/src/orchestrator.rs`：`admit_all`；`build_plans(admitted)`；per-harness corpus 回灌。
-- `[MODIFY]` `crates/ff-agents/src/campaign.rs`：`CampaignPlan.gate_key`。
-- `[MODIFY]` `crates/ff-agents/src/triage.rs`：`CrashEvidence.attribution`、`Triage.fault_kind`。
-- `[MODIFY]` `crates/ff-agents/src/tool.rs`：写路径 advisory 协议检查。
+- `[NEW]` `crates/faio-agents/src/gate.rs`：`ArtifactKey` / `GateReport` / `HarnessGate` / 状态机 / 缓存。
+- `[NEW]` `crates/faio-agents/src/gate/protocol.rs`：wrapper 形状检查 + Legacy 识别。
+- `[NEW]` `crates/faio-agents/src/gate/smoke.rs`：`SmokeRunner`（复用 `CommandRunner`，进程组回收沿用 faio-exec 约定）。
+- `[NEW]` `crates/faio-agents/src/gate/attrib.rs`：机械规则 + `Attributor` 缝（LLM 实现放 P1）。
+- `[MODIFY]` `crates/faio-agents/src/tool_rust.rs`：wrapper 生成；编译成功后 `fast_check`；错误回灌 gate 报告。
+- `[MODIFY]` `crates/faio-agents/src/orchestrator.rs`：`admit_all`；`build_plans(admitted)`；per-harness corpus 回灌。
+- `[MODIFY]` `crates/faio-agents/src/campaign.rs`：`CampaignPlan.gate_key`。
+- `[MODIFY]` `crates/faio-agents/src/triage.rs`：`CrashEvidence.attribution`、`Triage.fault_kind`。
+- `[MODIFY]` `crates/faio-agents/src/tool.rs`：写路径 advisory 协议检查。
 - `[NEW]` `docs/p0a-harness-gate-contract.md`：本文。
-- `[DO NOT TOUCH]` `ff-store` COMMIT 语义、`findings.rs` 15 字段门、K 归因表格式、`campaign_set` 的 plateau 逻辑。
+- `[DO NOT TOUCH]` `faio-store` COMMIT 语义、`findings.rs` 15 字段门、K 归因表格式、`campaign_set` 的 plateau 逻辑。
 
 ---
 
@@ -381,7 +381,7 @@ fuzz_target!(|data: &[u8]| {
 3. **`NoExploration` 误杀**：合法但"空 corpus 不增长"的 harness 被隔离。→ 软失败 + 人工 promote；以 `full-seeded` 为准。
 4. **归因仍依赖 LLM**：ModelFault vs LibraryContract 的边界可能被幻觉带偏。→ 先 10 条标注校准；证据字段缺失直接 `Inconclusive`；前 10 个 candidate 必须人工签字。
 5. **key 失效过频**：种子一变就重跑 full smoke。→ 拆 key：协议+二进制一个 key，smoke 一个 key；seed 变化只重跑 seeded 段。
-6. **`build_plans(admitted)` 改动波及 ff-cli**：`CampaignPlan` 新增字段会改两个构造点。→ 用 `#[serde(default)]` 不适用（非 serde）；实现时同步改 `campaign_runner.rs` 与测试构造器。
+6. **`build_plans(admitted)` 改动波及 faio-cli**：`CampaignPlan` 新增字段会改两个构造点。→ 用 `#[serde(default)]` 不适用（非 serde）；实现时同步改 `campaign_runner.rs` 与测试构造器。
 
 ---
 

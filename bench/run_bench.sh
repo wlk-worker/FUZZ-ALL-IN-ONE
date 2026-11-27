@@ -7,7 +7,7 @@
 #   fuzz_secs= 默认 300
 #   k        = 默认 3（多路提高"打到 decode/demux 入口"的概率）
 #
-# 关键：用 FF_REQUIRED_ENTRIES 把入口钉死。
+# 关键：用 FAIO_REQUIRED_ENTRIES 把入口钉死。
 #   实测（2026-11-16）：webp 的 mux 路径不经过 ParseHeadersInternal，
 #   decode/demux 才经过；不钉入口的话基准时通时不通，无法当回归测试。
 set -u
@@ -31,20 +31,20 @@ else
   echo "  对照组：不注入任何缺陷"
 fi
 
-cd /home/wlk/rustfuzz || exit 1
+cd /home/wlk/fuzz-all-in-one || exit 1
 source scripts/llm-env.sh 2>/dev/null || true
-export FF_STALL_SECS=1200 FF_SEED_ACCEPT_SECS=120
+export FAIO_STALL_SECS=1200 FAIO_SEED_ACCEPT_SECS=120
 # 基准固定条件：harness 必须打到 decode/demux 入口（注入点在这条路径上）
-export FF_REQUIRED_ENTRIES="WebPDecode,WebPDecodeRGBA,WebPDecodeBGRA,WebPDemux,WebPDemuxPartial,WebPGetInfo"
+export FAIO_REQUIRED_ENTRIES="WebPDecode,WebPDecodeRGBA,WebPDecodeBGRA,WebPDemux,WebPDemuxPartial,WebPGetInfo"
 TOTAL=$(( ROUNDS * (FUZZ + 240) ))
-nohup ./target/release/ff-cli campaign \
+nohup ./target/release/faio campaign \
   --crate webp-bench --src "$WORK" --base "$BASE" --lang c \
   --k "$K" --fuzz-secs "$FUZZ" --slices 2 --total-secs "$TOTAL" \
   --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
   > "$LOG" 2>&1 &
 PID=$!
 echo "  pid=$PID  日志=$LOG"
-echo "  要求入口: $FF_REQUIRED_ENTRIES"
+echo "  要求入口: $FAIO_REQUIRED_ENTRIES"
 
 for i in $(seq 1 $(( (TOTAL / 60) + 90 ))); do
   sleep 30

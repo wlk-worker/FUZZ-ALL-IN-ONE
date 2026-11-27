@@ -1,6 +1,6 @@
-# 🏛️ RustFuzz 战略复审 — 与 FuzzAgent 的真实差距、优先级与可签收标准
+# 🏛️ FUZZ-ALL-IN-ONE 战略复审 — 与 FuzzAgent 的真实差距、优先级与可签收标准
 
-> 复审对象：`/home/wlk/rustfuzz`（HEAD `1d540df`），最近一次完整跑通 `~/runs/accept-head5`（commit `bc3227f`）。
+> 复审对象：`/home/wlk/fuzz-all-in-one`（HEAD `1d540df`），最近一次完整跑通 `~/runs/accept-head5`（commit `bc3227f`）。
 > 复审方式：只读证据（spec、STATUS、manifest、round_report、attribution、triage、harness 源码、slice 日志、论文全文）。
 > 本轮不修改任何生产代码；只产出本文件。
 > 时间：2026-11-08。
@@ -63,7 +63,7 @@ Table VII 与 §V-C 的原文：**integer overflow 31 个、buffer overflow 25 �
 - **0001**：`sized_slice` 在输入耗尽后 `pos` 越界，`data[start..end]` 切片 panic。这是**解码器 helper 的边界 bug**，triage 判 harness-error 正确。但它在 exec=3 就死，等于整轮白跑。
 - **0002**：第 286 行 `assert_eq!(&w[..], sv.as_slice())`。看源码：`w` 是 `split_off` 之后 `sv.as_slice()` 的快照，`w.truncate(w.len()/2)`；而 `sv.truncate(nl/2)` 用的是 `set_len` 之前的 `nl`。当 `sv.len() != nl` 时两个截断长度不同——**这是 harness 的影子模型写错了，不是库的 bug**。deterministic triage 判 harness-error 这次判对了，但规则本身（"panic 落在 harness 文件 ⇒ harness-error"）对 Rust 是危险的：Rust 的主要 oracle 就是 assertion，而 assertion 恰好写在 harness 文件里。**"panic 位置"不能作为归因依据，必须看失败的是哪一类不变量。**
 
-还有一个结构性事实：**当前 HEAD 的 `Unstructured` 闸门在 head5 的 commit 上并不存在**（`git show bc3227f:crates/ff-agents/src/tool_rust.rs` 无该字符串），且 head7 端到端被中断。所以"统一输入协议"这条最重要的架构决策，**还没有一次完整 campaign 验证过**。STATUS.md 写的 HEAD=`3f553aa` 也已过期（实际 `1d540df`）。
+还有一个结构性事实：**当前 HEAD 的 `Unstructured` 闸门在 head5 的 commit 上并不存在**（`git show bc3227f:crates/faio-agents/src/tool_rust.rs` 无该字符串），且 head7 端到端被中断。所以"统一输入协议"这条最重要的架构决策，**还没有一次完整 campaign 验证过**。STATUS.md 写的 HEAD=`3f553aa` 也已过期（实际 `1d540df`）。
 
 ### 1.4 正确的比较单位
 
@@ -77,7 +77,7 @@ Table VII 与 §V-C 的原文：**integer overflow 31 个、buffer overflow 25 �
 
 ## 2. 🔍 红队：五个会毁掉下一轮计划的失败向量
 
-1. **长 campaign 把 LLM 轮次拖成"干等"**：30–60 分钟的 campaign 期间 Manager 空转；若 LLM 在最后一步失败，整轮丢失。→ campaign 必须是 ff-exec 的子进程，分片落盘、片间可 resume，报告增量写，不靠内存里的 round 对象。
+1. **长 campaign 把 LLM 轮次拖成"干等"**：30–60 分钟的 campaign 期间 Manager 空转；若 LLM 在最后一步失败，整轮丢失。→ campaign 必须是 faio-exec 的子进程，分片落盘、片间可 resume，报告增量写，不靠内存里的 round 对象。
 2. **`-fork`/`-jobs` 与我们的 corpus 写路径打架**：libFuzzer 自己写 corpus，我们再 `snapshot_corpus`/`count_files` 会读到半写状态。→ 单一写者（libFuzzer），我们只读；每槽独立目录；合并只在轮末。
 3. **开 overflow-checks 制造"debug-only 假洞"**：`wrapping_*`/`saturating_*` 的语义是显式的，`usize` 回绕可能是有意的。→ triage 规则：溢出类 finding 必须给出"文档契约/ release 复现/ 非 wrapping 调用"三选一的证据，否则进 near_miss。
 4. **已知洞回放被模型记忆污染**：LLM 可能"知道"修复 commit，从而写出恰好命中的 harness。→ 选修复晚于模型知识截止的版本，或加"注入靶"对照；回放时不把 fix commit 放进上下文。
@@ -143,13 +143,13 @@ Table VII 与 §V-C 的原文：**integer overflow 31 个、buffer overflow 25 �
 ### 3.4 文件变更清单（**计划**，本轮未执行）
 
 - `[NEW]` `docs/strategy-review-2026-11-08.md`：本复审。
-- `[MODIFY]` `crates/ff-agents/src/tool_rust.rs`：`Unstructured` 检查上移到写路径；smoke 闸门。
-- `[MODIFY]` `crates/ff-agents/src/triage.rs`：判定（机械）与归因（语义）分离；模型 bug 签名。
-- `[MODIFY]` `crates/ff-exec/src/campaign_set.rs`：`-fork`、`-merge`、单一账本、per-slot JSON。
-- `[MODIFY]` `crates/ff-cli/src/campaign_driver.rs`：`--preset deep`；同 harness corpus 跨轮回灌。
-- `[NEW]` `crates/ff-agents/src/oracle.rs`：共享影子模型契约（计划）。
+- `[MODIFY]` `crates/faio-agents/src/tool_rust.rs`：`Unstructured` 检查上移到写路径；smoke 闸门。
+- `[MODIFY]` `crates/faio-agents/src/triage.rs`：判定（机械）与归因（语义）分离；模型 bug 签名。
+- `[MODIFY]` `crates/faio-exec/src/campaign_set.rs`：`-fork`、`-merge`、单一账本、per-slot JSON。
+- `[MODIFY]` `crates/faio-cli/src/campaign_driver.rs`：`--preset deep`；同 harness corpus 跨轮回灌。
+- `[NEW]` `crates/faio-agents/src/oracle.rs`：共享影子模型契约（计划）。
 - `[NEW]` `docs/known-bug-retro.md`：已知洞回放协议（计划）。
-- `[DO NOT TOUCH]` `findings.rs` 的 15 字段门、`ff-store` 的 COMMIT 语义、K 归因表格式。
+- `[DO NOT TOUCH]` `findings.rs` 的 15 字段门、`faio-store` 的 COMMIT 语义、K 归因表格式。
 
 ---
 
@@ -218,7 +218,7 @@ K=2 的唯一价值是**组合多样性/抗单点死亡**——head5 正好证�
 **不必须，且现在做是负 ROI。** Rust crate 的替代品更准、更便宜、已经在本地：
 
 1. **crate 自带证据**：`tests/`、`examples/`、`benches/`、`test_data/`、`fuzz/corpus/`、README 代码块、`Cargo.toml` features。
-2. **注册表/文档**：`cargo metadata`、rustdoc JSON（`FF_RUSTDOC_JSON` 已有）、可选 docs.rs 源码包。
+2. **注册表/文档**：`cargo metadata`、rustdoc JSON（`FAIO_RUSTDOC_JSON` 已有）、可选 docs.rs 源码包。
 3. **git 历史**：`git log -S`、`git show`——找"最近改过的契约"和"修过的 bug"，这比搜索引擎更接近 ground truth。
 
 如果未来一定要网络：限定 crates.io / docs.rs / raw.githubusercontent.com，只读、白名单、缓存到 `<base>/evidence/`，**不给 LLM 任意 URL 的能力**（README 已承认无进程隔离，SSRF/外泄风险实打实）。Web Search 真正有价值的三处是：协议规范（parser 库）、OSS-Fuzz 字典（Rust 很少）、上游 issue/commit 文本（可用 git log + CHANGELOG 替代）。所以做"证据检索接口"，不做"搜索引擎"。
@@ -251,7 +251,7 @@ K=2 的唯一价值是**组合多样性/抗单点死亡**——head5 正好证�
 
 ## 6. 🔄 回滚与停止规则
 
-- **回滚**：`--preset deep` 与 `-fork` 都在开关后面；smoke 路径保持 5 分钟；任何新闸门都可 `FF_GATE=off` 关闭（但会记 `gate_disabled=true` 进报告）。
+- **回滚**：`--preset deep` 与 `-fork` 都在开关后面；smoke 路径保持 5 分钟；任何新闸门都可 `FAIO_GATE=off` 关闭（但会记 `gate_disabled=true` 进报告）。
 - **停止规则 1**：3 轮内 `harness_error_rate > 20%` 或 measured campaign 的 corpus 增长全 0 → 停，修 harness/oracle，**不加时间**。
 - **停止规则 2**：已知洞回放 2 次失败 → 问题在 oracle/harness，不在 fuzzer；不许上 24h。
 - **停止规则 3**：任何"为了跑通"而放宽 findings 15 字段门 → 禁止；宁可 near_miss。
@@ -263,7 +263,7 @@ K=2 的唯一价值是**组合多样性/抗单点死亡**——head5 正好证�
 
 - 论文：`fuzzagent.txt` L47–50（179,619 / 102 / 78）、L777–795（1h campaign / plateau / merge）、L888–894（240 线程）、L938（AFL++）、L947（24h/库）、L1196–1213（1098→128→108 / 84.38% / 20 假阳性）、L1221–1225（消融）、L1380（31 int overflow + 25 buffer overflow）、L2353+（Table VII）。
 - 我们的 run：`~/runs/accept-head5/manifest.json`、`report.md`、`r1/round_report.md`、`r1/attribution.md`、`r1/crash_reports/*`、`r1/coverage/denominator.md`、`r1/fuzzers/fuzzer_0001/logs/slice_0.*.log`、`r1/harnesses/harness_0002.rs:281–286`。
-- 代码：`crates/ff-exec/src/campaign_set.rs`（plateau）、`crates/ff-cli/src/campaign_cmd.rs`（corpus_merged）、`crates/ff-agents/src/tool.rs:219`（Harness 白名单含 bash/write_file）、`crates/ff-agents/src/tool_rust.rs`（Unstructured 闸门只在编译工具里）。
+- 代码：`crates/faio-exec/src/campaign_set.rs`（plateau）、`crates/faio-cli/src/campaign_cmd.rs`（corpus_merged）、`crates/faio-agents/src/tool.rs:219`（Harness 白名单含 bash/write_file）、`crates/faio-agents/src/tool_rust.rs`（Unstructured 闸门只在编译工具里）。
 
 ## 附录 B：不做清单（anti-scope-creep）
 

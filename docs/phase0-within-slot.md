@@ -3,7 +3,7 @@
 - 日期：2026-11-12
 - 状态：Proposed（未实现，未跑）
 - 前置结论：`audit-2` 的 Real 22.2% vs Placebo 48.7%（p=0.011）**不可签收**：分臂代理无效 + 三个完整性缺陷（见 §1/§2）。
-- 相关文件：`crates/ff-agents/src/audit.rs`、`orchestrator.rs`、`tool.rs`、`scripts/audit_phase0.py`、`scripts/audit2_robust.py`
+- 相关文件：`crates/faio-agents/src/audit.rs`、`orchestrator.rs`、`tool.rs`、`scripts/audit_phase0.py`、`scripts/audit2_robust.py`
 
 ---
 
@@ -94,7 +94,7 @@
 | hidden↔revealed 可交换性 | 最强（同一批 lineage） | 强（同 owner 同 cell） | 中（可能从未被暴露） |
 | 实现量 | 复用 `placebo_targets`，最少 | 中 | 最少 |
 
-推荐 `substitute`，`decoy`/`shadow` 留作 `FF_AUDIT_HIDDEN` 的取值（共用同一 `SlotPlan` 与记录格式），便于对比策略本身。
+推荐 `substitute`，`decoy`/`shadow` 留作 `FAIO_AUDIT_HIDDEN` 的取值（共用同一 `SlotPlan` 与记录格式），便于对比策略本身。
 
 ### 3.3 分层单元（Stratum）
 
@@ -155,8 +155,8 @@ plan_within_slot(spec, uncovered, covered, taken, seed, policy):
 ### 4.1 `audit.rs` 新增（旧 API 一律不动，保证可回滚）
 
 ```rust
-pub const ENV_AUDIT_MODE: &str = "FF_AUDIT_MODE";     // off | cross-slot | within-slot
-pub const ENV_AUDIT_HIDDEN: &str = "FF_AUDIT_HIDDEN"; // substitute | decoy | shadow
+pub const ENV_AUDIT_MODE: &str = "FAIO_AUDIT_MODE";     // off | cross-slot | within-slot
+pub const ENV_AUDIT_HIDDEN: &str = "FAIO_AUDIT_HIDDEN"; // substitute | decoy | shadow
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -325,7 +325,7 @@ pub fn find_leaks(round_root: &Path, hidden_keys: &std::collections::BTreeSet<St
 | 问题 | 可行性 | 依据 |
 |---|---|---|
 | 方法是否 `pub` | **已有** | `api_surface::extract`（`api_surface.rs:15-30`）+ `declared_private_methods`（`orchestrator.rs:162-215`），已用于 `reachable_spec` |
-| owner 类型是否 `pub` | **可精确**：rustdoc JSON 有 `visibility`；campaign 已注入 `FF_RUSTDOC_JSON`（`campaign_driver.rs:735-741`） | 仍缺：类型级可见性、`pub use` 再导出、"能否被构造"（pub `new`/`open`/`from_*`/`Default`） |
+| owner 类型是否 `pub` | **可精确**：rustdoc JSON 有 `visibility`；campaign 已注入 `FAIO_RUSTDOC_JSON`（`campaign_driver.rs:735-741`） | 仍缺：类型级可见性、`pub use` 再导出、"能否被构造"（pub `new`/`open`/`from_*`/`Default`） |
 | 2 跳可达（经公开包装器） | **只能启发式**：需调用图；可用"方法名出现在某个 `pub fn` 函数体内"近似（`evolve.rs:1002-1070` 的 `calls_owner_method` 已在做同类分析） | 必须离线验证准确率，不能直接当结论 |
 | 预测翻绿率 | **可离线验证，0 token** | 用 audit-2/tiff-1/pltx-1 历史靶点 + 翻绿做 join |
 
@@ -356,7 +356,7 @@ pub fn find_leaks(round_root: &Path, hidden_keys: &std::collections::BTreeSet<St
 
 | # | 文件 | 改动 |
 |---|---|---|
-| P1-1 | `crates/ff-agents/src/reachability.rs`（新） | `ReachClass` + rustdoc JSON 解析（fallback 行扫描）；`classify(src, rustdoc) -> BTreeMap<String, ReachClass>` |
+| P1-1 | `crates/faio-agents/src/reachability.rs`（新） | `ReachClass` + rustdoc JSON 解析（fallback 行扫描）；`classify(src, rustdoc) -> BTreeMap<String, ReachClass>` |
 | P1-2 | `orchestrator.rs` | 写 `state/reachability.json`；`Stratum.reach` 接入 |
 | P1-3 | `scripts/reachability_prior.py`（新） | 0-token 离线验证（Gate 0）：ROC / 分层表 / 与 `unc` 的对比 |
 
@@ -384,9 +384,9 @@ pub fn find_leaks(round_root: &Path, hidden_keys: &std::collections::BTreeSet<St
 | T7 | `audit.rs` | `decoy_policy_marks_witness_cost` | `Decoy` 时 `witness_gate.targets_total==3`（记录"占位变必调"这一事实）；占位已 `sanitize` |
 | T8 | `audit.rs` | `sealed_holds_hidden_unsealed_does_not` | 两段 JSON 序列化后 hidden key 只在封存件 |
 | T9 | `audit.rs` | `find_leaks_catches_planted_key` | 临时目录埋含 key 的文件 ⇒ 命中；干净目录 ⇒ 空 |
-| T10 | `audit.rs` | `mode_and_policy_parse_fail_closed` | `""`/`off` ⇒ Off；未知值 ⇒ Off；未设 mode 且 `FF_AUDIT_GUIDANCE=1` ⇒ CrossSlot（向后兼容） |
+| T10 | `audit.rs` | `mode_and_policy_parse_fail_closed` | `""`/`off` ⇒ Off；未知值 ⇒ Off；未设 mode 且 `FAIO_AUDIT_GUIDANCE=1` ⇒ CrossSlot（向后兼容） |
 | T11 | `tool.rs` | `sealed_audit_file_is_not_agent_readable` | `resolve_read("state/audit_sealed.json")` 与绝对路径形式均 Err；`resolve_read("state/target_delta.json")` Ok |
-| T12 | `orchestrator.rs` | `cross_slot_mode_unchanged` | `FF_AUDIT_MODE` 未设时 `shown_specs==specs`、`audit_slots` 字段与现状一致 |
+| T12 | `orchestrator.rs` | `cross_slot_mode_unchanged` | `FAIO_AUDIT_MODE` 未设时 `shown_specs==specs`、`audit_slots` 字段与现状一致 |
 | T13 | `orchestrator.rs` | `within_slot_round_has_no_hidden_in_round_dir` | 用现有 `disp` 装置跑一遍：`audit_guidance.json`/`directions.json`/`blockers.json` 不含 hidden key，`audit_sealed.json` 含 |
 | T14 | `scripts/audit_within_slot.py --selftest` | `selftest_fixture` | 2 轮 × 2 槽固定数据：E1/E2/E3 数值、配对符号检验 p、弃用槽清单全对；不符 exit≠0 |
 

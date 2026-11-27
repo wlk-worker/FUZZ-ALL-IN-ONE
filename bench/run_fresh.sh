@@ -15,16 +15,16 @@ echo "  base: $BASE"
 rm -rf "$BASE"
 mkdir -p "$(dirname "$BASE")"
 
-cd /home/wlk/rustfuzz || exit 1
+cd /home/wlk/fuzz-all-in-one || exit 1
 source scripts/llm-env.sh 2>/dev/null || true
-export FF_STALL_SECS=1800 FF_SEED_ACCEPT_SECS=120 FF_HEARTBEAT_STALE_SECS=1800
+export FAIO_STALL_SECS=1800 FAIO_SEED_ACCEPT_SECS=120 FAIO_HEARTBEAT_STALE_SECS=1800
 
 TOTAL=$(( ROUNDS * (FUZZ + 240) ))
-nohup setsid ./target/release/ff-cli campaign \
+nohup setsid ./target/release/faio campaign \
   --crate "$CRATE" --src "$SRC" --base "$BASE" --lang c \
   --k "$K" --fuzz-secs "$FUZZ" --slices 2 --total-secs "$TOTAL" \
   --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \
   > "$BASE.log" 2>&1 < /dev/null &
 disown
 sleep 12
-echo "  driver=$(pgrep -fc 'ff-cli campai[g]n' 2>/dev/null || echo 0)  日志=$BASE.log"
+echo "  driver=$(pgrep -fc 'faio campai[g]n' 2>/dev/null || echo 0)  日志=$BASE.log"

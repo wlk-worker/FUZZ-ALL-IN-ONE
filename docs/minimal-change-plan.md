@@ -45,7 +45,7 @@
 - **槽位总数 K** = `min(32, cpu_count)`，可配置。默认填满。
 - 分配策略：`NOT_EXECUTED` 的 harness 优先占槽；同一 harness 内每多一个 worker 的边际收益递减，所以 **首轮均分、之后按"最近 60s 是否产生新覆盖"加权**——停滞的 harness 让出槽位给有进展的。
 - 每个 worker = 一个独立 libFuzzer 进程：`-seed=<slot_id>`、`-reload=1`、`-artifact_prefix=<crashes>/`、共享该 harness 的 corpus 目录。
-- 进程组回收：SIGTERM → 5s → SIGKILL → `wait()`（`ff-exec` 已有）。
+- 进程组回收：SIGTERM → 5s → SIGKILL → `wait()`（`faio-exec` 已有）。
 
 **并行度是真实的**：32 个 OS 进程，不是 async 假并发。
 
@@ -84,27 +84,27 @@ FuzzAgent:  run_fuzz_target <fuzzer_id>              # 一个 harness
 
 | crate | 复用点 |
 |---|---|
-| `ff-core` | `ProcessOutcome`、`TargetObservation`、`Stage`、`CoverageSnapshot`、`Gap` |
-| `ff-store` | 原子写、`COMMIT`、`resume()`（替代 `PROJECT_VMS` 快照） |
-| `ff-exec` | **多进程 libFuzzer、`apply_instance_flags`、进程组回收、artifact 分类、stats 解析** —— 槽位池的核心就在这里，只需把"单 target × N 实例"扩成"M target × N 实例" |
-| `ff-cov` | `llvm-cov export`、过滤、`rustfilt`、`Gap` |
+| `faio-core` | `ProcessOutcome`、`TargetObservation`、`Stage`、`CoverageSnapshot`、`Gap` |
+| `faio-store` | 原子写、`COMMIT`、`resume()`（替代 `PROJECT_VMS` 快照） |
+| `faio-exec` | **多进程 libFuzzer、`apply_instance_flags`、进程组回收、artifact 分类、stats 解析** —— 槽位池的核心就在这里，只需把"单 target × N 实例"扩成"M target × N 实例" |
+| `faio-cov` | `llvm-cov export`、过滤、`rustfilt`、`Gap` |
 
-`ff-exec` 的改动是**扩展而非重写**：现在它的实例配置是 `(target, instance_idx)`，改成 `(target, slot_id)`，并把 target 从单值改成集合。
+`faio-exec` 的改动是**扩展而非重写**：现在它的实例配置是 `(target, instance_idx)`，改成 `(target, slot_id)`，并把 target 从单值改成集合。
 
 ### 只加不删
 
 | crate | 改动 | 估计 |
 |---|---|---|
-| `ff-llm` | 原生 function calling：`ToolSchema` / `ToolCall` / `LlmResponse.tool_calls` / `tool_call_id` 消息 | ~200 |
+| `faio-llm` | 原生 function calling：`ToolSchema` / `ToolCall` / `LlmResponse.tool_calls` / `tool_call_id` 消息 | ~200 |
 | `ff-agent` | 删掉重写（现含我发明的文本 JSON 协议）：独立历史、pre/post hook、`exit` 拒绝、token 两级、工具白名单 | ~350 |
-| `ff-cli` | 加 `--mode agent`，旧路径保留 `--mode pipeline` | ~200 |
+| `faio` | 加 `--mode agent`，旧路径保留 `--mode pipeline` | ~200 |
 
 ### 全新
 
 | crate | 内容 | 估计 |
 |---|---|---|
 | `ff-tools` | 33 工具里的 Rust 子集；**`SlotScheduler` 在这里** | ~1100 |
-| `ff-agents`（外壳重写） | 7 agent 白名单 + `exit` 判据 + prompt 移植 + Manager 状态机 | ~700 |
+| `faio-agents`（外壳重写） | 7 agent 白名单 + `exit` 判据 + prompt 移植 + Manager 状态机 | ~700 |
 
 **合计约 2550 行**（比上一版多 400，多出来的就是槽位池和 union 覆盖率）。
 
@@ -114,7 +114,7 @@ FuzzAgent:  run_fuzz_target <fuzzer_id>              # 一个 harness
 
 | 阶段 | 交付 | 验收 | 依赖 |
 |---|---|---|---|
-| **R0** | `ff-llm` function calling | 脚本化 client 完成 tool_call → 执行 → `tool_call_id` 配对往返 | — |
+| **R0** | `faio-llm` function calling | 脚本化 client 完成 tool_call → 执行 → `tool_call_id` 配对往返 | — |
 | **R1** | `ff-agent` 循环 | 三条路径单测：`exit` 被拒并注入提醒 / token 80% 提醒 / 异常不中断 | R0 |
 | **R2** | `ff-tools` 14 个核心工具 + **槽位池** | 单 crate、3 个 harness、K=16：`top` 能看到 16 个并发进程；union 覆盖率随轮次上升；harness 级 plateau 判定正确 | R1 |
 | **R3** | 7 agent + Manager | 真 crate 从零走完 INITIALIZATION → HARNESS → EXECUTION，产出 `report.md` | R2 |
@@ -154,7 +154,7 @@ Rust 侧照搬；WSL 里若 `bwrap` 不可用，退化为独立进程组 + 目�
 ## 6. 不该做的事
 
 - 不在 agent 层加并发 —— Manager 的阻塞语义是它的设计。
-- 不删旧 `ff-agents` 确定性流水线 —— 保留为 `--mode pipeline`，同时是对照基线。
+- 不删旧 `faio-agents` 确定性流水线 —— 保留为 `--mode pipeline`，同时是对照基线。
 - 不改它没问题的流程。偏离必须在 `rust-fuzzagent-spec.md` 里标【偏差】。
 - 不碰第二个语言。
 

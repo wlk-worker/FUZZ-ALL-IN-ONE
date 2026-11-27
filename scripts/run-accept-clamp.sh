@@ -2,8 +2,8 @@
 # K 钳制真跑：请求 K=8、预算 700k（per-slot 350k）-> 实际只扇出 2 路。
 set -e
 export PATH="$HOME/.cargo/bin:$PATH"
-source /home/wlk/rustfuzz/scripts/llm-env.sh
-exec /home/wlk/rustfuzz/target/debug/ff-cli campaign \
+source /home/wlk/fuzz-all-in-one/scripts/llm-env.sh
+exec /home/wlk/fuzz-all-in-one/target/debug/faio campaign \
   --crate tinyvec \
   --src /home/wlk/targets/tinyvec-clean \
   --base /home/wlk/runs/accept-clamp \

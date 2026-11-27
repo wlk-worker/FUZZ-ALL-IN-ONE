@@ -1,7 +1,7 @@
 #!/bin/bash
 # 优先读本项目 .env；不存在再回退到 ~/FuzzAgent/.env。
 # 只导出 OPENAI_* 三项，不打印任何值。
-# 用法：source /home/wlk/rustfuzz/scripts/llm-env.sh
+# 用法：source /home/wlk/fuzz-all-in-one/scripts/llm-env.sh
 __ff_self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 __ff_root="$(cd "$__ff_self/.." && pwd)"
 if [ -n "${FUZZAGENT_ENV:-}" ]; then

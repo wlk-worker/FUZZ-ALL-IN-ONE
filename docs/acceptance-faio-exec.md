@@ -1,16 +1,16 @@
-# ff-exec 验收报告
+# faio-exec 验收报告
 
 > 作者：b2-exec（建造者）
 > 日期：2026-11-06
-> 契约版本：`ff-core` `CONTRACT_VERSION = 1`（未改动 `ff-core` 与根 `Cargo.toml`）
-> 状态：**实现完成，`cargo test -p ff-exec` 全绿（20 个单测）**
+> 契约版本：`faio-core` `CONTRACT_VERSION = 1`（未改动 `faio-core` 与根 `Cargo.toml`）
+> 状态：**实现完成，`cargo test -p faio-exec` 全绿（20 个单测）**
 
 ---
 
 ## 1. 验收命令与结果
 
 ```bash
-wsl -d Ubuntu-22.04 -- bash -lc "export PATH=\$HOME/.cargo/bin:\$PATH; export CARGO_TARGET_DIR=/tmp/target-b2; cd ~/rustfuzz && cargo test -p ff-exec"
+wsl -d Ubuntu-22.04 -- bash -lc "export PATH=\$HOME/.cargo/bin:\$PATH; export CARGO_TARGET_DIR=/tmp/target-b2; cd ~/fuzz-all-in-one && cargo test -p faio-exec"
 ```
 
 ```
@@ -18,14 +18,14 @@ running 20 tests
 ...
 test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.1~1.2s
 
-Doc-tests ff_exec
+Doc-tests faio_exec
 running 1 test
-test crates/ff-exec/src/lib.rs - (line 26) ... ignored
+test crates/faio-exec/src/lib.rs - (line 26) ... ignored
 test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 ```
 
 - 连续跑 3 次，结果稳定；全部测试只用 `sh -c` 与本地临时目录，**不依赖网络**。
-- 本 crate 自身无编译警告（用 `cargo test -p ff-exec` 观察；workspace 级 `unused workspace dependency` 与 `ff-core` 的 1 个 `unused import` 警告来自既有代码，不在本 crate 写作用域内）。
+- 本 crate 自身无编译警告（用 `cargo test -p faio-exec` 观察；workspace 级 `unused workspace dependency` 与 `faio-core` 的 1 个 `unused import` 警告来自既有代码，不在本 crate 写作用域内）。
 
 ---
 
@@ -33,14 +33,14 @@ test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 
 | 文件 | 内容 |
 |---|---|
-| `crates/ff-exec/src/lib.rs` | crate 文档、模块导出、`#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]` |
-| `crates/ff-exec/src/process.rs` | 唯一直接 `tokio::process::Command` 的地方：重定向、`process_group(0)`、TERM→5s→KILL、`wait()` 回收、`ProcessOutcome` 归一化 |
-| `crates/ff-exec/src/executor.rs` | `ProcessExecutor` 实现 `FuzzExecutor`：双信号量、多实例共享 corpus、flag 强制补齐、日志解析兜底、统计汇总 |
-| `crates/ff-exec/src/corpus.rs` | 内容 hash 快照（SHA-256）、`union_new_units`、artifact 扫描 |
-| `crates/ff-exec/src/tail.rs` | 文件尾部读取（stderr / 日志），硬上限 64 KiB / 8 MiB |
-| `crates/ff-exec/src/test_support.rs` | 仅 `cfg(test)` 的临时目录（不引入 `tempfile` 依赖） |
-| `crates/ff-exec/Cargo.toml` | 新增 `sha2` / `hex` / `libc`（均在既有 `Cargo.lock` 内，无新版本下载）；移除未使用的 `serde_json` / `thiserror` |
-| `docs/acceptance-ff-exec.md` | 本文件 |
+| `crates/faio-exec/src/lib.rs` | crate 文档、模块导出、`#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]` |
+| `crates/faio-exec/src/process.rs` | 唯一直接 `tokio::process::Command` 的地方：重定向、`process_group(0)`、TERM→5s→KILL、`wait()` 回收、`ProcessOutcome` 归一化 |
+| `crates/faio-exec/src/executor.rs` | `ProcessExecutor` 实现 `FuzzExecutor`：双信号量、多实例共享 corpus、flag 强制补齐、日志解析兜底、统计汇总 |
+| `crates/faio-exec/src/corpus.rs` | 内容 hash 快照（SHA-256）、`union_new_units`、artifact 扫描 |
+| `crates/faio-exec/src/tail.rs` | 文件尾部读取（stderr / 日志），硬上限 64 KiB / 8 MiB |
+| `crates/faio-exec/src/test_support.rs` | 仅 `cfg(test)` 的临时目录（不引入 `tempfile` 依赖） |
+| `crates/faio-exec/Cargo.toml` | 新增 `sha2` / `hex` / `libc`（均在既有 `Cargo.lock` 内，无新版本下载）；移除未使用的 `serde_json` / `thiserror` |
+| `docs/acceptance-faio-exec.md` | 本文件 |
 
 公开 API：
 
@@ -79,15 +79,15 @@ pub fn enforce_min_timeout(spec: &mut CommandSpec, ctx: &FuzzRunContext);
 | 3g. `union_new_units`：按文件内容 hash 合并去重，供 `duplication()` 使用 | 跑前 `corpus_hashes()` 快照（SHA-256 hex），跑后取差集 `new_hashes_since()` | `run_shares_corpus_and_reports_union_new_units`（3 份相同内容只算 1：sum=6、union=4、duplication=1−4/6）、`duplicate_content_counts_once`、`new_hashes_since_only_counts_delta` |
 | 3h. crash 收集：扫每个 artifact_dir，`CrashArtifact { path, instance, stack_hash: None }` | `corpus::collect_artifacts`（递归 ≤4 层、排序、不跟随符号链接）；只保留本次运行新产生的文件 | `run_collects_crash_artifacts`、`artifacts_are_sorted_with_instance_and_no_stack_hash` |
 | 4. 日志解析失败兜底：返回 `None`、绝不 panic、该实例标 `Infra` | `run_instance`：`read_tail` 失败按空日志；`parse_stats` → `None` 时 `Infra`（若已有 artifact 则优先 `Crashed`，见 §5 取舍） | `run_marks_unparsable_log_as_infra` |
-| 质量：lib 无 `unwrap/expect/panic` | `#![cfg_attr(not(test), deny(...))]` + 全文件逐一核对：所有 `unwrap/expect/panic!` 只出现在 `#[cfg(test)]` 模块与 `test_support.rs`（后者仅测试编译） | `grep -n -E "unwrap\(|expect\(|panic!" crates/ff-exec/src/*.rs` 全部落在测试行号区 |
+| 质量：lib 无 `unwrap/expect/panic` | `#![cfg_attr(not(test), deny(...))]` + 全文件逐一核对：所有 `unwrap/expect/panic!` 只出现在 `#[cfg(test)]` 模块与 `test_support.rs`（后者仅测试编译） | `grep -n -E "unwrap\(|expect\(|panic!" crates/faio-exec/src/*.rs` 全部落在测试行号区 |
 | 质量：中文 doc 注释 | 所有模块/公开项均有中文文档 | 代码审查 |
-| 质量：≥6 个单测、不依赖网络、覆盖 5 类场景 | 20 个测试（见 §4） | `cargo test -p ff-exec` |
+| 质量：≥6 个单测、不依赖网络、覆盖 5 类场景 | 20 个测试（见 §4） | `cargo test -p faio-exec` |
 
 ---
 
 ## 4. 测试清单（20 个）
 
-`cargo test -p ff-exec` 全部通过，约 1.1~1.2 s（测试线程并行）。
+`cargo test -p faio-exec` 全部通过，约 1.1~1.2 s（测试线程并行）。
 
 | 模块 | 测试 | 验证点 |
 |---|---|---|
@@ -146,7 +146,7 @@ spawn (stdin=/dev/null, stdout/stderr→文件, process_group(0), kill_on_drop)
 
 - `total_execs` / `total_exec_per_sec` / `total_new_units`：各实例 `parse_stats` 结果求和（`saturating_add`；`exec_per_sec` 是各实例平均值的和，不是精确的全局速率）。
 - `union_new_units`：`hash(corpus 跑完后) − hash(corpus 跑之前)`，按文件**内容** SHA-256 去重。这是"真实新增"的定义，不受各实例重复计数影响。
-- `duplication() = 1 − union / sum`（`ff-core` 实现），> 0.8 说明同 harness 实例开太多。
+- `duplication() = 1 − union / sum`（`faio-core` 实现），> 0.8 说明同 harness 实例开太多。
 - `timeouts` = 各实例 libFuzzer 自报的 target 超时数之和 + 被本层硬超时砍掉的实例数。
 
 ### 5.4 日志解析失败的优先级

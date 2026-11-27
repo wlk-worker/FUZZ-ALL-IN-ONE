@@ -30,10 +30,10 @@ echo "source corpus files: $(ls "$W/src" | wc -l)（测试会拷进工作目录�
 
 echo "== 运行验收测试（#[ignore] e2e）=="
 cd "$(dirname "$0")/.."
-FF_TEST_MERGE_BIN="$BIN" FF_TEST_MERGE_DIR="$W/corpus" \
-  FF_TEST_MERGE_SRC="$W/src" FF_TEST_MERGE_N="$N" \
-  cargo test -p ff-agents --test compact_e2e -- --ignored --nocapture --test-threads=1
+FAIO_TEST_MERGE_BIN="$BIN" FAIO_TEST_MERGE_DIR="$W/corpus" \
+  FAIO_TEST_MERGE_SRC="$W/src" FAIO_TEST_MERGE_N="$N" \
+  cargo test -p faio-agents --test compact_e2e -- --ignored --nocapture --test-threads=1
 
 echo "== 单元契约（纯函数/续跑/交换安全）=="
-cargo test -p ff-agents --lib seed::compact
+cargo test -p faio-agents --lib seed::compact
 echo "OK：压缩契约验收通过"

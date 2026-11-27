@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Phase 0 受控审计分析器（配套 ff-agents::audit 的 FF_AUDIT_GUIDANCE=1）。
+"""Phase 0 受控审计分析器（配套 faio-agents::audit 的 FAIO_AUDIT_GUIDANCE=1）。
 
-只读 campaign 产物，不跑任何 LLM。输入是 `ff campaign --base <BASE>` 的目录。
+只读 campaign 产物，不跑任何 LLM。输入是 `faio campaign --base <BASE>` 的目录。
 
 它回答三个问题：
 

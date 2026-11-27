@@ -1,7 +1,7 @@
-# rustfuzz 单轮 80 GB → ≤ 8 GB：最小改动方案
+# fuzz-all-in-one 单轮 80 GB → ≤ 8 GB：最小改动方案
 
-仓库：`/home/wlk/rustfuzz` @ `d876a4e`（WSL Ubuntu-22.04，盘 1007 G / 已用 72 G）
-基线（本机实测，2026-11-23）：`cargo test -p ff-exec --lib` → **61 passed**；`-p ff-agents --lib` → **453 passed**；`-p ff-cli` → **145 passed**。后面所有改动的验收都以此为回归基线。
+仓库：`/home/wlk/fuzz-all-in-one` @ `d876a4e`（WSL Ubuntu-22.04，盘 1007 G / 已用 72 G）
+基线（本机实测，2026-11-23）：`cargo test -p faio-exec --lib` → **61 passed**；`-p faio-agents --lib` → **453 passed**；`-p faio-cli` → **145 passed**。后面所有改动的验收都以此为回归基线。
 
 ---
 
@@ -30,7 +30,7 @@ find $R -name '*.profraw' | wc -l        # = 3 × N 则是 H1 铁证
 **我的判断（待你一条 `du` 证实/证伪）**：`N×s×H` 在 `s≈1 MiB` 时精确等于 78.4 GiB。若实测 `coverage` 目录只有 8 GB 而不是 78 GB，说明 `s≈100 KiB`，那么**大头在 H2**，下面清单的第 1、2 条互换次序——这是唯一会因实测翻盘的地方，所以先测。
 
 > 已存在、**不要重复提案**的东西（我核对过代码，它们已经在跑了）：
-> `condense_hot_corpus` + `FF_HOT_CORPUS=200`（`campaign_set.rs:645,1219`）、`park_slow_inputs`、artifact 两级限流 `FF_MAX_ARTIFACTS_PER_SLICE=16` / `FF_MAX_ARTIFACTS_PER_SLOT=64`（`campaign_set.rs:1163,1396,1421`）、轮首/轮末 `compact_corpus`（`-merge=1`）、`FF_CORPUS_CAP`、`FF_SEED_POOL_MAX=2000`、切片自适应。
+> `condense_hot_corpus` + `FAIO_HOT_CORPUS=200`（`campaign_set.rs:645,1219`）、`park_slow_inputs`、artifact 两级限流 `FAIO_MAX_ARTIFACTS_PER_SLICE=16` / `FAIO_MAX_ARTIFACTS_PER_SLOT=64`（`campaign_set.rs:1163,1396,1421`）、轮首/轮末 `compact_corpus`（`-merge=1`）、`FAIO_CORPUS_CAP`、`FAIO_SEED_POOL_MAX=2000`、切片自适应。
 > 上一轮 commit `d876a4e` 已经把"吞吐三项 + 热语料收敛"落了。再提一遍是浪费 review。
 
 ---
@@ -41,22 +41,22 @@ find $R -name '*.profraw' | wc -l        # = 3 × N 则是 H1 铁证
 
 | # | 位置 | 改什么 | 行数 | 省 | 负作用 / 新风险 |
 |---|---|---|---|---|---|
-| **P0-1** | `ff-cli/src/coverage_c.rs:908`（`run_script`） | merge 成功后 `rm -rf` profraw 目录 | **1** | 落盘残留 78 GiB → **0**；峰值 78 → 26 GiB（3 个 harness 不再累积）；顺带把 attempts 从 16 GB 压到 ~1 GB | 无。profraw 是全仓**唯一无人读**的产物 |
-| **P0-2** | `ff-agents/src/seed.rs:343`（`merge_corpus`） | `copy` → 先 `hard_link` 失败再 `copy` | **1** | `(K-1)/K ×` 每槽副本（K=4 时省 ~75% 该项） | `du` 口径变化（同一 inode 只算一次）；未来任何"原地改 corpus 文件"的代码会污染共享池 |
-| **P0-3** | `ff-cli/src/coverage_c.rs:891,905`（`run_script`） | 回放份数上限 `sort -z \| head -z -n $FF_COV_REPLAY_CAP` | **5** | 把 profraw **峰值**从 78 GiB 封到 ≤2 GiB（P0-1 只管落盘均值，峰值要它） | cap 生效时 `covered` 下降、与历史不可比 → 必须在档案里记 `replayed/total` |
-| **P0-4** | `ff-agents/src/orchestrator.rs:10434-10438` 轮末 | `corpus_shared` 加存储上限 + 冷区单轮轮转 | **12** | 失败路径下 `K×N` 的源；并止住池无限增长 | 冷区超期即删（唯一真正"删"的地方），靠 manifest 可审计 |
-| **P0-5** | `ff-cli/src/campaign_driver.rs:348-370`（`archive_attempt`） | 归档后瘦身（删 corpus/coverage，留 findings/report/artifact） | **12** | 8~16 GB/次中断 | 旧 attempt 不能再拿 corpus 复跑；`docs/handoff-2026-11-13.md:104` 已把它列为 P2 欠账 |
-| **P0-6** | `ff-exec/src/campaign_set.rs:1327-1329` + 新 fn | 片日志收缩成"消费等价摘录" | **27** | 0.3~2 GiB | 唯一有证据风险的项 → 见 §2 |
+| **P0-1** | `faio-cli/src/coverage_c.rs:908`（`run_script`） | merge 成功后 `rm -rf` profraw 目录 | **1** | 落盘残留 78 GiB → **0**；峰值 78 → 26 GiB（3 个 harness 不再累积）；顺带把 attempts 从 16 GB 压到 ~1 GB | 无。profraw 是全仓**唯一无人读**的产物 |
+| **P0-2** | `faio-agents/src/seed.rs:343`（`merge_corpus`） | `copy` → 先 `hard_link` 失败再 `copy` | **1** | `(K-1)/K ×` 每槽副本（K=4 时省 ~75% 该项） | `du` 口径变化（同一 inode 只算一次）；未来任何"原地改 corpus 文件"的代码会污染共享池 |
+| **P0-3** | `faio-cli/src/coverage_c.rs:891,905`（`run_script`） | 回放份数上限 `sort -z \| head -z -n $FAIO_COV_REPLAY_CAP` | **5** | 把 profraw **峰值**从 78 GiB 封到 ≤2 GiB（P0-1 只管落盘均值，峰值要它） | cap 生效时 `covered` 下降、与历史不可比 → 必须在档案里记 `replayed/total` |
+| **P0-4** | `faio-agents/src/orchestrator.rs:10434-10438` 轮末 | `corpus_shared` 加存储上限 + 冷区单轮轮转 | **12** | 失败路径下 `K×N` 的源；并止住池无限增长 | 冷区超期即删（唯一真正"删"的地方），靠 manifest 可审计 |
+| **P0-5** | `faio-cli/src/campaign_driver.rs:348-370`（`archive_attempt`） | 归档后瘦身（删 corpus/coverage，留 findings/report/artifact） | **12** | 8~16 GB/次中断 | 旧 attempt 不能再拿 corpus 复跑；`docs/handoff-2026-11-13.md:104` 已把它列为 P2 欠账 |
+| **P0-6** | `faio-exec/src/campaign_set.rs:1327-1329` + 新 fn | 片日志收缩成"消费等价摘录" | **27** | 0.3~2 GiB | 唯一有证据风险的项 → 见 §2 |
 
 ### P0-1 · 删 profraw（1 行）
 
 ```rust
-// crates/ff-cli/src/coverage_c.rs:908 之后
+// crates/faio-cli/src/coverage_c.rs:908 之后
          test -s '{out}'\n\
          rm -rf '{pd}'\n",
 ```
 
-为什么零风险：`grep -rn profraw crates | grep -v coverage_c.rs` 只有注释命中（`ff-core/src/build.rs:169`、`build_heal.rs:1287`）。profraw 只被本行上面的 `llvm-profdata merge` 消费，`profdata` 才是下游 `llvm-cov export` 的输入（`coverage_cmd.rs:277`）。
+为什么零风险：`grep -rn profraw crates | grep -v coverage_c.rs` 只有注释命中（`faio-core/src/build.rs:169`、`build_heal.rs:1287`）。profraw 只被本行上面的 `llvm-profdata merge` 消费，`profdata` 才是下游 `llvm-cov export` 的输入（`coverage_cmd.rs:277`）。
 而且 `run_script` 每次开头就 `rm -rf '{pd}' && mkdir -p '{pd}'`（:903），失败重跑本就会重放一遍——保留它连"省一次重放"都换不来。
 
 顺序必须在 merge **之后**，加一条断言（防止后来者把 `rm -rf` 挪到 merge 前面把覆盖率做成恒 0）：
@@ -70,7 +70,7 @@ assert!(m < d, "profraw 必须在 merge 之后才删：{s}");
 ### P0-2 · 硬链接（1 行）
 
 ```rust
-// crates/ff-agents/src/seed.rs:343
+// crates/faio-agents/src/seed.rs:343
 -                if std::fs::copy(&p, &to).is_ok() {
 +                // 硬链接：同盘共享 inode，跨盘自动回退 copy。
 +                // 前提：libFuzzer 只**新建** sha1 命名的语料，不原地改已有文件。
@@ -86,8 +86,8 @@ assert!(m < d, "profraw 必须在 merge 之后才删：{s}");
 ### P0-3 · 回放上限（5 行）
 
 ```rust
-// crates/ff-cli/src/coverage_c.rs:891 附近
-let cap: usize = std::env::var("FF_COV_REPLAY_CAP")
+// crates/faio-cli/src/coverage_c.rs:891 附近
+let cap: usize = std::env::var("FAIO_COV_REPLAY_CAP")
     .ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0)
     .unwrap_or(2000);
 
@@ -103,22 +103,22 @@ find '{corpus}' -maxdepth 1 -type f -print0 | sort -z | head -z -n {cap} | xargs
 ### P0-4 · 共享池上限 + 冷区轮转（12 行）
 
 ```rust
-// crates/ff-agents/src/seed.rs（新增，5 行）
+// crates/faio-agents/src/seed.rs（新增，5 行）
 pub fn shared_cap() -> usize {
-    std::env::var("FF_SHARED_CAP").ok().and_then(|v| v.parse().ok())
+    std::env::var("FAIO_SHARED_CAP").ok().and_then(|v| v.parse().ok())
         .filter(|n| *n > 0).unwrap_or(2000)
 }
 
-// crates/ff-agents/src/orchestrator.rs:10437 之后（6 行）
+// crates/faio-agents/src/orchestrator.rs:10437 之后（6 行）
 let cold = shared.with_extension("cold");
 let prev = shared.with_extension("cold.prev");
 let _ = std::fs::remove_dir_all(&prev);   // 上一轮的冷区到期
 let _ = std::fs::rename(&cold, &prev);    // 本轮冷区降级为 prev（本轮结束删）
-let moved = ff_exec::campaign_set::condense_hot_corpus(&shared, crate::seed::shared_cap());
+let moved = faio_exec::campaign_set::condense_hot_corpus(&shared, crate::seed::shared_cap());
 if moved > 0 { tracing::warn!(moved, cap, "共享池超限：移入 corpus_shared.cold"); }
 ```
 
-复用现成的 `condense_hot_corpus`（`campaign_set.rs:645`，已在轮内按 `FF_HOT_CORPUS` 用过、有 manifest、不删除语义），不新写淘汰算法。轮转让冷区**硬上界 = 2×cap**，不用写字节预算代码。`FF_SHARED_CAP` 与 `FF_SEED_POOL_MAX` 分开，是因为前者是"落盘份数"、后者是"跨轮种子"。
+复用现成的 `condense_hot_corpus`（`campaign_set.rs:645`，已在轮内按 `FAIO_HOT_CORPUS` 用过、有 manifest、不删除语义），不新写淘汰算法。轮转让冷区**硬上界 = 2×cap**，不用写字节预算代码。`FAIO_SHARED_CAP` 与 `FAIO_SEED_POOL_MAX` 分开，是因为前者是"落盘份数"、后者是"跨轮种子"。
 
 ### P0-5 · attempts 瘦身（12 行）
 
@@ -203,7 +203,7 @@ last128k_identical=yes     ← 消费等价性的机械证明
 | 崩溃输入本体 | `artifacts/crash-*`（16/片 `continue`、64/槽 `break`，:1396/:1421，**从不删**） | `confirm_crash_artifacts` 3 次重放 → `crashes` |
 | 不可复现的那批 | `artifacts/suspected_crashes.json`（:1738，含 artifact 路径 + verdict） | triage / report |
 | UB 站点（recover 模式无 artifact） | `ub_sightings.json`（:1610，键 `file:line` × 计数） | 轮末汇总 |
-| 复现命令 | `<bin> -runs=1 <artifact>` | `ff triage` |
+| 复现命令 | `<bin> -runs=1 <artifact>` | `faio triage` |
 
 日志截断后"能不能复现崩溃"**完全不受影响**：复现只依赖 artifact 字节 + 二进制。丢掉的最多是"当时那一轮的偶发栈帧"，而那种东西本来也不构成证据（`suspected_crashes.json` 里全是 `not_reproduced` 的样本）。
 唯一要补的：`ub_sightings.json` 的计数来自**全文扫描**，所以规则 2 必须保住 marker 行——否则 recover 模式的证据会从"计数"降级成"只有站点名"。
@@ -218,16 +218,16 @@ last128k_identical=yes     ← 消费等价性的机械证明
 
 | 旋钮 | 位置 | 超限时行为 |
 |---|---|---|
-| `FF_HOT_CORPUS=200` | `campaign_set.rs:645` | **移动**到 `.cold`（不删）→ 回放上限 |
-| `FF_CORPUS_CAP` | `seed.rs:915` | **删除**（体积升序留前 cap） |
-| `FF_SEED_POOL_MAX=2000` | `seed.rs:790-795` | **`break`：到顶就停止新增** |
+| `FAIO_HOT_CORPUS=200` | `campaign_set.rs:645` | **移动**到 `.cold`（不删）→ 回放上限 |
+| `FAIO_CORPUS_CAP` | `seed.rs:915` | **删除**（体积升序留前 cap） |
+| `FAIO_SEED_POOL_MAX=2000` | `seed.rs:790-795` | **`break`：到顶就停止新增** |
 | `corpus_shared` | 无 | 无上限 |
 
 第三行是比"随机删"更糟的隐性缺陷：**池子到 2000 就冻结，之后每轮的新覆盖一份都进不去**，而日志只说"新增语料已入种子池: 0"。这条不以"省盘"为目的，但会让人误以为"盘稳住了、质量也稳住了"。
 判据要成立，先分清**两个不同的 cap**：
 
-- **回放 cap**（`FF_HOT_CORPUS`）= 每片启动要付的 `N·u` 税。超了**只移不删**。
-- **存储 cap**（本方案 `FF_SHARED_CAP`）= 落盘字节。超了才淘汰。
+- **回放 cap**（`FAIO_HOT_CORPUS`）= 每片启动要付的 `N·u` 税。超了**只移不删**。
+- **存储 cap**（本方案 `FAIO_SHARED_CAP`）= 落盘字节。超了才淘汰。
 
 把两者合并成一个数，必然在"省盘"和"不丢覆盖"之间二选一，这是设计错误，不是权衡。
 
@@ -261,7 +261,7 @@ last128k_identical=yes     ← 消费等价性的机械证明
 
 实现 ≈ 25 行（一个 `prune_pool()` + 淘汰台账 `state/evicted.jsonl` 每次记 `{sha,bytes,reason,round}`）。
 **这 25 行不在 §1 的 58 行预算里**：Stage 0/1 零新代码，Stage 2 只有"selection 本身超 cap"才需要——而那时该先怀疑 cap 设小了，而不是先写淘汰器。
-**安全阀**：`FF_POOL_MIN`（默认 256）以下不淘汰；淘汰后仍超 cap → `tracing::warn!` 并**停止删除**。宁可超预算，也不静默丢覆盖。
+**安全阀**：`FAIO_POOL_MIN`（默认 256）以下不淘汰；淘汰后仍超 cap → `tracing::warn!` 并**停止删除**。宁可超预算，也不静默丢覆盖。
 
 **明确否决的方案**：
 
@@ -276,23 +276,23 @@ last128k_identical=yes     ← 消费等价性的机械证明
 ### V1 回归基线（必跑，~30 s）
 
 ```bash
-cd /home/wlk/rustfuzz
-cargo test -p ff-exec --lib 2>&1 | tail -2
-cargo test -p ff-agents --lib 2>&1 | tail -2
-cargo test -p ff-cli 2>&1 | tail -2        # ff-cli 没有 lib target，不能加 --lib
+cd /home/wlk/fuzz-all-in-one
+cargo test -p faio-exec --lib 2>&1 | tail -2
+cargo test -p faio-agents --lib 2>&1 | tail -2
+cargo test -p faio-cli 2>&1 | tail -2        # faio-cli 没有 lib target，不能加 --lib
 ```
 预期（我在这台机器上跑出来的基线，别用文档里的旧数字）：
 ```
-test result: ok. 61 passed; 0 failed; 0 ignored          (ff-exec, 1.14s)
-test result: ok. 453 passed; 0 failed; 8 ignored         (ff-agents, 1.31s)
-test result: ok. 145 passed; 0 failed; 0 ignored         (ff-cli, 8.81s)
+test result: ok. 61 passed; 0 failed; 0 ignored          (faio-exec, 1.14s)
+test result: ok. 453 passed; 0 failed; 8 ignored         (faio-agents, 1.31s)
+test result: ok. 145 passed; 0 failed; 0 ignored         (faio-cli, 8.81s)
 ```
-不要直接上 `cargo clippy -- -D warnings`：仓库已有 pre-existing warning（`Cargo.toml` 的 4 条"未使用 workspace 依赖"、`ff-core/state.rs:4` 的未用 import、若干 dead-code），一开 `-D` 必然先炸在与你无关的地方。要比就比**新增** warning 数（改前 `cargo test --no-run 2>&1 | grep -c '^warning'` 记个数，改后不比它大）。顺手清老 warning 是另一个 PR。
+不要直接上 `cargo clippy -- -D warnings`：仓库已有 pre-existing warning（`Cargo.toml` 的 4 条"未使用 workspace 依赖"、`faio-core/state.rs:4` 的未用 import、若干 dead-code），一开 `-D` 必然先炸在与你无关的地方。要比就比**新增** warning 数（改前 `cargo test --no-run 2>&1 | grep -c '^warning'` 记个数，改后不比它大）。顺手清老 warning 是另一个 PR。
 
 ### V2 覆盖率脚本形状（不花钱，~5 s）
 
 ```bash
-cargo test -p ff-cli run_script 2>&1 | grep -E '^test |test result'
+cargo test -p faio-cli run_script 2>&1 | grep -E '^test |test result'
 ```
 预期（改前 3 条，改后 5 条）：
 ```
@@ -302,7 +302,7 @@ coverage_c::tests::run_script_deletes_profraw_after_merge ... ok        ← 新�
 coverage_c::tests::run_script_deletes_profraw_after_merge_is_ordered ... ok  ← 新增（顺序断言）
 test result: ok. 5 passed; 0 failed
 ```
-注意 `-p ff-cli --lib` 会报 `no library targets found`——ff-cli 只有 bin target。
+注意 `-p faio-cli --lib` 会报 `no library targets found`——faio-cli 只有 bin target。
 
 ### V3 回放管道端到端（自包含，不碰真目标，~10 s）
 
@@ -317,17 +317,17 @@ profraw_before_cleanup=4  (cap=4, corpus=9)
 profdir_after_cleanup=absent
 profdata_bytes=20
 ```
-把 `FF_COV_REPLAY_CAP=0`（不限）再跑一遍 → `profraw_before_cleanup=9`，`profdir_after_cleanup=absent`。两个数一起看才证明 cap 生效**且**删除无条件生效。
+把 `FAIO_COV_REPLAY_CAP=0`（不限）再跑一遍 → `profraw_before_cleanup=9`，`profdir_after_cleanup=absent`。两个数一起看才证明 cap 生效**且**删除无条件生效。
 
 ### V4 真实一轮的磁盘断言（需要一次真轮次；这是唯一的最终口径）
 
 ```bash
 B=/home/wlk/runs/disk-budget
 # 注意 budget = fuzz-secs × slices = 150×24 = 3600 s → 自适应成 3 片 × 1200 s，正好"单轮 1 小时"。
-# 不想花 LLM token 就把 campaign 换成 campaign-set（同一条 ff-exec 写入路径、同样写 logs/artifacts，
-# 只是不派 LLM 活）；或直接对上一轮已有的 rN 重跑一次 `ff-cli coverage`。
-FF_COV_REPLAY_CAP=2000 FF_HOT_CORPUS=200 FF_SHARED_CAP=2000 FF_CORPUS_CAP=2000 \
-  ./target/release/ff-cli campaign --crate libheif --src /home/wlk/targets/libheif \
+# 不想花 LLM token 就把 campaign 换成 campaign-set（同一条 faio-exec 写入路径、同样写 logs/artifacts，
+# 只是不派 LLM 活）；或直接对上一轮已有的 rN 重跑一次 `faio coverage`。
+FAIO_COV_REPLAY_CAP=2000 FAIO_HOT_CORPUS=200 FAIO_SHARED_CAP=2000 FAIO_CORPUS_CAP=2000 \
+  ./target/release/faio campaign --crate libheif --src /home/wlk/targets/libheif \
   --base $B --lang c --k 4 --fuzz-secs 150 --slices 24 \
   --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0
 
@@ -355,7 +355,7 @@ miss=[i["artifact"] for i in d.get("items",[]) if not os.path.exists(i["artifact
 print("missing:",len(miss)); sys.exit(1 if miss else 0)' $R/artifacts/suspected_crashes.json
 # 预期：missing: 0（suspected 的 artifact 一个都没被收缩/淘汰动过）
 ```
-关键的一条**不变量测试**（放进 ff-exec 单测，证明收缩是消费等价的）：
+关键的一条**不变量测试**（放进 faio-exec 单测，证明收缩是消费等价的）：
 
 ```rust
 // shrink 前后，三个现有读者必须看到同样的东西
@@ -383,7 +383,7 @@ grep -h '新增语料已入种子池' $B*.log | tail -5      # 预期 files 不�
 
 ```bash
 # 跑到一半 kill -9
-kill -9 $(pgrep -f 'ff-cli campaign')
+kill -9 $(pgrep -f 'faio campaign')
 du -sb $B/attempts | cut -f1        # 预期 ≤ 0.5 GiB
 cat $B/attempts/*/pruned.json       # 预期 存在，含 freed_bytes 与 removed[]
 ls $B/attempts/*/findings $B/attempts/*/report.md   # 预期 都在
@@ -397,11 +397,11 @@ ls $B/attempts/*/findings $B/attempts/*/report.md   # 预期 都在
 
 **我要动的文件（6 个，全部在写入点上）**：
 
-- [x] `crates/ff-cli/src/coverage_c.rs` — P0-1/P0-3，因为 profraw 是最大项
-- [x] `crates/ff-agents/src/seed.rs` — P0-2/P0-4，因为 `merge_corpus` 是每槽复制的唯一入口
-- [x] `crates/ff-agents/src/orchestrator.rs` — P0-4 一个调用点
-- [x] `crates/ff-cli/src/campaign_driver.rs` — P0-5，`archive_attempt`
-- [x] `crates/ff-exec/src/campaign_set.rs` — P0-6，日志收缩唯一插入点
+- [x] `crates/faio-cli/src/coverage_c.rs` — P0-1/P0-3，因为 profraw 是最大项
+- [x] `crates/faio-agents/src/seed.rs` — P0-2/P0-4，因为 `merge_corpus` 是每槽复制的唯一入口
+- [x] `crates/faio-agents/src/orchestrator.rs` — P0-4 一个调用点
+- [x] `crates/faio-cli/src/campaign_driver.rs` — P0-5，`archive_attempt`
+- [x] `crates/faio-exec/src/campaign_set.rs` — P0-6，日志收缩唯一插入点
 - [x] 各文件对应 `#[cfg(test)]` 新增 4~5 条测试
 
 **行数预算**：产品代码 **58 行**，测试 **~35 行**。中位数远低于 30 行/项。
@@ -412,7 +412,7 @@ ls $B/attempts/*/findings $B/attempts/*/report.md   # 预期 都在
 - [ ] 逐输入站点矩阵 / `seed_profile/`（`docs/milestone1-seed-substrate-plan.md` 的整个里程碑）
 - [ ] `pool_ingest` 的"到顶 break"改成"淘汰后继续"（§3.1；要 §3.2 的键先落地）
 - [ ] 3 个 harness 各跑一遍全量语料是否必要（那是产品决策，不是省盘问题）
-- [ ] `Cargo.toml` 那 4 条未使用 workspace 依赖 warning + 若干 dead-code（`ff-core/state.rs:4` 等）
+- [ ] `Cargo.toml` 那 4 条未使用 workspace 依赖 warning + 若干 dead-code（`faio-core/state.rs:4` 等）
 - [ ] `ub_sightings.json` 每槽一份 → **不动**。KB 级，改了只是让 diff 变长
 - [ ] crash artifact 保留策略 → **不动**。已经两级限流（16/片 `continue` 到下一片、64/槽 `break` 停槽），且从不删已有 artifact——`artifacts/` 是唯一的证据源，碰它的收益是负的
 

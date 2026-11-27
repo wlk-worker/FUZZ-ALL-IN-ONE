@@ -5,27 +5,27 @@
 # （3 次尝试 ≈6 秒）把一整轮打死，那轮 fuzz 已跑 65 分钟、7 个 artifact 全废。
 # 现在：LLM 重试默认 6 次（约 60 秒窗口），且整轮 llm/infra 失败会自动续跑
 # （最多 3 次，每轮之间等 60 秒）。真·数据错误（配置/编译）不会重试。
-cd /home/wlk/rustfuzz || exit 1
+cd /home/wlk/fuzz-all-in-one || exit 1
 NOTE=/tmp/heif.log
 B=/home/wlk/runs/libheif-v15
 mkdir -p "$B"
-if pgrep -f "ff-cli campai[g]n" > /dev/null 2>&1; then
+if pgrep -f "faio campai[g]n" > /dev/null 2>&1; then
   echo "[heif15] $(date +%H:%M:%S) 已有 campaign 在跑，跳过" >> "$NOTE"; exit 0
 fi
 source scripts/llm-env.sh 2>/dev/null || true
-export FF_STALL_SECS=7200 FF_SEED_ACCEPT_SECS=180 FF_HEARTBEAT_STALE_SECS=7200
-export FF_COVERAGE_TIMEOUT_SECS=1800
-unset FF_GLOBAL_FORK 2>/dev/null || true
-export FF_FUZZ_RSS_MB=1500
-export FF_SEED_DIR=/home/wlk/targets/libheif/fuzzing/data/corpus
-export FF_SEED_EXTRA_MAX=300
-export FF_ROUND_TIMEOUT_SECS=43200
-export FF_AGENT_MAX_TOKENS=16384
-export FF_LLM_RETRIES=6
+export FAIO_STALL_SECS=7200 FAIO_SEED_ACCEPT_SECS=180 FAIO_HEARTBEAT_STALE_SECS=7200
+export FAIO_COVERAGE_TIMEOUT_SECS=1800
+unset FAIO_GLOBAL_FORK 2>/dev/null || true
+export FAIO_FUZZ_RSS_MB=1500
+export FAIO_SEED_DIR=/home/wlk/targets/libheif/fuzzing/data/corpus
+export FAIO_SEED_EXTRA_MAX=300
+export FAIO_ROUND_TIMEOUT_SECS=43200
+export FAIO_AGENT_MAX_TOKENS=16384
+export FAIO_LLM_RETRIES=6
 
 for try in 1 2 3; do
   echo "[heif15] 第 ${try} 次尝试 $(date +%H:%M:%S) k=4 slices=24 fuzz=14400s 无 token 上限" >> "$NOTE"
-  ./target/release/ff-cli campaign \
+  ./target/release/faio campaign \
     --crate libheif --src /home/wlk/targets/libheif --base "$B" --lang c \
     --k 4 --fuzz-secs 14400 --slices 24 \
     --agent-epochs 14 --manager-epochs 6 --max-round-tokens 0 \

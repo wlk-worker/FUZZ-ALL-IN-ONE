@@ -105,10 +105,10 @@ P3  harness 复用（失败重跑不重复烧 token）
 ## 七、环境记录
 
 ```
-仓库     /home/wlk/rustfuzz（分支 fix/campaign-truth，无未提交改动）
+仓库     /home/wlk/fuzz-all-in-one（分支 fix/campaign-truth，无未提交改动）
 基目录   /home/wlk/runs/gpac-v1（r1 完整产物 + 78 crash + 4 次 attempts 归档）
 目标源码 /home/wlk/targets/gpac（56 MB，从 GitHub 浅克隆）
 运行命令 bash bench/smoke_check.sh 或：
-  ./target/release/ff-cli campaign --crate gpac --src /home/wlk/targets/gpac \
+  ./target/release/faio campaign --crate gpac --src /home/wlk/targets/gpac \
     --base /home/wlk/runs/gpac-v1 --lang c --preset smoke --k 4
 ```

@@ -7,18 +7,18 @@
 
 ## 0. 先说一处事实纠正
 
-`Rust Refactoring Specialist` 的报告基于 `_rf/rustfuzz`（commit `8485fe6`）镜像，
-并断言「`crates/ff-agents/src/lang.rs` 不存在，是待建模块」。
+`Rust Refactoring Specialist` 的报告基于 `_rf/fuzz-all-in-one`（commit `8485fe6`）镜像，
+并断言「`crates/faio-agents/src/lang.rs` 不存在，是待建模块」。
 
 **这个结论是错的。** 实测：
 
 ```
--rw-r--r-- 1 wlk wlk 6033 Nov 13 14:07 crates/ff-agents/src/lang.rs   # 177 行
+-rw-r--r-- 1 wlk wlk 6033 Nov 13 14:07 crates/faio-agents/src/lang.rs   # 177 行
 ```
 
 该文件已在 2026-11-13 14:07 建立（`RustLanguage` / `RustToolFactory` /
 `NullToolFactory` / `default_language` / `default_tool_factory`）。
-因此其报告中 D 组（RUST-015「新建 ff-core/src/lang.rs」）有约 1.5 人日已经完成，
+因此其报告中 D 组（RUST-015「新建 faio-core/src/lang.rs」）有约 1.5 人日已经完成，
 其余条目仍然有效（它们指向的是**别处的**硬编码，不是这个文件本身）。
 
 同理，`Software Architect` 的报告看到了 `LangToolFactory::make`，与仓库一致。
@@ -81,17 +81,17 @@
 ### 3.1 三层结构
 
 ```
-┌─ L1 契约层（ff-core，零 I/O）────────────────────────────┐
+┌─ L1 契约层（faio-core，零 I/O）────────────────────────────┐
 │  HarnessShape  +4 方法（source_ext / dialect / body_contract│
 │                       / prompt_profile）                    │
 │  BuildFacts     ← 新增：C 侧 harness 写不出来的根因         │
 │  CrashDialect   ← 新增：把 panic 表换成方言                 │
 └────────────────────────────────────────────────────────────┘
-┌─ L2 构建层（ff-agents/tool_c.rs）─────────────────────────┐
+┌─ L2 构建层（faio-agents/tool_c.rs）─────────────────────────┐
 │  LibraryBuilder: detect / plan / verify_proof / facts       │
 │  script 化构建（build_fuzzer.sh / build_coverage.sh）       │
 └────────────────────────────────────────────────────────────┘
-┌─ L3 证据层（ff-agents/crash_c.rs）────────────────────────┐
+┌─ L3 证据层（faio-agents/crash_c.rs）────────────────────────┐
 │  ASan 报告解析 → Fault { class, frames, crate_frame }       │
 │  triage 机制不变，只换方言                                   │
 └────────────────────────────────────────────────────────────┘
@@ -201,7 +201,7 @@ C 传 `None`。
 
 ### 实验 2：归因实验（0.5 天，最可能暴露致命问题）
 
-拿一个已知 ASan 崩溃喂给 `ff triage` / `ff findings`，看
+拿一个已知 ASan 崩溃喂给 `faio triage` / `faio findings`，看
 `anchor_in_src` / `crate_frame_in_src` 是否成立。
 
 **按代码预测大概率全部落 candidate**：
@@ -328,7 +328,7 @@ gcov *.gcda
 ```
 
 原 FuzzAgent 的 `header_analysis.py`（626 行）做的是静态调用图，
-**运行期数据更可靠且成本更低**，而且 `ff-cov` 管线直接能消费这份数据。
+**运行期数据更可靠且成本更低**，而且 `faio-cov` 管线直接能消费这份数据。
 
 ### 8.4 构建没有捷径，但有替代
 

@@ -42,7 +42,7 @@
 ```
 注入 DEFECT（RIFF+0xFFFF 才触发）
  → 触发种子 examples/zz_bench_trigger.webp（收割器自动收）
- → 要求入口 WebPDecode/WebPDemux（FF_REQUIRED_ENTRIES 钉死）
+ → 要求入口 WebPDecode/WebPDemux（FAIO_REQUIRED_ENTRIES 钉死）
  → fuzz 产出 72 个 crash
  → triage: library-bug，锚点 src/dec/webp_dec.c:322
  → findings/r1-0001.json: confirmed / sanitizer / 91B 输入 / 3 次确定性重放
@@ -88,9 +88,9 @@
 
 | 11-17 | **头文件解析丢换行** | harfbuzz | API 面 **110 → 580** | ✅ 返回类型与函数名粘连，影响所有多行声明的 C 库 |
 | 11-17 | `find_source` 深度 2 → 6 | harfbuzz | VARC.cc 不再被跳过 | ✅ 深层目录 TU 能参与覆盖率构建 |
-| 11-17 | `FF_COV_CFLAGS` 逃生开关 | harfbuzz | C++ 隐藏符号链接成功 | ✅ `-DHB_INTERNAL=` |
-| 11-17 | `FF_GLOBAL_FORK` 可配 | harfbuzz | 假 crash 3911 → 0 | ✅ fork=2 |
-| 11-17 | `FF_COVERAGE_TIMEOUT_SECS` | harfbuzz | 99MB 库插桩不再超时 | ✅ |
+| 11-17 | `FAIO_COV_CFLAGS` 逃生开关 | harfbuzz | C++ 隐藏符号链接成功 | ✅ `-DHB_INTERNAL=` |
+| 11-17 | `FAIO_GLOBAL_FORK` 可配 | harfbuzz | 假 crash 3911 → 0 | ✅ fork=2 |
+| 11-17 | `FAIO_COVERAGE_TIMEOUT_SECS` | harfbuzz | 99MB 库插桩不再超时 | ✅ |
 | 11-18 | **探索槽 10 处 blocker 修复** | harfbuzz | 决策从"空转"变"读到真实数据" | ✅ 干跑验证 slots=2/uncovered=2 |
 | 11-18 | `from_triage` 不丢弃 Flaky/Unclassified | - | 记疑似 + `-flaky` 标记 | ✅ 宁可错杀不放过 |
 | 11-18 | `Replay::crashed` 排除 124/126/127/137 | - | 基础设施失败不再冒充确定性崩溃 | ✅ |
@@ -105,7 +105,7 @@
 ```
 r1-r12，覆盖 1673/14226 = 11.8%
 真漏洞 0
-假 crash 3911（fork 子进程启动即死，FF_GLOBAL_FORK=2 后归零）
+假 crash 3911（fork 子进程启动即死，FAIO_GLOBAL_FORK=2 后归零）
 收敛：6 片仍 improving（预算不足，非收敛）
 密度反馈：0.49 → 0.73 边/行（lcms2 上验证）
 ```

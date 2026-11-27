@@ -3,9 +3,9 @@
 # 在仓库根目录运行，manifest 里才会记录 git_head。
 set -e
 export PATH="$HOME/.cargo/bin:$PATH"
-source /home/wlk/rustfuzz/scripts/llm-env.sh
-cd /home/wlk/rustfuzz
-exec /home/wlk/rustfuzz/target/debug/ff-cli campaign \
+source /home/wlk/fuzz-all-in-one/scripts/llm-env.sh
+cd /home/wlk/fuzz-all-in-one
+exec /home/wlk/fuzz-all-in-one/target/debug/faio campaign \
   --crate tinyvec \
   --src /home/wlk/targets/tinyvec-accept \
   --base /home/wlk/runs/accept-long \

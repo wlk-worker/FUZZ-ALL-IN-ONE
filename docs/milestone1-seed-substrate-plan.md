@@ -1,4 +1,4 @@
-# 🏛️ RustFuzz 语料/种子子系统 — 里程碑 1 执行规划
+# 🏛️ FUZZ-ALL-IN-ONE 语料/种子子系统 — 里程碑 1 执行规划
 
 - 日期：2026-11-12
 - 状态：**Plan（只规划，未改代码）**
@@ -172,15 +172,15 @@ graph TD
 
 | # | 文件 | 类型 | 单一职责 |
 |---|---|---|---|
-| 1 | `crates/ff-cov/src/sites.rs` | `[NEW]` | 逐输入测量：跑 covbin（每输入一个 `LLVM_PROFILE_FILE`）→ 复用既有 `parse_export`（`profile.rs:430`）→ `InputSites{sha1,bytes,run_ms,sites}`。**不含任何目标专用逻辑** |
-| 2 | `crates/ff-agents/src/seed.rs` | `[MODIFY]` | 纯函数 `select_sites(sets, cap) -> Selection`（加权贪心）+ `write/load_sel`。**不动** `compact_corpus`/`merge_corpus`/`accepted.json` |
-| 3 | `crates/ff-agents/src/orchestrator.rs` | `[MODIFY]` | 在既有压缩点（`4988-5014`）后加一次 `profile_and_select`，`FF_SEED_SELECT=off\|merge\|greedy\|random`，**默认 `merge` = 今日行为**；共享池摄入移到压缩前（修 R5） |
-| 4 | `crates/ff-cli/src/campaign_cmd.rs` | `[MODIFY]` | 同上，**调用同一个函数**（`177-192` + `167-174`），不留第二套口径 |
-| 5 | `crates/ff-core/src/fuzzlog.rs` | `[MODIFY]` | `init_units()`：解析 `#N INITED` → `N-1`。3 行级改动，让 init/fuzz 可分离 |
-| 6 | `crates/ff-exec/src/campaign_set.rs` | `[MODIFY]` | `CampaignOutcome`（`149-169`）加 `init_units` / `fuzz_units`；切片循环解析处（`301-312`）与构造处（`394-406`）各补一处。既有 `coverage`/`features` 是 `Option`（`159-160`），**沿用"缺失即 None、不补 0"的既有风格** |
-| 7 | `crates/ff-agents/tests/selection.rs` | `[NEW]` | 选择器的规模测试（空集/重复/cap 截断/确定性） |
+| 1 | `crates/faio-cov/src/sites.rs` | `[NEW]` | 逐输入测量：跑 covbin（每输入一个 `LLVM_PROFILE_FILE`）→ 复用既有 `parse_export`（`profile.rs:430`）→ `InputSites{sha1,bytes,run_ms,sites}`。**不含任何目标专用逻辑** |
+| 2 | `crates/faio-agents/src/seed.rs` | `[MODIFY]` | 纯函数 `select_sites(sets, cap) -> Selection`（加权贪心）+ `write/load_sel`。**不动** `compact_corpus`/`merge_corpus`/`accepted.json` |
+| 3 | `crates/faio-agents/src/orchestrator.rs` | `[MODIFY]` | 在既有压缩点（`4988-5014`）后加一次 `profile_and_select`，`FAIO_SEED_SELECT=off\|merge\|greedy\|random`，**默认 `merge` = 今日行为**；共享池摄入移到压缩前（修 R5） |
+| 4 | `crates/faio-cli/src/campaign_cmd.rs` | `[MODIFY]` | 同上，**调用同一个函数**（`177-192` + `167-174`），不留第二套口径 |
+| 5 | `crates/faio-core/src/fuzzlog.rs` | `[MODIFY]` | `init_units()`：解析 `#N INITED` → `N-1`。3 行级改动，让 init/fuzz 可分离 |
+| 6 | `crates/faio-exec/src/campaign_set.rs` | `[MODIFY]` | `CampaignOutcome`（`149-169`）加 `init_units` / `fuzz_units`；切片循环解析处（`301-312`）与构造处（`394-406`）各补一处。既有 `coverage`/`features` 是 `Option`（`159-160`），**沿用"缺失即 None、不补 0"的既有风格** |
+| 7 | `crates/faio-agents/tests/selection.rs` | `[NEW]` | 选择器的规模测试（空集/重复/cap 截断/确定性） |
 
-**不动**：`ff-cov/src/profile.rs`（本里程碑不改文件，直接复用 `parse_export`）、`gate.rs`、`accepted.json` 形状、`evolve.rs`/`prompt.rs`。
+**不动**：`faio-cov/src/profile.rs`（本里程碑不改文件，直接复用 `parse_export`）、`gate.rs`、`accepted.json` 形状、`evolve.rs`/`prompt.rs`。
 
 ### 3.5 顺序与验收断言
 
@@ -191,7 +191,7 @@ graph TD
 |---|---|---|
 | **S1** | 建 `sites.rs`，对**同一输入测两次** | ① 两次 `sites` 集合完全相同（可复现）；② `sites` 非空；③ 只保留 `crate_marker` 下的站点（与 `profile.rs:429` 同口径）；④ 传入空文件 → `sites` 为空但**不报错**（空输入合法） |
 | **S2** | `select_sites` 纯函数 | ① 给定手造小矩阵，选出**已知最优**；② 空 feature 集输入**不被选**（除非 cap 有余且需占位——本里程碑不占位）；③ 两条字节相同的输入**只留一条**；④ 同一输入跑 100 次结果 `==`（无 HashMap 序泄漏）；⑤ `cap` 触顶时 `uncovered_left > 0` 且**如实报告**，不静默丢弃 |
-| **S3** | 接进两处调用点，默认 `merge` | ① `FF_SEED_SELECT=merge` 时物化文件集合与今日**逐文件名相同**（回归等式）；② `off` 时完全跳过、零新进程；③ `greedy` 时写出 `sel_*.json` 且 `units ⊆ 池`；④ 两处调用的是**同一个函数**（`grep -c` 断言） |
+| **S3** | 接进两处调用点，默认 `merge` | ① `FAIO_SEED_SELECT=merge` 时物化文件集合与今日**逐文件名相同**（回归等式）；② `off` 时完全跳过、零新进程；③ `greedy` 时写出 `sel_*.json` 且 `units ⊆ 池`；④ 两处调用的是**同一个函数**（`grep -c` 断言） |
 | **S4** | init/fuzz 拆分 | ① 对真实日志 `slice_0.stderr.log`：`init_units == 12588`（`#12589`−1）；② 无 INITED 行 → `None`，**不补 0**（`fuzzlog.rs` 既有风格）；③ 现有 `parse_execs` 测试全绿 |
 | **S5** | 物化冒烟 | ① 选中集合 `-runs=0` exit=0 且 `cov` ≥ 全池 `-runs=0` 的 95%（**证据：实测两者均 `cov:543 ft:2245`**）；② 若 abort，崩输入进 `crash_reports/` 并 pin，**不进 corpus** |
 | **S6** | A/B | 见 §4 |
@@ -243,7 +243,7 @@ graph TD
 
 ## 5. 🔄 回滚与失败围堵
 
-- **开关即回滚**：`FF_SEED_SELECT=off|merge|greedy|random`，默认 `merge`。任何臂出问题，一个环境变量回到今日行为，无需 revert 代码。
+- **开关即回滚**：`FAIO_SEED_SELECT=off|merge|greedy|random`，默认 `merge`。任何臂出问题，一个环境变量回到今日行为，无需 revert 代码。
 - **不动 `accepted.json` 形状**（`gate.rs:213` 是 `ArtifactKey` 输入）。选择结果只写 `seed_profile/` 与 `sel_*.json`；`accepted.json` 仍是"本轮实际物化的 name 列表"的投影。
 - **`seed_profile/` 可整体删除**：纯派生状态，重建成本 = 一次测量。
 - **物化前冒烟**（S5）是唯一的破坏性动作的护栏；冒烟失败 → 保留压缩前的 corpus 原样（与 `compact_corpus` 现有语义一致：失败不破坏）。
@@ -323,7 +323,7 @@ select_sites(sets: [(sha1, sites, bytes, run_ms)], cap_units) -> Selection
 3. **不建 `seed_pool/` CAS / `index.jsonl` / 淘汰台账 / `policy.json`**。那是"成熟策略层"，本里程碑只出 `cap.json` + `sel.json`。
 4. **不做跨二进制/跨解码族复用**。只测 1–3 路；跨族复用是 Phase 2 的验证项，现在承诺它 = 画饼。
 5. **不改 `accepted.json` 形状**（`gate.rs:213` 的 `ArtifactKey` 会全体漂移）。
-6. **不改 `ff-cov/src/profile.rs`**（直接复用 `parse_export`）；本里程碑一个新依赖都不要。
+6. **不改 `faio-cov/src/profile.rs`**（直接复用 `parse_export`）；本里程碑一个新依赖都不要。
 7. **不在 httparse 上追指标**。60 s 上限 1.6%，再压 0.13%——追它等于追噪声。
 8. **不设全局 `cap=2000`**（文档 §2 已证方向相反地错）。
 9. **不做 stepping-stone 配额、稀有度加权、ILP/最大覆盖变体**——都需要独立 A/B，本里程碑一律关掉。
