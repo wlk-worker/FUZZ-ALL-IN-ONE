@@ -539,8 +539,25 @@ fn lock_owner_alive(lock: &std::path::Path) -> bool {
     }
     let comm = std::fs::read_to_string(format!("{proc_dir}/comm")).unwrap_or_default();
     let cmd = std::fs::read_to_string(format!("{proc_dir}/cmdline")).unwrap_or_default();
-    faio_core::process_name::exe_name_is_ours(&comm)
+    if faio_core::process_name::exe_name_is_ours(&comm)
         || faio_core::process_name::cmdline_is_ours(&cmd)
+    {
+        return true;
+    }
+    // **inode 身份兜底**：二进制被改名/做软链后 `comm` 不再是 `faio`，只靠名字会把
+    // 自己活着的锁判成陈旧锁（第二个进程进同一 base → 并发写）。`/proc/<pid>/exe`
+    // 会被内核解析到真实文件，与 `current_exe()` 的 (dev, ino) 比一次即可。
+    // 为什么放兜底而不是替代名字：重新 `cargo build` 后 inode 会变，但 `comm` 仍是
+    // `faio`——两个判据互补。
+    same_executable_as_me(pid).unwrap_or(false)
+}
+
+/// `/proc/<pid>/exe` 与当前进程的可执行文件是否同一个文件（dev+ino）。
+fn same_executable_as_me(pid: u32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let theirs = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    let mine = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some(theirs.dev() == mine.dev() && theirs.ino() == mine.ino())
 }
 
 /// `faio campaign`：多轮驱动器（产品主入口）。
@@ -1625,6 +1642,17 @@ fn preserved_failure_reason(existing: Option<&str>, fallback: String) -> String 
 
 #[cfg(test)]
 mod tests {
+
+    /// 机械护栏：`[[bin]] name` 改了但 `process_name::BINARY_NAMES` 忘了改 →
+    /// 锁的活性判定会把**自己活着的锁**判成陈旧锁（第二个进程进同一 base 并发写）。
+    #[test]
+    fn binary_name_is_registered_in_process_name() {
+        assert!(
+            faio_core::process_name::exe_name_is_ours(env!("CARGO_BIN_NAME")),
+            "process_name::BINARY_NAMES 必须包含实际 bin 名 `{}`（改名时同批改）",
+            env!("CARGO_BIN_NAME")
+        );
+    }
 
     /// 回归（2026-11-24）：`--preset` 必须显式给；不写不再静默按 smoke 跑。
     /// 旧行为（None => smoke 60s/1 片）结构性无法收敛，却看起来像默认配置。

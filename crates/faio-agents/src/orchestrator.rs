@@ -3356,74 +3356,119 @@ pub fn ensure_collision_tolerance(build_sh: &std::path::Path) -> bool {
     true
 }
 
-/// build.sh 是否**已经对 `.build.lock` 持锁**（与名字标记无关）。
+/// build.sh 里已经写着的锁块：`exec <fd>>"…/.build.lock"`（+ 可能的 `flock <fd>`）。
+struct BuildLockHit {
+    /// 该行在脚本里的行号（0-based）。
+    line: usize,
+    fd: String,
+    /// 脚本里写着的锁路径（含 `.build.lock`）。
+    path: String,
+    /// 路径在该行里的字节区间（改写用）。
+    path_start: usize,
+    path_end: usize,
+    /// 同一个 fd 上是否已经有 `flock`。
+    flocked: bool,
+}
+
+/// 从一行里取出 `.build.lock` 的路径与它在行内的字节区间。
 ///
-/// 判据是结构：`exec <fd>>"…/.build.lock"` + **同一个 fd** 上出现 `flock <fd>`。
-///
-/// 为什么不能用名字标记（2026-11-27 改名教训）：标记是写在**磁盘脚本**里的字符串，
-/// 改名后旧 base 的 build.sh 里留着旧标记 → 只认新标记就二次注入 → 两个 `exec 9>`
-/// 指向同一个锁文件（第二次会先关掉旧 fd，锁瞬间释放），并且 mtime 变新会让
-/// `verify_build_artifacts` 判"库比脚本旧" → 白吃一次全量重建。
-///
-/// 为什么**只认后缀 `.build.lock`、不认绝对路径**（2026-11-27 复核发现）：
-/// 把 base 复制/移动到别的目录是"封存原件、拿副本干活"的最自然做法，脚本里那行
-/// `exec 9>"/old/path/…/.build.lock"` 的绝对路径会失效 → 判"没锁" → 二次注入。
-/// 锁的语义是"这个脚本串行化了"，与本机路径无关。
-///
-/// 为什么要求 **fd 一致**：脚本里 `exec 9>"…/.build.lock"` 但 `flock 5` 锁的是别的
-/// 文件时，本目录其实没被保护；只看"出现过 flock"会误判成已锁 → k 路并发互删。
-fn has_build_lock(text: &str) -> bool {
-    let mut opened_fd: Option<String> = None;
-    for line in text.lines() {
+/// 支持引号形态（本项目注入的就是 `exec 9>"<dir>/.build.lock"`）与无引号形态
+/// （`exec 9>${BUILD_DIR}/.build.lock`）。
+fn lock_path_at(line: &str) -> Option<(String, usize, usize)> {
+    let end = line.find(".build.lock")? + ".build.lock".len();
+    if let Some(open) = line[..end].rfind('"') {
+        return Some((line[open + 1..end].to_string(), open + 1, end));
+    }
+    let start = line[..end]
+        .rfind(|c: char| c.is_whitespace() || c == '>' || c == '=' || c == '(')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    Some((line[start..end].to_string(), start, end))
+}
+
+/// 找脚本里第一条生效的锁块（跳过注释行）。
+fn find_build_lock(text: &str) -> Option<BuildLockHit> {
+    let mut hit: Option<BuildLockHit> = None;
+    for (i, line) in text.lines().enumerate() {
         let t = line.trim_start();
         if t.starts_with('#') {
             continue; // 注释掉的注入、以及说明行都不算
         }
-        if opened_fd.is_none() && t.starts_with("exec ") && line.contains(".build.lock") {
-            // `exec 9>"…"` / `exec 9>>"…"` / `exec 9>…`：取 `exec ` 后的连续数字
+        if hit.is_none() && t.starts_with("exec ") && line.contains(".build.lock") {
             let fd: String = t["exec ".len()..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
             if !fd.is_empty() {
-                opened_fd = Some(fd);
+                if let Some((path, path_start, path_end)) = lock_path_at(line) {
+                    hit = Some(BuildLockHit {
+                        line: i,
+                        fd,
+                        path,
+                        path_start,
+                        path_end,
+                        flocked: false,
+                    });
+                }
             }
             continue;
         }
-        if let Some(fd) = &opened_fd {
-            if t.starts_with("flock") && t.split_whitespace().any(|tok| tok == fd.as_str()) {
-                return true;
+        if let Some(h) = &mut hit {
+            if t.starts_with("flock") && t.split_whitespace().any(|tok| tok == h.fd.as_str()) {
+                h.flocked = true;
             }
         }
     }
-    false
+    hit
 }
 
-/// 给 build.sh 注入**目录级 flock**（幂等）。
-///
-/// 为什么必须独立成函数（2026-11-20 评审）：原来这段写在
-/// `ensure_ubsan_flags` 的尾部，而那个函数在"四个标志已齐全"时会**早退**
-/// —— 目标当前生成的 build.sh 恰好齐了 → 早退 → flock 永不注入 → 死代码。
-///
-/// 竞态本身：build.sh 开头 `rm -rf cmake目录` + `rm -f build/*.o`，
-/// k 路 harness 并发跑同一脚本（共享 `<base>/src/build`）→ 互相删对方
-/// 的 CMakeTmp 临时文件与对象 → 报
-///   `clang: error: no such file or directory: .../CMakeTmp/testCXXCompiler.cxx`
-/// → 留下 facts.json / compile_commands.json 残缺的构建 → 覆盖率必挂。
 pub fn ensure_build_lock(build_sh: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read_to_string(build_sh) else {
         return false;
     };
-    /// 写进脚本的人读标记（**不参与幂等判定**，判定见 `has_build_lock`）。
+    /// 写进脚本的人读标记（**不参与幂等判定**，判定见 `find_build_lock`）。
     const MARK: &str = "FAIO_BUILD_LOCK";
-    if has_build_lock(&text) {
-        return false; // 已注入（新脚本、改名前的脚本、复制/移动过的旧 base、用户自己锁的本目录都算）
-    }
     // 锁文件落在脚本自己所在目录（build/），与 $0 无关
     let lock_dir = build_sh
         .parent()
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| ".".to_string());
+    let lock_path = format!("{lock_dir}/.build.lock");
+
+    if let Some(hit) = find_build_lock(&text) {
+        if hit.path == lock_path && hit.flocked {
+            return false; // 已是本目录的锁（新脚本 / 改名前的脚本 / 用户自己锁的本目录）
+        }
+        // **修复而不是跳过**（2026-11-27 复核 blocker）：base 被复制/移动后，脚本里的
+        // 绝对路径指向不存在的目录 → `exec 9>` 失败（`|| true` 吞掉）→ `flock 9` 报
+        // Bad file descriptor → **脚本零锁**。此时若判"已锁"而跳过注入，k 路并发会
+        // 互相删 build 目录。所以这里把路径改写到当前 build 目录、缺 flock 就补一行。
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if hit.path != lock_path {
+            if let Some(l) = lines.get_mut(hit.line) {
+                l.replace_range(hit.path_start..hit.path_end, &lock_path);
+            }
+        }
+        if !hit.flocked {
+            // 用与注入块**同形**的三行（`flock` 独占一行）：判据只看"行首 flock + 同一个 fd"，
+            // 写成单行 `if …; then flock …; fi` 会让判据下次认不出（幂等性破）。
+            let fd = hit.fd.clone();
+            let block = vec![
+                "if command -v flock >/dev/null 2>&1; then".to_string(),
+                format!("  flock -w 1800 {fd} || echo 'WARN: build.sh 等锁超时(1800s)' >&2"),
+                "fi".to_string(),
+            ];
+            for (k, line) in block.into_iter().enumerate() {
+                lines.insert(hit.line + 1 + k, line);
+            }
+        }
+        let _ = std::fs::write(build_sh, lines.join("\n") + "\n");
+        tracing::info!(
+            path = %build_sh.display(),
+            "build.sh 的锁块已修复到当前 build 目录（路径/锁调用与脚本所在目录不一致）"
+        );
+        return true;
+    }
     let mut out = String::with_capacity(text.len() + 400);
     let mut injected = false;
     for line in text.lines() {
@@ -14885,14 +14930,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 复核发现（2026-11-27）：**绝对路径会随 base 复制/移动失效** → 必须按
-    /// `.build.lock` 后缀认，否则"复制 base 再跑"会二次注入并触发全量重建。
+    /// 复核 blocker（2026-11-27）：**base 被复制/移动后，脚本里的旧绝对路径会失效**——
+    /// `exec 9>` 失败（`|| true` 吞掉）→ `flock 9` 报 Bad file descriptor → 脚本零锁。
+    /// 此时必须把路径**改写到当前 build 目录**，而不是判"已锁"跳过。
     #[test]
-    fn moved_base_lock_still_counts_as_locked() {
+    fn moved_base_lock_is_repaired_to_current_dir() {
         let dir = std::env::temp_dir().join(format!("fflock-moved{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let sh = dir.join("build.sh");
-        // 脚本里的路径指向一个已经不存在的旧 base（模拟复制/移动）
         std::fs::write(
             &sh,
             "#!/bin/bash\nset -euo pipefail\n\
@@ -14904,17 +14949,27 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !crate::orchestrator::ensure_build_lock(&sh),
-            "旧路径的锁块也必须被认成已锁（base 被复制/移动过）"
+            crate::orchestrator::ensure_build_lock(&sh),
+            "旧路径必须被修复（否则脚本零锁）"
         );
         let out = std::fs::read_to_string(&sh).unwrap();
-        assert_eq!(out.matches(".build.lock").count(), 1, "{out}");
+        let want = format!("{}/.build.lock", dir.display());
+        assert!(
+            out.contains(&want),
+            "锁路径必须改写到当前 build 目录：\n{out}"
+        );
+        assert!(
+            !out.contains("old-base"),
+            "旧路径必须被替换掉：\n{out}"
+        );
+        // 修好之后必须幂等
+        assert!(!crate::orchestrator::ensure_build_lock(&sh), "修复后应当幂等");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fd 不一致不算锁：`exec 9>….build.lock` 但 `flock 5` 锁的是别的文件。
+    /// fd 不一致：`exec 9>….build.lock` 但 `flock 5` 锁的是别的文件 → 必须补上 fd9 的锁。
     #[test]
-    fn lock_on_another_fd_is_not_our_lock() {
+    fn lock_on_another_fd_is_repaired() {
         let dir = std::env::temp_dir().join(format!("fflock-fd{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let sh = dir.join("build.sh");
@@ -14928,8 +14983,14 @@ mod tests {
         .unwrap();
         assert!(
             crate::orchestrator::ensure_build_lock(&sh),
-            "flock 锁的是 fd5，不是 fd9 → 必须注入"
+            "fd9 上没有 flock → 必须修复"
         );
+        let out = std::fs::read_to_string(&sh).unwrap();
+        assert!(
+            out.contains("flock -w 1800 9"),
+            "必须给 fd9 补一行 flock：\n{out}"
+        );
+        assert!(!crate::orchestrator::ensure_build_lock(&sh), "修复后应当幂等");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
