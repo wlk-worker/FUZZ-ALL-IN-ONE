@@ -469,6 +469,7 @@ impl Tool for CompileHarnessTool {
                 "total": proof.total_symbols,
                 "crate": proof.crate_symbols,
                 "debug_src_refs": proof.debug_str_refs,
+                "nm": proof.nm_symbols,
                 "linked": proof.linked(),
                 "verifiable": proof.total_symbols > 0,
             },
@@ -507,7 +508,7 @@ impl Tool for CompileHarnessTool {
         }
         Ok(format!(
             "编译通过：harness_{id}（sanitizer={sanitizer}，{}ms，sha256={}）\n\
-             链接证明：目标 crate `{}` 的符号 {} 个 / 调试源码引用 {} 条（总符号 {}）\n\
+             链接证明：目标 crate `{}` 在调试信息里出现 {} 次 / 调试源码引用 {} 条（总符号 {}）\n\
              源码已搬到 `{}`，`[[bin]]` 已注册；构建事实已写 `{}`。",
             out.elapsed_ms,
             if sha.is_empty() { "<读取失败>".to_string() } else { sha },
@@ -682,23 +683,29 @@ pub fn dedupe_bin_entries(manifest: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SymbolProof {
     pub crate_name: String,
+    /// `.debug_str` 里 `<crate>::` 的出现次数（**主判据**：只依赖 binutils）。
     pub crate_symbols: usize,
+    /// `.debug_str` 里目标源码路径的出现次数（line-tables=full 时才有）。
     pub debug_str_refs: usize,
+    /// `nm | rustfilt` 得到的 `<crate>::` 符号数（best effort：rustfilt 常常不在 PATH）。
+    pub nm_symbols: usize,
+    /// `nm` 的已定义符号总数：0 说明 nm 读不了这个二进制（非 ELF / 无 binutils）。
     pub total_symbols: usize,
 }
 
 impl SymbolProof {
-    /// 有任一证据就算"链进来了"：rustfilt 缺失时仍能靠调试源码引用判定。
+    /// 有任一证据就算"链进来了"。
     pub fn linked(&self) -> bool {
-        self.crate_symbols > 0 || self.debug_str_refs > 0
+        self.crate_symbols > 0 || self.debug_str_refs > 0 || self.nm_symbols > 0
     }
 
     pub fn render(&self) -> String {
         format!(
-            "crate=`{}` symbols={} debug_src_refs={} total={} linked={}",
+            "crate=`{}` debug_type_refs={} debug_src_refs={} nm_symbols={} total={} linked={}",
             self.crate_name,
             self.crate_symbols,
             self.debug_str_refs,
+            self.nm_symbols,
             self.total_symbols,
             self.linked()
         )
@@ -743,35 +750,58 @@ impl CompileHarnessTool {
             proof.total_symbols = out.stdout.trim().parse().unwrap_or(0);
         }
 
+        // 主判据：`.debug_str` 里的 `<crate>::`。为什么不用 `nm | rustfilt`：
+        // campaign 进程的 PATH 里没有 `~/.cargo/bin`（实测 2026-11-27），rustfilt
+        // 找不到 → 每条 harness 都会被判"没链进来"——那是误伤，比没有证明更糟。
+        // `.debug_str` 由 binutils 直接读，且即使是 `line-tables-only` 也带着
+        // 反混淆后的类型名（实测 real=5 / no-op=0）。
         if !ident.is_empty() {
-            let demangled = self
+            let dbg_types = self
                 .runner
                 .run(&ShellSpec {
                     command: format!(
-                        "nm --defined-only {bin_q} 2>/dev/null | awk '{{print $3}}' | rustfilt | grep -c '{ident}::' || true"
+                        "readelf --string-dump=.debug_str {bin_q} 2>/dev/null | grep -c '{ident}::' || true"
                     ),
                     cwd: cwd.clone(),
                     timeout: PROBE_TIMEOUT,
                 })
                 .await;
-            if let Ok(out) = demangled {
+            if let Ok(out) = dbg_types {
                 proof.crate_symbols = out.stdout.trim().parse().unwrap_or(0);
             }
         }
 
-        let src_root = shell_quote(&self.sb.src_root().join("src"));
+        // 次判据：目标源码路径（`line-tables-only` 下通常为 0，不能当唯一判据）。
+        let src_path = shell_quote(&self.sb.src_root().join("src"));
         let dbg = self
             .runner
             .run(&ShellSpec {
                 command: format!(
-                    "readelf --string-dump=.debug_str {bin_q} 2>/dev/null | grep -c '{src_root}' || true"
+                    "readelf --string-dump=.debug_str {bin_q} 2>/dev/null | grep -c '{src_path}' || true"
                 ),
-                cwd,
+                cwd: cwd.clone(),
                 timeout: PROBE_TIMEOUT,
             })
             .await;
         if let Ok(out) = dbg {
             proof.debug_str_refs = out.stdout.trim().parse().unwrap_or(0);
+        }
+
+        // best effort：`nm | rustfilt`（rustfilt 用绝对路径，避免依赖 PATH）。
+        if !ident.is_empty() {
+            let demangled = self
+                .runner
+                .run(&ShellSpec {
+                    command: format!(
+                        "RF=\"$HOME/.cargo/bin/rustfilt\"; command -v \"$RF\" >/dev/null 2>&1 && nm --defined-only {bin_q} 2>/dev/null | awk '{{print $3}}' | \"$RF\" | grep -c '{ident}::' || true"
+                    ),
+                    cwd,
+                    timeout: PROBE_TIMEOUT,
+                })
+                .await;
+            if let Ok(out) = demangled {
+                proof.nm_symbols = out.stdout.trim().parse().unwrap_or(0);
+            }
         }
         proof
     }
@@ -2106,6 +2136,11 @@ mod build_facts_tests {
             crate_symbols: 3,
             ..SymbolProof::default()
         };
+        let by_nm = SymbolProof {
+            nm_symbols: 2,
+            ..SymbolProof::default()
+        };
+        assert!(by_nm.linked());
         assert!(by_syms.linked());
         // rustfilt 缺失时，调试源码引用仍然算证据
         let by_dbg = SymbolProof {

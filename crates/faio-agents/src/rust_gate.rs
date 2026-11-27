@@ -7,8 +7,10 @@
 //! 1. **不消费输入**：body 根本没读 `Unstructured`，跑多久都碰不到目标代码；
 //! 2. **伪造状态**：`mem::zeroed` / `mem::uninitialized` / `MaybeUninit::uninit` /
 //!    `from_raw_parts` / `assume_init` 造出库对象或切片，绕过库的构造/解码路径；
-//! 3. **空指针伪造**：`null_mut()` / `null()` 直接当引用/切片用；
-//! 4. **transmute 进库类型**：把字节硬解释成目标 crate 的公开类型。
+//! 3. **transmute 进库类型**：把字节硬解释成目标 crate 的公开类型。
+//!
+//! **不判空指针**：`p.as_ptr().is_null()` 是合法 oracle 断言（2026-11-27 实测误伤过一次），
+//! 而真正的空指针解引用会直接崩，smoke/证据链会抓到——不需要源码门。
 //!
 //! 判定在**去注释/去字符串**后的源码上做（防注释绕过），且只对 body 形态生效：
 //! 旧形态（自己写 `fuzz_target!`）没有统一入口函数，判据不成立（gate 另有形态门）。
@@ -61,12 +63,6 @@ const FABRICATION: [(&str, &str); 5] = [
     ),
 ];
 
-/// 空指针当引用/切片用。
-const NULL_PTR: [(&str, &str); 2] = [
-    ("null_mut(", "把 `null_mut()` 当引用/切片用"),
-    ("null(", "把 `null()` 当引用/切片用"),
-];
-
 const FIX_FABRICATED: &str = "用目标库自己的构造/解码入口（`new` / `try_from` / `decode` / `from_*`）\
                               造对象；不要用零值内存、未初始化内存或 transmute 绕过库入口";
 
@@ -108,15 +104,6 @@ pub fn fake_harness_violation_with_types(
                 format!("fabricated_state:{needle}"),
                 what,
                 FIX_FABRICATED,
-            ));
-        }
-    }
-    for (needle, what) in NULL_PTR {
-        if stripped.contains(needle) {
-            return Some(Violation::new(
-                format!("null_pointer:{needle}"),
-                what,
-                "不要用空指针冒充引用/切片：要么走库的构造入口，要么让 harness 直接返回",
             ));
         }
     }
@@ -326,11 +313,14 @@ mod tests {
         assert!(v.fix.contains("new") || v.fix.contains("try_from"));
     }
 
+    /// 回归（2026-11-27 实测误伤）：合法 oracle 里的 `as_ptr().is_null()` 不是伪造。
+    /// 真实 harness_0004 用了它，被"空指针"规则整条拒掉——误伤比放过贵，规则已删。
     #[test]
-    fn null_pointer_is_rejected() {
-        let text = body("    let p: *mut u8 = std::ptr::null_mut();\n    let _ = u.len();\n    let _ = p;");
-        let v = fake_harness_violation(&text).expect("空指针必须被拒");
-        assert!(v.judge.starts_with("null_pointer"), "{}", v.judge);
+    fn null_pointer_check_in_oracle_is_allowed() {
+        let text = body(
+            "    let n = u.arbitrary::<u8>().unwrap();\n    let v = arrayvec::ArrayVec::<u8, 8>::new();\n    assert!(!v.as_ptr().is_null(), \"ORACLE:Invariant: as_ptr 非空\");\n    let _ = n;",
+        );
+        assert!(fake_harness_violation(&text).is_none(), "{text}");
     }
 
     #[test]
