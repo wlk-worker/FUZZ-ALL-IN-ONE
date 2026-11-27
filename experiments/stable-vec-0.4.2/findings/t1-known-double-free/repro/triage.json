@@ -1,9 +1,0 @@
-{
-  "anchor": "==17478==ERROR: AddressSanitizer: attempting double-free on 0x7a8bb80e0070 in thread T0:",
-  "crate_frame": null,
-  "doc_mismatch": false,
-  "harness_id": "0001",
-  "repro_command": "/home/wlk/runs/t1-stable-vec/r1/fuzzers/fuzzer_0001/harness_0001 /home/wlk/runs/t1-stable-vec/r1/fuzzers/fuzzer_0001/crashes/crash-c930f3c140e521ca77edf67da119f9368e99b60a",
-  "table_sha": "7a534c94d1e8652fdde5512c6cac331972f5830c88d750c7339f65b6e855b32a",
-  "verdict": "candidate"
-}
