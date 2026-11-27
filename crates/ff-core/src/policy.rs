@@ -61,6 +61,21 @@ pub struct LaneSample {
     /// 本片实测峰值 RSS（KB），下一轮 fork 调速器的输入。
     #[serde(default)]
     pub peak_rss_kb: u64,
+    /// 子进程 stderr 实际写出字节（有界捕获的账本；0 = 旧数据/未捕获）。
+    #[serde(default)]
+    pub stderr_bytes_total: u64,
+    /// 落盘保留的 stderr 字节（head+marker+tail）。
+    #[serde(default)]
+    pub stderr_bytes_kept: u64,
+    /// 洪泛分类：none/repeat_storm/burst/slow_leak。空串 = 旧数据。
+    #[serde(default)]
+    pub stderr_flood: String,
+    /// 本次日志被截断到"指标不可信"：下游**不许**把 execs=0 当真。
+    #[serde(default)]
+    pub metrics_degraded: bool,
+    /// 本次生效的单文件上限（审计"为什么截在这"）。
+    #[serde(default)]
+    pub stderr_cap_effective: u64,
 }
 
 
@@ -434,6 +449,11 @@ mod tests {
             binary_sha: String::new(),
             fork: 1,
             peak_rss_kb: 0,
+            stderr_bytes_total: 0,
+            stderr_bytes_kept: 0,
+            stderr_flood: String::new(),
+            metrics_degraded: false,
+            stderr_cap_effective: 0,
         }
     }
 
@@ -453,6 +473,11 @@ mod tests {
             binary_sha: String::new(),
             fork: 1,
             peak_rss_kb: 0,
+            stderr_bytes_total: 0,
+            stderr_bytes_kept: 0,
+            stderr_flood: String::new(),
+            metrics_degraded: false,
+            stderr_cap_effective: 0,
         };
         // 实测：global 3,475 exec/s、60s 拿到 3,074 边；sp-0001 464 exec/s；
         // sp-0002 0 execs（LSan 在回放阶段就杀进程）
@@ -498,6 +523,11 @@ mod tests {
             binary_sha: String::new(),
             fork: 1,
             peak_rss_kb: 0,
+            stderr_bytes_total: 0,
+            stderr_bytes_kept: 0,
+            stderr_flood: String::new(),
+            metrics_degraded: false,
+            stderr_cap_effective: 0,
         };
         let samples = vec![
             mk(global.clone(), 600_000, 3_000, 0),
@@ -667,6 +697,11 @@ mod acceptance_fixes_fairness {
             binary_sha: String::new(),
             fork: 1,
             peak_rss_kb: 0,
+            stderr_bytes_total: 0,
+            stderr_bytes_kept: 0,
+            stderr_flood: String::new(),
+            metrics_degraded: false,
+            stderr_cap_effective: 0,
         }
     }
 

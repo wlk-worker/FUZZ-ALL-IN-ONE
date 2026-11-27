@@ -978,6 +978,7 @@ mod tests {
                 kind: ProcessKind::Exited(0),
                 duration: Duration::ZERO,
                 stderr_tail: String::new(),
+                log_stats: None,
             })
         }
         async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FuzzForgeError> {

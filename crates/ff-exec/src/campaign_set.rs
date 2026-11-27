@@ -574,6 +574,8 @@ pub fn snapshot_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
 pub async fn run_campaign_set(
     specs: Vec<CampaignSpec>,
 ) -> Result<Vec<CampaignOutcome>, FuzzForgeError> {
+    // 新的 campaign：重置跨文件共享的日志轮预算（同一进程内可能跑多轮）。
+    crate::logsink::reset_round_budget();
     if specs.is_empty() {
         return Err(FuzzForgeError::config("campaign 集合不能为空"));
     }
@@ -1990,6 +1992,27 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
                 // 远小于 slice_duration，用计划值会把"出洞多、崩得多、早退多"的槽
                 // 的边际率系统性低估。
                 elapsed_real_secs: slice_spent.as_secs(),
+                stderr_bytes_total: out
+                    .log_stats
+                    .as_ref()
+                    .map(|l| l.bytes_total)
+                    .unwrap_or(0),
+                stderr_bytes_kept: out.log_stats.as_ref().map(|l| l.bytes_kept).unwrap_or(0),
+                stderr_flood: out
+                    .log_stats
+                    .as_ref()
+                    .map(|l| l.flood.clone())
+                    .unwrap_or_default(),
+                metrics_degraded: out
+                    .log_stats
+                    .as_ref()
+                    .map(|l| l.metrics_degraded)
+                    .unwrap_or(false),
+                stderr_cap_effective: out
+                    .log_stats
+                    .as_ref()
+                    .map(|l| l.cap_effective)
+                    .unwrap_or(0),
                 binary_sha: spec.identity.clone(),
                 fork: eff_fork,
                 peak_rss_kb,

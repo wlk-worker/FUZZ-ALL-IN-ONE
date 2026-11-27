@@ -601,7 +601,10 @@ async fn archive_symbols(
             timeout: std::time::Duration::from_secs(180),
         };
         if let Ok(o) = runner.run(&spec).await {
-            // 机器解析：必须用全量输出（`render()` 只给模型看 225 行）。
+            // 机器解析：必须用全量输出；截断时按"取不到"处理（宁可跳过，不可误判）。
+            if o.is_truncated() {
+                continue;
+            }
             out.extend(crate::link_gate::parse_archive_symbols(o.stdout_raw()));
         }
     }
@@ -623,6 +626,10 @@ async fn binary_symbols(
         timeout: std::time::Duration::from_secs(180),
     };
     let o = runner.run(&spec).await.ok()?;
+    // 机器解析必须 fail-closed：截断的符号表会把门禁引导到"目标库没有符号"。
+    if o.is_truncated() {
+        return None;
+    }
     let mut out = std::collections::BTreeSet::new();
     // 机器解析：二进制符号流有 5 万+ 行，绝不能走展示用截断。
     for line in o.stdout_raw().lines() {

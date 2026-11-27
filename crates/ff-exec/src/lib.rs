@@ -36,6 +36,7 @@
 pub mod campaign_set;
 pub mod corpus;
 pub mod executor;
+pub mod logsink;
 pub mod mirror;
 pub mod process;
 pub mod tail;

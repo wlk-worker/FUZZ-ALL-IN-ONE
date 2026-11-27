@@ -36,16 +36,8 @@ impl CommandRunner for TokioRunner {
 
         let mut stdout_pipe = child.stdout.take().ok_or("stdout 管道缺失")?;
         let mut stderr_pipe = child.stderr.take().ok_or("stderr 管道缺失")?;
-        let out_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            let _ = stdout_pipe.read_to_string(&mut buf).await;
-            buf
-        });
-        let err_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            let _ = stderr_pipe.read_to_string(&mut buf).await;
-            buf
-        });
+        let out_task = tokio::spawn(async move { read_capped(stdout_pipe).await });
+        let err_task = tokio::spawn(async move { read_capped(stderr_pipe).await });
 
         let waited = tokio::time::timeout(spec.timeout, child.wait()).await;
         let (status, timed_out) = match waited {
@@ -83,13 +75,13 @@ impl CommandRunner for TokioRunner {
 
         // 读取兜底：即使有孤儿进程仍持有管道，也不能无限等（超时场景专用）。
         let grace = std::time::Duration::from_secs(5);
-        let stdout = match tokio::time::timeout(grace, out_task).await {
+        let (stdout, out_trunc) = match tokio::time::timeout(grace, out_task).await {
             Ok(v) => v.unwrap_or_default(),
-            Err(_) => String::new(),
+            Err(_) => (String::new(), false),
         };
-        let stderr = match tokio::time::timeout(grace, err_task).await {
+        let (stderr, err_trunc) = match tokio::time::timeout(grace, err_task).await {
             Ok(v) => v.unwrap_or_default(),
-            Err(_) => String::new(),
+            Err(_) => (String::new(), false),
         };
 
         Ok(ShellOutput {
@@ -98,6 +90,7 @@ impl CommandRunner for TokioRunner {
             stderr,
             timed_out,
             elapsed_ms: started.elapsed().as_millis(),
+            truncated: out_trunc || err_trunc,
         })
     }
 }
@@ -105,6 +98,43 @@ impl CommandRunner for TokioRunner {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn read_capped_keeps_head_and_tail_aligned() {
+        use tokio::io::AsyncWriteExt;
+        // 10 MiB 行式输出：头 4 MiB + 尾 4 MiB，接缝必须在行边界。
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            for i in 0..200_000u32 {
+                let _ = tx
+                    .write_all(format!("line {i} 0123456789abcdef\n").as_bytes())
+                    .await;
+            }
+            let _ = tx.shutdown().await;
+        });
+        let (text, truncated) = read_capped(rx).await;
+        writer.await.unwrap();
+        assert!(truncated, "10MiB 必须触发截断");
+        assert!(text.contains("output truncated"), "{text}");
+        assert!(text.starts_with("line 0"), "头部必须保留: {}", &text[..40.min(text.len())]);
+        assert!(text.contains("line 199999"), "尾部必须保留");
+        // 标记行前后的接缝不能是半行
+        assert!(!text.contains("\nline 199999 0123456789abcdef[ff-runner"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn read_capped_small_output_is_verbatim() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(8 * 1024);
+        let writer = tokio::spawn(async move {
+            let _ = tx.write_all(b"hello\nworld\n").await;
+            let _ = tx.shutdown().await;
+        });
+        let (text, truncated) = read_capped(rx).await;
+        writer.await.unwrap();
+        assert!(!truncated);
+        assert_eq!(text, "hello\nworld\n");
+    }
+
     use super::*;
     use std::time::Duration;
 
@@ -135,4 +165,58 @@ mod tests {
         assert!(!alive, "孙进程 {pid} 在组杀后仍存活");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 有界读取：保留前 `READ_CAP` 字节，其余**继续排空但丢弃**。
+///
+/// 2026-11-27 事故：目标库每包打印 `Warning:`，无界 `read_to_string` 会把 43 GB
+/// 读进内存。命令输出的诊断价值集中在**开头**（编译错误、首个失败），所以保头。
+const READ_CAP: usize = 8 * 1024 * 1024;
+
+async fn read_capped<R: AsyncReadExt + Unpin>(mut pipe: R) -> (String, bool) {
+    // **头 + 尾双端保留**：编译错误在开头，libFuzzer 的 `stat::` 汇总在末尾。
+    // 只保头会把"日志洪泛"误判成"harness 没有最终统计"（gate 的 stats_present=false）。
+    let half = READ_CAP / 2;
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut dropped: u64 = 0;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = half.saturating_sub(head.len());
+                let take = room.min(n);
+                head.extend_from_slice(&chunk[..take]);
+                let rest = &chunk[take..n];
+                if !rest.is_empty() {
+                    dropped += rest.len() as u64;
+                    tail.extend_from_slice(rest);
+                    if tail.len() > half {
+                        let cut = tail.len() - half;
+                        tail.drain(..cut);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if dropped == 0 {
+        return (String::from_utf8_lossy(&head).into_owned(), false);
+    }
+    // **接缝行对齐**：头部回退到最后一个完整行、尾部前进到下一个完整行。
+    // 半行帧（例如被腰斩的 `#0 0x… in foo /src/harness_000`）会污染
+    // `asan_user_frames` 的归属判断。
+    if let Some(pos) = head.iter().rposition(|b| *b == b'\n') {
+        head.truncate(pos + 1);
+    }
+    if let Some(pos) = tail.iter().position(|b| *b == b'\n') {
+        tail.drain(..=pos);
+    }
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    text.push_str(&format!(
+        "\n[ff-runner: output truncated, kept first {half} + last {half} bytes, dropped {dropped} bytes]\n"
+    ));
+    text.push_str(&String::from_utf8_lossy(&tail));
+    (text, true)
 }

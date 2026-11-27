@@ -1262,6 +1262,7 @@ mod tests {
                 stderr,
                 timed_out: false,
                 elapsed_ms: 1,
+                truncated: false,
             })
         }
     }

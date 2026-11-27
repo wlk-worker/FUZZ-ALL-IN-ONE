@@ -44,6 +44,9 @@ pub struct ShellOutput {
     pub stderr: String,
     pub timed_out: bool,
     pub elapsed_ms: u128,
+    /// 输出被读取端截断（runner 的有界读）。机器解析方（nm 等）必须据此 fail-closed，
+    /// 不能把半份符号表当成"目标库没有符号"。
+    pub truncated: bool,
 }
 
 impl ShellOutput {
@@ -83,6 +86,11 @@ impl ShellOutput {
     /// `no_reachable_symbol`，整轮 4/4 被拒。**解析管道绝不能复用展示用截断。**
     pub fn stdout_raw(&self) -> &str {
         self.stdout.as_str()
+    }
+
+    /// 机器解析方必须先查这个：true 时 `stdout_raw()` 不是全量。
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
     }
 
     /// **机器解析专用**：完整 stderr。
@@ -1287,6 +1295,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
             stderr: "boom".into(),
             timed_out: false,
             elapsed_ms: 3,
+            truncated: false,
         };
         let s = o.render();
         assert!(s.starts_with("[FAILED exit=2]"), "{s}");
@@ -1296,6 +1305,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
             stderr: String::new(),
             timed_out: false,
             elapsed_ms: 1,
+            truncated: false,
         };
         assert!(ok.render().starts_with("[exit=0]"), "{}", ok.render());
     }
@@ -1352,6 +1362,7 @@ mod tests {
                 stderr: String::new(),
                 timed_out: false,
                 elapsed_ms: 3,
+                truncated: false,
             })
         }
     }
@@ -1496,6 +1507,7 @@ mod tests {
                 stderr: String::new(),
                 timed_out: false,
                 elapsed_ms: 1,
+                truncated: false,
             })
         }
     }

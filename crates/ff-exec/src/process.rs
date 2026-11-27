@@ -18,6 +18,8 @@
 //!
 //! 结果类型固定为 [`ff_core::ProcessKind::TimedOut`]，即使进程随后是被信号杀死的。
 
+use ff_core::logbudget::{LogCaps, LogStats};
+use crate::logsink::LogSink;
 use crate::tail::read_tail;
 use ff_core::{CommandSpec, FuzzForgeError, ProcessKind, ProcessOutcome};
 use std::path::Path;
@@ -58,9 +60,17 @@ pub async fn run_command(
         command.env(key, value);
     }
 
+    // **有界日志捕获**（2026-11-27 事故）：`FF_LOG_CAP=0` 时退回旧的直接落文件；
+    // 默认走管道 + 排空线程，把落盘量钉在 LogCaps 内。见 `logsink` 模块文档。
+    let caps = LogCaps::from_env();
+    let mut sinks: Vec<LogSink> = Vec::new();
     match stdout {
         Some(path) => {
-            command.stdout(open_sink(path)?);
+            if caps.enabled {
+                command.stdout(Stdio::piped());
+            } else {
+                command.stdout(open_sink(path)?);
+            }
         }
         None => {
             command.stdout(Stdio::null());
@@ -68,7 +78,11 @@ pub async fn run_command(
     }
     match stderr {
         Some(path) => {
-            command.stderr(open_sink(path)?);
+            if caps.enabled {
+                command.stderr(Stdio::piped());
+            } else {
+                command.stderr(open_sink(path)?);
+            }
         }
         None => {
             command.stderr(Stdio::null());
@@ -96,9 +110,37 @@ pub async fn run_command(
                 kind: ProcessKind::SpawnFailed,
                 duration: started.elapsed(),
                 stderr_tail: format!("spawn `{}` 失败: {error}{cwd_hint}", spec.program),
+                log_stats: None,
             });
         }
     };
+
+    // **spawn 之后立刻接管管道**：排空线程必须在 wait 之前开始，否则子进程写满
+    // 64KiB 管道就会阻塞（表现为假超时）。
+    if caps.enabled {
+        if let (Some(path), Some(pipe)) = (stdout, child.stdout.take()) {
+            match pipe_to_file(pipe) {
+                Some(file) => sinks.push(LogSink::attach(file, path.to_path_buf(), caps.clone())),
+                // dup 失败（EMFILE 等）：不能静默退化成"无日志运行"——子进程会因
+                // SIGPIPE 死在首写，看起来像目标崩溃。返回 Infra 错误更诚实。
+                None => {
+                    return Err(FuzzForgeError::Process(
+                        "日志管道 dup 失败（EMFILE？）：无法建立有界日志捕获".to_string(),
+                    ))
+                }
+            }
+        }
+        if let (Some(path), Some(pipe)) = (stderr, child.stderr.take()) {
+            match pipe_to_file(pipe) {
+                Some(file) => sinks.push(LogSink::attach(file, path.to_path_buf(), caps.clone())),
+                None => {
+                    return Err(FuzzForgeError::Process(
+                        "日志管道 dup 失败（EMFILE？）：无法建立有界日志捕获".to_string(),
+                    ))
+                }
+            }
+        }
+    }
 
     // 先拿到 pid：spawn 之后、wait 之前有效，超时回收进程组要用它。
     let pid = child.id();
@@ -123,6 +165,17 @@ pub async fn run_command(
         }
     };
 
+    // **先记真实耗时**：finish 最多等 2×TERM_GRACE（10s），把它算进 fuzz 时长
+    // 会让 exec/s 被系统性低估（ETR/方向判定跟着偏"没产出"）。
+    let elapsed = started.elapsed();
+    // 再收尾排空线程（有界等待）；必须等 head/tail 都落盘再读尾窗。
+    let mut log_stats: Option<LogStats> = None;
+    for sink in sinks {
+        let stats = sink.finish(TERM_GRACE);
+        // stderr 是最后一个 sink（push 顺序固定），它的账本最有用。
+        log_stats = Some(stats);
+    }
+
     let stderr_tail = match stderr {
         Some(path) => match read_tail(path, STDERR_TAIL_LIMIT) {
             Ok(text) => text,
@@ -133,9 +186,37 @@ pub async fn run_command(
 
     Ok(ProcessOutcome {
         kind,
-        duration: started.elapsed(),
+        duration: elapsed,
         stderr_tail,
+        log_stats,
     })
+}
+
+/// 把 tokio 的 child pipe 转成可阻塞读的 `File`（排空线程用阻塞 read）。
+///
+/// tokio 的 `ChildStdout` 只实现 `AsyncRead`；这里取走裸 fd 再包成 `std::fs::File`，
+/// 让排空线程保持"阻塞但不回压"的简单模型（不需要 tokio runtime）。
+#[cfg(unix)]
+fn pipe_to_file<P: std::os::unix::io::AsRawFd>(pipe: P) -> Option<std::fs::File> {
+    use std::os::unix::io::FromRawFd;
+    // tokio 的 ChildStd* 只实现 `AsRawFd`（不是 `IntoRawFd`）：dup 一份再让原对象
+    // drop 掉自己的 fd，排空线程持有 dup 出来的独立副本。
+    let fd = unsafe { libc::dup(pipe.as_raw_fd()) };
+    drop(pipe);
+    if fd < 0 {
+        return None;
+    }
+    // **必须清掉 O_NONBLOCK**：tokio 把子进程的 stdout/stderr 设成非阻塞，阻塞线程
+    // 用 `File::read` 读会立刻得到 EAGAIN —— 排空线程会误以为 EOF 直接退出，
+    // 读端一关子进程下一次写就吃 SIGPIPE（实测：`sh -c 'echo x'` → Signaled(13)）。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    // SAFETY: fd 是刚 dup 出来的独立副本，`File` 独占它的生命周期。
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// 打开（或创建）一个追加写文件并包装成子进程的 stdio。
@@ -421,5 +502,37 @@ mod tests {
         // 格式: pid (comm) state ...，comm 里可能带空格和括号，所以从最后一个 ')' 之后取。
         let close = text.rfind(')')?;
         text[close + 1..].trim_start().chars().next()
+    }
+}
+
+#[cfg(test)]
+mod log_pipe_tests {
+    use super::*;
+    use ff_core::CommandSpec;
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ff-pipe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn small_child_output_is_captured_through_pipes() {
+        let dir = tmpdir("small");
+        let out = dir.join("o.log");
+        let err = dir.join("e.log");
+        let spec = CommandSpec::new("sh", &dir)
+            .arg("-c")
+            .arg("echo hello-out; echo hello-err >&2; exit 0");
+        let outcome = run_command(&spec, Some(&out), Some(&err)).await.unwrap();
+        assert!(outcome.success(), "{:?}", outcome.kind);
+        assert!(
+            std::fs::read_to_string(&err).unwrap().contains("hello-err"),
+            "stderr 必须被捕获: {:?}",
+            std::fs::read_to_string(&err)
+        );
+        assert!(std::fs::read_to_string(&out).unwrap().contains("hello-out"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

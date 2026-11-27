@@ -44,6 +44,7 @@ impl CommandRunner for BashRunner {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
                 timed_out: false,
                 elapsed_ms: started.elapsed().as_millis(),
+                truncated: false,
             }),
             Ok(Err(e)) => Err(format!("wait 失败: {e}")),
             Err(_) => Ok(ShellOutput {

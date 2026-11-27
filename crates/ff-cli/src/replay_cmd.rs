@@ -239,9 +239,14 @@ async fn capture(
         .await
         .map_err(|error| format!("执行 {program} 失败：{error}"));
     let stdout = read_capped_str(&stdout_path, CAPTURE_LIMIT).unwrap_or_default();
-    let stderr = read_capped_str(&stderr_path, CAPTURE_LIMIT).unwrap_or_default();
+    let mut stderr = read_capped_str(&stderr_path, CAPTURE_LIMIT).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     let outcome = outcome?;
+    if stderr.is_empty() {
+        // 进程根本没起来（SpawnFailed）时 stderr 文件是空的：把 outcome 的诊断带上，
+        // 否则调用方只看到一句"失败："，无从定位（2026-11-27 调试 replay 测试）。
+        stderr = outcome.stderr_tail.clone();
+    }
     Ok(Captured {
         success: outcome.success(),
         timed_out: outcome.timed_out(),

@@ -8,6 +8,9 @@ pub struct ProcessOutcome {
     pub kind: ProcessKind,
     pub duration: Duration,
     pub stderr_tail: String,
+    /// 有界日志捕获的账本（`FF_LOG_CAP=0` 或 stdio 为 None 时是 None）。
+    #[serde(default)]
+    pub log_stats: Option<crate::logbudget::LogStats>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -15038,6 +15038,7 @@ mod tests {
                 stderr: String::new(),
                 timed_out: false,
                 elapsed_ms: 5,
+                truncated: false,
             })
         }
     }

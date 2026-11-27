@@ -479,6 +479,7 @@ impl FuzzExecutor for FakeFuzzExecutor {
             kind,
             duration: Duration::from_millis(1),
             stderr_tail,
+            log_stats: None,
         };
         async move { Ok(outcome) }
     }
