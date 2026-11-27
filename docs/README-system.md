@@ -4,11 +4,13 @@
 >
 > **证据约定**：所有关键结论后面都带 `文件路径:行号`（行号对应当前工作树）。凡是我没有读到直接证据的地方，一律标注 **未验证**，不做推断。
 >
+> **快照声明（2026-11-27）**：本文写于 2026-11-25，是当时的源码级快照。此后代码新增了日志写端上限（`ff-core::logbudget` / `ff-exec::logsink`）、构建失败回炉、Builder 早验证/预算检查点、机器解析 fail-closed 等机制；规模也从 75,588 行增长到 **93,412 行（121 个文件）**。**最新的项目总览见 `docs/PROJECT-OVERVIEW.md`**；本文未逐节重写，涉及具体实现时以当前工作树为准。
+>
 > **与根 `README.md` 的关系**：根目录 `README.md` 只有 121 行，偏"项目简介"；本文是重建写的系统文档，放在 `docs/README-system.md`，**没有改动根 `README.md`**。
 >
 > **本次实际读过的源码**（其余标为未读，见 §8）：`Cargo.toml`、8 个 `crates/*/Cargo.toml`、8 个 `crates/*/src/lib.rs`、`ff-cli/src/main.rs`、`ff-cli/src/campaign_driver.rs`（前 1440 行 + 点查）、`ff-cli/src/campaign_runner.rs`、`ff-cli/src/coverage_cmd.rs`（覆盖率主流程段）、`ff-cli/src/coverage_c.rs`（compile_commands 段 + 回放脚本段）、`ff-cli/src/triage_cmd.rs`（输出段）、`ff-cli/src/findings_cmd.rs`（点查）、`ff-cli/src/findings_report.rs`（点查）、`ff-exec/src/campaign_set.rs`（1–720、960–1700、1780–1850）、`ff-exec/src/executor.rs`（点查）、`ff-exec/src/lib.rs`、`ff-core/src/budget.rs`、`ff-core/src/state.rs`、`ff-agents/src/orchestrator.rs`（点查约 1800 行）、`ff-agents/src/dispatch.rs`、`ff-agents/src/manager.rs`（drive 段）、`ff-agents/src/gate.rs`（89–330、545–615）、`ff-agents/src/seed.rs`（点查）、`ff-agents/src/evolve.rs`（头部 + 点查）、`ff-agents/src/sp_lifecycle.rs`（全文）、`ff-agents/src/environment.rs`（头部）、`ff-agents/src/focus.rs`（头部）、`ff-agents/src/link_resolve.rs`（nm 段）、`ff-agents/src/build_heal.rs`（点查）、`ff-agents/src/c_tool.rs`（140–220）、`ff-llm/src/openai.rs`（25–95）。
 >
-> 规模参考：`find crates -name '*.rs' | xargs wc -l` 合计 **75,588 行**；最大的文件是 `crates/ff-agents/src/orchestrator.rs`（15,763 行）、`crates/ff-cli/src/campaign_driver.rs`（4,317 行）、`crates/ff-agents/src/evolve.rs`（3,129 行）。
+> 规模参考：`find crates -name '*.rs' | xargs wc -l` （写本文时）合计 **75,588 行**；**当前（2026-11-27）为 93,412 行 / 121 个文件**。最大的文件是 `crates/ff-agents/src/orchestrator.rs`（写本文时 15,763 行，当前 18,898 行）、`crates/ff-cli/src/campaign_driver.rs`（4,317 → 5,382 行）、`crates/ff-agents/src/evolve.rs`（3,129 → 3,318 行）。
 
 ---
 
@@ -58,7 +60,7 @@ ff-testkit ──> ff-core + ff-store + ff-exec + ff-cov + ff-llm（确定性替
 
 | 模块 | 文件 | 一句话职责（含入口行） |
 |---|---|---|
-| `orchestrator` | `crates/ff-agents/src/orchestrator.rs`（15,763 行） | 一轮的完整编排：阶段机 `Stage`（`:40-81`）、单点判定 `decide_round`（`:273-448`）、RoundDispatcher（`:1017`）、`run_round`（`:5106`）、K 路 campaign-set（`:10011`）、双层预算执行（`:9892-10009`）。 |
+| `orchestrator` | `crates/ff-agents/src/orchestrator.rs`（写本文时 15,763 行 / 当前 18,898 行） | 一轮的完整编排：阶段机 `Stage`（`:40-81`）、单点判定 `decide_round`（`:273-448`）、RoundDispatcher（`:1017`）、`run_round`（`:5106`）、K 路 campaign-set（`:10011`）、双层预算执行（`:9892-10009`）。 |
 | `manager` | `crates/ff-agents/src/manager.rs` | 七阶段循环骨架：读状态→`decide`→执行阶段→落进度，直到 `Done`；`MAX_STEPS_PER_ROUND = 64`（`:35`），入口 `drive`（`:308`）。 |
 | `dispatch` | `crates/ff-agents/src/dispatch.rs` | 确定性判定表 `decide`（`:135`），纯函数、零 I/O、优先级固定（`:1-20`）。 |
 | `session` | `crates/ff-agents/src/session.rs`（2,431 行） | `AgentSession`：独立历史 + function calling + **exit 可被拒绝**（`:1-10`）；token 到 80% 注入紧急提醒、100% 强停（`:9`、`:459`、`:896`）。 |
