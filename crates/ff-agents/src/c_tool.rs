@@ -847,15 +847,26 @@ impl Tool for BuildScriptTool {
             if changed.is_empty() || disabled.len() + changed.len() > crate::build_heal::MAX_DISABLED_BACKENDS
             {
                 // **失败回执要可执行**（2026-11-27）：脚本不完整也可以调用本工具，
-                // 失败只代表这一版没跑通，不作为最终判定；回执给"最后阶段 + 输出尾部"。
-                let rendered = attempt.render();
-                let stage = crate::build_heal::last_stage_marker(&rendered)
+                // 失败只代表这一版没跑通，不作为最终判定；回执给"最后阶段 + 首个错误行 + 真尾部"。
+                //
+                // **必须用 raw**（2026-11-27 复核）：`render()` 对 stdout/stderr 各截到**前**
+                // 225 行，拿它取"尾部"等于取开头的 configure 寒暄 —— 正好把这次要修的
+                // "模型没读到失败原因"原样保留。
+                let raw = format!(
+                    "{}\n{}",
+                    attempt.stdout_raw(),
+                    attempt.stderr_raw()
+                );
+                let stage = crate::build_heal::last_stage_marker(&raw)
                     .unwrap_or_else(|| "未报阶段".to_string());
-                let tail = crate::build_heal::tail_lines(&rendered, 40);
+                let first_err = crate::build_heal::first_error_line(&raw)
+                    .unwrap_or_else(|| "（未匹配到 error/No such file 行，见尾部）".to_string());
+                let tail = crate::build_heal::tail_lines(&raw, 60);
                 return Err(ToolError::new(format!(
                     "构建脚本失败（exit={}，最后阶段：{stage}）。\n\
                      脚本不完整也可以调用本工具：失败只代表这一版还没跑通，不作为最终判定。\n\
-                     ---- 输出尾部（最后 40 行）----\n{tail}",
+                     首个错误行：{first_err}\n\
+                     ---- 输出尾部（最后 60 行）----\n{tail}",
                     attempt.status
                 )));
             }

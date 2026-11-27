@@ -5971,6 +5971,10 @@ impl RoundDispatcher {
         // 全函数三个校验点全部硬失败，Builder 再也拿不到修复机会。
         // 注入的唯一目的本来只是让"已成功的产物"新于脚本；没有产物时不成立。
         if !facts.is_file() {
+            // **UBSan 校正必须在首次验证之前**（2026-11-27 复核）：否则第一次跑通的是
+            // 没有 UBSan 的库，`verify_build_artifacts` 硬失败 → build_failed →
+            // driver 重试整轮（白跑一轮）。flock/collision 仍留到成功之后（它们只影响并发/路径）。
+            ensure_ubsan_flags(&script);
             let first = self.run_build_script_healing(&script, 1800).await;
             if first.is_ok() && facts.is_file() {
                 verify_build_artifacts(&self.ctx.src, true, true)?;

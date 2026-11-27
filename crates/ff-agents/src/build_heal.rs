@@ -237,7 +237,7 @@ fn toolchain_env(share_roots: &[PathBuf]) -> Vec<String> {
         }
         if share.join("aclocal").is_dir() {
             let v = format!(
-                "ACLOCAL_PATH={}\"${{ACLOCAL_PATH:+:$ACLOCAL_PATH}}\"",
+                "ACLOCAL_PATH={}",
                 sh_quote(&share.join("aclocal").display().to_string())
             );
             if seen.insert(v.clone()) {
@@ -325,20 +325,19 @@ pub fn env_assignments(build_dir: &Path) -> Vec<String> {
     let inc = deps_include_dirs(build_dir);
     let pc = deps_pkgconfig_dirs(build_dir);
     let mut env = Vec::new();
+    // **这里只赋值，不写 `${X:+:$X}` 追加**（2026-11-27 复核 blocker）：
+    // `build_command` 用 `env -u X ... X=... bash script` 的形态，`-u` 只对
+    // **exec 之后**的进程生效；而 `${X:+:$X}` 是**外层 shell 在 exec `env` 之前**
+    // 展开的——那一刻 X 还是宿主值（conda/系统前缀），于是它被原样拼回赋值里，
+    // `-u` 等于白做，函数文档承诺的"先清空再赋值 = 只认项目自己的依赖"不成立。
+    // 既然 `-u` 已保证起点干净，追加就是多余的；若将来去掉 `-u`，必须改成
+    // `env -u … sh -c 'X=…"${X:+:$X}" exec bash script'` 的形态（变量在子 shell 里才真为空）。
     if !inc.is_empty() {
-        // 追加而不是覆盖：交叉工具链/上游脚本可能已经设了 CPATH。
-        // **`${...}` 必须放在引号外**（2026-11-21 评审 S2）：`sh_quote` 用单引号
-        // 会把 `${CPATH:+...}` 变成字面量，于是"追加"从未生效、原值被整体丢掉。
-        // `env` 是命令参数位置，展开会做 word splitting —— 必须加双引号，
-        // 否则 CPATH 里一旦有空格（路径含空格的源码树）就断成两段（评审 P3）。
-        env.push(format!(
-            "CPATH={}\"${{CPATH:+:$CPATH}}\"",
-            sh_quote(&join_path_list(&inc))
-        ));
+        env.push(format!("CPATH={}", sh_quote(&join_path_list(&inc))));
     }
     if !pc.is_empty() {
         env.push(format!(
-            "PKG_CONFIG_PATH={}\"${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}\"",
+            "PKG_CONFIG_PATH={}",
             sh_quote(&join_path_list(&pc))
         ));
     }
@@ -1361,6 +1360,25 @@ pub fn last_stage_marker(output: &str) -> Option<String> {
     })
 }
 
+/// 输出里第一条"像错误"的行（`error:` / `No such file` / `fatal error` / `***`）。
+///
+/// 失败回执里"首个错误行"比单纯加长尾部更有用：autotools/make 的真错通常在
+/// `make: ***` 上方几行，和尾部 60 行可能相隔很远。取不到就 None，不猜。
+pub fn first_error_line(output: &str) -> Option<String> {
+    const PAT: [&str; 4] = ["error:", "fatal error", "No such file", "*** "];
+    output.lines().find_map(|l| {
+        let t = l.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if PAT.iter().any(|p| t.contains(p)) {
+            Some(t.chars().take(200).collect())
+        } else {
+            None
+        }
+    })
+}
+
 /// 取输出的最后 `n` 行（失败回执用；整段输出塞回模型既贵又淹没有效信息）。
 pub fn tail_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
@@ -1598,10 +1616,13 @@ mod tests {
             "命令行必须以 env KEY=V 开头、以被单引号包住的脚本路径结尾：{cmd}"
         );
         assert!(cmd.starts_with("env "), "有 CPATH 时必须用 env 前缀：{cmd}");
-        assert!(
-            cmd.contains("${CPATH:+:$CPATH}"),
-            "必须追加而不是覆盖已有的 CPATH：{cmd}"
-        );
+        // **不再要求 `${CPATH:+:$CPATH}` 追加**（2026-11-27 复核 blocker）：
+        // 那是外层 shell 在 exec `env` 之前展开的，变量还在宿主值上 → 拼回去，
+        // `-u CPATH` 等于白做。现在是"先 -u 清空、再直接赋值"，断言这个顺序。
+        let u = cmd.find("-u CPATH").expect("必须 -u 清空 CPATH");
+        let assign = cmd.find("CPATH=").expect("必须赋值 CPATH");
+        assert!(u < assign, "`-u CPATH` 必须在赋值之前：{cmd}");
+        assert!(!cmd.contains("${CPATH"), "不许再写 ${{CPATH:+...}} 追加：{cmd}");
         // 没有 deps 前缀时仍然要清宿主污染（2026-11-25）：命令行不再是裸 `bash`，
         // 而是 `env -u <前缀变量>… bash '<脚本>'`。
         let bare = tmpdir("cmd2");
@@ -1824,7 +1845,6 @@ mod tests {
     }
 
     /// 通用化回归：依赖前缀发现不再假定 `deps/*/usr`。
-    #[test]
     #[test]
     fn toolchain_datadir_is_derived_from_unpacked_tool_prefix() {
         // 现场形状：build/deps/tools/root/usr/{bin,share/bison/m4sugar}

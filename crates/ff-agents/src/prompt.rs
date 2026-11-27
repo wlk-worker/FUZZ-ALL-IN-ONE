@@ -668,7 +668,7 @@ mod tests {
             .nth(1)
             .expect("必须有自验证一节");
         assert!(
-            sec.contains("第一版就要跑一次"),
+            sec.contains("第一版就立刻跑一次"),
             "早验证必须写成时序约束（第一版就跑），而不是只写\"必须成功才能退出\": {sec}"
         );
         assert!(sec.contains("只有真跑才会出现"), "{sec}");
@@ -676,22 +676,36 @@ mod tests {
         assert!(!p.contains("必须它返回成功才能退出"), "{p}");
     }
 
+    /// 词边界匹配（大小写不敏感）：`flex` 不该误杀 `flexible`。
+    fn contains_word(hay: &str, needle: &str) -> bool {
+        let h = hay.to_ascii_lowercase();
+        let n = needle.to_ascii_lowercase();
+        let b = h.as_bytes();
+        let mut from = 0;
+        while let Some(pos) = h[from..].find(&n) {
+            let i = from + pos;
+            let before_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+            let after = i + n.len();
+            let after_ok = after >= h.len() || !b[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+            from = i + 1;
+        }
+        false
+    }
+
     #[test]
     fn builder_prompt_names_no_concrete_tool_or_library() {
-        // 铁律：提示词里出现工具名/库名 = 案例总结，不是规则。案例的归宿是诊断或 fixture。
+        // 铁律：提示词里出现具体工具名/库名 = 案例总结，不是规则；案例的归宿是诊断/fixture。
+        // 通用工具链词汇（cmake/meson/autotools/autoconf/automake/pkg-config）**允许**：
+        // 它们是"构建系统类别"，说话时避不开；被禁的是具体到某次事故的工具与目标库。
         let p = builder_prompt_c("demo", "/src");
-        for t in [
-            "bison",
-            "flex",
-            "m4sugar",
-            "aclocal",
-            "autoconf",
-            "automake",
-            "pkg-config",
-            "libpcap",
-            "tcpreplay",
-        ] {
-            assert!(!p.contains(t), "库/工具特例不属于提示词: {t}\n{p}");
+        for t in ["bison", "flex", "m4sugar", "aclocal", "libpcap", "tcpreplay"] {
+            assert!(
+                !contains_word(&p, t),
+                "具体工具/目标库名不属于提示词: {t}\n{p}"
+            );
         }
     }
 
@@ -702,6 +716,8 @@ mod tests {
         for t in ["600000", "600,000", "600 000", "60 万", "60万"] {
             assert!(!p.contains(t), "提示词里不该出现 token 预算数字: {t}");
         }
+        // 裸 `600` 也要锁（很容易作为示例数值写进来）
+        assert!(!contains_word(&p, "600"), "裸 600 也不该出现");
     }
 
     #[test]
@@ -870,10 +886,11 @@ CMakeCache.txt:
 
 # 怎么自验证
 
-**build.sh 的第一版就要跑一次**：只做到「装依赖 / configure / 编一两个 TU」就够，立刻
-`run_and_check_build_script`。早跑不是为了通过判定，是为了暴露只有真跑才会出现的错误
-（工具的数据目录、configure 决策、缺的 `.pc`）：这些读源码看不见，攒到最后就没有第二次机会。
-红不是倒退——它把「环境错」和「脚本写错」分开，此后每一步只修一类。
+**build.sh 的第一版就立刻跑一次 `run_and_check_build_script`**——只做到「装依赖 / configure /
+编 1–2 个 TU」也行（此时不要求可重复跑通、不要求三项产物齐）。早跑的目的不是通过判定，而是让
+**只有真跑才会出现**的错误现在暴露（数据目录、configure 决策、缺的 `.pc`）；这一版红是正常的，
+它把「环境错」和「脚本错」分开，之后每一步只修一类。最终交卷仍须满足上面「硬性产物」全部三项
+且工具返回成功。
 
 写完用 `run_and_check_build_script` 跑一次。它会：
 1. 执行 `build/build.sh`（cwd = 源码根，超时 7200s）；
