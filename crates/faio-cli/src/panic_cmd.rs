@@ -4,21 +4,21 @@
 //! 契约内 panic 会被判成 Candidate（疑似真缺陷）——这是最坏的一类假阳性。
 
 use faio_agents::panic_table::PanicTable;
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::path::Path;
 
-pub fn run(src: &Path, out: &Path) -> Result<(), FuzzForgeError> {
+pub fn run(src: &Path, out: &Path) -> Result<(), FaioError> {
     if !src.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "源码树不存在：{}",
             src.display()
         )));
     }
-    std::fs::create_dir_all(out).map_err(|e| FuzzForgeError::io(out, e))?;
+    std::fs::create_dir_all(out).map_err(|e| FaioError::io(out, e))?;
     let table = PanicTable::scan(src);
     let md = table.render_md();
     let path = out.join("panic_sites.md");
-    std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+    std::fs::write(&path, md.as_bytes()).map_err(|e| FaioError::io(&path, e))?;
     let sha = sha256(md.as_bytes());
     let meta = format!(
         "# panic 表元信息\n\n- 契约站点数（文档承诺 # Panics）：{}\n- 未文档化站点数（不吸收）：{}\n- sha256：{}\n- 来源：`{}`\n",
@@ -28,7 +28,7 @@ pub fn run(src: &Path, out: &Path) -> Result<(), FuzzForgeError> {
         src.display()
     );
     let meta_path = out.join("panic_sites.meta.md");
-    std::fs::write(&meta_path, meta.as_bytes()).map_err(|e| FuzzForgeError::io(&meta_path, e))?;
+    std::fs::write(&meta_path, meta.as_bytes()).map_err(|e| FaioError::io(&meta_path, e))?;
     println!(
         "panic 契约站点 {} 条，未文档化 {} 条 → {}（sha256={sha}）",
         table.len(),

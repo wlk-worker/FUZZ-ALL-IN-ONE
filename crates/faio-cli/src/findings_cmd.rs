@@ -16,7 +16,7 @@ use faio_agents::findings::{
     render_index, sha256_file, UB_PRECONDITION_KIND,
     Finding, FindingReplay, FindingTriage, TriggerInput, ARITHMETIC_EVIDENCE_KIND,
 };
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use faio_store::ledger::crash_signature;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ pub struct FindingsArgs {
     pub injected: bool,
 }
 
-pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
+pub fn run(args: FindingsArgs) -> Result<(), FaioError> {
     let out = &args.out;
     let round_id = out
         .file_name()
@@ -57,7 +57,7 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
         let p = out.join(name);
         if let Ok(md) = std::fs::symlink_metadata(&p) {
             if md.file_type().is_symlink() {
-                return Err(FuzzForgeError::State(format!(
+                return Err(FaioError::State(format!(
                     "证据目录 `{name}` 是符号链接：拒绝在不可信路径上生成 findings"
                 )));
             }
@@ -251,7 +251,7 @@ pub fn run(args: FindingsArgs) -> Result<(), FuzzForgeError> {
     let llm_error = read_round_llm_error(out);
     let index = render_index(out, unclassified, llm_error);
     let md = out.join("findings.md");
-    std::fs::write(&md, index.as_bytes()).map_err(|e| FuzzForgeError::io(&md, e))?;
+    std::fs::write(&md, index.as_bytes()).map_err(|e| FaioError::io(&md, e))?;
 
     println!("{index}");
     println!(
@@ -818,7 +818,7 @@ pub struct DedupeReport {
 ///
 /// replay 命中不进 campaign 的 `crash_reports/`；没有读端时证据等于孤儿。
 /// 这里只产出 `findings/replay_candidates.json`，与 headline 完全隔离。
-pub fn surface_replay_candidates(out: &Path) -> Result<usize, FuzzForgeError> {
+pub fn surface_replay_candidates(out: &Path) -> Result<usize, FaioError> {
     // writer 在 base/replay/triage；campaign 调 findings 时 --out 是 base/rN。
     let mut dir = out.join("replay/triage");
     if !dir.is_dir() {
@@ -859,7 +859,7 @@ pub fn surface_replay_candidates(out: &Path) -> Result<usize, FuzzForgeError> {
         }
     }
     let target = out.join("findings");
-    std::fs::create_dir_all(&target).map_err(|e| FuzzForgeError::io(&target, e))?;
+    std::fs::create_dir_all(&target).map_err(|e| FaioError::io(&target, e))?;
     faio_store::atomic_write_json(&target.join("replay_candidates.json"), &entries)?;
     Ok(entries.len())
 }
@@ -870,7 +870,7 @@ pub fn surface_replay_candidates(out: &Path) -> Result<usize, FuzzForgeError> {
 /// - 只处理 `confirmed` / `confirmed-injected` 且字段完整的记录；
 /// - 排序后保留**第一个**（文件名最小，确定性），重复项改名为 `<id>.json.deduped`；
 /// - 幂等：第二次运行 `removed` 为空。
-pub fn dedupe_confirmed(out: &Path) -> Result<DedupeReport, FuzzForgeError> {
+pub fn dedupe_confirmed(out: &Path) -> Result<DedupeReport, FaioError> {
     let dir = out.join("findings");
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -886,7 +886,7 @@ pub fn dedupe_confirmed(out: &Path) -> Result<DedupeReport, FuzzForgeError> {
     let mut report = DedupeReport::default();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for path in paths {
-        let text = std::fs::read_to_string(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| FaioError::io(&path, e))?;
         let finding: Finding = match serde_json::from_str(&text) {
             Ok(finding) => finding,
             Err(_) => continue,
@@ -901,14 +901,14 @@ pub fn dedupe_confirmed(out: &Path) -> Result<DedupeReport, FuzzForgeError> {
             continue;
         }
         let deduped = path.with_extension("json.deduped");
-        std::fs::rename(&path, &deduped).map_err(|e| FuzzForgeError::io(&path, e))?;
+        std::fs::rename(&path, &deduped).map_err(|e| FaioError::io(&path, e))?;
         report.removed.push(finding.id());
     }
     Ok(report)
 }
 
 /// `faio findings --dedupe` 的入口（main.rs 接线调用这个；保持 out 参数简单）。
-pub fn run_dedupe(out: &Path) -> Result<(), FuzzForgeError> {
+pub fn run_dedupe(out: &Path) -> Result<(), FaioError> {
     let report = dedupe_confirmed(out)?;
     println!(
         "dedupe: examined={} kept={} removed={}",

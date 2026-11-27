@@ -30,7 +30,7 @@ use crate::triage::{triage, CrashEvidence, Replay, Triage};
 use async_trait::async_trait;
 use faio_core::blocker::Blocker;
 use faio_core::budget::BudgetPlan;
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -4986,7 +4986,7 @@ impl RoundDispatcher {
         llm: Arc<dyn ToolLlm>,
         command_runner: Arc<dyn crate::tool::CommandRunner>,
         campaign: Option<Arc<dyn CampaignRunner>>,
-    ) -> Result<Self, FuzzForgeError> {
+    ) -> Result<Self, FaioError> {
         Self::with_language(
             cfg,
             llm,
@@ -5008,7 +5008,7 @@ impl RoundDispatcher {
         campaign: Option<Arc<dyn CampaignRunner>>,
         lang: Arc<dyn faio_core::HarnessShape>,
         tools: Arc<dyn crate::lang::LangToolFactory>,
-    ) -> Result<Self, FuzzForgeError> {
+    ) -> Result<Self, FaioError> {
         let env = Environment::new(&cfg.out);
         env.ensure_layout()?;
         let toolbox =
@@ -6101,7 +6101,7 @@ impl RoundDispatcher {
         Ok(())
     }
 
-    pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FuzzForgeError> {
+    pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FaioError> {
         let started_at = SystemTime::now();
         // 轮级心跳：编译 / smoke / campaign_set 这些“没有 agent 会话”的阶段也必须写，
         // 否则 driver 的 stale 检查会把正常的长阶段误判成卡死（tiff-1 r1 实测 15:25→15:30）。
@@ -6160,7 +6160,7 @@ impl RoundDispatcher {
                 self.ctx.env.root().join("round_verdict.json"),
                 serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
             );
-            return Err(FuzzForgeError::State(e));
+            return Err(FaioError::State(e));
         }
         // 输入/输出分离：本轮输出目录必须从空开始。
         // 若里面已经有上一轮的文件（例如复用同一 out 目录），显式搬到 inputs/prev_guidance，
@@ -14061,19 +14061,19 @@ fn list_harness_ids(dir: &Path) -> Vec<String> {
 ///
 /// 目的不是“教” fuzzer 具体值，而是让追加段在 campaign 开始时就有字节可读；
 /// 否则当前 corpus 最大长度（json-c 实测 58）永远到不了 `data[64..]`。
-fn write_tail_bootstrap(dst: &Path, span: usize) -> Result<usize, FuzzForgeError> {
-    std::fs::create_dir_all(dst).map_err(|e| FuzzForgeError::io(dst, e))?;
+fn write_tail_bootstrap(dst: &Path, span: usize) -> Result<usize, FaioError> {
+    std::fs::create_dir_all(dst).map_err(|e| FaioError::io(dst, e))?;
     let len = span.saturating_add(64);
     let bytes: Vec<u8> = (0..len)
         .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
         .collect();
     let p = dst.join("zz_elite_tail_bootstrap.bin");
-    std::fs::write(&p, &bytes).map_err(|e| FuzzForgeError::io(&p, e))?;
+    std::fs::write(&p, &bytes).map_err(|e| FaioError::io(&p, e))?;
     Ok(len)
 }
 
-fn copy_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
-    std::fs::create_dir_all(dst).map_err(|e| FuzzForgeError::io(dst, e))?;
+fn copy_corpus(src: &Path, dst: &Path) -> Result<u64, FaioError> {
+    std::fs::create_dir_all(dst).map_err(|e| FaioError::io(dst, e))?;
     let mut n = 0;
     if let Ok(it) = std::fs::read_dir(src) {
         for e in it.flatten() {
@@ -14086,7 +14086,7 @@ fn copy_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
                 if to.exists() {
                     continue;
                 }
-                std::fs::copy(&p, &to).map_err(|e| FuzzForgeError::io(&p, e))?;
+                std::fs::copy(&p, &to).map_err(|e| FaioError::io(&p, e))?;
                 n += 1;
             }
         }
@@ -14818,7 +14818,7 @@ mod tests {
     use crate::campaign::{CampaignResult, CampaignState};
     use crate::tool::{ShellOutput, ShellSpec};
     use faio_core::budget::plan_budget;
-    use faio_core::{FuzzForgeError, ToolCall, ToolRequest, ToolResponse};
+    use faio_core::{FaioError, ToolCall, ToolRequest, ToolResponse};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -14967,7 +14967,7 @@ mod tests {
 
     #[async_trait]
     impl ToolLlm for RoleLlm {
-        async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+        async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FaioError> {
             let role = role_of(&req);
             if let Ok(mut p) = self.prompts.lock() {
                 p.push((role.clone(), req));
@@ -14975,7 +14975,7 @@ mod tests {
             let mut cur = self
                 .cursor
                 .lock()
-                .map_err(|_| FuzzForgeError::Llm("cursor poisoned".into()))?;
+                .map_err(|_| FaioError::Llm("cursor poisoned".into()))?;
             let idx = cur.entry(role.clone()).or_insert(0);
             let reply = self.scripts.get(&role).and_then(|v| v.get(*idx)).cloned();
             *idx += 1;

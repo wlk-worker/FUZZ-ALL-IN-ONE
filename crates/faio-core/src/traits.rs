@@ -1,5 +1,5 @@
 use crate::coverage::{CoverageRaw, CoverageSnapshot, Gap};
-use crate::error::FuzzForgeError;
+use crate::error::FaioError;
 use serde::{Deserialize, Serialize};
 use crate::exec::{BuildContext, CommandSpec, CoverageContext, FuzzRunContext, FuzzRunReport, InstanceContext};
 use crate::harness::{HarnessContext, HarnessProposal};
@@ -57,9 +57,9 @@ pub trait LanguageAdapter: Send + Sync {
     fn extract_signals(
         &self,
         _req: &ReconRequest,
-    ) -> impl std::future::Future<Output = Result<Signals, FuzzForgeError>> + Send {
+    ) -> impl std::future::Future<Output = Result<Signals, FaioError>> + Send {
         async {
-            Err(FuzzForgeError::config(format!(
+            Err(FaioError::config(format!(
                 "该语言适配器（{}）未实现 extract_signals",
                 self.id()
             )))
@@ -67,22 +67,22 @@ pub trait LanguageAdapter: Send + Sync {
     }
 
     /// 把 proposal 变成最终源码（加 forbid(unsafe_code)、加 oracle 断言）
-    fn scaffold(&self, _proposal: &HarnessProposal) -> Result<String, FuzzForgeError> {
-        Err(FuzzForgeError::config(format!(
+    fn scaffold(&self, _proposal: &HarnessProposal) -> Result<String, FaioError> {
+        Err(FaioError::config(format!(
             "该语言适配器（{}）未实现 scaffold",
             self.id()
         )))
     }
 
-    fn build_spec(&self, _ctx: &BuildContext) -> Result<CommandSpec, FuzzForgeError> {
-        Err(FuzzForgeError::config(format!(
+    fn build_spec(&self, _ctx: &BuildContext) -> Result<CommandSpec, FaioError> {
+        Err(FaioError::config(format!(
             "该语言适配器（{}）未实现 build_spec",
             self.id()
         )))
     }
 
-    fn instance_spec(&self, _ctx: &InstanceContext) -> Result<CommandSpec, FuzzForgeError> {
-        Err(FuzzForgeError::config(format!(
+    fn instance_spec(&self, _ctx: &InstanceContext) -> Result<CommandSpec, FaioError> {
+        Err(FaioError::config(format!(
             "该语言适配器（{}）未实现 instance_spec",
             self.id()
         )))
@@ -93,8 +93,8 @@ pub trait LanguageAdapter: Send + Sync {
         None
     }
 
-    fn coverage_spec(&self, _ctx: &CoverageContext) -> Result<CommandSpec, FuzzForgeError> {
-        Err(FuzzForgeError::config(format!(
+    fn coverage_spec(&self, _ctx: &CoverageContext) -> Result<CommandSpec, FaioError> {
+        Err(FaioError::config(format!(
             "该语言适配器（{}）未实现 coverage_spec",
             self.id()
         )))
@@ -227,12 +227,12 @@ pub trait HarnessGenerator: Send + Sync {
     fn propose(
         &self,
         ctx: &HarnessContext,
-    ) -> impl std::future::Future<Output = Result<Vec<HarnessProposal>, FuzzForgeError>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<HarnessProposal>, FaioError>> + Send;
 }
 
 /// 覆盖率分析：原始数据 -> 快照 -> 缺口。
 pub trait CoverageAnalyzer: Send + Sync {
-    fn ingest(&self, raw: &CoverageRaw) -> Result<CoverageSnapshot, FuzzForgeError>;
+    fn ingest(&self, raw: &CoverageRaw) -> Result<CoverageSnapshot, FaioError>;
     fn gaps(&self, snapshot: &CoverageSnapshot, limit: usize) -> Vec<Gap>;
 }
 
@@ -322,15 +322,15 @@ pub trait LlmClient: Send + Sync {
     fn complete(
         &self,
         req: LlmRequest,
-    ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send;
+    ) -> impl std::future::Future<Output = Result<LlmResponse, FaioError>> + Send;
 
     /// 带工具的多轮调用。默认实现直接报错，旧 client 不用改。
     fn complete_tools(
         &self,
         _req: ToolRequest,
-    ) -> impl std::future::Future<Output = Result<ToolResponse, FuzzForgeError>> + Send {
+    ) -> impl std::future::Future<Output = Result<ToolResponse, FaioError>> + Send {
         async {
-            Err(FuzzForgeError::Llm(
+            Err(FaioError::Llm(
                 "该 LLM 客户端不支持 function calling".to_string(),
             ))
         }
@@ -364,10 +364,10 @@ pub trait FuzzExecutor: Send + Sync {
     fn build(
         &self,
         spec: &CommandSpec,
-    ) -> impl std::future::Future<Output = Result<ProcessOutcome, FuzzForgeError>> + Send;
+    ) -> impl std::future::Future<Output = Result<ProcessOutcome, FaioError>> + Send;
 
     fn run(
         &self,
         ctx: &FuzzRunContext,
-    ) -> impl std::future::Future<Output = Result<FuzzRunReport, FuzzForgeError>> + Send;
+    ) -> impl std::future::Future<Output = Result<FuzzRunReport, FaioError>> + Send;
 }

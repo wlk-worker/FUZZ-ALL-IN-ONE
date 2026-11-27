@@ -20,7 +20,7 @@ use crate::process::run_command;
 use crate::tail::read_tail;
 use faio_core::exec::CommandSpec;
 use faio_core::outcome::ProcessKind;
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -545,11 +545,11 @@ impl CampaignOutcome {
 /// 把基准 corpus 复制一份到 `dst`，返回复制的文件数。
 ///
 /// 每路 campaign 必须有自己的 corpus：共享 corpus 会让"这个新分支是谁跑出来的"永远算不清。
-pub fn snapshot_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
-    std::fs::create_dir_all(dst).map_err(|e| FuzzForgeError::io(dst, e))?;
+pub fn snapshot_corpus(src: &Path, dst: &Path) -> Result<u64, FaioError> {
+    std::fs::create_dir_all(dst).map_err(|e| FaioError::io(dst, e))?;
     let mut n = 0;
     if src.is_dir() {
-        let entries = std::fs::read_dir(src).map_err(|e| FuzzForgeError::io(src, e))?;
+        let entries = std::fs::read_dir(src).map_err(|e| FaioError::io(src, e))?;
         for entry in entries.flatten() {
             let p = entry.path();
             if !p.is_file() {
@@ -563,7 +563,7 @@ pub fn snapshot_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
             if to.exists() {
                 continue;
             }
-            std::fs::copy(&p, &to).map_err(|e| FuzzForgeError::io(&p, e))?;
+            std::fs::copy(&p, &to).map_err(|e| FaioError::io(&p, e))?;
             n += 1;
         }
     }
@@ -573,14 +573,14 @@ pub fn snapshot_corpus(src: &Path, dst: &Path) -> Result<u64, FuzzForgeError> {
 /// 并发跑 K 路 campaign。**一路失败不影响其他路。**
 pub async fn run_campaign_set(
     specs: Vec<CampaignSpec>,
-) -> Result<Vec<CampaignOutcome>, FuzzForgeError> {
+) -> Result<Vec<CampaignOutcome>, FaioError> {
     // 新的 campaign：重置跨文件共享的日志轮预算（同一进程内可能跑多轮）。
     crate::logsink::reset_round_budget();
     if specs.is_empty() {
-        return Err(FuzzForgeError::config("campaign 集合不能为空"));
+        return Err(FaioError::config("campaign 集合不能为空"));
     }
     if specs.len() > MAX_CAMPAIGNS {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "campaign 数 {} 超过硬上限 {MAX_CAMPAIGNS}（32 路实测 30 秒吃掉 14.8 GB）",
             specs.len()
         )));
@@ -635,7 +635,7 @@ pub async fn run_campaign_set(
         }
     }
     if outcomes.is_empty() && !errors.is_empty() {
-        return Err(FuzzForgeError::Process(format!(
+        return Err(FaioError::Process(format!(
             "全部 {} 路 campaign 都失败：{}",
             errors.len(),
             errors.join(" | ")
@@ -1640,7 +1640,7 @@ fn specs_first_out_dir(
     fallback.map(|p| p.to_path_buf())
 }
 
-async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> {
+async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     let started = Instant::now();
     let log_dir = if spec.log_dir.as_os_str().is_empty() {
         spec.artifact_root.join("logs")
@@ -1648,7 +1648,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FuzzForgeError> 
         spec.log_dir.clone()
     };
     for dir in [&spec.corpus, &spec.artifact_root, &log_dir] {
-        std::fs::create_dir_all(dir).map_err(|e| FuzzForgeError::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| FaioError::io(dir, e))?;
     }
 
     let mut execs = 0u64;

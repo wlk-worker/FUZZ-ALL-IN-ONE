@@ -4,7 +4,7 @@ use std::path::PathBuf;
 /// 我们自己的 bug 或基础设施故障。
 /// **被测对象的崩溃/超时不在这里** —— 那些是 `outcome::TargetObservation`，是数据。
 #[derive(Debug, thiserror::Error)]
-pub enum FuzzForgeError {
+pub enum FaioError {
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -42,9 +42,9 @@ pub enum FuzzForgeError {
     EnvBlocked { path: PathBuf, summary: String },
 }
 
-pub type Result<T> = std::result::Result<T, FuzzForgeError>;
+pub type Result<T> = std::result::Result<T, FaioError>;
 
-impl FuzzForgeError {
+impl FaioError {
     pub fn stage(stage: Stage, msg: impl Into<String>) -> Self {
         Self::Stage {
             stage,
@@ -65,7 +65,7 @@ impl FuzzForgeError {
     }
 }
 
-impl From<serde_json::Error> for FuzzForgeError {
+impl From<serde_json::Error> for FaioError {
     fn from(e: serde_json::Error) -> Self {
         Self::Serde(e.to_string())
     }

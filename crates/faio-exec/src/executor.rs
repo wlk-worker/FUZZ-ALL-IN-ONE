@@ -32,7 +32,7 @@ use crate::corpus::{self, InstanceArtifacts};
 use crate::process::run_command;
 use crate::tail::read_tail;
 use faio_core::{
-    CommandSpec, CrashArtifact, FuzzForgeError, FuzzExecutor, FuzzRunContext, FuzzRunReport,
+    CommandSpec, CrashArtifact, FaioError, FuzzExecutor, FuzzRunContext, FuzzRunReport,
     FuzzStats, InstanceContext, InstanceId, InstanceReport, LanguageAdapter, Limits, ProcessKind,
     ProcessOutcome, TargetObservation,
 };
@@ -96,7 +96,7 @@ impl<A: LanguageAdapter> ProcessExecutor<A> {
 }
 
 impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
-    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FuzzForgeError> {
+    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FaioError> {
         // 编译许可：RAII，作用域结束（含 panic 展开）自动释放。
         let _permit = acquire_permit(&self.compile_semaphore, "compile").await?;
         let log = TempLog::new("build")?;
@@ -104,9 +104,9 @@ impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
         run_command(spec, None, Some(log.path())).await
     }
 
-    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FuzzForgeError> {
+    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FaioError> {
         if ctx.instances == 0 {
-            return Err(FuzzForgeError::config(
+            return Err(FaioError::config(
                 "FuzzRunContext.instances 必须 >= 1（否则这轮 fuzz 没有意义）",
             ));
         }
@@ -149,7 +149,7 @@ impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> {
             );
         }
         if outcomes.is_empty() && !errors.is_empty() {
-            return Err(FuzzForgeError::Process(format!(
+            return Err(FaioError::Process(format!(
                 "全部 {} 个实例都失败：{}",
                 errors.len(),
                 errors.join(" | ")
@@ -637,19 +637,19 @@ fn short(text: &str, max_chars: usize) -> String {
 async fn acquire_permit(
     semaphore: &Arc<Semaphore>,
     kind: &str,
-) -> Result<OwnedSemaphorePermit, FuzzForgeError> {
+) -> Result<OwnedSemaphorePermit, FaioError> {
     Arc::clone(semaphore)
         .acquire_owned()
         .await
-        .map_err(|error| FuzzForgeError::Process(format!("{kind} 信号量已关闭: {error}")))
+        .map_err(|error| FaioError::Process(format!("{kind} 信号量已关闭: {error}")))
 }
 
-fn create_dir(path: &Path) -> Result<(), FuzzForgeError> {
-    std::fs::create_dir_all(path).map_err(|error| FuzzForgeError::io(path, error))
+fn create_dir(path: &Path) -> Result<(), FaioError> {
+    std::fs::create_dir_all(path).map_err(|error| FaioError::io(path, error))
 }
 
-fn join_error(error: tokio::task::JoinError) -> FuzzForgeError {
-    FuzzForgeError::Process(format!("并发任务 panic 或取消: {error}"))
+fn join_error(error: tokio::task::JoinError) -> FaioError {
+    FaioError::Process(format!("并发任务 panic 或取消: {error}"))
 }
 
 /// 临时日志文件；Drop 时删除（panic 展开也会走 Drop）。
@@ -658,7 +658,7 @@ struct TempLog {
 }
 
 impl TempLog {
-    fn new(tag: &str) -> Result<Self, FuzzForgeError> {
+    fn new(tag: &str) -> Result<Self, FaioError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -670,7 +670,7 @@ impl TempLog {
             .create(true)
             .append(true)
             .open(&path)
-            .map_err(|error| FuzzForgeError::io(&path, error))?;
+            .map_err(|error| FaioError::io(&path, error))?;
         Ok(Self { path })
     }
 
@@ -763,24 +763,24 @@ mod tests {
         fn extract_signals(
             &self,
             _req: &ReconRequest,
-        ) -> impl std::future::Future<Output = Result<Signals, FuzzForgeError>> + Send {
-            async { Err(FuzzForgeError::config("mock adapter 不支持 recon")) }
+        ) -> impl std::future::Future<Output = Result<Signals, FaioError>> + Send {
+            async { Err(FaioError::config("mock adapter 不支持 recon")) }
         }
 
-        fn scaffold(&self, _proposal: &HarnessProposal) -> Result<String, FuzzForgeError> {
-            Err(FuzzForgeError::config("mock adapter 不支持 scaffold"))
+        fn scaffold(&self, _proposal: &HarnessProposal) -> Result<String, FaioError> {
+            Err(FaioError::config("mock adapter 不支持 scaffold"))
         }
 
-        fn build_spec(&self, _ctx: &BuildContext) -> Result<CommandSpec, FuzzForgeError> {
-            Err(FuzzForgeError::config("mock adapter 不支持 build"))
+        fn build_spec(&self, _ctx: &BuildContext) -> Result<CommandSpec, FaioError> {
+            Err(FaioError::config("mock adapter 不支持 build"))
         }
 
-        fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FuzzForgeError> {
+        fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FaioError> {
             {
                 let mut seen = self
                     .seen
                     .lock()
-                    .map_err(|_| FuzzForgeError::Process("mock seen 锁中毒".to_string()))?;
+                    .map_err(|_| FaioError::Process("mock seen 锁中毒".to_string()))?;
                 seen.push(SeenInstance {
                     corpus: ctx.corpus.clone(),
                     artifact_dir: ctx.artifact_dir.clone(),
@@ -844,8 +844,8 @@ mod tests {
             }
         }
 
-        fn coverage_spec(&self, _ctx: &CoverageContext) -> Result<CommandSpec, FuzzForgeError> {
-            Err(FuzzForgeError::config("mock adapter 不支持 coverage"))
+        fn coverage_spec(&self, _ctx: &CoverageContext) -> Result<CommandSpec, FaioError> {
+            Err(FaioError::config("mock adapter 不支持 coverage"))
         }
 
         fn coverage_raw_path(&self, _ctx: &CoverageContext) -> PathBuf {

@@ -31,7 +31,7 @@ impl StoreSink {
         let mut started = self
             .started
             .lock()
-            .map_err(|e| FuzzForgeError::state(format!("sink lock poisoned: {e}")))?;
+            .map_err(|e| FaioError::state(format!("sink lock poisoned: {e}")))?;
         if started.contains(&round) {
             return Ok(());
         }
@@ -40,7 +40,7 @@ impl StoreSink {
         let mut states = self
             .states
             .lock()
-            .map_err(|e| FuzzForgeError::state(format!("sink lock poisoned: {e}")))?;
+            .map_err(|e| FaioError::state(format!("sink lock poisoned: {e}")))?;
         states
             .entry(round)
             .or_insert_with(|| RoundState::new(self.crate_id.clone(), round));
@@ -57,7 +57,7 @@ impl StoreSink {
         let mut states = self
             .states
             .lock()
-            .map_err(|e| FuzzForgeError::state(format!("sink lock poisoned: {e}")))?;
+            .map_err(|e| FaioError::state(format!("sink lock poisoned: {e}")))?;
         let state = states
             .entry(round)
             .or_insert_with(|| RoundState::new(self.crate_id.clone(), round));
@@ -120,7 +120,7 @@ impl ProgressSink for StoreSink {
         self.ensure(round)?;
         let dir = self.store.round(&self.crate_id, round);
         let text = serde_json::to_string_pretty(crashes)
-            .map_err(|e| FuzzForgeError::Serde(e.to_string()))?;
+            .map_err(|e| FaioError::Serde(e.to_string()))?;
         dir.write_bytes(std::path::Path::new("crashes").join("index.json"), text.as_bytes())
     }
 

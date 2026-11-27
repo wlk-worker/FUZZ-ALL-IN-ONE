@@ -57,7 +57,7 @@
 - **证据**：
   ```rust
   let outcome = joined
-      .map_err(|e| FuzzForgeError::Process(format!("campaign 任务 panic 或取消: {e}")))??;
+      .map_err(|e| FaioError::Process(format!("campaign 任务 panic 或取消: {e}")))??;
   outcomes.push(outcome);
   ```
 - **为什么危险**：模块文档承诺"一路失败不影响其他路"。但第一个 `Err` 就 `return`，`JoinSet`

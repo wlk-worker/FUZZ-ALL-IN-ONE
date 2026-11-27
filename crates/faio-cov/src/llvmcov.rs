@@ -30,26 +30,26 @@
 //! 老版本导出没有 `regions` 时，回退到函数级 `count` 字段。
 //!
 //! 文本为空视为"没有数据"，返回空快照；非空但不是合法 JSON / 缺少 `data`
-//! 则返回 [`FuzzForgeError::Coverage`]，由调用方决定是重试还是降级。
+//! 则返回 [`FaioError::Coverage`]，由调用方决定是重试还是降级。
 
 use faio_core::coverage::{CoverageSnapshot, FunctionCoverage};
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use serde_json::Value;
 use std::path::PathBuf;
 
 /// 解析 llvm-cov export JSON，返回覆盖率快照。
-pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageSnapshot, FuzzForgeError> {
+pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageSnapshot, FaioError> {
     if text.trim().is_empty() {
         return Ok(CoverageSnapshot::default());
     }
 
     let root: Value = serde_json::from_str(text)
-        .map_err(|e| FuzzForgeError::Coverage(format!("llvm-cov JSON 不是合法 JSON: {e}")))?;
+        .map_err(|e| FaioError::Coverage(format!("llvm-cov JSON 不是合法 JSON: {e}")))?;
 
     let data = root
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| FuzzForgeError::Coverage("llvm-cov JSON 缺少 data 数组".to_string()))?;
+        .ok_or_else(|| FaioError::Coverage("llvm-cov JSON 缺少 data 数组".to_string()))?;
 
     let mut functions: Vec<FunctionCoverage> = Vec::new();
 
@@ -290,10 +290,10 @@ mod tests {
     #[test]
     fn invalid_json_is_reported_as_coverage_error() {
         let err = parse_llvm_cov_json("{ not json").expect_err("非法 JSON 应报错");
-        assert!(matches!(err, FuzzForgeError::Coverage(_)), "实际错误: {err}");
+        assert!(matches!(err, FaioError::Coverage(_)), "实际错误: {err}");
 
         let err = parse_llvm_cov_json(r#"{"foo": 1}"#).expect_err("缺少 data 应报错");
-        assert!(matches!(err, FuzzForgeError::Coverage(_)), "实际错误: {err}");
+        assert!(matches!(err, FaioError::Coverage(_)), "实际错误: {err}");
     }
 
     #[test]

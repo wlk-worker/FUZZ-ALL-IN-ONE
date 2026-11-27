@@ -1,7 +1,7 @@
 //! 离线回放与录制。
 //!
 //! - [`ReplayLlmClient`]：从本地 JSON 文件按顺序回放响应，**不联网**；
-//!   游标耗尽后返回 [`FuzzForgeError::Llm`]。文件既可以是
+//!   游标耗尽后返回 [`FaioError::Llm`]。文件既可以是
 //!   `{"schema_version": 1, "responses": [...]}`，也可以是裸数组 `[...]`；
 //! - [`RecordLlmClient`]：包装任意 [`LlmClient`]，每收到一条响应就把累计结果
 //!   原子写入 JSON 文件（先写 `.tmp` 再 `rename`），之后可直接交给回放客户端。
@@ -9,7 +9,7 @@
 //! 两者共享 [`TokenCounter`] 语义：回放也会累计 token，便于断言预算行为。
 
 use crate::counter::TokenCounter;
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use faio_core::traits::{LlmClient, LlmRequest, LlmResponse};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -112,16 +112,16 @@ impl fmt::Debug for ReplayLlmClient {
 
 impl ReplayLlmClient {
     /// 从本地 JSON 文件加载回放序列。
-    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, FuzzForgeError> {
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, FaioError> {
         let path = path.as_ref();
-        let text = fs::read_to_string(path).map_err(|e| FuzzForgeError::io(path, e))?;
+        let text = fs::read_to_string(path).map_err(|e| FaioError::io(path, e))?;
         Self::from_json(&text)
     }
 
     /// 从 JSON 文本加载回放序列。
-    pub fn from_json(text: &str) -> Result<Self, FuzzForgeError> {
+    pub fn from_json(text: &str) -> Result<Self, FaioError> {
         let wire: RecordingWire = serde_json::from_str(text)
-            .map_err(|e| FuzzForgeError::Llm(format!("回放文件不是合法 JSON: {e}")))?;
+            .map_err(|e| FaioError::Llm(format!("回放文件不是合法 JSON: {e}")))?;
         let responses = match wire {
             RecordingWire::Envelope { responses } => responses,
             RecordingWire::Bare(responses) => responses,
@@ -162,14 +162,14 @@ impl ReplayLlmClient {
     }
 
     /// 取下一帧；游标耗尽返回 `Llm` 错误。
-    fn take_next(&self) -> Result<RecordedResponse, FuzzForgeError> {
+    fn take_next(&self) -> Result<RecordedResponse, FaioError> {
         let mut cursor = self
             .cursor
             .lock()
-            .map_err(|_| FuzzForgeError::Llm("回放游标锁已中毒".to_string()))?;
+            .map_err(|_| FaioError::Llm("回放游标锁已中毒".to_string()))?;
         let index = *cursor;
         let recorded = self.responses.get(index).cloned().ok_or_else(|| {
-            FuzzForgeError::Llm(format!(
+            FaioError::Llm(format!(
                 "回放响应已耗尽（共 {} 条，请求第 {} 条）",
                 self.responses.len(),
                 index + 1
@@ -188,7 +188,7 @@ impl LlmClient for ReplayLlmClient {
     fn complete(
         &self,
         _req: LlmRequest,
-    ) -> impl Future<Output = Result<LlmResponse, FuzzForgeError>> + Send {
+    ) -> impl Future<Output = Result<LlmResponse, FaioError>> + Send {
         async move {
             let recorded = self.take_next()?;
             self.tokens
@@ -200,7 +200,7 @@ impl LlmClient for ReplayLlmClient {
     fn complete_tools(
         &self,
         _req: faio_core::ToolRequest,
-    ) -> impl Future<Output = Result<faio_core::ToolResponse, FuzzForgeError>> + Send {
+    ) -> impl Future<Output = Result<faio_core::ToolResponse, FaioError>> + Send {
         async move {
             let recorded = self.take_next()?;
             self.tokens
@@ -247,38 +247,38 @@ impl<C> RecordLlmClient<C> {
     }
 
     /// 把当前累计结果落盘。没有录制过任何响应时写入空序列。
-    pub fn flush(&self) -> Result<(), FuzzForgeError> {
+    pub fn flush(&self) -> Result<(), FaioError> {
         let snapshot = self.snapshot()?;
         self.persist(&snapshot)
     }
 
     /// 复制一份录制缓冲（锁中毒时报错，不 panic）。
-    fn snapshot(&self) -> Result<Vec<RecordedResponse>, FuzzForgeError> {
+    fn snapshot(&self) -> Result<Vec<RecordedResponse>, FaioError> {
         self.responses
             .lock()
             .map(|guard| guard.clone())
-            .map_err(|_| FuzzForgeError::Llm("录制缓冲锁已中毒".to_string()))
+            .map_err(|_| FaioError::Llm("录制缓冲锁已中毒".to_string()))
     }
 
     /// 原子写入：先写 `.json.tmp`，再 rename 覆盖目标文件。
-    fn persist(&self, responses: &[RecordedResponse]) -> Result<(), FuzzForgeError> {
+    fn persist(&self, responses: &[RecordedResponse]) -> Result<(), FaioError> {
         let recording = Recording {
             schema_version: SCHEMA_VERSION,
             responses: responses.to_vec(),
         };
         let json = serde_json::to_vec_pretty(&recording)
-            .map_err(|e| FuzzForgeError::Llm(format!("序列化录制文件失败: {e}")))?;
+            .map_err(|e| FaioError::Llm(format!("序列化录制文件失败: {e}")))?;
 
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| FuzzForgeError::io(parent, e))?;
+                fs::create_dir_all(parent).map_err(|e| FaioError::io(parent, e))?;
             }
         }
 
         let mut tmp = self.path.clone();
         tmp.set_extension("json.tmp");
-        fs::write(&tmp, &json).map_err(|e| FuzzForgeError::io(&tmp, e))?;
-        fs::rename(&tmp, &self.path).map_err(|e| FuzzForgeError::io(&self.path, e))
+        fs::write(&tmp, &json).map_err(|e| FaioError::io(&tmp, e))?;
+        fs::rename(&tmp, &self.path).map_err(|e| FaioError::io(&self.path, e))
     }
 }
 
@@ -290,7 +290,7 @@ impl<C: LlmClient> LlmClient for RecordLlmClient<C> {
     fn complete(
         &self,
         req: LlmRequest,
-    ) -> impl Future<Output = Result<LlmResponse, FuzzForgeError>> + Send {
+    ) -> impl Future<Output = Result<LlmResponse, FaioError>> + Send {
         async move {
             let response = self.inner.complete(req).await?;
             let recorded = RecordedResponse::from_response(&response);
@@ -298,7 +298,7 @@ impl<C: LlmClient> LlmClient for RecordLlmClient<C> {
                 let mut guard = self
                     .responses
                     .lock()
-                    .map_err(|_| FuzzForgeError::Llm("录制缓冲锁已中毒".to_string()))?;
+                    .map_err(|_| FaioError::Llm("录制缓冲锁已中毒".to_string()))?;
                 guard.push(recorded);
                 guard.clone()
             };
@@ -310,7 +310,7 @@ impl<C: LlmClient> LlmClient for RecordLlmClient<C> {
     fn complete_tools(
         &self,
         req: faio_core::ToolRequest,
-    ) -> impl Future<Output = Result<faio_core::ToolResponse, FuzzForgeError>> + Send {
+    ) -> impl Future<Output = Result<faio_core::ToolResponse, FaioError>> + Send {
         async move {
             let response = self.inner.complete_tools(req).await?;
             let recorded = RecordedResponse::from_tool_response(&response);
@@ -318,7 +318,7 @@ impl<C: LlmClient> LlmClient for RecordLlmClient<C> {
                 let mut guard = self
                     .responses
                     .lock()
-                    .map_err(|_| FuzzForgeError::Llm("录制缓冲锁已中毒".to_string()))?;
+                    .map_err(|_| FaioError::Llm("录制缓冲锁已中毒".to_string()))?;
                 guard.push(recorded);
                 guard.clone()
             };
@@ -371,7 +371,7 @@ mod tests {
 
     /// `LlmResponse` 没有实现 `Debug`（契约冻结），用这个辅助函数断言成功。
     fn expect_response(
-        result: Result<LlmResponse, FuzzForgeError>,
+        result: Result<LlmResponse, FaioError>,
         context: &str,
     ) -> LlmResponse {
         result.unwrap_or_else(|e| panic!("{context}: {e}"))
@@ -408,7 +408,7 @@ mod tests {
         let err = block_on(replay.complete(request()))
             .err()
             .expect("第二帧应当耗尽");
-        assert!(matches!(err, FuzzForgeError::Llm(_)));
+        assert!(matches!(err, FaioError::Llm(_)));
         assert!(err.to_string().contains("耗尽"));
         assert_eq!(replay.remaining(), 0);
     }
@@ -456,13 +456,13 @@ mod tests {
         fn complete(
             &self,
             _req: LlmRequest,
-        ) -> impl Future<Output = Result<LlmResponse, FuzzForgeError>> + Send {
+        ) -> impl Future<Output = Result<LlmResponse, FaioError>> + Send {
             async move {
                 let index = {
                     let mut calls = self
                         .calls
                         .lock()
-                        .map_err(|_| FuzzForgeError::Llm("mock 计数锁中毒".to_string()))?;
+                        .map_err(|_| FaioError::Llm("mock 计数锁中毒".to_string()))?;
                     let index = *calls;
                     *calls = index + 1;
                     index

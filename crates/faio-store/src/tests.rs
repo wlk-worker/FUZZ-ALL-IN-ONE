@@ -4,7 +4,7 @@ use crate::atomic;
 use crate::events::Event;
 use crate::resume::RoundScan;
 use crate::{RoundDir, RunStore, SCHEMA_VERSION};
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use faio_core::ids::{CrateId, RoundId, TargetId};
 use faio_core::state::{layout, RoundState, RunManifest, Stage, StageStatus};
 use std::fs;
@@ -133,7 +133,7 @@ fn manifest_rejects_unknown_schema_version() -> TestResult {
     let error = store.read_manifest().err();
     assert!(error.is_some(), "未知版本必须被拒绝");
     match &error {
-        Some(FuzzForgeError::State(msg)) => {
+        Some(FaioError::State(msg)) => {
             assert!(msg.contains("schema_version"), "错误信息应提到版本: {msg}");
         }
         other => return Err(format!("期望 State 错误，实际: {other:?}").into()),
@@ -193,13 +193,13 @@ fn progress_write_rejects_mismatched_round() -> TestResult {
     let wrong_crate = sample_state(&CrateId::new("other"), RoundId(1));
     assert!(matches!(
         dir.write_progress(&wrong_crate),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
 
     let wrong_round = sample_state(&crate_id, RoundId(2));
     assert!(matches!(
         dir.write_progress(&wrong_round),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
 
     let right = sample_state(&crate_id, RoundId(1));
@@ -266,7 +266,7 @@ fn begin_round_refuses_committed_and_clears_incomplete() -> TestResult {
     round1.commit()?;
     assert!(matches!(
         store.begin_round(&crate_id, RoundId(1)),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
 
     // 手工造一个没有 COMMIT 的残留目录，begin_round 应该把它清空。
@@ -340,7 +340,7 @@ fn concurrent_writers_to_same_round_leave_consistent_files() -> TestResult {
         let mut handles = Vec::new();
         for worker in 0..8u32 {
             let dir = dir.clone();
-            handles.push(scope.spawn(move || -> Result<(), FuzzForgeError> {
+            handles.push(scope.spawn(move || -> Result<(), FaioError> {
                 let mut state = sample_state(&CrateId::new("smallvec"), RoundId(1));
                 state.set(Stage::Fuzz, StageStatus::Running);
                 state.targets = vec![TargetId::new(format!("t-{worker}"))];
@@ -394,7 +394,7 @@ fn concurrent_event_appends_keep_every_line_intact() -> TestResult {
         let mut handles = Vec::new();
         for worker in 0..8u32 {
             let dir = dir.clone();
-            handles.push(scope.spawn(move || -> Result<(), FuzzForgeError> {
+            handles.push(scope.spawn(move || -> Result<(), FaioError> {
                 for seq in 0..20u32 {
                     dir.append_event(&Event::at(
                         format!("t-{worker}-{seq}"),
@@ -458,19 +458,19 @@ fn round_paths_cannot_escape_or_write_commit_marker() -> TestResult {
 
     assert!(matches!(
         dir.write_json(Path::new("../escape.json"), &payload),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
     assert!(matches!(
         dir.write_json(Path::new(layout::COMMIT_MARKER), &payload),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
     assert!(matches!(
         dir.write_json(Path::new("/tmp/absolute.json"), &payload),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
     assert!(matches!(
         store.begin_round(&CrateId::new("../evil"), RoundId(1)),
-        Err(FuzzForgeError::State(_))
+        Err(FaioError::State(_))
     ));
     Ok(())
 }

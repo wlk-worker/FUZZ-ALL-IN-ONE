@@ -10,7 +10,7 @@
 use faio_agents::panic_table::PanicTable;
 use faio_agents::tool::{CommandRunner, ShellSpec};
 use faio_agents::triage::{render_repair, triage, triage_with, CrashEvidence, Replay};
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,15 +24,15 @@ pub struct TriageArgs {
     pub panic_at: Option<String>,
 }
 
-pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), FuzzForgeError> {
+pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), FaioError> {
     if !args.binary.is_file() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "二进制不存在：{}",
             args.binary.display()
         )));
     }
     if !args.artifact.is_file() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "artifact 不存在：{}",
             args.artifact.display()
         )));
@@ -66,7 +66,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
                 timeout: Duration::from_secs(60),
             })
             .await
-            .map_err(FuzzForgeError::Process)?;
+            .map_err(FaioError::Process)?;
         let text = format!("{}\n{}", out.stdout, out.stderr);
         replay_texts.push(text.clone());
         replays.push(Replay {
@@ -101,10 +101,10 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         )),
     };
     let verdict = triage_with(&evidence, &table, Some(&c_dialect))
-        .map_err(|e| FuzzForgeError::State(format!("triage 拒绝：{e}")))?;
+        .map_err(|e| FaioError::State(format!("triage 拒绝：{e}")))?;
 
     let dir = args.out.join("crash_reports");
-    std::fs::create_dir_all(&dir).map_err(|e| FuzzForgeError::io(&dir, e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| FaioError::io(&dir, e))?;
     let path = dir.join(format!("harness_{}_triage.md", args.harness));
     let body = format!(
         "{}\n\n## 证据\n\n- panic 表 sha256：`{table_sha}`\n- 二进制：`{}`\n- 输入：`{}`\n",
@@ -112,7 +112,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fuz
         args.binary.display(),
         args.artifact.display()
     );
-    std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+    std::fs::write(&path, body.as_bytes()).map_err(|e| FaioError::io(&path, e))?;
 
     // D10：从重放里抓第一个 crate 源码帧（排除 rustc/core/std/fuzz_targets，
     // 以及 cargo registry——libfuzzer-sys/src/lib.rs 也含 "/src/"）。

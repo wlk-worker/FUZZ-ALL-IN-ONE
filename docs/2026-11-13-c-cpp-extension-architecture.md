@@ -206,12 +206,12 @@ pub struct BuildFacts {
 
 pub trait LibraryBuilder: Send + Sync {
     fn detect(&self, workspace: &Path) -> Option<BuildKind>;
-    fn plan(&self, req: &BuildRequest) -> Result<BuildPlan, FuzzForgeError>;
+    fn plan(&self, req: &BuildRequest) -> Result<BuildPlan, FaioError>;
     /// 插桩有效性证明：喂 nm/llvm-cov 的**文本输出**，纯函数判定（修 G3）。
     fn verify_proof(&self, tier: Instrumentation, nm_output: &str) -> Result<(), String>;
     /// 从构建系统读回编译事实（CMake: compile_commands.json + CMakeCache；Make: pkg-config/-n；
     /// Autotools: config.status/libtool；都没有 → 读 agent 写的 build/flags.json）。
-    fn facts(&self, req: &BuildRequest, build_out: &Path) -> Result<BuildFacts, FuzzForgeError>;
+    fn facts(&self, req: &BuildRequest, build_out: &Path) -> Result<BuildFacts, FaioError>;
 }
 ```
 

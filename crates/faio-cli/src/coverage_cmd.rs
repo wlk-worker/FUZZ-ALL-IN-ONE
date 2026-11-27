@@ -10,7 +10,7 @@
 //! 归属过滤用 `<src>/src/` 作为 marker：harness 与依赖 crate 都不计入。
 
 use faio_agents::tool::{CommandRunner, ShellSpec};
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use faio_cov::profile::{parse_export, parse_lcov_profile, short_name, CoverageProfile};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -195,9 +195,9 @@ fn rustfilt_path() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), FuzzForgeError> {
+pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), FaioError> {
     if !args.src.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "源码树不存在：{}",
             args.src.display()
         )));
@@ -210,7 +210,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         std::path::PathBuf::new()
     } else {
         llvm_bin_dir().ok_or_else(|| {
-            FuzzForgeError::config(
+            FaioError::config(
                 "找不到 llvm-cov：需要 rustup 的 llvm-tools 组件（或设置 LLVM_BIN 指向它）"
                     .to_string(),
             )
@@ -218,7 +218,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     };
     let targets = list_corpora(&args.out, args.harness.as_deref());
     if targets.is_empty() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "{} 下没有带 corpus 的 fuzzer 目录",
             args.out.display()
         )));
@@ -240,7 +240,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     for (id, corpus) in targets {
         let target = format!("harness_{id}");
         let cov_root = args.out.join("fuzzers").join(format!("fuzzer_{id}")).join("coverage");
-        std::fs::create_dir_all(&cov_root).map_err(|e| FuzzForgeError::io(&cov_root, e))?;
+        std::fs::create_dir_all(&cov_root).map_err(|e| FaioError::io(&cov_root, e))?;
 
         // C：用 llvm-profdata + llvm-cov 自己造，不经 cargo。
         if is_c {
@@ -283,7 +283,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                             timeout: Duration::from_secs(600),
                         })
                         .await
-                        .map_err(FuzzForgeError::Process)?;
+                        .map_err(FaioError::Process)?;
                     if !export.success() {
                         // **失败必须可诊断**（2026-11-25）：旧实现只打一句"失败"，
                         // 于是 4 路 OOM 只能靠 dmesg 才知道（exit=137、stderr 空）。
@@ -342,7 +342,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                 timeout: Duration::from_secs(1200),
             })
             .await
-            .map_err(FuzzForgeError::Process)?;
+            .map_err(FaioError::Process)?;
         if !out.success() {
             // 某个槽位的 corpus 里可能已有崩溃输入（campaign SpawnFailed/Aborted）；
             // coverage 是聚合步骤，不能因为一个坏槽位让整轮 marker 丢掉。
@@ -396,7 +396,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                 timeout: Duration::from_secs(600),
             })
             .await
-            .map_err(FuzzForgeError::Process)?;
+            .map_err(FaioError::Process)?;
         if !export.success() {
             tracing::warn!(harness = %id, "llvm-cov export 失败，跳过该槽位");
             skipped.push(id.clone());
@@ -440,9 +440,9 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     let mut denominator = match &args.denominator {
         Some(path) => {
             let text = std::fs::read_to_string(path)
-                .map_err(|e| FuzzForgeError::io(path, e))?;
+                .map_err(|e| FaioError::io(path, e))?;
             let d: faio_cov::profile::Denominator = serde_json::from_str(&text)
-                .map_err(|e| FuzzForgeError::Serde(format!("分母 {} 解析失败: {e}", path.display())))?;
+                .map_err(|e| FaioError::Serde(format!("分母 {} 解析失败: {e}", path.display())))?;
             println!(
                 "复用冻结分母：{} 条分支（{}），本轮不重冻",
                 d.branch_total(),
@@ -473,17 +473,17 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         );
     }
     let denom_dir = args.out.join("coverage");
-    std::fs::create_dir_all(&denom_dir).map_err(|e| FuzzForgeError::io(&denom_dir, e))?;
+    std::fs::create_dir_all(&denom_dir).map_err(|e| FaioError::io(&denom_dir, e))?;
     let denom_json = denom_dir.join("denominator.json");
     std::fs::write(
         &denom_json,
         serde_json::to_vec_pretty(&denominator).unwrap_or_default(),
     )
-    .map_err(|e| FuzzForgeError::io(&denom_json, e))?;
+    .map_err(|e| FaioError::io(&denom_json, e))?;
     let denom_sha = sha256_bytes(&serde_json::to_vec_pretty(&denominator).unwrap_or_default());
     let denom_md = denom_dir.join("denominator.md");
     std::fs::write(&denom_md, denominator.render_md(&denom_sha).as_bytes())
-        .map_err(|e| FuzzForgeError::io(&denom_md, e))?;
+        .map_err(|e| FaioError::io(&denom_md, e))?;
     println!(
         "固定 crate 级分母：{} 条分支站点（{}）",
         denominator.branch_total(),
@@ -510,10 +510,10 @@ fn write_report(
     id: &str,
     denominator: &faio_cov::profile::Denominator,
     kind_ok: bool,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let json_path = cov_root.join("profile.json");
     let body = serde_json::to_vec_pretty(profile).unwrap_or_default();
-    std::fs::write(&json_path, body).map_err(|e| FuzzForgeError::io(&json_path, e))?;
+    std::fs::write(&json_path, body).map_err(|e| FaioError::io(&json_path, e))?;
 
     // **量纲不一致时不许给出数字**（复核 B3）：写"未测量"，否则下游
     // `covered_from_text` 会把这个错数当第二级回退喂给精英选择。
@@ -549,7 +549,7 @@ fn write_report(
     digest.push_str(&body);
     let digest_path = cov_root.join("digest.md");
     std::fs::write(&digest_path, digest.as_bytes())
-        .map_err(|e| FuzzForgeError::io(&digest_path, e))?;
+        .map_err(|e| FaioError::io(&digest_path, e))?;
 
     let (bt, bc) = profile.branch_totals();
     let (ft, fc) = profile.function_totals();
@@ -572,7 +572,7 @@ fn write_report(
         ));
     }
     let md_path = cov_root.join("coverage_report.md");
-    std::fs::write(&md_path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&md_path, e))?;
+    std::fs::write(&md_path, md.as_bytes()).map_err(|e| FaioError::io(&md_path, e))?;
 
     println!(
         "harness_{id}: 固定分母 {covered_fixed}/{total_fixed}；本二进制 branch {bc}/{bt} → {}",

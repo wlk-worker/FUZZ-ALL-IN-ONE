@@ -3,7 +3,7 @@
 //! 一行一个 JSON 对象，只追加不修改。断电可能留下末尾半行，读取时容忍并跳过；
 //! 中间的坏行则视为状态损坏并报错。
 
-use faio_core::error::{FuzzForgeError, Result};
+use faio_core::error::{FaioError, Result};
 use faio_core::state::Stage;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -83,9 +83,9 @@ where
     T: Serialize + ?Sized,
 {
     let parent = path.parent().ok_or_else(|| {
-        FuzzForgeError::state(format!("events 路径没有父目录: {}", path.display()))
+        FaioError::state(format!("events 路径没有父目录: {}", path.display()))
     })?;
-    fs::create_dir_all(parent).map_err(|e| FuzzForgeError::io(parent, e))?;
+    fs::create_dir_all(parent).map_err(|e| FaioError::io(parent, e))?;
 
     let existed = path.exists();
     let mut line = serde_json::to_vec(value)?;
@@ -95,10 +95,10 @@ where
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|e| FuzzForgeError::io(path, e))?;
+        .map_err(|e| FaioError::io(path, e))?;
     file.write_all(&line)
-        .map_err(|e| FuzzForgeError::io(path, e))?;
-    file.sync_data().map_err(|e| FuzzForgeError::io(path, e))?;
+        .map_err(|e| FaioError::io(path, e))?;
+    file.sync_data().map_err(|e| FaioError::io(path, e))?;
     drop(file);
 
     if !existed {
@@ -110,12 +110,12 @@ where
 /// 读取全部事件；文件不存在返回空表。
 ///
 /// 末尾未写完的半行（崩溃/正在追加时读取）会被跳过并记一条 warn；
-/// 中间出现坏行返回 [`FuzzForgeError::State`]。
+/// 中间出现坏行返回 [`FaioError::State`]。
 pub fn read(path: &Path) -> Result<Vec<Event>> {
     match fs::read_to_string(path) {
         Ok(text) => parse_lines(&text, path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(FuzzForgeError::io(path, e)),
+        Err(e) => Err(FaioError::io(path, e)),
     }
 }
 
@@ -138,7 +138,7 @@ fn parse_lines(text: &str, path: &Path) -> Result<Vec<Event>> {
                 );
             }
             Err(e) => {
-                return Err(FuzzForgeError::state(format!(
+                return Err(FaioError::state(format!(
                     "events.jsonl 第 {} 行无法解析 ({}): {}",
                     idx + 1,
                     path.display(),

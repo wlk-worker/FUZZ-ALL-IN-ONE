@@ -3,7 +3,7 @@
 //! 论文里 agent 只能在自己阶段的目录里写，越界写被拒绝；agent 退出前要校验产物，
 //! 缺产物就拒绝 `exit` 并注入提醒。这两条是整个系统最便宜也最关键的稳定性机制。
 
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -73,10 +73,10 @@ impl Environment {
     }
 
     /// 建出全部目录。已存在不报错。
-    pub fn ensure_layout(&self) -> Result<(), FuzzForgeError> {
+    pub fn ensure_layout(&self) -> Result<(), FaioError> {
         for d in LAYOUT {
             let p = self.root.join(d);
-            std::fs::create_dir_all(&p).map_err(|e| FuzzForgeError::io(&p, e))?;
+            std::fs::create_dir_all(&p).map_err(|e| FaioError::io(&p, e))?;
         }
         Ok(())
     }
@@ -329,7 +329,7 @@ mod tests {
 mod gate_flow_tests {
     use super::*;
     use faio_core::{
-        ChatMessage, FuzzForgeError, LlmClient, LlmRequest, ToolCall, ToolChoice, ToolRequest,
+        ChatMessage, FaioError, LlmClient, LlmRequest, ToolCall, ToolChoice, ToolRequest,
         ToolResponse,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -344,15 +344,15 @@ mod gate_flow_tests {
         async fn complete(
             &self,
             _req: LlmRequest,
-        ) -> Result<faio_core::LlmResponse, FuzzForgeError> {
-            Err(FuzzForgeError::Llm("测试只走 tool 通道".to_string()))
+        ) -> Result<faio_core::LlmResponse, FaioError> {
+            Err(FaioError::Llm("测试只走 tool 通道".to_string()))
         }
 
-        async fn complete_tools(&self, _req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+        async fn complete_tools(&self, _req: ToolRequest) -> Result<ToolResponse, FaioError> {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             match self.replies.get(i).cloned() {
                 Some(r) => Ok(r),
-                None => Err(FuzzForgeError::Llm("脚本用完".to_string())),
+                None => Err(FaioError::Llm("脚本用完".to_string())),
             }
         }
     }

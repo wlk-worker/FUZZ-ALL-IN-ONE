@@ -7,7 +7,7 @@ use faio_agents::environment::{AgentKind, Environment};
 use faio_agents::triage::{normalize_top, location_from_top, message_from_text};
 use faio_agents::findings::sha256_file;
 use faio_agents::tool::{CommandRunner, ShellSpec};
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,14 +20,14 @@ pub struct MinimizeArgs {
     pub input: PathBuf,
 }
 
-pub async fn run(args: MinimizeArgs) -> Result<(), FuzzForgeError> {
+pub async fn run(args: MinimizeArgs) -> Result<(), FaioError> {
     let _env = Environment::new(&args.out);
     let dir = args.out.join("crash_reports");
-    std::fs::create_dir_all(&dir).map_err(|e| FuzzForgeError::io(&dir, e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| FaioError::io(&dir, e))?;
     let min_path = dir.join(format!("harness_{}.min", args.harness));
 
-    let original = std::fs::read(&args.input).map_err(|e| FuzzForgeError::io(&args.input, e))?;
-    std::fs::write(&min_path, &original).map_err(|e| FuzzForgeError::io(&min_path, e))?;
+    let original = std::fs::read(&args.input).map_err(|e| FaioError::io(&args.input, e))?;
+    std::fs::write(&min_path, &original).map_err(|e| FaioError::io(&min_path, e))?;
 
     // tmin 就地最小化（cargo-fuzz 会把结果写回同一个文件）
     let spec = ShellSpec {
@@ -39,7 +39,7 @@ pub async fn run(args: MinimizeArgs) -> Result<(), FuzzForgeError> {
         cwd: args.src.join("fuzz"),
         timeout: Duration::from_secs(600),
     };
-    let out = TokioRunner.run(&spec).await.map_err(FuzzForgeError::Process)?;
+    let out = TokioRunner.run(&spec).await.map_err(FaioError::Process)?;
     // cargo-fuzz 的 tmin 不一定就地写：它常把结果落到
     // `fuzz/artifacts/<target>/minimized-from-<sha>`。以那个文件为准。
     let artifacts = args.src.join("fuzz/artifacts").join(format!("harness_{}", args.harness));
@@ -62,7 +62,7 @@ pub async fn run(args: MinimizeArgs) -> Result<(), FuzzForgeError> {
             std::fs::write(&min_path, &bytes).ok();
         }
     }
-    let minimized = std::fs::read(&min_path).map_err(|e| FuzzForgeError::io(&min_path, e))?;
+    let minimized = std::fs::read(&min_path).map_err(|e| FaioError::io(&min_path, e))?;
 
     // 三次重放：最小化后必须仍然崩，且栈顶一致
     let binary = args
@@ -87,7 +87,7 @@ pub async fn run(args: MinimizeArgs) -> Result<(), FuzzForgeError> {
                 timeout: Duration::from_secs(60),
             })
             .await
-            .map_err(FuzzForgeError::Process)?;
+            .map_err(FaioError::Process)?;
         let text = format!("{}\n{}", r.stdout, r.stderr);
         let top = text
             .lines()
@@ -129,19 +129,19 @@ pub async fn run(args: MinimizeArgs) -> Result<(), FuzzForgeError> {
             .join("\n")
     );
     let path = dir.join(format!("harness_{}_minimize.md", args.harness));
-    std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+    std::fs::write(&path, md.as_bytes()).map_err(|e| FaioError::io(&path, e))?;
     println!("{md}");
     println!("最小化结果：{}", min_path.display());
 
     if minimized.len() >= original.len() {
-        return Err(FuzzForgeError::State(format!(
+        return Err(FaioError::State(format!(
             "tmin 没有缩小输入（{} -> {} B）",
             original.len(),
             minimized.len()
         )));
     }
     if !deterministic {
-        return Err(FuzzForgeError::State(
+        return Err(FaioError::State(
             "最小化后三次重放不一致".to_string(),
         ));
     }

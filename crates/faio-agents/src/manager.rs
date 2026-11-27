@@ -11,7 +11,7 @@
 //! ```
 //!
 //! 编排循环是真实的：读状态 → 判定动作 → 执行阶段 → 记录进度 → 下一动作，
-//! 直到 `Done`；随后推进轮次，错误沿 `FuzzForgeError` 原样向上传播。
+//! 直到 `Done`；随后推进轮次，错误沿 `FaioError` 原样向上传播。
 //! 各阶段的实现可以先很薄（例如 Build 只委托编译、Coverage 假设 llvm-cov
 //! JSON），但接口与调用顺序即最终契约。
 
@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use faio_core::layout;
 use faio_core::{
     BuildContext, CommandSpec, CoverageAnalyzer, CoverageContext, CoverageRaw, CoverageSnapshot,
-    CrashArtifact, CrateId, FuzzExecutor, FuzzForgeError, FuzzRunContext, FuzzRunReport, FuzzStats,
+    CrashArtifact, CrateId, FuzzExecutor, FaioError, FuzzRunContext, FuzzRunReport, FuzzStats,
     Gap, HarnessContext, HarnessFlavor, HarnessGenerator, HarnessProposal, InstanceContext,
     InstanceId, LanguageAdapter, OracleKind, ProcessOutcome, RawKind, ReconRequest, RoundId,
     RunConfig, Signals, Stage, TargetId,
@@ -42,17 +42,17 @@ pub trait Adapter: Send + Sync {
     /// 是否认识这个 workspace。
     fn detect(&self, workspace: &Path) -> bool;
     /// 抽取入口信号。
-    async fn extract_signals(&self, req: &ReconRequest) -> Result<Signals, FuzzForgeError>;
+    async fn extract_signals(&self, req: &ReconRequest) -> Result<Signals, FaioError>;
     /// 把 proposal 变成最终 harness 源码（加 forbid / oracle）。
-    fn scaffold(&self, proposal: &HarnessProposal) -> Result<String, FuzzForgeError>;
+    fn scaffold(&self, proposal: &HarnessProposal) -> Result<String, FaioError>;
     /// 编译 spec。
-    fn build_spec(&self, ctx: &BuildContext) -> Result<CommandSpec, FuzzForgeError>;
+    fn build_spec(&self, ctx: &BuildContext) -> Result<CommandSpec, FaioError>;
     /// 单实例运行 spec。
-    fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FuzzForgeError>;
+    fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FaioError>;
     /// 解析单实例日志统计。
     fn parse_stats(&self, log: &str) -> Option<FuzzStats>;
     /// 覆盖率采集 spec。
-    fn coverage_spec(&self, ctx: &CoverageContext) -> Result<CommandSpec, FuzzForgeError>;
+    fn coverage_spec(&self, ctx: &CoverageContext) -> Result<CommandSpec, FaioError>;
     /// 原始覆盖率数据路径。
     fn coverage_raw_path(&self, ctx: &CoverageContext) -> PathBuf;
 }
@@ -65,22 +65,22 @@ impl<T: LanguageAdapter + ?Sized> Adapter for T {
     fn detect(&self, workspace: &Path) -> bool {
         LanguageAdapter::detect(self, workspace)
     }
-    async fn extract_signals(&self, req: &ReconRequest) -> Result<Signals, FuzzForgeError> {
+    async fn extract_signals(&self, req: &ReconRequest) -> Result<Signals, FaioError> {
         LanguageAdapter::extract_signals(self, req).await
     }
-    fn scaffold(&self, proposal: &HarnessProposal) -> Result<String, FuzzForgeError> {
+    fn scaffold(&self, proposal: &HarnessProposal) -> Result<String, FaioError> {
         LanguageAdapter::scaffold(self, proposal)
     }
-    fn build_spec(&self, ctx: &BuildContext) -> Result<CommandSpec, FuzzForgeError> {
+    fn build_spec(&self, ctx: &BuildContext) -> Result<CommandSpec, FaioError> {
         LanguageAdapter::build_spec(self, ctx)
     }
-    fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FuzzForgeError> {
+    fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FaioError> {
         LanguageAdapter::instance_spec(self, ctx)
     }
     fn parse_stats(&self, log: &str) -> Option<FuzzStats> {
         LanguageAdapter::parse_stats(self, log)
     }
-    fn coverage_spec(&self, ctx: &CoverageContext) -> Result<CommandSpec, FuzzForgeError> {
+    fn coverage_spec(&self, ctx: &CoverageContext) -> Result<CommandSpec, FaioError> {
         LanguageAdapter::coverage_spec(self, ctx)
     }
     fn coverage_raw_path(&self, ctx: &CoverageContext) -> PathBuf {
@@ -95,7 +95,7 @@ pub trait HarnessGen: Send + Sync {
     async fn propose(
         &self,
         ctx: &HarnessContext,
-    ) -> Result<Vec<HarnessProposal>, FuzzForgeError>;
+    ) -> Result<Vec<HarnessProposal>, FaioError>;
 }
 
 #[async_trait]
@@ -103,7 +103,7 @@ impl<T: HarnessGenerator + ?Sized> HarnessGen for T {
     async fn propose(
         &self,
         ctx: &HarnessContext,
-    ) -> Result<Vec<HarnessProposal>, FuzzForgeError> {
+    ) -> Result<Vec<HarnessProposal>, FaioError> {
         HarnessGenerator::propose(self, ctx).await
     }
 }
@@ -112,17 +112,17 @@ impl<T: HarnessGenerator + ?Sized> HarnessGen for T {
 #[async_trait]
 pub trait Executor: Send + Sync {
     /// 执行编译命令。
-    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FuzzForgeError>;
+    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FaioError>;
     /// 执行一轮 fuzz。
-    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FuzzForgeError>;
+    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FaioError>;
 }
 
 #[async_trait]
 impl<T: FuzzExecutor + ?Sized> Executor for T {
-    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FuzzForgeError> {
+    async fn build(&self, spec: &CommandSpec) -> Result<ProcessOutcome, FaioError> {
         FuzzExecutor::build(self, spec).await
     }
-    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FuzzForgeError> {
+    async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FaioError> {
         FuzzExecutor::run(self, ctx).await
     }
 }
@@ -134,11 +134,11 @@ impl<T: FuzzExecutor + ?Sized> Executor for T {
 #[async_trait]
 pub trait ProgressSink: Send + Sync {
     /// 阶段开始。
-    async fn stage_started(&self, round: RoundId, stage: Stage) -> Result<(), FuzzForgeError>;
+    async fn stage_started(&self, round: RoundId, stage: Stage) -> Result<(), FaioError>;
     /// 阶段结束（成功）。
-    async fn stage_finished(&self, round: RoundId, stage: Stage) -> Result<(), FuzzForgeError>;
+    async fn stage_finished(&self, round: RoundId, stage: Stage) -> Result<(), FaioError>;
     /// 一轮结束。
-    async fn round_finished(&self, round: RoundId) -> Result<(), FuzzForgeError>;
+    async fn round_finished(&self, round: RoundId) -> Result<(), FaioError>;
     /// harness 源码已就绪，需要落盘（默认不做事，便于测试替身）。
     ///
     /// 集成层必须实现它，否则 `build_spec` 拿不到源码。
@@ -147,7 +147,7 @@ pub trait ProgressSink: Send + Sync {
         _round: RoundId,
         _target: &TargetId,
         _source: &str,
-    ) -> Result<(), FuzzForgeError> {
+    ) -> Result<(), FaioError> {
         Ok(())
     }
 
@@ -156,15 +156,15 @@ pub trait ProgressSink: Send + Sync {
         &self,
         round: RoundId,
         target: &TargetId,
-    ) -> Result<(), FuzzForgeError>;
+    ) -> Result<(), FaioError>;
     /// 发现 crash（归因前）。
     async fn crashes_found(
         &self,
         round: RoundId,
         crashes: &[CrashArtifact],
-    ) -> Result<(), FuzzForgeError>;
+    ) -> Result<(), FaioError>;
     /// 报告已生成。
-    async fn report_written(&self, round: RoundId, summary: &str) -> Result<(), FuzzForgeError>;
+    async fn report_written(&self, round: RoundId, summary: &str) -> Result<(), FaioError>;
 }
 
 /// 什么都不做的 sink：占位与单测使用。
@@ -173,34 +173,34 @@ pub struct NullSink;
 
 #[async_trait]
 impl ProgressSink for NullSink {
-    async fn stage_started(&self, _round: RoundId, _stage: Stage) -> Result<(), FuzzForgeError> {
+    async fn stage_started(&self, _round: RoundId, _stage: Stage) -> Result<(), FaioError> {
         Ok(())
     }
-    async fn stage_finished(&self, _round: RoundId, _stage: Stage) -> Result<(), FuzzForgeError> {
+    async fn stage_finished(&self, _round: RoundId, _stage: Stage) -> Result<(), FaioError> {
         Ok(())
     }
-    async fn round_finished(&self, _round: RoundId) -> Result<(), FuzzForgeError> {
+    async fn round_finished(&self, _round: RoundId) -> Result<(), FaioError> {
         Ok(())
     }
     async fn target_planned(
         &self,
         _round: RoundId,
         _target: &TargetId,
-    ) -> Result<(), FuzzForgeError> {
+    ) -> Result<(), FaioError> {
         Ok(())
     }
     async fn crashes_found(
         &self,
         _round: RoundId,
         _crashes: &[CrashArtifact],
-    ) -> Result<(), FuzzForgeError> {
+    ) -> Result<(), FaioError> {
         Ok(())
     }
     async fn report_written(
         &self,
         _round: RoundId,
         _summary: &str,
-    ) -> Result<(), FuzzForgeError> {
+    ) -> Result<(), FaioError> {
         Ok(())
     }
 }
@@ -309,10 +309,10 @@ pub async fn drive(
     initial: WorkspaceState,
     deps: Deps<'_>,
     config: &RunConfig,
-) -> Result<RunSummary, FuzzForgeError> {
+) -> Result<RunSummary, FaioError> {
     config.validate()?;
     if config.max_targets == 0 {
-        return Err(FuzzForgeError::config("max_targets must be >= 1"));
+        return Err(FaioError::config("max_targets must be >= 1"));
     }
 
     let mut state = initial;
@@ -333,12 +333,12 @@ pub async fn drive(
 
             steps = steps.saturating_add(1);
             if steps > MAX_STEPS_PER_ROUND {
-                return Err(FuzzForgeError::state(format!(
+                return Err(FaioError::state(format!(
                     "第 {round} 轮超过 {MAX_STEPS_PER_ROUND} 个 dispatch 步仍未 Done；state={state:?}"
                 )));
             }
             let Some(stage) = action.stage() else {
-                return Err(FuzzForgeError::state("Done 不应进入阶段执行"));
+                return Err(FaioError::state("Done 不应进入阶段执行"));
             };
             tracing::debug!(round = %round, stage = stage.as_str(), "stage start");
             deps.sink.stage_started(round, stage).await?;
@@ -366,7 +366,7 @@ pub async fn drive(
                     stage_report(&deps, config, round, &mut state, &mut set, &mut summary).await?;
                 }
                 Action::Done => {
-                    return Err(FuzzForgeError::state("Done 不应进入阶段执行"));
+                    return Err(FaioError::state("Done 不应进入阶段执行"));
                 }
             }
 
@@ -389,7 +389,7 @@ async fn stage_recon(
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
     summary: &mut RunSummary,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let request = ReconRequest {
         crate_id: CrateId::new(config.crate_name.clone()),
         workspace: config.workspace.clone(),
@@ -397,7 +397,7 @@ async fn stage_recon(
     };
     let signals = deps.adapter.extract_signals(&request).await?;
     if signals.candidates.is_empty() {
-        return Err(FuzzForgeError::stage(
+        return Err(FaioError::stage(
             Stage::Recon,
             format!("crate {} 没有可用入口（signals.candidates 为空）", config.crate_name),
         ));
@@ -416,9 +416,9 @@ async fn stage_harness(
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
     summary: &mut RunSummary,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let Some(signals) = set.signals.clone() else {
-        return Err(FuzzForgeError::stage(Stage::Harness, "缺少 signals，无法生成 harness"));
+        return Err(FaioError::stage(Stage::Harness, "缺少 signals，无法生成 harness"));
     };
     // 本轮的 harness 生成请求已被消费（无论后面是否真的新增 target）。
     state.pending_harness = false;
@@ -443,7 +443,7 @@ async fn stage_harness(
     let proposals = deps.harnesses.propose(&context).await?;
     if proposals.is_empty() {
         if set.targets.is_empty() {
-            return Err(FuzzForgeError::stage(
+            return Err(FaioError::stage(
                 Stage::Harness,
                 "生成器没有产出任何 harness，且当前没有可用 target",
             ));
@@ -461,7 +461,7 @@ async fn stage_harness(
         }
         let source = deps.adapter.scaffold(&proposal)?;
         if !source.contains(FORBID_ATTR) {
-            return Err(FuzzForgeError::stage(
+            return Err(FaioError::stage(
                 Stage::Harness,
                 format!("harness {} 缺少 {FORBID_ATTR}", proposal.target),
             ));
@@ -502,7 +502,7 @@ async fn stage_build(
     config: &RunConfig,
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let Some(target) = set.pending_build.first().cloned() else {
         state.needs_build = false;
         return Ok(());
@@ -517,7 +517,7 @@ async fn stage_build(
     let spec = deps.adapter.build_spec(&context)?;
     let outcome = deps.executor.build(&spec).await?;
     if !outcome.success() {
-        return Err(FuzzForgeError::stage(
+        return Err(FaioError::stage(
             Stage::Build,
             format!(
                 "target {target} 编译失败（{:?}）: {}",
@@ -550,7 +550,7 @@ async fn stage_fuzz(
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
     summary: &mut RunSummary,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let Some(target) = set
         .runnable
         .iter()
@@ -610,7 +610,7 @@ async fn stage_coverage(
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
     summary: &mut RunSummary,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let Some(target) = set
         .fuzzed
         .iter()
@@ -632,7 +632,7 @@ async fn stage_coverage(
     let spec = deps.adapter.coverage_spec(&context)?;
     let outcome = deps.executor.build(&spec).await?;
     if !outcome.success() {
-        return Err(FuzzForgeError::stage(
+        return Err(FaioError::stage(
             Stage::Coverage,
             format!(
                 "target {target} 覆盖率采集失败（{:?}）: {}",
@@ -644,7 +644,7 @@ async fn stage_coverage(
 
     let raw_path = deps.adapter.coverage_raw_path(&context);
     let text = std::fs::read_to_string(&raw_path)
-        .map_err(|error| FuzzForgeError::io(&raw_path, error))?;
+        .map_err(|error| FaioError::io(&raw_path, error))?;
     let snapshot = deps.coverage.ingest(&CoverageRaw {
         kind: RawKind::LlvmCovJson,
         text,
@@ -667,7 +667,7 @@ async fn stage_triage(
     round: RoundId,
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     if !set.crashes.is_empty() {
         deps.sink.crashes_found(round, &set.crashes).await?;
         for crash in &set.crashes {
@@ -690,7 +690,7 @@ async fn stage_report(
     state: &mut WorkspaceState,
     set: &mut WorkingSet,
     summary: &mut RunSummary,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let data = build_report_data(deps, config, round, set, summary);
     let markdown = report::render(&data);
     deps.sink.report_written(round, &markdown).await?;
@@ -884,7 +884,7 @@ mod tests {
         async fn extract_signals(
             &self,
             req: &ReconRequest,
-        ) -> Result<Signals, FuzzForgeError> {
+        ) -> Result<Signals, FaioError> {
             Ok(Signals {
                 crate_id: req.crate_id.clone(),
                 candidates: vec![Candidate {
@@ -902,13 +902,13 @@ mod tests {
                 has_existing_fuzz_dir: false,
             })
         }
-        fn scaffold(&self, proposal: &HarnessProposal) -> Result<String, FuzzForgeError> {
+        fn scaffold(&self, proposal: &HarnessProposal) -> Result<String, FaioError> {
             Ok(format!("{FORBID_ATTR}\n{}", proposal.source))
         }
-        fn build_spec(&self, ctx: &BuildContext) -> Result<CommandSpec, FuzzForgeError> {
+        fn build_spec(&self, ctx: &BuildContext) -> Result<CommandSpec, FaioError> {
             Ok(CommandSpec::new("true", ctx.fuzz_dir.clone()))
         }
-        fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FuzzForgeError> {
+        fn instance_spec(&self, ctx: &InstanceContext) -> Result<CommandSpec, FaioError> {
             Ok(CommandSpec::new(
                 ctx.binary.to_string_lossy().into_owned(),
                 ctx.corpus.clone(),
@@ -917,7 +917,7 @@ mod tests {
         fn parse_stats(&self, _log: &str) -> Option<FuzzStats> {
             None
         }
-        fn coverage_spec(&self, ctx: &CoverageContext) -> Result<CommandSpec, FuzzForgeError> {
+        fn coverage_spec(&self, ctx: &CoverageContext) -> Result<CommandSpec, FaioError> {
             Ok(CommandSpec::new("true", ctx.fuzz_dir.clone()))
         }
         fn coverage_raw_path(&self, _ctx: &CoverageContext) -> PathBuf {
@@ -934,10 +934,10 @@ mod tests {
         async fn propose(
             &self,
             ctx: &HarnessContext,
-        ) -> Result<Vec<HarnessProposal>, FuzzForgeError> {
+        ) -> Result<Vec<HarnessProposal>, FaioError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
-                return Err(FuzzForgeError::stage(Stage::Harness, "fake generator failure"));
+                return Err(FaioError::stage(Stage::Harness, "fake generator failure"));
             }
             Ok(vec![HarnessProposal {
                 target: TargetId::new(format!("t{}-0", ctx.round.0)),
@@ -952,7 +952,7 @@ mod tests {
     struct FakeCoverage;
 
     impl CoverageAnalyzer for FakeCoverage {
-        fn ingest(&self, _raw: &CoverageRaw) -> Result<CoverageSnapshot, FuzzForgeError> {
+        fn ingest(&self, _raw: &CoverageRaw) -> Result<CoverageSnapshot, FaioError> {
             Ok(CoverageSnapshot {
                 functions_total: 10,
                 functions_hit: 7,
@@ -972,7 +972,7 @@ mod tests {
     }
 
     impl FuzzExecutor for FakeExecutor {
-        async fn build(&self, _spec: &CommandSpec) -> Result<ProcessOutcome, FuzzForgeError> {
+        async fn build(&self, _spec: &CommandSpec) -> Result<ProcessOutcome, FaioError> {
             self.build_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ProcessOutcome {
                 kind: ProcessKind::Exited(0),
@@ -981,7 +981,7 @@ mod tests {
                 log_stats: None,
             })
         }
-        async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FuzzForgeError> {
+        async fn run(&self, ctx: &FuzzRunContext) -> Result<FuzzRunReport, FaioError> {
             self.run_calls.fetch_add(1, Ordering::SeqCst);
             Ok(FuzzRunReport {
                 target: ctx.target.clone(),
@@ -1012,7 +1012,7 @@ mod tests {
             &self,
             round: RoundId,
             _stage: Stage,
-        ) -> Result<(), FuzzForgeError> {
+        ) -> Result<(), FaioError> {
             self.started.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut first) = self.first_started_round.lock() {
                 if first.is_none() {
@@ -1025,11 +1025,11 @@ mod tests {
             &self,
             _round: RoundId,
             _stage: Stage,
-        ) -> Result<(), FuzzForgeError> {
+        ) -> Result<(), FaioError> {
             self.finished.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        async fn round_finished(&self, _round: RoundId) -> Result<(), FuzzForgeError> {
+        async fn round_finished(&self, _round: RoundId) -> Result<(), FaioError> {
             self.rounds.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1037,21 +1037,21 @@ mod tests {
             &self,
             _round: RoundId,
             _target: &TargetId,
-        ) -> Result<(), FuzzForgeError> {
+        ) -> Result<(), FaioError> {
             Ok(())
         }
         async fn crashes_found(
             &self,
             _round: RoundId,
             _crashes: &[CrashArtifact],
-        ) -> Result<(), FuzzForgeError> {
+        ) -> Result<(), FaioError> {
             Ok(())
         }
         async fn report_written(
             &self,
             _round: RoundId,
             summary: &str,
-        ) -> Result<(), FuzzForgeError> {
+        ) -> Result<(), FaioError> {
             self.reports.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut texts) = self.report_texts.lock() {
                 texts.push(summary.to_string());
@@ -1093,7 +1093,7 @@ mod tests {
         rounds: u32,
         harness_fails: bool,
     ) -> (
-        Result<RunSummary, FuzzForgeError>,
+        Result<RunSummary, FaioError>,
         FakeExecutor,
         FakeHarness,
         FakeSink,
@@ -1215,7 +1215,7 @@ mod tests {
             Err(error) => error,
         };
         match error {
-            FuzzForgeError::Stage { stage, .. } => assert_eq!(stage, Stage::Harness),
+            FaioError::Stage { stage, .. } => assert_eq!(stage, Stage::Harness),
             other => return Err(format!("unexpected error variant: {other:?}")),
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1410,7 +1410,7 @@ mod tests {
             sink: &sink,
         };
         let result = drive(WorkspaceState::blank(), deps, &config).await;
-        assert!(matches!(result, Err(FuzzForgeError::Config(_))));
+        assert!(matches!(result, Err(FaioError::Config(_))));
         assert_eq!(sink.started.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

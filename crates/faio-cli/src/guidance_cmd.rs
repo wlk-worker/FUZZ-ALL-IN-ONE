@@ -10,7 +10,7 @@
 use faio_agents::environment::{AgentKind, Environment};
 use faio_agents::session::{AgentSession, CompletionRule, SessionConfig, ToolLlm};
 use faio_agents::tool::Toolbox;
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,16 +43,16 @@ struct Prepared {
     env: Environment,
 }
 
-fn prepare(args: &GuidanceArgs) -> Result<Prepared, FuzzForgeError> {
+fn prepare(args: &GuidanceArgs) -> Result<Prepared, FaioError> {
     if args.k == 0 {
-        return Err(FuzzForgeError::config("--k 必须 >= 1"));
+        return Err(FaioError::config("--k 必须 >= 1"));
     }
     let id = args
         .harness
         .clone()
         .or_else(|| first_harness_with_coverage(&args.out))
         .ok_or_else(|| {
-            FuzzForgeError::config(
+            FaioError::config(
                 "没有找到带 coverage 的 harness：先跑 `faio coverage --src ... --out ...`".to_string(),
             )
         })?;
@@ -62,10 +62,10 @@ fn prepare(args: &GuidanceArgs) -> Result<Prepared, FuzzForgeError> {
         .join(format!("fuzzer_{id}"))
         .join("coverage/digest.md");
     let digest = std::fs::read_to_string(&digest_path)
-        .map_err(|e| FuzzForgeError::io(&digest_path, e))?;
+        .map_err(|e| FaioError::io(&digest_path, e))?;
     let gaps = gap_candidates(&digest);
     if gaps.is_empty() {
-        return Err(FuzzForgeError::State(
+        return Err(FaioError::State(
             "摘要里没有未覆盖分支的 API（全是 0/0 或已覆盖），没有 gap 可分".to_string(),
         ));
     }
@@ -92,7 +92,7 @@ fn prepare(args: &GuidanceArgs) -> Result<Prepared, FuzzForgeError> {
 }
 
 /// 只打印分组计划（不调用 LLM、不花钱）。
-pub fn print_plan(args: GuidanceArgs) -> Result<(), FuzzForgeError> {
+pub fn print_plan(args: GuidanceArgs) -> Result<(), FaioError> {
     let p = prepare(&args)?;
     let k = args.k.min(p.gaps.len() as u32).max(1);
     println!(
@@ -112,7 +112,7 @@ pub fn print_plan(args: GuidanceArgs) -> Result<(), FuzzForgeError> {
 }
 
 /// 只复验已有文件，不调用 LLM（不花钱）。
-pub fn validate_only(args: GuidanceArgs) -> Result<(), FuzzForgeError> {
+pub fn validate_only(args: GuidanceArgs) -> Result<(), FaioError> {
     let p = prepare(&args)?;
     let names: Vec<String> = p.gaps.iter().map(|(n, _)| n.clone()).collect();
     let report = validate(
@@ -124,20 +124,20 @@ pub fn validate_only(args: GuidanceArgs) -> Result<(), FuzzForgeError> {
     );
     let md_path = p.env.root().join("guidance_validation.md");
     std::fs::write(&md_path, report.render().as_bytes())
-        .map_err(|e| FuzzForgeError::io(&md_path, e))?;
+        .map_err(|e| FaioError::io(&md_path, e))?;
     println!("{}", report.render());
     println!("验收报告：{}", md_path.display());
     if report.passed() {
         Ok(())
     } else {
-        Err(FuzzForgeError::State(format!(
+        Err(FaioError::State(format!(
             "guidance 验收未通过：{}",
             report.failures.join("；")
         )))
     }
 }
 
-pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzForgeError> {
+pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FaioError> {
     if args.validate_only {
         return validate_only(args);
     }
@@ -228,7 +228,7 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
     let report = validate(env.root(), &id, groups.len() as u32, &names, &groups);
     let md_path = env.root().join("guidance_validation.md");
     std::fs::write(&md_path, report.render().as_bytes())
-        .map_err(|e| FuzzForgeError::io(&md_path, e))?;
+        .map_err(|e| FaioError::io(&md_path, e))?;
     println!("{}", report.render());
     for (slot, out, tokens, epochs) in &outcomes {
         match out {
@@ -240,7 +240,7 @@ pub async fn run(args: GuidanceArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzFo
     println!("验收报告：{}", md_path.display());
 
     if !report.passed() {
-        return Err(FuzzForgeError::State(format!(
+        return Err(FaioError::State(format!(
             "guidance 验收未通过：{}",
             report.failures.join("；")
         )));

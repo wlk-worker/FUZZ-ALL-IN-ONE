@@ -48,7 +48,7 @@ mod variant;
 
 use clap::{Args, Parser, Subcommand};
 use faio_core::{
-    layout, CrateId, FuzzForgeError, Limits, LlmConfig, RoundState, RunConfig, RunManifest,
+    layout, CrateId, FaioError, Limits, LlmConfig, RoundState, RunConfig, RunManifest,
     Stage, StageStatus,
 };
 use std::path::{Path, PathBuf};
@@ -501,9 +501,9 @@ async fn main() -> ExitCode {
             // 错误走 stderr（日志），退出码非零；stdout 留给 status 等正常输出。
             tracing::error!(%error, "ff: command failed");
             // **3 = 需要人**（环境被宿主权限挡住），与"代码/目标失败"的 1 分开：
-            // 脚本据此决定"去修机器"还是"去改代码"。见 `FuzzForgeError::EnvBlocked`。
+            // 脚本据此决定"去修机器"还是"去改代码"。见 `FaioError::EnvBlocked`。
             match &error {
-                FuzzForgeError::EnvBlocked { .. } => ExitCode::from(3),
+                FaioError::EnvBlocked { .. } => ExitCode::from(3),
                 _ => ExitCode::from(1),
             }
         }
@@ -517,11 +517,11 @@ async fn main() -> ExitCode {
 /// → 每轮只有 1 片 → plateau 判据恒为 `Insufficient("切片不足2片")`。
 /// 也就是说"不写 --preset"跑的是一个**结构性无法收敛**的档位，却看起来像默认配置。
 /// 默认值在 2026-11-07 引入时还没有 slices 概念（11-20 才加），当时无害；现在会误导。
-fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FuzzForgeError> {
+fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FaioError> {
     match name {
         Some(n) => campaign_driver::preset(n)
-            .ok_or_else(|| FuzzForgeError::config(format!("未知 preset: {n}（可选 smoke / campaign）"))),
-        None => Err(FuzzForgeError::config(
+            .ok_or_else(|| FaioError::config(format!("未知 preset: {n}（可选 smoke / campaign）"))),
+        None => Err(FaioError::config(
             "必须显式指定 --preset：smoke（验管道：60s/轮、1 片，挖不到洞）\
              或 campaign（真跑：默认 k=4、fuzz 墙钟约 2 小时、token 不设上限；\
              已默认 4 片，可提前收敛）。不再隐式按 smoke 跑，因为它结构性无法收敛。",
@@ -554,10 +554,10 @@ fn lock_owner_alive(lock: &std::path::Path) -> bool {
 }
 
 /// `faio campaign`：多轮驱动器（产品主入口）。
-async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
+async fn campaign_command(args: CampaignCliArgs) -> Result<(), FaioError> {
     let preset = resolve_preset(args.preset.as_deref())?;
     if !args.src.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "源码树不存在：{}",
             args.src.display()
         )));
@@ -584,7 +584,7 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         }
         if !acquired {
             if lock_owner_alive(&lock) {
-                return Err(FuzzForgeError::config(format!(
+                return Err(FaioError::config(format!(
                     "同一个 --out 已有进程在跑（{}）。并发跑同一 run root 会互相覆盖 \
                      gate/seeds/corpus，导致轮次静默失败。先停掉那个进程，或换个 --base。",
                     lock.display()
@@ -597,7 +597,7 @@ async fn campaign_command(args: CampaignCliArgs) -> Result<(), FuzzForgeError> {
         // 陈旧判定必须认名字族（`.ff.lock` 里记的是 `ff-cli` 的 pid）。
         if legacy.is_file() && lock_owner_alive(&legacy) {
             let _ = std::fs::remove_file(&lock);
-            return Err(FuzzForgeError::config(format!(
+            return Err(FaioError::config(format!(
                 "同一个 --out 已有旧版本进程在跑（{}）。并发跑同一 run root 会互相覆盖；\
                  先停掉它，或换个 --base。",
                 legacy.display()
@@ -756,7 +756,7 @@ fn llm_client_from_env() -> Option<llm_generator::Client> {
 /// 从环境变量取配置；缺了就**报错**，绝不静默回退到确定性路径。
 ///
 /// 按顺序尝试多个名字：`FAIO_LLM_*` → 改名前的 `RUSTFUZZ_LLM_*` → `OPENAI_*`。
-fn require_env(names: &[&str]) -> Result<String, FuzzForgeError> {
+fn require_env(names: &[&str]) -> Result<String, FaioError> {
     names
         .iter()
         .find_map(|name| {
@@ -766,7 +766,7 @@ fn require_env(names: &[&str]) -> Result<String, FuzzForgeError> {
                 .filter(|v| !v.is_empty())
         })
         .ok_or_else(|| {
-            FuzzForgeError::Llm(format!(
+            FaioError::Llm(format!(
                 "缺少 {}：agent 模式必须接真实模型，不允许回退到确定性路径",
                 names.join(" / ")
             ))
@@ -774,7 +774,7 @@ fn require_env(names: &[&str]) -> Result<String, FuzzForgeError> {
 }
 
 /// `faio repair`：需要真实 LLM。
-async fn repair_command(args: RepairCliArgs) -> Result<(), FuzzForgeError> {
+async fn repair_command(args: RepairCliArgs) -> Result<(), FaioError> {
     if args.verify_only {
         // 纯复验：不需要凭据，也不会调模型
         let llm: std::sync::Arc<dyn faio_agents::session::ToolLlm> =
@@ -838,7 +838,7 @@ async fn repair_command(args: RepairCliArgs) -> Result<(), FuzzForgeError> {
 }
 
 /// `faio guidances`：需要真实 LLM，缺凭据直接报错。
-async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FuzzForgeError> {
+async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FaioError> {
     let guidance_args = guidance_cmd::GuidanceArgs {
         src: args.src,
         out: args.out,
@@ -884,9 +884,9 @@ async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FuzzForgeError>
 }
 
 /// `faio agent-round`：Manager + Harness/Executor/Coverage 三个 agent 跑一轮。
-async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError> {
+async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FaioError> {
     if !args.src.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "源码树不存在：{}",
             args.src.display()
         )));
@@ -981,7 +981,7 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
             //
             // **但绝不能覆盖 orchestrator 已经写好的 `build_failed:`**（2026-11-21 评审 P0）：
             // driver 靠 `reason.starts_with("build_failed")` 决定要不要重试本轮，而
-            // `FuzzForgeError::State` 的 Display 是 `state error: {0}` —— 用它覆盖，
+            // `FaioError::State` 的 Display 是 `state error: {0}` —— 用它覆盖，
             // 前缀永远丢失 → 构建失败仍然整轮作废（重试逻辑变成死代码）。
             let vpath = args.out.join("round_verdict.json");
             let existing = std::fs::read_to_string(&vpath)
@@ -1017,7 +1017,7 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
     );
     let path = args.out.join("round_report.md");
     std::fs::write(&path, markdown.as_bytes())
-        .map_err(|e| FuzzForgeError::io(&path, e))?;
+        .map_err(|e| FaioError::io(&path, e))?;
     // 机器可读汇总：消费端不再用前缀切 markdown（tokens= 会撞 tokens_attributed=）。
     let report_json = args.out.join("round_report.json");
     let duplicates: serde_json::Value =
@@ -1056,7 +1056,7 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
         &report_json,
         serde_json::to_vec_pretty(&body).unwrap_or_default(),
     )
-    .map_err(|e| FuzzForgeError::io(&report_json, e))?;
+    .map_err(|e| FaioError::io(&report_json, e))?;
     // 机器可读判定：stage/status/marker_eligible 同源写入，driver 不再解析 markdown。
     // F3：coverage_status 进 verdict，并断言"coverage ok 却判 not_attempted"这种自相矛盾不会再出现。
     debug_assert!(
@@ -1072,14 +1072,14 @@ async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FuzzForgeError>
     });
     let vpath = args.out.join("round_verdict.json");
     std::fs::write(&vpath, serde_json::to_vec_pretty(&verdict).unwrap_or_default())
-        .map_err(|e| FuzzForgeError::io(&vpath, e))?;
+        .map_err(|e| FaioError::io(&vpath, e))?;
     println!("report: {}", path.display());
     Ok(())
 }
 
 /// `faio run`：折配置 → 写 manifest 与 workspace 指针 → 交给 `execute`。
-async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
-    let workspace = std::env::current_dir().map_err(|error| FuzzForgeError::io(".", error))?;
+async fn run_command(args: RunArgs) -> Result<(), FaioError> {
+    let workspace = std::env::current_dir().map_err(|error| FaioError::io(".", error))?;
     let config = RunConfig {
         start_round: faio_core::RoundId::first(),
         rounds: args.rounds,
@@ -1112,23 +1112,23 @@ async fn run_command(args: RunArgs) -> Result<(), FuzzForgeError> {
         config.workdir.join(WORKSPACE_POINTER),
         config.workspace.to_string_lossy().as_bytes(),
     )
-    .map_err(|error| FuzzForgeError::io(config.workdir.join(WORKSPACE_POINTER), error))?;
+    .map_err(|error| FaioError::io(config.workdir.join(WORKSPACE_POINTER), error))?;
 
     execute(config).await
 }
 
 /// `faio resume`：丢弃未提交轮次，从下一个未提交轮继续。
-async fn resume_command(args: WorkdirArgs) -> Result<(), FuzzForgeError> {
+async fn resume_command(args: WorkdirArgs) -> Result<(), FaioError> {
     let store = faio_store::RunStore::open(&args.workdir);
     let manifest = store.read_manifest()?;
 
     let pointer = args.workdir.join(WORKSPACE_POINTER);
     let workspace = std::fs::read_to_string(&pointer)
-        .map_err(|error| FuzzForgeError::io(&pointer, error))?
+        .map_err(|error| FaioError::io(&pointer, error))?
         .trim()
         .to_string();
     if workspace.is_empty() {
-        return Err(FuzzForgeError::state(format!(
+        return Err(FaioError::state(format!(
             "{} 为空，无法确定目标 crate 路径",
             pointer.display()
         )));
@@ -1173,7 +1173,7 @@ async fn resume_command(args: WorkdirArgs) -> Result<(), FuzzForgeError> {
 }
 
 /// 编排本体：装配全部依赖，交给 `faio_agents::manager::drive`。
-async fn execute(config: RunConfig) -> Result<(), FuzzForgeError> {
+async fn execute(config: RunConfig) -> Result<(), FaioError> {
     let crate_id = CrateId::new(config.crate_name.clone());
     let store = faio_store::RunStore::open(&config.workdir);
 
@@ -1668,7 +1668,7 @@ fn status_text(status: StageStatus) -> &'static str {
 /// `build_failed:` 前缀。
 ///
 /// 为什么（2026-11-21 评审 P0）：driver 靠 `reason.starts_with("build_failed")`
-/// 决定要不要重试本轮，而 `FuzzForgeError::State` 的 Display 是 `state error: …`。
+/// 决定要不要重试本轮，而 `FaioError::State` 的 Display 是 `state error: …`。
 /// 原来这里无条件用错误文本覆盖，前缀必然丢失 → 新增的重试逻辑变成死代码。
 fn preserved_failure_reason(existing: Option<&str>, fallback: String) -> String {
     match existing {

@@ -9,7 +9,7 @@
 //! - 解析对畸形输入必须健壮：跳过无法识别的行，**绝不 panic**；
 //! - 缺口排序必须确定性（同一输入必然得到同一顺序），便于回放与单测；
 //! - lib 代码不使用 `unwrap` / `expect` / `panic!`，全部错误走
-//!   [`faio_core::error::FuzzForgeError`]。
+//!   [`faio_core::error::FaioError`]。
 //!
 //! 典型用法：
 //!

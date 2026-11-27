@@ -15,7 +15,7 @@
 //!   其它 oracle 只写注释，不生成可能误报的断言。
 
 use crate::render::{oracle_name, FORBID_ATTR};
-use faio_core::{FuzzForgeError, OracleKind, ProfileOp, TargetProfile};
+use faio_core::{FaioError, OracleKind, ProfileOp, TargetProfile};
 use std::fmt::Write as _;
 
 /// opcode 空间上限（选择值取模后要能放进 `u8`）。
@@ -33,9 +33,9 @@ pub const NUMERIC_ARG_CAP: usize = 4096;
 /// 把 [`TargetProfile`] 渲染成可直接放进 `cargo fuzz` target 的 Rust 源码。
 ///
 /// 校验失败（空 ops、空 type_path、重复方法、参数过多、max_ops=0 等）返回
-/// [`FuzzForgeError::Config`]；本函数不写盘、不调 LLM、不 panic。
-pub fn render_profile_harness(profile: &TargetProfile) -> Result<String, FuzzForgeError> {
-    profile.validate().map_err(FuzzForgeError::config)?;
+/// [`FaioError::Config`]；本函数不写盘、不调 LLM、不 panic。
+pub fn render_profile_harness(profile: &TargetProfile) -> Result<String, FaioError> {
+    profile.validate().map_err(FaioError::config)?;
     validate_renderable(profile)?;
 
     let op_count = profile.ops.len();
@@ -170,20 +170,20 @@ fn render_oracles(out: &mut String, profile: &TargetProfile) {
 }
 
 /// 渲染前的补充校验（faio-core 的 validate 没覆盖的边界）。
-fn validate_renderable(profile: &TargetProfile) -> Result<(), FuzzForgeError> {
+fn validate_renderable(profile: &TargetProfile) -> Result<(), FaioError> {
     if profile.ops.len() > MAX_PROFILE_OPS {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "op 数 {} 超过 u8 选择空间 {MAX_PROFILE_OPS}",
             profile.ops.len()
         )));
     }
     for op in &profile.ops {
         if method_tail(&op.method).is_empty() {
-            return Err(FuzzForgeError::config("存在空方法名"));
+            return Err(FaioError::config("存在空方法名"));
         }
         for arg in &op.args {
             if arg.trim().is_empty() {
-                return Err(FuzzForgeError::config(format!(
+                return Err(FaioError::config(format!(
                     "方法 {} 存在空参数类型",
                     op.method
                 )));
@@ -235,7 +235,7 @@ fn one_line(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use faio_core::{FuzzForgeError, OracleKind, ProfileOp, TargetProfile};
+    use faio_core::{FaioError, OracleKind, ProfileOp, TargetProfile};
 
     fn profile(ops: Vec<ProfileOp>, oracles: Vec<OracleKind>) -> TargetProfile {
         TargetProfile {
@@ -331,7 +331,7 @@ mod tests {
     fn empty_ops_is_config_error() {
         let data = profile(vec![], vec![]);
         let result = render_profile_harness(&data);
-        assert!(matches!(result, Err(FuzzForgeError::Config(_))), "{result:?}");
+        assert!(matches!(result, Err(FaioError::Config(_))), "{result:?}");
     }
 
     #[test]
@@ -340,21 +340,21 @@ mod tests {
         zero_ops.max_ops = 0;
         assert!(matches!(
             render_profile_harness(&zero_ops),
-            Err(FuzzForgeError::Config(_))
+            Err(FaioError::Config(_))
         ));
 
         let mut duplicate = minimal();
         duplicate.ops.push(op(9, "push", &["u16"]));
         assert!(matches!(
             render_profile_harness(&duplicate),
-            Err(FuzzForgeError::Config(_))
+            Err(FaioError::Config(_))
         ));
 
         let mut empty_arg = minimal();
         empty_arg.ops[0] = op(0, "push", &[""]);
         assert!(matches!(
             render_profile_harness(&empty_arg),
-            Err(FuzzForgeError::Config(_))
+            Err(FaioError::Config(_))
         ));
     }
 

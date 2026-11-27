@@ -5,7 +5,7 @@ use crate::{
     OrchestrationConfig,
 };
 use faio_core::coverage::{CoverageRaw, CoverageSnapshot, FunctionCoverage, RawKind};
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use faio_core::exec::{CommandSpec, FuzzRunContext};
 use faio_core::harness::{HarnessContext, HarnessFlavor};
 use faio_core::ids::{CrateId, RoundId, TargetId};
@@ -322,7 +322,7 @@ async fn build_failure_leaves_uncommitted_round_for_resume() -> TestResult {
     assert!(
         matches!(
             &error,
-            FuzzForgeError::Stage {
+            FaioError::Stage {
                 stage: Stage::Build,
                 ..
             }

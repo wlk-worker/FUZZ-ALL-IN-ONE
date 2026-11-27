@@ -6,7 +6,7 @@
 use faio_agents::c_lang::CxxLanguage;
 use faio_agents::c_tool::CToolFactory;
 use faio_agents::lang::{default_language, default_tool_factory, LangToolFactory};
-use faio_core::{FuzzForgeError, HarnessShape};
+use faio_core::{FaioError, HarnessShape};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// 变成"用错语言跑了一整轮"，那种错误事后极难察觉。
 pub fn resolve(
     name: &str,
-) -> Result<(Arc<dyn HarnessShape>, Arc<dyn LangToolFactory>), FuzzForgeError> {
+) -> Result<(Arc<dyn HarnessShape>, Arc<dyn LangToolFactory>), FaioError> {
     match name.trim().to_ascii_lowercase().as_str() {
         "" | "rust" | "rs" => Ok((default_language(), default_tool_factory())),
         "c" | "c11" => Ok((
@@ -24,7 +24,7 @@ pub fn resolve(
                 Some(PathBuf::from("nm")),
             )),
         )),
-        other => Err(FuzzForgeError::config(format!(
+        other => Err(FaioError::config(format!(
             "未知语言 `{other}`；当前支持 rust / c"
         ))),
     }

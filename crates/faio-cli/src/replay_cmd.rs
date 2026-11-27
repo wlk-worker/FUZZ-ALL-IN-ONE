@@ -24,7 +24,7 @@
 use faio_agents::panic_table::PanicTable;
 use faio_agents::triage::{render_repair, triage, CrashEvidence, Replay, Triage};
 use faio_core::fuzzlog;
-use faio_core::{CommandSpec, FuzzForgeError, ProcessKind};
+use faio_core::{CommandSpec, FaioError, ProcessKind};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -74,9 +74,9 @@ pub struct ReplayCliArgs {
 }
 
 /// 命令入口。
-pub async fn run(args: ReplayCliArgs) -> Result<(), FuzzForgeError> {
+pub async fn run(args: ReplayCliArgs) -> Result<(), FaioError> {
     if !args.src.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "源码树不存在：{}",
             args.src.display()
         )));
@@ -201,8 +201,8 @@ pub async fn run(args: ReplayCliArgs) -> Result<(), FuzzForgeError> {
     Ok(())
 }
 
-fn create_dir_all(path: &Path) -> Result<(), FuzzForgeError> {
-    std::fs::create_dir_all(path).map_err(|error| FuzzForgeError::io(path, error))
+fn create_dir_all(path: &Path) -> Result<(), FaioError> {
+    std::fs::create_dir_all(path).map_err(|error| FaioError::io(path, error))
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +265,7 @@ fn process_status_text(kind: &ProcessKind) -> String {
 }
 
 /// `git rev-parse --verify <rev>`，成功返回解析后的完整 sha。
-async fn git_rev_parse(src: &Path, rev: &str) -> Result<String, FuzzForgeError> {
+async fn git_rev_parse(src: &Path, rev: &str) -> Result<String, FaioError> {
     let args = [
         "rev-parse".to_string(),
         "--verify".to_string(),
@@ -273,16 +273,16 @@ async fn git_rev_parse(src: &Path, rev: &str) -> Result<String, FuzzForgeError> 
     ];
     let captured = capture("git", &args, src, Duration::from_secs(60))
         .await
-        .map_err(FuzzForgeError::Process)?;
+        .map_err(FaioError::Process)?;
     if !captured.success {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "git rev-parse {rev} 失败（不是 git 仓库或 commit 不存在）：{}",
             tail(&captured.stderr, 300)
         )));
     }
     let sha = captured.stdout.trim().to_string();
     if sha.is_empty() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "git rev-parse {rev} 没有输出 sha"
         )));
     }
@@ -290,7 +290,7 @@ async fn git_rev_parse(src: &Path, rev: &str) -> Result<String, FuzzForgeError> 
 }
 
 /// `git show --name-only --format= <sha>`：列出 commit 改动的文件。
-async fn git_show_name_only(src: &Path, sha: &str) -> Result<Vec<String>, FuzzForgeError> {
+async fn git_show_name_only(src: &Path, sha: &str) -> Result<Vec<String>, FaioError> {
     let args = [
         "show".to_string(),
         "--name-only".to_string(),
@@ -299,9 +299,9 @@ async fn git_show_name_only(src: &Path, sha: &str) -> Result<Vec<String>, FuzzFo
     ];
     let captured = capture("git", &args, src, Duration::from_secs(120))
         .await
-        .map_err(FuzzForgeError::Process)?;
+        .map_err(FaioError::Process)?;
     if !captured.success {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "git show --name-only {sha} 失败：{}",
             tail(&captured.stderr, 300)
         )));
@@ -597,7 +597,7 @@ fn skip_type_suffix(chars: &[char], j: usize) -> usize {
 pub fn write_seed_files(
     seeds_dir: &Path,
     literals: Vec<Vec<u8>>,
-) -> Result<(usize, Vec<PathBuf>), FuzzForgeError> {
+) -> Result<(usize, Vec<PathBuf>), FaioError> {
     let generated = literals.len();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut unique: Vec<Vec<u8>> = Vec::new();
@@ -615,7 +615,7 @@ pub fn write_seed_files(
     let mut paths = Vec::with_capacity(unique.len());
     for (index, bytes) in unique.iter().enumerate() {
         let path = seeds_dir.join(format!("seed_{:04}.bin", index + 1));
-        std::fs::write(&path, bytes).map_err(|error| FuzzForgeError::io(&path, error))?;
+        std::fs::write(&path, bytes).map_err(|error| FaioError::io(&path, error))?;
         paths.push(path);
     }
     Ok((generated, paths))
@@ -1369,7 +1369,7 @@ struct ReplayReport {
     hit_details: Vec<HitDetail>,
 }
 
-fn write_report(base: &Path, report: &ReplayReport) -> Result<PathBuf, FuzzForgeError> {
+fn write_report(base: &Path, report: &ReplayReport) -> Result<PathBuf, FaioError> {
     let path = base.join("replay/report.json");
     faio_store::atomic_write_json(&path, report)?;
     Ok(path)
@@ -1391,12 +1391,12 @@ fn merge_findings_index(
     crate_name: &str,
     fix_commit: &str,
     details: &[HitDetail],
-) -> Result<MergeStatus, FuzzForgeError> {
+) -> Result<MergeStatus, FaioError> {
     let path = base.join("findings/index.json");
     if !path.is_file() {
         return Ok(MergeStatus::MissingIndex);
     }
-    let text = std::fs::read_to_string(&path).map_err(|error| FuzzForgeError::io(&path, error))?;
+    let text = std::fs::read_to_string(&path).map_err(|error| FaioError::io(&path, error))?;
     let mut root: serde_json::Value = serde_json::from_str(&text)?;
     let entries: &mut Vec<serde_json::Value> = match &mut root {
         serde_json::Value::Array(items) => items,

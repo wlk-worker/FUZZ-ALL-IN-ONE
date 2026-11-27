@@ -4,7 +4,7 @@
 //! - 从 [`LlmConfig`] 读 `base_url` / `model` / `max_tokens` / `temperature`；
 //!   [`LlmRequest`] 里非 0 的 `max_tokens` 与合法的 `temperature` 会覆盖配置；
 //! - 超时 90 秒（`FAIO_LLM_TIMEOUT_SECS` 可覆盖）；请求失败后指数退避重试，默认共 6 次尝试
-//!   （`FAIO_LLM_RETRIES` 可调，夹在 1..=10），仍失败返回 [`FuzzForgeError::Llm`]；
+//!   （`FAIO_LLM_RETRIES` 可调，夹在 1..=10），仍失败返回 [`FaioError::Llm`]；
 //! - 成功响应的 prompt/completion token 累加到 [`TokenCounter`]，通过
 //!   [`OpenAiLlmClient::tokens_used`] 读取；
 //! - `max_tokens_per_round` 在发请求前做硬闸：已用 token 达到上限时直接拒绝，
@@ -15,7 +15,7 @@
 use crate::counter::TokenCounter;
 use faio_core::{ChatMessage, ToolChoice, ToolRequest, ToolResponse};
 use faio_core::config::LlmConfig;
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use faio_core::traits::{LlmClient, LlmRequest, LlmResponse};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -96,23 +96,23 @@ fn is_structural_llm_error(text: &str) -> bool {
 impl OpenAiLlmClient {
     /// 用调用方注入的 api key 构造客户端。
     ///
-    /// `base_url` / `model` / `api_key` 任一为空都返回 [`FuzzForgeError::Llm`]。
-    pub fn new(config: LlmConfig, api_key: impl Into<String>) -> Result<Self, FuzzForgeError> {
+    /// `base_url` / `model` / `api_key` 任一为空都返回 [`FaioError::Llm`]。
+    pub fn new(config: LlmConfig, api_key: impl Into<String>) -> Result<Self, FaioError> {
         let api_key = api_key.into();
         if config.base_url.trim().is_empty() {
-            return Err(FuzzForgeError::Llm("LlmConfig.base_url 不能为空".to_string()));
+            return Err(FaioError::Llm("LlmConfig.base_url 不能为空".to_string()));
         }
         if config.model.trim().is_empty() {
-            return Err(FuzzForgeError::Llm("LlmConfig.model 不能为空".to_string()));
+            return Err(FaioError::Llm("LlmConfig.model 不能为空".to_string()));
         }
         if api_key.trim().is_empty() {
-            return Err(FuzzForgeError::Llm("api_key 不能为空".to_string()));
+            return Err(FaioError::Llm("api_key 不能为空".to_string()));
         }
 
         let http = Client::builder()
             .timeout(http_timeout())
             .build()
-            .map_err(|e| FuzzForgeError::Llm(format!("构建 HTTP 客户端失败: {e}")))?;
+            .map_err(|e| FaioError::Llm(format!("构建 HTTP 客户端失败: {e}")))?;
 
         Ok(Self {
             config,
@@ -126,12 +126,12 @@ impl OpenAiLlmClient {
     /// 从环境变量读取 api key 后构造客户端（key 不落盘）。
     ///
     /// 依次尝试 `FAIO_LLM_API_KEY`、`OPENAI_API_KEY`。
-    pub fn from_env(config: LlmConfig) -> Result<Self, FuzzForgeError> {
+    pub fn from_env(config: LlmConfig) -> Result<Self, FaioError> {
         let key = API_KEY_ENV_VARS
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
             .ok_or_else(|| {
-                FuzzForgeError::Llm(format!(
+                FaioError::Llm(format!(
                     "未找到 API key 环境变量（尝试: {}）",
                     API_KEY_ENV_VARS.join(", ")
                 ))
@@ -161,9 +161,9 @@ impl OpenAiLlmClient {
     }
 
     /// 构造请求体。不记录、不落盘任何敏感内容。
-    fn build_body(&self, req: &LlmRequest) -> Result<Value, FuzzForgeError> {
+    fn build_body(&self, req: &LlmRequest) -> Result<Value, FaioError> {
         if req.prompt.trim().is_empty() {
-            return Err(FuzzForgeError::Llm("prompt 不能为空".to_string()));
+            return Err(FaioError::Llm("prompt 不能为空".to_string()));
         }
 
         let max_tokens = if req.max_tokens == 0 {
@@ -172,7 +172,7 @@ impl OpenAiLlmClient {
             req.max_tokens
         };
         if max_tokens == 0 {
-            return Err(FuzzForgeError::Llm("max_tokens 不能为 0".to_string()));
+            return Err(FaioError::Llm("max_tokens 不能为 0".to_string()));
         }
 
         let temperature = if req.temperature.is_finite() && req.temperature >= 0.0 {
@@ -196,7 +196,7 @@ impl OpenAiLlmClient {
     }
 
     /// 发一次请求，返回解析后的 JSON。非 2xx 与非法 JSON 都归一化成 `Llm` 错误。
-    async fn send_once(&self, body: &Value) -> Result<Value, FuzzForgeError> {
+    async fn send_once(&self, body: &Value) -> Result<Value, FaioError> {
         let response = self
             .http
             .post(self.endpoint())
@@ -204,18 +204,18 @@ impl OpenAiLlmClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| FuzzForgeError::Llm(format!("请求 LLM 失败: {e}")))?;
+            .map_err(|e| FaioError::Llm(format!("请求 LLM 失败: {e}")))?;
 
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|e| FuzzForgeError::Llm(format!("读取 LLM 响应失败: {e}")))?;
+            .map_err(|e| FaioError::Llm(format!("读取 LLM 响应失败: {e}")))?;
 
         if !status.is_success() {
             // 只保留前 512 个字符，避免日志被整页 HTML 撑爆；不包含任何鉴权头。
             let snippet: String = text.chars().take(512).collect();
-            return Err(FuzzForgeError::Llm(format!(
+            return Err(FaioError::Llm(format!(
                 "LLM 返回 HTTP {}: {}",
                 status.as_u16(),
                 snippet
@@ -223,13 +223,13 @@ impl OpenAiLlmClient {
         }
 
         serde_json::from_str::<Value>(&text)
-            .map_err(|e| FuzzForgeError::Llm(format!("LLM 响应不是合法 JSON: {e}")))
+            .map_err(|e| FaioError::Llm(format!("LLM 响应不是合法 JSON: {e}")))
     }
 
     /// 构造带工具的请求体（JSON Schema 原样透传）。
-    fn build_tools_body(&self, req: &ToolRequest) -> Result<Value, FuzzForgeError> {
+    fn build_tools_body(&self, req: &ToolRequest) -> Result<Value, FaioError> {
         if req.messages.is_empty() {
-            return Err(FuzzForgeError::Llm("messages 不能为空".to_string()));
+            return Err(FaioError::Llm("messages 不能为空".to_string()));
         }
         let max_tokens = if req.max_tokens == 0 {
             self.config.max_tokens
@@ -237,7 +237,7 @@ impl OpenAiLlmClient {
             req.max_tokens
         };
         if max_tokens == 0 {
-            return Err(FuzzForgeError::Llm("max_tokens 不能为 0".to_string()));
+            return Err(FaioError::Llm("max_tokens 不能为 0".to_string()));
         }
         let temperature = if req.temperature.is_finite() && req.temperature >= 0.0 {
             req.temperature
@@ -285,7 +285,7 @@ impl OpenAiLlmClient {
     /// 发一次请求，失败按指数退避重试（默认共 6 次尝试，`FAIO_LLM_RETRIES` 可调）。
     ///
     /// 只重试**偶发**错误；结构性 400 立即放弃（盲重发只会得到同样的 400）。
-    async fn send_retry(&self, body: &Value) -> Result<Value, FuzzForgeError> {
+    async fn send_retry(&self, body: &Value) -> Result<Value, FaioError> {
         let attempts = llm_max_attempts();
         let mut last = String::new();
         for attempt in 1..=attempts {
@@ -294,7 +294,7 @@ impl OpenAiLlmClient {
                 Err(e) => {
                     let text = e.to_string();
                     if is_structural_llm_error(&text) {
-                        return Err(FuzzForgeError::Llm(format!(
+                        return Err(FaioError::Llm(format!(
                             "不可重试的结构性 LLM 错误（已停止盲重发）：{text}"
                         )));
                     }
@@ -314,15 +314,15 @@ impl OpenAiLlmClient {
                 }
             }
         }
-        Err(FuzzForgeError::Llm(format!(
+        Err(FaioError::Llm(format!(
             "重试后仍失败（尝试 {attempts} 次；最后: {last}）"
         )))
     }
 
-    async fn complete_tools_inner(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+    async fn complete_tools_inner(&self, req: ToolRequest) -> Result<ToolResponse, FaioError> {
         let limit = self.config.max_tokens_per_round;
         if limit > 0 && self.tokens.billed() >= limit {
-            return Err(FuzzForgeError::Llm(format!(
+            return Err(FaioError::Llm(format!(
                 "本轮 token 预算已用完（应计 {}，真实已用 {}，上限 {limit}）",
                 self.tokens.billed(),
                 self.tokens.get()
@@ -338,7 +338,7 @@ impl OpenAiLlmClient {
                 let first_text = first.to_string();
                 if is_structural_llm_error(&first_text) {
                     // 结构性 400 不是偶发：盲重发同一个 body 必然再 400。
-                    return Err(FuzzForgeError::Llm(format!(
+                    return Err(FaioError::Llm(format!(
                         "不可重试的结构性 LLM 错误（已停止盲重发）：{first_text}"
                     )));
                 }
@@ -369,10 +369,10 @@ impl OpenAiLlmClient {
     }
 
     /// 完整调用流程：预算闸 → 构造请求 → 失败重试（默认最多 6 次）→ 解析并计数。
-    async fn complete_inner(&self, req: LlmRequest) -> Result<LlmResponse, FuzzForgeError> {
+    async fn complete_inner(&self, req: LlmRequest) -> Result<LlmResponse, FaioError> {
         let limit = self.config.max_tokens_per_round;
         if limit > 0 && self.tokens.billed() >= limit {
-            return Err(FuzzForgeError::Llm(format!(
+            return Err(FaioError::Llm(format!(
                 "本轮 token 预算已用完（应计 {}，真实已用 {}，上限 {limit}）",
                 self.tokens.billed(),
                 self.tokens.get()
@@ -415,14 +415,14 @@ impl LlmClient for OpenAiLlmClient {
     fn complete(
         &self,
         req: LlmRequest,
-    ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send {
+    ) -> impl std::future::Future<Output = Result<LlmResponse, FaioError>> + Send {
         async move { self.complete_inner(req).await }
     }
 
     fn complete_tools(
         &self,
         req: ToolRequest,
-    ) -> impl std::future::Future<Output = Result<ToolResponse, FuzzForgeError>> + Send {
+    ) -> impl std::future::Future<Output = Result<ToolResponse, FaioError>> + Send {
         async move { self.complete_tools_inner(req).await }
     }
 }
@@ -460,18 +460,18 @@ fn render_message(m: &ChatMessage) -> Value {
 }
 
 /// 解析带工具的响应：文本、`tool_calls`、usage。
-fn parse_tool_response(value: &Value) -> Result<ToolResponse, FuzzForgeError> {
+fn parse_tool_response(value: &Value) -> Result<ToolResponse, FaioError> {
     if let Some(error) = value.get("error") {
         let message = error
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        return Err(FuzzForgeError::Llm(format!("LLM 返回错误: {message}")));
+        return Err(FaioError::Llm(format!("LLM 返回错误: {message}")));
     }
 
     let message = value
         .pointer("/choices/0/message")
-        .ok_or_else(|| FuzzForgeError::Llm("LLM 响应缺少 choices[0].message".to_string()))?;
+        .ok_or_else(|| FaioError::Llm("LLM 响应缺少 choices[0].message".to_string()))?;
 
     let mut text = message
         .get("content")
@@ -538,13 +538,13 @@ fn parse_tool_response(value: &Value) -> Result<ToolResponse, FuzzForgeError> {
 }
 
 /// 从 `/chat/completions` 响应 JSON 里提取文本与 usage。
-fn parse_response(value: &Value) -> Result<LlmResponse, FuzzForgeError> {
+fn parse_response(value: &Value) -> Result<LlmResponse, FaioError> {
     if let Some(error) = value.get("error") {
         let message = error
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("未知错误");
-        return Err(FuzzForgeError::Llm(format!("LLM 返回错误: {message}")));
+        return Err(FaioError::Llm(format!("LLM 返回错误: {message}")));
     }
 
     let text = value
@@ -557,7 +557,7 @@ fn parse_response(value: &Value) -> Result<LlmResponse, FuzzForgeError> {
                 .map(str::to_string)
         })
         .ok_or_else(|| {
-            FuzzForgeError::Llm("LLM 响应缺少 choices[0].message.content".to_string())
+            FaioError::Llm("LLM 响应缺少 choices[0].message.content".to_string())
         })?;
 
     let prompt_tokens = value
@@ -632,19 +632,19 @@ mod tests {
         cfg.base_url = "  ".to_string();
         assert!(matches!(
             OpenAiLlmClient::new(cfg.clone(), "key"),
-            Err(FuzzForgeError::Llm(_))
+            Err(FaioError::Llm(_))
         ));
 
         cfg = config();
         cfg.model = String::new();
         assert!(matches!(
             OpenAiLlmClient::new(cfg, "key"),
-            Err(FuzzForgeError::Llm(_))
+            Err(FaioError::Llm(_))
         ));
 
         assert!(matches!(
             OpenAiLlmClient::new(config(), ""),
-            Err(FuzzForgeError::Llm(_))
+            Err(FaioError::Llm(_))
         ));
     }
 
@@ -735,7 +735,7 @@ mod tests {
         let err = parse_response(&value)
             .err()
             .expect("error 应报错");
-        assert!(matches!(err, FuzzForgeError::Llm(_)));
+        assert!(matches!(err, FaioError::Llm(_)));
         assert!(err.to_string().contains("quota exceeded"));
 
         // 没有 choices → Llm 错误。
@@ -752,7 +752,7 @@ mod tests {
         let err = futures_block_on(client.complete(request("hi")))
             .err()
             .expect("应当被预算闸拦住");
-        assert!(matches!(err, FuzzForgeError::Llm(_)));
+        assert!(matches!(err, FaioError::Llm(_)));
         assert!(err.to_string().contains("预算"));
     }
 
@@ -792,7 +792,7 @@ mod tests {
         let err = futures_block_on(client.complete(request("hi")))
             .err()
             .expect("应当失败");
-        assert!(matches!(err, FuzzForgeError::Llm(_)));
+        assert!(matches!(err, FaioError::Llm(_)));
         assert!(err.to_string().contains("重试后仍失败"));
         assert_eq!(client.tokens_used(), 0, "失败请求不应计 token");
     }
@@ -975,9 +975,9 @@ mod tool_tests {
         fn complete(
             &self,
             _req: LlmRequest,
-        ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send
+        ) -> impl std::future::Future<Output = Result<LlmResponse, FaioError>> + Send
         {
-            async { Err(FuzzForgeError::Llm("未实现".to_string())) }
+            async { Err(FaioError::Llm("未实现".to_string())) }
         }
     }
 
@@ -990,22 +990,22 @@ mod tool_tests {
         fn complete(
             &self,
             _req: LlmRequest,
-        ) -> impl std::future::Future<Output = Result<LlmResponse, FuzzForgeError>> + Send
+        ) -> impl std::future::Future<Output = Result<LlmResponse, FaioError>> + Send
         {
-            async { Err(FuzzForgeError::Llm("未实现".to_string())) }
+            async { Err(FaioError::Llm("未实现".to_string())) }
         }
 
         fn complete_tools(
             &self,
             _req: ToolRequest,
-        ) -> impl std::future::Future<Output = Result<ToolResponse, FuzzForgeError>> + Send
+        ) -> impl std::future::Future<Output = Result<ToolResponse, FaioError>> + Send
         {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             let reply = self.replies.get(i).cloned();
             async move {
                 match reply {
                     Some(r) => Ok(r),
-                    None => Err(FuzzForgeError::Llm("脚本用完".to_string())),
+                    None => Err(FaioError::Llm("脚本用完".to_string())),
                 }
             }
         }

@@ -21,7 +21,7 @@
 use faio_core::logbudget::{LogCaps, LogStats};
 use crate::logsink::LogSink;
 use crate::tail::read_tail;
-use faio_core::{CommandSpec, FuzzForgeError, ProcessKind, ProcessOutcome};
+use faio_core::{CommandSpec, FaioError, ProcessKind, ProcessOutcome};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ pub async fn run_command(
     spec: &CommandSpec,
     stdout: Option<&Path>,
     stderr: Option<&Path>,
-) -> Result<ProcessOutcome, FuzzForgeError> {
+) -> Result<ProcessOutcome, FaioError> {
     let started = Instant::now();
 
     let mut command = Command::new(&spec.program);
@@ -124,7 +124,7 @@ pub async fn run_command(
                 // dup 失败（EMFILE 等）：不能静默退化成"无日志运行"——子进程会因
                 // SIGPIPE 死在首写，看起来像目标崩溃。返回 Infra 错误更诚实。
                 None => {
-                    return Err(FuzzForgeError::Process(
+                    return Err(FaioError::Process(
                         "日志管道 dup 失败（EMFILE？）：无法建立有界日志捕获".to_string(),
                     ))
                 }
@@ -134,7 +134,7 @@ pub async fn run_command(
             match pipe_to_file(pipe) {
                 Some(file) => sinks.push(LogSink::attach(file, path.to_path_buf(), caps.clone())),
                 None => {
-                    return Err(FuzzForgeError::Process(
+                    return Err(FaioError::Process(
                         "日志管道 dup 失败（EMFILE？）：无法建立有界日志捕获".to_string(),
                     ))
                 }
@@ -148,7 +148,7 @@ pub async fn run_command(
     let kind = match tokio::time::timeout(spec.timeout, child.wait()).await {
         Ok(Ok(status)) => classify(&status),
         Ok(Err(error)) => {
-            return Err(FuzzForgeError::Process(format!(
+            return Err(FaioError::Process(format!(
                 "wait `{}` 失败: {error}",
                 spec.program
             )));
@@ -223,12 +223,12 @@ fn pipe_to_file<P: std::os::unix::io::AsRawFd>(pipe: P) -> Option<std::fs::File>
 ///
 /// 用追加模式是为了让"同一实例的 stdout/stderr 分文件、跨轮次复用"都不丢数据；
 /// 每次 `write(2)` 走 `O_APPEND`，内核保证不覆盖。
-fn open_sink(path: &Path) -> Result<Stdio, FuzzForgeError> {
+fn open_sink(path: &Path) -> Result<Stdio, FaioError> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|error| FuzzForgeError::io(path, error))?;
+        .map_err(|error| FaioError::io(path, error))?;
     Ok(Stdio::from(file))
 }
 

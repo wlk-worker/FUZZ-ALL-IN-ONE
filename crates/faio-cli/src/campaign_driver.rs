@@ -14,7 +14,7 @@
 //! - **断点续跑**：`rN/round_report.md` 已存在就跳过该轮，从下一个未完成轮继续；
 //! - 汇总写 `<base>/report.md`（每轮 measured/tokens/llm_error/分母 + 合计）。
 
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
@@ -71,13 +71,13 @@ fn forward_guidance(
     base: &Path,
     n: u32,
     out: &Path,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     if n <= 1 {
         return Ok(());
     }
     let prev = base.join(format!("r{}", n - 1)).join("coverage_guidance");
     let it = std::fs::read_dir(&prev).map_err(|e| {
-        FuzzForgeError::State(format!(
+        FaioError::State(format!(
             "R{n} 需要上一轮 guidance，但 `{}` 读不到：{e}",
             prev.display()
         ))
@@ -101,13 +101,13 @@ fn forward_guidance(
             if let Some(name) = p.file_name() {
                 // 覆盖写：目标目录里若残留旧的同名文件，用上一轮的正确内容纠正它。
                 std::fs::copy(&p, dest_dir.join(name)).map_err(|e| {
-                    FuzzForgeError::State(format!("R{n} 拷贝 guidance `{}` 失败：{e}", p.display()))
+                    FaioError::State(format!("R{n} 拷贝 guidance `{}` 失败：{e}", p.display()))
                 })?;
             }
         }
     }
     verify_forwarded_guidance(&prev, &dest_dir)
-        .map_err(|e| FuzzForgeError::State(format!("R{n} guidance 前递校验失败：{e}")))
+        .map_err(|e| FaioError::State(format!("R{n} guidance 前递校验失败：{e}")))
 }
 
 /// 本轮输入必须与上一轮产物逐字节一致，否则"进化链"是假的。
@@ -155,19 +155,19 @@ static STABLE_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 ///
 /// 做法：第一次调用时把自身复制到 `<base>/.run/faio`，之后一律用副本。
 /// 这也保证了同一次 campaign 的每一轮跑的是**同一个二进制快照**。
-fn exe() -> Result<PathBuf, FuzzForgeError> {
+fn exe() -> Result<PathBuf, FaioError> {
     if let Some(p) = STABLE_EXE.get() {
         return Ok(p.clone());
     }
     let src = std::env::current_exe()
-        .map_err(|e| FuzzForgeError::config(format!("取当前可执行文件失败: {e}")))?;
+        .map_err(|e| FaioError::config(format!("取当前可执行文件失败: {e}")))?;
     // 没有设置 base（老调用路径 / 单测）时退回原行为。
     let Some(base) = std::env::var_os("FAIO_RUN_BASE").map(PathBuf::from) else {
         return Ok(src);
     };
     let dir = base.join(".run");
     std::fs::create_dir_all(&dir)
-        .map_err(|e| FuzzForgeError::io(&dir, e))?;
+        .map_err(|e| FaioError::io(&dir, e))?;
     let dst = dir.join("faio");
     // **不能原地 copy**（2026-11-21 实测）：`std::fs::copy` 是"截断 + 写入"
     // 同一个 inode，如果上一轮的 `.run/faio` 还在被执行（campaign 重启很快时
@@ -178,7 +178,7 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
     // 修法：写到临时名，再 rename。rename 换的是目录项（inode 不变的那份
     // 继续被已启动的进程用着），永远不会 ETXTBSY。
     let tmp = dir.join(format!("faio.tmp.{}", std::process::id()));
-    std::fs::copy(&src, &tmp).map_err(|e| FuzzForgeError::io(&tmp, e))?;
+    std::fs::copy(&src, &tmp).map_err(|e| FaioError::io(&tmp, e))?;
     // 先设权限再 rename（rename 后旧进程可能立刻被启动）
     #[cfg(unix)]
     {
@@ -189,7 +189,7 @@ fn exe() -> Result<PathBuf, FuzzForgeError> {
     //（POSIX：rename 不影响已打开该 inode 的进程）
     std::fs::rename(&tmp, &dst).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        FuzzForgeError::io(&dst, e)
+        FaioError::io(&dst, e)
     })?;
     #[cfg(unix)]
     {
@@ -367,7 +367,7 @@ fn archive_attempt(base: &Path, round: u32, out: &Path) -> Option<PathBuf> {
     }
 }
 
-async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, FuzzForgeError> {
+async fn run_ff(args: &[String], timeout: std::time::Duration) -> Result<bool, FaioError> {
     run_ff_env(args, &[], timeout, None).await
 }
 
@@ -535,7 +535,7 @@ async fn run_ff_env(
     envs: &[(&str, String)],
     timeout: std::time::Duration,
     heartbeat: Option<PathBuf>,
-) -> Result<bool, FuzzForgeError> {
+) -> Result<bool, FaioError> {
     let mut cmd = tokio::process::Command::new(exe()?);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -552,7 +552,7 @@ async fn run_ff_env(
     // 必须 spawn 出来、显式 kill、再 wait 回收。
     let mut child = cmd
         .spawn()
-        .map_err(|e| FuzzForgeError::State(format!("子命令启动失败: {e}")))?;
+        .map_err(|e| FaioError::State(format!("子命令启动失败: {e}")))?;
     // D19 + 心跳看门狗：tokio::time::timeout 只能包住"子进程正常等待"，
     // 对同步死锁/执行器卡死不可靠；用父进程轮询心跳做真正的兜底。
     let stale_after = heartbeat_stale_secs();
@@ -593,11 +593,11 @@ async fn run_ff_env(
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
             Ok(Ok(status)) => return Ok(status.success()),
-            Ok(Err(e)) => return Err(FuzzForgeError::State(format!("子命令等待失败: {e}"))),
+            Ok(Err(e)) => return Err(FaioError::State(format!("子命令等待失败: {e}"))),
             Err(_) => {
                 if started.elapsed() >= timeout {
                     kill_child_tree(&mut child).await;
-                    return Err(FuzzForgeError::State(format!(
+                    return Err(FaioError::State(format!(
                         "子命令超时（{}s）：已对子进程所在进程组 SIGKILL 并 wait 回收，本轮判失败",
                         timeout.as_secs()
                     )));
@@ -631,7 +631,7 @@ async fn run_ff_env(
                         && last_growth.elapsed() >= silence_after
                     {
                         kill_child_tree(&mut child).await;
-                        return Err(FuzzForgeError::State(format!(
+                        return Err(FaioError::State(format!(
                             "子命令 {}s 没有任何输出增长、也没有任何子进程（疑似死锁）：已 kill 子进程及其后代",
                             silence_after.as_secs()
                         )));
@@ -640,7 +640,7 @@ async fn run_ff_env(
                 if let Some(hb) = &heartbeat {
                     if heartbeat_stale(hb, stale_after, started) {
                         kill_child_tree(&mut child).await;
-                        return Err(FuzzForgeError::State(format!(
+                        return Err(FaioError::State(format!(
                             "子命令心跳停更（>{}s 无更新）：判定卡死，已 kill 子进程及其后代",
                             stale_after.as_secs()
                         )));
@@ -1196,10 +1196,10 @@ fn outcome_reason_block(base: &Path) -> Option<String> {
     Some(s)
 }
 
-pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
+pub async fn run(args: CampaignArgs) -> Result<(), FaioError> {
     // 自调用必须用稳定快照，见 exe() 的注释。
     std::env::set_var("FAIO_RUN_BASE", &args.base);
-    std::fs::create_dir_all(&args.base).map_err(|e| FuzzForgeError::io(&args.base, e))?;
+    std::fs::create_dir_all(&args.base).map_err(|e| FaioError::io(&args.base, e))?;
     // 计数由盘上 marker 现算（见 `round_tally`）：启动时也要能说清"历史跑成什么样"。
     write_manifest(&args, round_tally(&args.base));
     // P1-2：工作副本。所有 fuzz 写入（fuzz/、fuzz_targets/、target/）都落在 <base>/src，
@@ -1233,7 +1233,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // C 项目：不跑 cargo fuzz init，只要建好 agent 能写的两个目录。
         for d in ["harnesses", "build"] {
             std::fs::create_dir_all(work_src.join(d))
-                .map_err(|e| FuzzForgeError::State(format!("建 {d}/ 失败: {e}")))?;
+                .map_err(|e| FaioError::State(format!("建 {d}/ 失败: {e}")))?;
         }
         println!("[campaign] C 项目：已准备 harnesses/ 与 build/");
     } else if !work_src.join("fuzz/Cargo.toml").is_file() {
@@ -1244,9 +1244,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             .current_dir(&work_src)
             .output()
             .await
-            .map_err(|e| FuzzForgeError::State(format!("cargo fuzz init 启动失败: {e}")))?;
+            .map_err(|e| FaioError::State(format!("cargo fuzz init 启动失败: {e}")))?;
         if !out.status.success() {
-            return Err(FuzzForgeError::State(format!(
+            return Err(FaioError::State(format!(
                 "cargo fuzz init 失败：{}",
                 String::from_utf8_lossy(&out.stderr)
                     .lines()
@@ -1386,14 +1386,14 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             println!("[campaign] R{n} 上一 attempt 已移到 {}", archived.display());
         } else if out.exists() {
             // 归档失败仍继续 = 旧 harness 冒充本轮产物；宁可停下。
-            return Err(FuzzForgeError::State(format!(
+            return Err(FaioError::State(format!(
                 "R{n} 归档上一 attempt 失败且目录仍存在：拒绝在脏目录继续"
             )));
         }
-        std::fs::create_dir_all(&out).map_err(|e| FuzzForgeError::io(&out, e))?;
+        std::fs::create_dir_all(&out).map_err(|e| FaioError::io(&out, e))?;
 
         std::fs::create_dir_all(out.join("inputs/prev_guidance"))
-            .map_err(|e| FuzzForgeError::io(&out, e))?;
+            .map_err(|e| FaioError::io(&out, e))?;
         forward_guidance(&args.base, n, &out)?;
 
         println!(
@@ -1497,7 +1497,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                     .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(String::from))
                     .unwrap_or_else(|| "构建需要宿主权限".to_string());
-                return Err(FuzzForgeError::EnvBlocked {
+                return Err(FaioError::EnvBlocked {
                     path: blocked,
                     summary,
                 });
@@ -1562,7 +1562,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         };
         if !ok {
             let _ = write_report(&args);
-            return Err(FuzzForgeError::State(format!(
+            return Err(FaioError::State(format!(
                 "R{n} 的 agent-round 失败；已写 report.md（缺测记 null）；已完成的轮次保留，可重跑本命令续跑"
             )));
         }
@@ -1571,7 +1571,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         let rr = std::fs::read_to_string(out.join("round_report.md")).unwrap_or_default();
         if !round_marker_eligible(&out) {
             let _ = write_report(&args);
-            return Err(FuzzForgeError::State(format!(
+            return Err(FaioError::State(format!(
                 "R{n} 的 round_status/marker_eligible 判定为失败（见 round_verdict.json）：已写 report.md，不写完成标记，重跑即重试本轮"
             )));
         }
@@ -1637,7 +1637,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         .await?
         {
             let _ = write_report(&args);
-            return Err(FuzzForgeError::State(format!(
+            return Err(FaioError::State(format!(
                 "R{n} 的 faio findings 失败；已写 report.md；不写完成标记"
             )));
         }
@@ -1679,7 +1679,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
                     &body,
                 );
                 let _ = write_report(&args);
-                return Err(FuzzForgeError::State(format!(
+                return Err(FaioError::State(format!(
                     "总预算用尽（已用 {used} / 上限 {budget}）：停在 R{n}，report.md 已写"
                 )));
             }
@@ -1790,7 +1790,7 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
         // **必须原子写**（2026-11-22 审计 P0-4）：半截 JSON 会让下次读成"空标记"，
         // 于是整轮重做、台账被清零。仓库里 `faio_store::atomic_write_json` 就是干这个的。
         faio_store::atomic_write_json(&marker, &marker_body).map_err(|e| {
-            FuzzForgeError::State(format!("写完成标记失败（{}）: {e}", marker.display()))
+            FaioError::State(format!("写完成标记失败（{}）: {e}", marker.display()))
         })?;
         write_manifest(&args, round_tally(&args.base));
         if marker_status != "complete" {
@@ -1825,18 +1825,18 @@ pub async fn run(args: CampaignArgs) -> Result<(), FuzzForgeError> {
             }
             let _ = write_report(&args);
             if kind == DegradedKind::Unmeasured && unmeasured_next >= 3 {
-                return Err(FuzzForgeError::State(format!(
+                return Err(FaioError::State(format!(
                     "R{n} 连续 {unmeasured_next} 轮 guidance 增量不可测：判定为度量管线故障（不是没有进展）；检查各轮 inputs/prev_guidance 与 harness_*_guidance.md 的 branches=+N 回填，修好后再续跑"
                 )));
             }
             if kind == DegradedKind::Other {
                 // fail-closed，但**不许静默**：未知原因必须被显式登记，
                 // 否则下一个新 reason 又会以「默认致命」的方式吃掉一整轮。
-                return Err(FuzzForgeError::State(format!(
+                return Err(FaioError::State(format!(
                     "R{n} 的 degraded 原因 `{verdict_reason}` 未分级：按 fail-closed 停止进化链，                     但这不代表「没有进展」。请把它显式加进 classify_degraded                     （NoProgress / Unmeasured / CapabilityOutage 三选一）后再续跑"
                 )));
             }
-            return Err(FuzzForgeError::State(format!(
+            return Err(FaioError::State(format!(
                 "R{n} 状态为 {marker_status}（{verdict_reason}），停止进化链；重跑本命令会归档并重做该轮"
             )));
         }
@@ -1927,7 +1927,7 @@ fn aggregate_ub_sightings(base: &std::path::Path) {
     }
 }
 
-fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
+fn write_report(args: &CampaignArgs) -> Result<(), FaioError> {
     aggregate_ub_sightings(&args.base);
     let mut rows = Vec::new();
     let mut total_tokens: u64 = 0;
@@ -2199,7 +2199,7 @@ fn write_report(args: &CampaignArgs) -> Result<(), FuzzForgeError> {
     }
     md.push_str("\n> 断点续跑：再次运行同一命令时，**已越过本轮**（完成 `status=complete`，或推进 `status=degraded && continued=true`）且源树 sha 未变的轮次会被跳过；其余（失败/链停/标记损坏）会归档到 `attempts/` 并重做。\n");
     let path: PathBuf = args.base.join("report.md");
-    std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+    std::fs::write(&path, md.as_bytes()).map_err(|e| FaioError::io(&path, e))?;
     println!("[campaign] 报告：{}", path.display());
     println!("{md}");
     Ok(())
@@ -2508,7 +2508,7 @@ pub fn write_elite_from_pool(
     base: &Path,
     round: u32,
     e: &PoolEntry,
-) -> Result<(), FuzzForgeError> {
+) -> Result<(), FaioError> {
     let hits: Vec<&String> = e.hit_set.iter().collect();
     let elite = serde_json::json!({
         "round": round,
@@ -2535,7 +2535,7 @@ pub fn write_elite_from_pool(
         &path,
         serde_json::to_vec_pretty(&elite).unwrap_or_default().as_slice(),
     )
-    .map_err(|err| FuzzForgeError::state(format!("写 elite.json 失败: {err}")))?;
+    .map_err(|err| FaioError::state(format!("写 elite.json 失败: {err}")))?;
     println!(
         "[campaign] R{round} 切换血脉：母体 = harness_{}（来自 r{}，覆盖 {}）",
         e.harness_id, e.round, e.covered
@@ -2588,7 +2588,7 @@ pub fn unique_against(
         .collect()
 }
 
-fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
+fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
     let out = args.base.join(format!("r{round}"));
     let attr = std::fs::read_to_string(out.join("attribution.md")).unwrap_or_default();
     let denom_path = out.join("coverage/denominator.json");
@@ -3259,7 +3259,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
     // 下一轮 is_file() 过滤后静默退化成"首轮独立生成"，报告里与真正的第 1 轮无法区分。
     let harness_dir = out.join("harnesses");
     let Some(src) = faio_agents::lang::find_harness_source(&harness_dir, id) else {
-        return Err(FuzzForgeError::state(format!(
+        return Err(FaioError::state(format!(
             "精英 harness_{id} 在 {} 下找不到（.rs/.c/.cc/.cpp 都试过），拒绝写 elite.json",
             harness_dir.display()
         )));
@@ -3323,7 +3323,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FuzzForgeError> {
         &elite_file,
         serde_json::to_vec_pretty(&elite).unwrap_or_default(),
     )
-    .map_err(|e| FuzzForgeError::io(&elite_file, e))?;
+    .map_err(|e| FaioError::io(&elite_file, e))?;
     append_lineage(
         &args.base,
         serde_json::json!({
@@ -3644,16 +3644,16 @@ fn read_elite_json(base: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(base.join("elite.json")).ok()?).ok()
 }
 
-fn append_lineage(base: &Path, line: serde_json::Value) -> Result<(), FuzzForgeError> {
+fn append_lineage(base: &Path, line: serde_json::Value) -> Result<(), FaioError> {
     use std::io::Write;
     let path = base.join("lineage.jsonl");
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| FuzzForgeError::io(&path, e))?;
+        .map_err(|e| FaioError::io(&path, e))?;
     writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default())
-        .map_err(|e| FuzzForgeError::io(&path, e))
+        .map_err(|e| FaioError::io(&path, e))
 }
 
 fn covered_from_text(report: &Path) -> Option<u64> {
@@ -3787,10 +3787,10 @@ fn chrono_now() -> String {
 }
 
 /// 递归复制源码树（跳过 target/.git 等构建产物），供 campaign 在 run 目录里构建。
-fn copy_tree(from: &Path, to: &Path) -> Result<(), FuzzForgeError> {
-    fn walk(from: &Path, to: &Path) -> Result<(), FuzzForgeError> {
-        std::fs::create_dir_all(to).map_err(|e| FuzzForgeError::io(to, e))?;
-        let it = std::fs::read_dir(from).map_err(|e| FuzzForgeError::io(from, e))?;
+fn copy_tree(from: &Path, to: &Path) -> Result<(), FaioError> {
+    fn walk(from: &Path, to: &Path) -> Result<(), FaioError> {
+        std::fs::create_dir_all(to).map_err(|e| FaioError::io(to, e))?;
+        let it = std::fs::read_dir(from).map_err(|e| FaioError::io(from, e))?;
         for e in it.flatten() {
             let p = e.path();
             let name = p
@@ -3805,7 +3805,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), FuzzForgeError> {
                 // 跳过 fuzz/target（构建产物），但保留 fuzz 本身
                 walk(&p, &dest)?;
             } else if let Ok(bytes) = std::fs::read(&p) {
-                std::fs::write(&dest, bytes).map_err(|e| FuzzForgeError::io(&dest, e))?;
+                std::fs::write(&dest, bytes).map_err(|e| FaioError::io(&dest, e))?;
             }
         }
         Ok(())

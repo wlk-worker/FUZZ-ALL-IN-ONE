@@ -30,7 +30,7 @@ impl HarnessGenerator for FileHarnessGenerator {
         async move {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
-                Err(error) => return Err(FuzzForgeError::io(&dir, error)),
+                Err(error) => return Err(FaioError::io(&dir, error)),
             };
 
             let mut paths: Vec<std::path::PathBuf> = Vec::new();
@@ -52,7 +52,7 @@ impl HarnessGenerator for FileHarnessGenerator {
                     continue;
                 }
                 let source =
-                    std::fs::read_to_string(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
+                    std::fs::read_to_string(&path).map_err(|e| FaioError::io(&path, e))?;
                 proposals.push(HarnessProposal {
                     target,
                     flavor: HarnessFlavor::Deep,
@@ -98,13 +98,13 @@ pub(crate) fn ensure_fuzz_target(
 ) -> Result<()> {
     let fuzz = workspace.join("fuzz");
     let dir = fuzz.join("fuzz_targets");
-    std::fs::create_dir_all(&dir).map_err(|e| FuzzForgeError::io(&dir, e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| FaioError::io(&dir, e))?;
     let file = dir.join(format!("{target}.rs"));
-    std::fs::write(&file, source).map_err(|e| FuzzForgeError::io(&file, e))?;
+    std::fs::write(&file, source).map_err(|e| FaioError::io(&file, e))?;
 
     let manifest = fuzz.join("Cargo.toml");
     let mut text =
-        std::fs::read_to_string(&manifest).map_err(|e| FuzzForgeError::io(&manifest, e))?;
+        std::fs::read_to_string(&manifest).map_err(|e| FaioError::io(&manifest, e))?;
     let mut changed = false;
 
     // 生成的 harness 一定 `use arbitrary::Unstructured;`，但不同 crate 的
@@ -128,7 +128,7 @@ pub(crate) fn ensure_fuzz_target(
     }
 
     if changed {
-        std::fs::write(&manifest, text).map_err(|e| FuzzForgeError::io(&manifest, e))?;
+        std::fs::write(&manifest, text).map_err(|e| FaioError::io(&manifest, e))?;
     }
     Ok(())
 }
@@ -149,17 +149,17 @@ impl HarnessGenerator for ProfileHarnessGenerator {
             // 1) 有画像就直接读；2) 没有就自动推断并落盘；3) 推断失败回退到扫描手写 harness。
             let base = if path.is_file() {
                 let text =
-                    std::fs::read_to_string(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
+                    std::fs::read_to_string(&path).map_err(|e| FaioError::io(&path, e))?;
                 let profile: TargetProfile = serde_json::from_str(&text)
-                    .map_err(|e| FuzzForgeError::Serde(format!("profile.json: {e}")))?;
+                    .map_err(|e| FaioError::Serde(format!("profile.json: {e}")))?;
                 Some(profile)
             } else {
                 match crate::autoprofile::infer_profile(&workspace, &crate_name) {
                     Some(profile) => {
                         let text = serde_json::to_string_pretty(&profile)
-                            .map_err(|e| FuzzForgeError::Serde(e.to_string()))?;
+                            .map_err(|e| FaioError::Serde(e.to_string()))?;
                         std::fs::write(&path, text)
-                            .map_err(|e| FuzzForgeError::io(&path, e))?;
+                            .map_err(|e| FaioError::io(&path, e))?;
                         Some(profile)
                     }
                     None => None,
@@ -173,7 +173,7 @@ impl HarnessGenerator for ProfileHarnessGenerator {
                 );
                 return FileHarnessGenerator::new(workspace).propose(ctx).await;
             };
-            base.validate().map_err(FuzzForgeError::config)?;
+            base.validate().map_err(FaioError::config)?;
 
             // M2：第 2 轮起扩出变体画像。
             let mut profile = base.clone();
@@ -189,7 +189,7 @@ impl HarnessGenerator for ProfileHarnessGenerator {
                     3,
                 );
                 if let Some(variant) = crate::variant::build_variant(&base, extra) {
-                    variant.validate().map_err(FuzzForgeError::config)?;
+                    variant.validate().map_err(FaioError::config)?;
                     profile = variant;
                 }
             }

@@ -149,14 +149,14 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 fn scan_signals(req: &ReconRequest) -> Result<Signals> {
     let src_root = req.workspace.join("src");
     let mut files = Vec::new();
-    collect_rs(&src_root, &mut files).map_err(|e| FuzzForgeError::io(&src_root, e))?;
+    collect_rs(&src_root, &mut files).map_err(|e| FaioError::io(&src_root, e))?;
 
     let mut candidates = Vec::new();
     let mut unsafe_blocks: u32 = 0;
     let mut pub_fns: u32 = 0;
 
     for file in files {
-        let text = std::fs::read_to_string(&file).map_err(|e| FuzzForgeError::io(&file, e))?;
+        let text = std::fs::read_to_string(&file).map_err(|e| FaioError::io(&file, e))?;
         let file_has_unsafe = text.contains("unsafe");
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim_start();

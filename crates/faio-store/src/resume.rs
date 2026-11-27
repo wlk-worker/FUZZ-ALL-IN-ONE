@@ -3,7 +3,7 @@
 //! 只认两种状态：目录里有 `COMMIT` = 已提交；没有 = 未完成（断电残留）。
 //! 索引完全由扫描得出，不落盘，可随时重建。
 
-use faio_core::error::{FuzzForgeError, Result};
+use faio_core::error::{FaioError, Result};
 use faio_core::ids::{CrateId, RoundId};
 use faio_core::state::layout;
 use std::collections::BTreeMap;
@@ -96,14 +96,14 @@ pub(crate) fn scan_rounds(crate_dir: &Path) -> Result<RoundScan> {
     let entries = match fs::read_dir(crate_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
-        Err(e) => return Err(FuzzForgeError::io(crate_dir, e)),
+        Err(e) => return Err(FaioError::io(crate_dir, e)),
     };
 
     for entry in entries {
-        let entry = entry.map_err(|e| FuzzForgeError::io(crate_dir, e))?;
+        let entry = entry.map_err(|e| FaioError::io(crate_dir, e))?;
         let file_type = entry
             .file_type()
-            .map_err(|e| FuzzForgeError::io(entry.path(), e))?;
+            .map_err(|e| FaioError::io(entry.path(), e))?;
         if !file_type.is_dir() {
             continue;
         }
@@ -134,14 +134,14 @@ pub(crate) fn rebuild_index(run_root: &Path) -> Result<RunIndex> {
     let entries = match fs::read_dir(&crates_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(index),
-        Err(e) => return Err(FuzzForgeError::io(&crates_dir, e)),
+        Err(e) => return Err(FaioError::io(&crates_dir, e)),
     };
 
     for entry in entries {
-        let entry = entry.map_err(|e| FuzzForgeError::io(&crates_dir, e))?;
+        let entry = entry.map_err(|e| FaioError::io(&crates_dir, e))?;
         let file_type = entry
             .file_type()
-            .map_err(|e| FuzzForgeError::io(entry.path(), e))?;
+            .map_err(|e| FaioError::io(entry.path(), e))?;
         if !file_type.is_dir() {
             continue;
         }

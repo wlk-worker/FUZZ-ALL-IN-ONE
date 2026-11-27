@@ -7,7 +7,7 @@
 //! 与 `faio status` 的读取路径。
 
 use faio_core::coverage::{CoverageRaw, RawKind};
-use faio_core::error::{FuzzForgeError, Result};
+use faio_core::error::{FaioError, Result};
 use faio_core::exec::{CommandSpec, FuzzRunContext};
 use faio_core::harness::{HarnessContext, HarnessFlavor, HarnessProposal};
 use faio_core::ids::{CrateId, RoundId, TargetId};
@@ -118,7 +118,7 @@ impl OrchestrationReport {
 ///   测试里通常传 [`crate::FakeHarnessGenerator`] 等替身。
 ///
 /// 构建失败会先把 `progress.json` 写成 `Failed`，再返回
-/// [`FuzzForgeError::Stage`]；此时该轮没有 `COMMIT`，resume 会把它整目录丢弃。
+/// [`FaioError::Stage`]；此时该轮没有 `COMMIT`，resume 会把它整目录丢弃。
 pub async fn run_rounds<G, E, A>(
     store: Option<&RunStore>,
     crate_id: &CrateId,
@@ -134,7 +134,7 @@ where
     A: CoverageAnalyzer,
 {
     if config.rounds == 0 {
-        return Err(FuzzForgeError::config("编排轮数必须 >= 1"));
+        return Err(FaioError::config("编排轮数必须 >= 1"));
     }
 
     let mut report = OrchestrationReport::default();
@@ -181,7 +181,7 @@ where
                 if let Some(dir) = &round_dir {
                     dir.write_progress(&state)?;
                 }
-                return Err(FuzzForgeError::stage(
+                return Err(FaioError::stage(
                     Stage::Build,
                     format!(
                         "target {} 构建失败: {:?} {}",

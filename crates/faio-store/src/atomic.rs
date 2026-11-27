@@ -3,7 +3,7 @@
 //! 所有落盘都必须经过这里，避免出现"半个 JSON 文件"。临时文件与目标文件
 //! 位于同一目录，保证 `rename` 不跨文件系统。
 
-use faio_core::error::{FuzzForgeError, Result};
+use faio_core::error::{FaioError, Result};
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Write;
@@ -29,9 +29,9 @@ fn tmp_file_name() -> String {
 /// 父目录不存在时会自动创建。失败时尽力清理临时文件。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
-        FuzzForgeError::state(format!("目标路径没有父目录: {}", path.display()))
+        FaioError::state(format!("目标路径没有父目录: {}", path.display()))
     })?;
-    fs::create_dir_all(parent).map_err(|e| FuzzForgeError::io(parent, e))?;
+    fs::create_dir_all(parent).map_err(|e| FaioError::io(parent, e))?;
 
     let tmp = parent.join(tmp_file_name());
     let result = write_then_rename(&tmp, path, bytes, parent);
@@ -42,14 +42,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8], parent: &Path) -> Result<()> {
-    let mut file = File::create(tmp).map_err(|e| FuzzForgeError::io(tmp, e))?;
+    let mut file = File::create(tmp).map_err(|e| FaioError::io(tmp, e))?;
     file.write_all(bytes)
-        .map_err(|e| FuzzForgeError::io(tmp, e))?;
+        .map_err(|e| FaioError::io(tmp, e))?;
     // 先把数据刷到盘上，rename 才有意义。
-    file.sync_all().map_err(|e| FuzzForgeError::io(tmp, e))?;
+    file.sync_all().map_err(|e| FaioError::io(tmp, e))?;
     drop(file);
 
-    fs::rename(tmp, path).map_err(|e| FuzzForgeError::io(path, e))?;
+    fs::rename(tmp, path).map_err(|e| FaioError::io(path, e))?;
     // 再把"目录项"刷到盘上，rename 才算真正持久化。
     sync_dir(parent)
 }
@@ -66,8 +66,8 @@ where
 /// 对目录调用 `fsync`，让目录项变更持久化。
 ///
 /// 仅支持类 Unix 文件系统（本项目只在 WSL 的 ext4 上跑）。目录不存在会返回
-/// [`FuzzForgeError::Io`]。
+/// [`FaioError::Io`]。
 pub fn sync_dir(dir: &Path) -> Result<()> {
-    let handle = File::open(dir).map_err(|e| FuzzForgeError::io(dir, e))?;
-    handle.sync_all().map_err(|e| FuzzForgeError::io(dir, e))
+    let handle = File::open(dir).map_err(|e| FaioError::io(dir, e))?;
+    handle.sync_all().map_err(|e| FaioError::io(dir, e))
 }

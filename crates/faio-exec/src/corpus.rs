@@ -6,7 +6,7 @@
 //! 做法：跑之前给 corpus 目录做一次内容 hash 快照，跑完之后再做一次，
 //! 差集大小就是本轮真实新增的 去重后 unit 数。
 
-use faio_core::{CrashArtifact, FuzzForgeError, InstanceId};
+use faio_core::{CrashArtifact, FaioError, InstanceId};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 const MAX_DEPTH: usize = 4;
 
 /// 单个文件的内容指纹（SHA-256 十六进制）。
-pub fn file_content_hash(path: &Path) -> Result<String, FuzzForgeError> {
-    let bytes = std::fs::read(path).map_err(|error| FuzzForgeError::io(path, error))?;
+pub fn file_content_hash(path: &Path) -> Result<String, FaioError> {
+    let bytes = std::fs::read(path).map_err(|error| FaioError::io(path, error))?;
     Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
 /// 给目录下所有普通文件做内容 hash 快照（不跟随符号链接）。
-pub fn corpus_hashes(dir: &Path) -> Result<HashSet<String>, FuzzForgeError> {
+pub fn corpus_hashes(dir: &Path) -> Result<HashSet<String>, FaioError> {
     let mut hashes = HashSet::new();
     if !dir.exists() {
         return Ok(hashes);
@@ -145,7 +145,7 @@ impl InstanceArtifacts {
 pub fn collect_artifacts(
     dir: &Path,
     instance: &InstanceId,
-) -> Result<InstanceArtifacts, FuzzForgeError> {
+) -> Result<InstanceArtifacts, FaioError> {
     let mut files = Vec::new();
     if dir.exists() {
         walk_files(dir, 0, &mut files)?;
@@ -162,17 +162,17 @@ pub fn collect_artifacts(
     Ok(artifacts)
 }
 
-fn walk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), FuzzForgeError> {
+fn walk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), FaioError> {
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let entries = std::fs::read_dir(dir).map_err(|error| FuzzForgeError::io(dir, error))?;
+    let entries = std::fs::read_dir(dir).map_err(|error| FaioError::io(dir, error))?;
     for entry in entries {
-        let entry = entry.map_err(|error| FuzzForgeError::io(dir, error))?;
+        let entry = entry.map_err(|error| FaioError::io(dir, error))?;
         let path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|error| FuzzForgeError::io(&path, error))?;
+            .map_err(|error| FaioError::io(&path, error))?;
         if file_type.is_dir() {
             walk_files(&path, depth + 1, out)?;
         } else if file_type.is_file() {

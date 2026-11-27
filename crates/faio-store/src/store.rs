@@ -3,7 +3,7 @@
 use crate::atomic::{atomic_write, atomic_write_json, sync_dir};
 use crate::events::{self, Event};
 use crate::resume::{self, ResumeReport, RoundScan, RunIndex};
-use faio_core::error::{FuzzForgeError, Result};
+use faio_core::error::{FaioError, Result};
 use faio_core::ids::{CrateId, RoundId};
 use faio_core::state::{layout, RoundState, RunManifest};
 use serde::de::DeserializeOwned;
@@ -76,9 +76,9 @@ impl RunStore {
 
     /// 创建 run 根目录与 `crates/` 目录（幂等）。
     pub fn create(&self) -> Result<()> {
-        fs::create_dir_all(&self.root).map_err(|e| FuzzForgeError::io(&self.root, e))?;
+        fs::create_dir_all(&self.root).map_err(|e| FaioError::io(&self.root, e))?;
         let crates_root = self.crates_root();
-        fs::create_dir_all(&crates_root).map_err(|e| FuzzForgeError::io(&crates_root, e))?;
+        fs::create_dir_all(&crates_root).map_err(|e| FaioError::io(&crates_root, e))?;
         sync_dir(&self.root)
     }
 
@@ -92,13 +92,13 @@ impl RunStore {
         atomic_write_json(&self.manifest_path(), &current)
     }
 
-    /// 读 `manifest.json`。版本不受支持时返回 [`FuzzForgeError::State`]。
+    /// 读 `manifest.json`。版本不受支持时返回 [`FaioError::State`]。
     pub fn read_manifest(&self) -> Result<RunManifest> {
         let path = self.manifest_path();
-        let bytes = fs::read(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
+        let bytes = fs::read(&path).map_err(|e| FaioError::io(&path, e))?;
         let manifest: RunManifest = serde_json::from_slice(&bytes)?;
         if manifest.schema_version != SCHEMA_VERSION {
-            return Err(FuzzForgeError::state(format!(
+            return Err(FaioError::state(format!(
                 "manifest.json 的 schema_version={} 不受支持（当前 {}）: {}",
                 manifest.schema_version,
                 SCHEMA_VERSION,
@@ -121,20 +121,20 @@ impl RunStore {
     pub fn begin_round(&self, crate_id: &CrateId, round: RoundId) -> Result<RoundDir> {
         validate_crate_id(crate_id)?;
         if round.0 == 0 {
-            return Err(FuzzForgeError::state("RoundId 从 1 开始，不能是 0"));
+            return Err(FaioError::state("RoundId 从 1 开始，不能是 0"));
         }
         let dir = self.round(crate_id, round);
         if dir.is_committed() {
-            return Err(FuzzForgeError::state(format!(
+            return Err(FaioError::state(format!(
                 "轮次 {} 已提交，拒绝重新开始",
                 dir.path().display()
             )));
         }
         if dir.path().exists() {
             fs::remove_dir_all(dir.path())
-                .map_err(|e| FuzzForgeError::io(dir.path(), e))?;
+                .map_err(|e| FaioError::io(dir.path(), e))?;
         }
-        fs::create_dir_all(dir.path()).map_err(|e| FuzzForgeError::io(dir.path(), e))?;
+        fs::create_dir_all(dir.path()).map_err(|e| FaioError::io(dir.path(), e))?;
         sync_dir(&self.crate_root(crate_id))?;
         Ok(dir)
     }
@@ -274,7 +274,7 @@ impl RoundDir {
         match fs::read(&path) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(FuzzForgeError::io(&path, e)),
+            Err(e) => Err(FaioError::io(&path, e)),
         }
     }
 
@@ -301,8 +301,8 @@ impl RoundDir {
         T: DeserializeOwned,
     {
         let path = self.resolve(rel.as_ref())?;
-        let bytes = fs::read(&path).map_err(|e| FuzzForgeError::io(&path, e))?;
-        serde_json::from_slice(&bytes).map_err(FuzzForgeError::from)
+        let bytes = fs::read(&path).map_err(|e| FaioError::io(&path, e))?;
+        serde_json::from_slice(&bytes).map_err(FaioError::from)
     }
 
     /// 读取轮次内 JSON 文件；不存在返回 `None`。
@@ -314,7 +314,7 @@ impl RoundDir {
         match fs::read(&path) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(FuzzForgeError::io(&path, e)),
+            Err(e) => Err(FaioError::io(&path, e)),
         }
     }
 
@@ -323,7 +323,7 @@ impl RoundDir {
     /// 会校验 `state` 的 `crate_id` / `round` 与目录一致，防止写串轮次。
     pub fn write_progress(&self, state: &RoundState) -> Result<()> {
         if state.crate_id != self.crate_id || state.round != self.round {
-            return Err(FuzzForgeError::state(format!(
+            return Err(FaioError::state(format!(
                 "progress 与轮次目录不匹配：state=({}, {}) dir=({}, {})",
                 state.crate_id, state.round, self.crate_id, self.round
             )));
@@ -350,7 +350,7 @@ impl RoundDir {
     ///
     /// 调用后该轮视为完成，resume 不会再删除它。可以重复调用（内容刷新）。
     pub fn commit(&self) -> Result<()> {
-        fs::create_dir_all(&self.path).map_err(|e| FuzzForgeError::io(&self.path, e))?;
+        fs::create_dir_all(&self.path).map_err(|e| FaioError::io(&self.path, e))?;
         let info = CommitInfo {
             schema_version: SCHEMA_VERSION,
             crate_id: self.crate_id.clone(),
@@ -363,10 +363,10 @@ impl RoundDir {
     /// 把 `rel` 解析为轮次目录内的真实路径，并做越界与 `COMMIT` 保护。
     fn resolve(&self, rel: &Path) -> Result<PathBuf> {
         if rel.as_os_str().is_empty() {
-            return Err(FuzzForgeError::state("轮次内路径不能为空"));
+            return Err(FaioError::state("轮次内路径不能为空"));
         }
         if rel.is_absolute() {
-            return Err(FuzzForgeError::state(format!(
+            return Err(FaioError::state(format!(
                 "轮次内路径必须是相对路径: {}",
                 rel.display()
             )));
@@ -377,7 +377,7 @@ impl RoundDir {
                 Component::Normal(part) => path.push(part),
                 Component::CurDir => {}
                 _ => {
-                    return Err(FuzzForgeError::state(format!(
+                    return Err(FaioError::state(format!(
                         "轮次内路径不允许包含 '..' 或前缀: {}",
                         rel.display()
                     )));
@@ -385,7 +385,7 @@ impl RoundDir {
             }
         }
         if path == self.commit_path() {
-            return Err(FuzzForgeError::state(
+            return Err(FaioError::state(
                 "COMMIT 只能通过 RoundDir::commit 写入",
             ));
         }
@@ -403,7 +403,7 @@ fn discard_rounds(crate_root: &Path, rounds: &[RoundId]) -> Result<()> {
         match fs::remove_dir_all(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(FuzzForgeError::io(&path, e)),
+            Err(e) => return Err(FaioError::io(&path, e)),
         }
     }
     // 目录项删除也要落盘，否则断电后可能"复活"。
@@ -413,10 +413,10 @@ fn discard_rounds(crate_root: &Path, rounds: &[RoundId]) -> Result<()> {
 fn validate_crate_id(crate_id: &CrateId) -> Result<()> {
     let id = crate_id.as_str();
     if id.is_empty() {
-        return Err(FuzzForgeError::state("crate_id 不能为空"));
+        return Err(FaioError::state("crate_id 不能为空"));
     }
     if id == "." || id == ".." || id.contains('/') || id.contains('\\') {
-        return Err(FuzzForgeError::state(format!(
+        return Err(FaioError::state(format!(
             "crate_id 不能包含路径分隔符: {id}"
         )));
     }

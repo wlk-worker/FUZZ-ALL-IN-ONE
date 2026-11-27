@@ -15,7 +15,7 @@
 //! - **api**：只保留调用方给出的"公开 API 名集合"命中的函数（集合来自源码扫描）；
 //! - **branch**：单个未覆盖分支（file:line:col）+ 它所属的函数。
 
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -585,9 +585,9 @@ fn belongs_to_marker(path: &str, crate_marker: &str) -> bool {
 pub fn parse_lcov_profile(
     text: &str,
     crate_marker: &str,
-) -> Result<CoverageProfile, FuzzForgeError> {
+) -> Result<CoverageProfile, FaioError> {
     if text.trim().is_empty() {
-        return Err(FuzzForgeError::Coverage(
+        return Err(FaioError::Coverage(
             "llvm-cov export -format=lcov 输出为空（多为 OOM：先看 dmesg | grep -i oom）"
                 .to_string(),
         ));
@@ -776,23 +776,23 @@ fn flush_lcov_record(
     hits.clear();
 }
 
-pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, FuzzForgeError> {
+pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, FaioError> {
     if text.trim().is_empty() {
         // **空输出最常见的真因是 OOM，不是"没有覆盖"**（2026-11-25 实测）：
         // `llvm-cov export` 在 398 TU / 16.7 万分支的二进制上峰值 RSS **9.9 GB**，
         // 被 OOM killer 杀掉后 stdout 就是空的，旧消息只写"为空"，
         // 让人去查覆盖率逻辑而不是查内存。
-        return Err(FuzzForgeError::Coverage(
+        return Err(FaioError::Coverage(
             "llvm-cov export 输出为空（多为 OOM：该步实测峰值 ~10 GB/400 TU；先看 dmesg | grep -i oom）"
                 .to_string(),
         ));
     }
     let root: Value = serde_json::from_str(text)
-        .map_err(|e| FuzzForgeError::Coverage(format!("llvm-cov export 不是合法 JSON: {e}")))?;
+        .map_err(|e| FaioError::Coverage(format!("llvm-cov export 不是合法 JSON: {e}")))?;
     let data = root
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| FuzzForgeError::Coverage("export 缺少 data 数组".to_string()))?;
+        .ok_or_else(|| FaioError::Coverage("export 缺少 data 数组".to_string()))?;
 
     let mut functions = Vec::new();
     let mut branches = Vec::new();

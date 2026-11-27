@@ -14,7 +14,7 @@
 use crate::environment::{AgentKind, Environment, ExitGate};
 use crate::tool::{ToolError, ToolRegistry};
 use async_trait::async_trait;
-use faio_core::{ChatMessage, FuzzForgeError, LlmClient, ToolCall, ToolChoice, ToolRequest, ToolResponse};
+use faio_core::{ChatMessage, FaioError, LlmClient, ToolCall, ToolChoice, ToolRequest, ToolResponse};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -345,7 +345,7 @@ fn exit_schema() -> faio_core::ToolSchema {
 /// 这里沿用 `manager.rs` 里 `Adapter` / `HarnessGen` 的同一套包装手法。
 #[async_trait]
 pub trait ToolLlm: Send + Sync {
-    async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError>;
+    async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FaioError>;
 
     /// 客户端累计 token（真实预算用量）；默认 0。
     fn tokens_used(&self) -> u64 {
@@ -366,7 +366,7 @@ pub trait ToolLlm: Send + Sync {
 
 #[async_trait]
 impl<T: LlmClient + ?Sized> ToolLlm for T {
-    async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+    async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FaioError> {
         LlmClient::complete_tools(self, req).await
     }
 
@@ -878,7 +878,7 @@ impl AgentSession {
         llm: &dyn ToolLlm,
         system: &str,
         task: &str,
-    ) -> Result<SessionOutcome, FuzzForgeError> {
+    ) -> Result<SessionOutcome, FaioError> {
         self.history.push(ChatMessage::System {
             content: system.to_string(),
         });
@@ -921,7 +921,7 @@ impl AgentSession {
                         consecutive_timeouts += 1;
                         self.stats.tool_errors += 1;
                         if consecutive_timeouts >= 3 {
-                            return Err(FuzzForgeError::Llm(format!(
+                            return Err(FaioError::Llm(format!(
                                 "llm_timeout: 连续 3 次 LLM 请求超时（{text}）"
                             )));
                         }
@@ -944,7 +944,7 @@ impl AgentSession {
                     consecutive_timeouts += 1;
                     self.stats.tool_errors += 1;
                     if consecutive_timeouts >= 3 {
-                        return Err(FuzzForgeError::Llm(format!(
+                        return Err(FaioError::Llm(format!(
                             "llm_timeout: 连续 3 次 LLM 请求超时（{text}）"
                         )));
                     }
@@ -1254,7 +1254,7 @@ impl AgentSession {
         &mut self,
         call: &ToolCall,
         epoch: u32,
-    ) -> Result<Option<SessionOutcome>, FuzzForgeError> {
+    ) -> Result<Option<SessionOutcome>, FaioError> {
         if !self.cfg.allow_exit {
             self.push_tool_result(
                 call,
@@ -1935,14 +1935,14 @@ mod tests {
 
     #[async_trait]
     impl ToolLlm for Scripted {
-        async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FuzzForgeError> {
+        async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FaioError> {
             if let Ok(mut seen) = self.seen.lock() {
                 seen.push(req);
             }
             let mut steps = self
                 .steps
                 .lock()
-                .map_err(|_| FuzzForgeError::Llm("script poisoned".into()))?;
+                .map_err(|_| FaioError::Llm("script poisoned".into()))?;
             if steps.is_empty() {
                 Ok(ToolResponse {
                     text: "(脚本用尽)".to_string(),
@@ -2512,9 +2512,9 @@ mod tests {
             async fn complete_tools(
                 &self,
                 _req: ToolRequest,
-            ) -> Result<ToolResponse, FuzzForgeError> {
+            ) -> Result<ToolResponse, FaioError> {
                 *self.calls.lock().expect("calls") += 1;
-                Err(FuzzForgeError::Llm("operation timed out".to_string()))
+                Err(FaioError::Llm("operation timed out".to_string()))
             }
         }
         let fx = fixture("timeoutllm");

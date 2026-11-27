@@ -9,15 +9,15 @@
 
 use crate::manager::RunSummary;
 use faio_core::layout;
-use faio_core::{FuzzForgeError, RunConfig};
+use faio_core::{FaioError, RunConfig};
 use std::path::Path;
 
 /// 启动一次新的 run。
 ///
 /// 当前阶段只做配置校验，然后把"未接线"作为明确的编排错误返回。
-pub async fn run(config: RunConfig) -> Result<RunSummary, FuzzForgeError> {
+pub async fn run(config: RunConfig) -> Result<RunSummary, FaioError> {
     config.validate()?;
-    Err(FuzzForgeError::state(format!(
+    Err(FaioError::state(format!(
         "run not implemented yet: crate={}（编排实现由集成层注入）",
         config.crate_name
     )))
@@ -27,16 +27,16 @@ pub async fn run(config: RunConfig) -> Result<RunSummary, FuzzForgeError> {
 ///
 /// 先确认 `manifest.json` 存在（否则是"没有 run"而不是"未实现"），
 /// 再明确返回未接线错误。
-pub async fn resume(workdir: &Path) -> Result<RunSummary, FuzzForgeError> {
+pub async fn resume(workdir: &Path) -> Result<RunSummary, FaioError> {
     let manifest = workdir.join(layout::MANIFEST);
     if !manifest.is_file() {
-        return Err(FuzzForgeError::state(format!(
+        return Err(FaioError::state(format!(
             "no run found at {}（缺少 {}）",
             workdir.display(),
             manifest.display()
         )));
     }
-    Err(FuzzForgeError::state(format!(
+    Err(FaioError::state(format!(
         "resume not implemented yet: {}",
         workdir.display()
     )))

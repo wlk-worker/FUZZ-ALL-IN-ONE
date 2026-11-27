@@ -8,7 +8,7 @@
 //! 不写 json、不写裁决文件、不做分桶之外的判断。
 
 use clap::Args;
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,16 +103,16 @@ fn anchor_of(stack_top: &str) -> String {
     tail.to_string()
 }
 
-fn load(base: &Path) -> Result<Vec<(u32, Value)>, FuzzForgeError> {
+fn load(base: &Path) -> Result<Vec<(u32, Value)>, FaioError> {
     if !base.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "report 需要 campaign 根目录，`{}` 不存在",
             base.display()
         )));
     }
     let mut rounds: Vec<(u32, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(base)
-        .map_err(|e| FuzzForgeError::io(base, e))?
+        .map_err(|e| FaioError::io(base, e))?
         .flatten()
     {
         let p = e.path();
@@ -507,7 +507,7 @@ fn render_resource_artifacts(base: &Path) -> Option<String> {
 }
 
 /// 生成并写入 `<base>/findings-report.md`。
-pub fn run(args: ReportArgs) -> Result<(), FuzzForgeError> {
+pub fn run(args: ReportArgs) -> Result<(), FaioError> {
     let raw = load(&args.base)?;
     let groups = group(raw.into_iter().map(|(n, v)| hit_of(n, &v)).collect());
     let md = render(&args.base, &groups);

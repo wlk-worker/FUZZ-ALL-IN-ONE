@@ -243,7 +243,7 @@ run/crates/<id>/round-0003/
 
 **进程管理**：`kill_on_drop` + 必 `wait()`；Unix `process_group(0)`，超时先 TERM 组、5 秒后 KILL 组。**绝不用 PTY**——stdout/stderr 直接落文件（这是我们上次 pty 死锁的根治办法）。
 
-**错误二分**：`FuzzForgeError`（我们的 bug / 基础设施故障）vs `TargetOutcome`（被测对象的观察结果，**是数据不是错误**：Crash/Timeout/OOM/NonZeroExit）。库代码 `deny(unwrap_used, expect_used, panic)`，只在轮次边界 `catch_unwind` 一次。
+**错误二分**：`FaioError`（我们的 bug / 基础设施故障）vs `TargetOutcome`（被测对象的观察结果，**是数据不是错误**：Crash/Timeout/OOM/NonZeroExit）。库代码 `deny(unwrap_used, expect_used, panic)`，只在轮次边界 `catch_unwind` 一次。
 
 **不要过度设计**：不做插件/dylib/actor/自研任务图/SQLite/ORM/metrics 栈。重试只保留两处（LLM 一次退避、spawn 一次）。
 

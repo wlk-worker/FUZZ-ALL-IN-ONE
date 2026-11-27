@@ -10,7 +10,7 @@
 
 use faio_agents::environment::{AgentKind, Environment};
 use faio_agents::tool::{CommandRunner, FileSandbox, Tool};
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use faio_exec::campaign_set::{
     run_campaign_set, snapshot_corpus, CampaignOutcome, CampaignSpec, CampaignStatus,
 };
@@ -30,15 +30,15 @@ pub struct CampaignSetArgs {
     pub base_corpus: Option<PathBuf>,
 }
 
-pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
+pub async fn run(args: CampaignSetArgs) -> Result<(), FaioError> {
     if !args.src.is_dir() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "源码树不存在：{}",
             args.src.display()
         )));
     }
     if args.slices == 0 || args.slice_secs == 0 {
-        return Err(FuzzForgeError::config("slices 与 slice-secs 都必须 >= 1"));
+        return Err(FaioError::config("slices 与 slice-secs 都必须 >= 1"));
     }
 
     let env = Environment::new(&args.out);
@@ -49,7 +49,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
 
     let ids = list_harness_ids(&env.root().join("harnesses"))?;
     if ids.is_empty() {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "{} 里没有任何 harness_*.{{rs,c,cc,cpp}}，先让 Harness agent 产出",
             env.root().join("harnesses").display()
         )));
@@ -63,7 +63,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         let tool = factory
             .make("compile_and_check_harness", &sandbox, &std::sync::Arc::clone(&runner))
             .ok_or_else(|| {
-                FuzzForgeError::config(format!(
+                FaioError::config(format!(
                     "语言 `{}` 没有 compile_and_check_harness 工具",
                     args.lang
                 ))
@@ -78,7 +78,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         }
     }
     if compiled.is_empty() {
-        return Err(FuzzForgeError::config("全部 harness 编译失败，没有可跑的槽位"));
+        return Err(FaioError::config("全部 harness 编译失败，没有可跑的槽位"));
     }
     // M4：确定性 seed/dictionary 与 agent-round 走同一套。
     // canonical body 共享全部种子（跳过逐 harness 验证，这是效率来源）；
@@ -168,7 +168,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     }
     let compiled: Vec<String> = admitted_pairs.into_iter().map(|(id, _)| id).collect();
     if compiled.is_empty() {
-        return Err(FuzzForgeError::config("所有 harness 都被 gate 隔离，没有可跑的槽位"));
+        return Err(FaioError::config("所有 harness 都被 gate 隔离，没有可跑的槽位"));
     }
 
     // 2) 每路独立 corpus 快照 + 目录
@@ -176,7 +176,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     for id in &compiled {
         let work = env.root().join("fuzzers").join(format!("fuzzer_{id}"));
         let corpus = work.join("corpus");
-        std::fs::create_dir_all(&corpus).map_err(|e| FuzzForgeError::io(&corpus, e))?;
+        std::fs::create_dir_all(&corpus).map_err(|e| FaioError::io(&corpus, e))?;
         // 默认不读全局 corpus：显式 --base-corpus 才复制（跨 harness 并集是污染源）。
         let copied = match &args.base_corpus {
             Some(base) => snapshot_corpus(base, &corpus)?,
@@ -225,7 +225,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，/target 里的会被下一轮覆盖，
         // 所以 campaign 一编译完就把产物复制到 fuzzer 目录并记 sha（finding 的必需字段）。
         let built = shape.binary_path(&args.src, id);
-        std::fs::create_dir_all(&work).map_err(|e| FuzzForgeError::io(&work, e))?;
+        std::fs::create_dir_all(&work).map_err(|e| FaioError::io(&work, e))?;
         let snapshot = work.join(format!("harness_{id}"));
         let binary = if std::fs::copy(&built, &snapshot).is_ok() {
             if let Ok(bytes) = std::fs::read(&snapshot) {
@@ -266,7 +266,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
     // 被拒槽位写进 admission.md，不只打日志（否则审计上直接消失）。
     let runner = crate::runner::TokioRunner;
     let empty = env.root().join("admission_empty_input");
-    std::fs::write(&empty, b"").map_err(|e| FuzzForgeError::io(&empty, e))?;
+    std::fs::write(&empty, b"").map_err(|e| FaioError::io(&empty, e))?;
     let mut admitted = Vec::new();
     let mut rejected: Vec<(String, i32)> = Vec::new();
     for spec in specs {
@@ -345,7 +345,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         println!("{md}");
     }
     if admitted.is_empty() {
-        return Err(FuzzForgeError::State(
+        return Err(FaioError::State(
             "所有 harness 都没通过准入（空输入即崩），详见 admission.md".to_string(),
         ));
     }
@@ -392,7 +392,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
 
     // 3.5) panic 回灌通道：崩溃槽位写成 Repair 指令，下一轮 Harness Generator 直接读
     let repair_dir = env.root().join("crash_reports");
-    std::fs::create_dir_all(&repair_dir).map_err(|e| FuzzForgeError::io(&repair_dir, e))?;
+    std::fs::create_dir_all(&repair_dir).map_err(|e| FaioError::io(&repair_dir, e))?;
     let mut repairs = 0usize;
     for o in outcomes.iter().filter(|o| !o.status.is_measured()) {
         let path = repair_dir.join(format!("repair_{}.md", o.id));
@@ -416,7 +416,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
             valid_slices: 0,
         };
         let body = faio_agents::campaign::render_repair(&shared);
-        std::fs::write(&path, body.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+        std::fs::write(&path, body.as_bytes()).map_err(|e| FaioError::io(&path, e))?;
         repairs += 1;
     }
     tracing::info!(repairs, "崩溃槽位已生成 Repair 指令");
@@ -460,7 +460,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         }
     }
     let md = env.root().join("attribution.md");
-    std::fs::write(&md, table.as_bytes()).map_err(|e| FuzzForgeError::io(&md, e))?;
+    std::fs::write(&md, table.as_bytes()).map_err(|e| FaioError::io(&md, e))?;
     let json = env.root().join("attribution.json");
     let payload = serde_json::json!({
         "slices": args.slices,
@@ -474,7 +474,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FuzzForgeError> {
         &json,
         serde_json::to_vec_pretty(&payload).unwrap_or_default(),
     )
-    .map_err(|e| FuzzForgeError::io(&json, e))?;
+    .map_err(|e| FaioError::io(&json, e))?;
 
     println!("{table}");
     println!("归因表：{}", md.display());
@@ -494,7 +494,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {
+fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FaioError> {
     // **按 id 去重**（2026-11-20，与 faio-agents 的同名函数同款修复）：
     // 原来按**文件**收 id，`harness_0001.c` + `harness_0001.cpp`（agent 想
     // "复制一份换个扩展名"时会出现）各 push 一次 → 同一个 harness 被编译
@@ -502,7 +502,7 @@ fn list_harness_ids(dir: &Path) -> Result<Vec<String>, FuzzForgeError> {
     // BTreeSet 自带排序，与原 `ids.sort()` 语义一致。
     let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if dir.is_dir() {
-        let it = std::fs::read_dir(dir).map_err(|e| FuzzForgeError::io(dir, e))?;
+        let it = std::fs::read_dir(dir).map_err(|e| FaioError::io(dir, e))?;
         for e in it.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             // 按语言的扩展名认：Rust 是 .rs，C/C++ 是 .c/.cc/.cpp。

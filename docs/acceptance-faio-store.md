@@ -48,7 +48,7 @@ helper：生成 harness -> build -> fuzz -> coverage -> gaps -> 落盘 progress/
 | 测试 | 验证点 |
 |---|---|
 | `manifest_roundtrip_preserves_fields_and_schema_version` | manifest 往返、`schema_version` 被强制写成 `SCHEMA_VERSION` |
-| `manifest_rejects_unknown_schema_version` | 读到未知版本返回 `FuzzForgeError::State` |
+| `manifest_rejects_unknown_schema_version` | 读到未知版本返回 `FaioError::State` |
 | `round_layout_and_commit_follow_core_constants` | 目录名/`fuzzers/<target>`/`progress.json`/`COMMIT` 与 layout 常量一致 |
 | `progress_write_rejects_mismatched_round` | 写串 crate/round 被拒绝 |
 | `power_loss_resume_discards_uncommitted_round` | **断电场景**：无 `COMMIT` 的轮次被删除，已提交轮次保留，可从第 2 轮重启 |

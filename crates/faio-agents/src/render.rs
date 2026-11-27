@@ -9,7 +9,7 @@
 //!
 //! 渲染是确定性的：同一 [`HarnessSpec`] 永远得到同一段源码。
 
-use faio_core::{FuzzForgeError, HarnessFlavor, HarnessSpec, OracleKind};
+use faio_core::{FaioError, HarnessFlavor, HarnessSpec, OracleKind};
 use std::fmt::Write as _;
 
 /// 生成源码必须包含的 crate 级属性。
@@ -23,9 +23,9 @@ pub const MAX_DEEP_OPS: u8 = 8;
 
 /// 把 [`HarnessSpec`] 渲染成完整 Rust 源码。
 ///
-/// 返回 [`FuzzForgeError::Config`] 表示 spec 本身不可渲染（空 ops、重复 opcode、
+/// 返回 [`FaioError::Config`] 表示 spec 本身不可渲染（空 ops、重复 opcode、
 /// `max_ops == 0` 等），调用方应把它当作编排错误处理。
-pub fn render_harness(spec: &HarnessSpec) -> Result<String, FuzzForgeError> {
+pub fn render_harness(spec: &HarnessSpec) -> Result<String, FaioError> {
     validate(spec)?;
 
     let fallback_opcode = spec.ops.first().map(|op| op.opcode).unwrap_or(0);
@@ -298,25 +298,25 @@ fn render_leak_count(out: &mut String, spec: &HarnessSpec) {
 }
 
 /// spec 校验。返回 Config 错误而不是 panic。
-fn validate(spec: &HarnessSpec) -> Result<(), FuzzForgeError> {
+fn validate(spec: &HarnessSpec) -> Result<(), FaioError> {
     if spec.ops.is_empty() {
-        return Err(FuzzForgeError::config(
+        return Err(FaioError::config(
             "harness spec 至少需要一个 op（首字节必须是 opcode 选择器）",
         ));
     }
     if spec.ops.len() > u8::MAX as usize + 1 {
-        return Err(FuzzForgeError::config(format!(
+        return Err(FaioError::config(format!(
             "opcode 空间最多 256 项，实际 {} 项",
             spec.ops.len()
         )));
     }
     if spec.max_ops == 0 {
-        return Err(FuzzForgeError::config("max_ops 必须 >= 1"));
+        return Err(FaioError::config("max_ops 必须 >= 1"));
     }
     let mut seen = std::collections::BTreeSet::new();
     for op in &spec.ops {
         if !seen.insert(op.opcode) {
-            return Err(FuzzForgeError::config(format!(
+            return Err(FaioError::config(format!(
                 "重复的 opcode: {}",
                 op.opcode
             )));
@@ -503,19 +503,19 @@ mod tests {
         };
         assert!(matches!(
             render_harness(&empty),
-            Err(FuzzForgeError::Config(_))
+            Err(FaioError::Config(_))
         ));
         empty.ops = vec![op(0, "a", &[]), op(1, "b", &[])];
         empty.max_ops = 0;
         assert!(matches!(
             render_harness(&empty),
-            Err(FuzzForgeError::Config(_))
+            Err(FaioError::Config(_))
         ));
         empty.max_ops = 8;
         empty.ops = vec![op(3, "a", &[]), op(3, "b", &[])];
         assert!(matches!(
             render_harness(&empty),
-            Err(FuzzForgeError::Config(_))
+            Err(FaioError::Config(_))
         ));
     }
 

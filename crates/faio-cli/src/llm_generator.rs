@@ -15,7 +15,7 @@ use crate::autoprofile;
 use crate::generator::{ensure_fuzz_target, FileHarnessGenerator, ProfileHarnessGenerator};
 use crate::variant;
 use faio_core::{
-    FuzzForgeError, Gap, HarnessContext, HarnessFlavor, HarnessGenerator, HarnessProposal,
+    FaioError, Gap, HarnessContext, HarnessFlavor, HarnessGenerator, HarnessProposal,
     LlmClient, LlmRequest, LlmResponse, OracleKind, ProfileOp, RoundId, TargetId, TargetProfile,
 };
 use faio_llm::{OpenAiLlmClient, ReplayLlmClient};
@@ -28,7 +28,7 @@ pub enum Client {
 }
 
 impl Client {
-    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, FuzzForgeError> {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, FaioError> {
         match self {
             Client::Real(c) => c.complete(req).await,
             Client::Replay(c) => c.complete(req).await,
@@ -210,7 +210,7 @@ impl HarnessGenerator for LlmHarnessGenerator {
     fn propose(
         &self,
         ctx: &HarnessContext,
-    ) -> impl std::future::Future<Output = Result<Vec<HarnessProposal>, FuzzForgeError>> + Send {
+    ) -> impl std::future::Future<Output = Result<Vec<HarnessProposal>, FaioError>> + Send {
         let workspace = self.workspace.clone();
         let existing_targets = ctx.existing_targets.clone();
         let round = ctx.round;

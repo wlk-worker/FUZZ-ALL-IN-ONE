@@ -75,18 +75,18 @@ pub struct RunConfig {
 
 impl RunConfig {
     pub fn validate(&self) -> crate::error::Result<()> {
-        use crate::error::FuzzForgeError;
+        use crate::error::FaioError;
         if self.rounds == 0 {
-            return Err(FuzzForgeError::config("rounds must be >= 1"));
+            return Err(FaioError::config("rounds must be >= 1"));
         }
         if self.fuzz_duration_secs == 0 {
-            return Err(FuzzForgeError::config("fuzz_duration_secs must be > 0"));
+            return Err(FaioError::config("fuzz_duration_secs must be > 0"));
         }
         if self.instances_per_target == 0 {
-            return Err(FuzzForgeError::config("instances_per_target must be >= 1"));
+            return Err(FaioError::config("instances_per_target must be >= 1"));
         }
         if self.limits.fuzz_concurrency < self.instances_per_target as usize {
-            return Err(FuzzForgeError::config(
+            return Err(FaioError::config(
                 "fuzz_concurrency must be >= instances_per_target",
             ));
         }

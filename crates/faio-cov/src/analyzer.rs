@@ -6,7 +6,7 @@ use crate::gaps::compute_gaps;
 use crate::lcov::parse_lcov;
 use crate::llvmcov::parse_llvm_cov_json;
 use faio_core::coverage::{CoverageRaw, CoverageSnapshot, Gap, RawKind};
-use faio_core::error::FuzzForgeError;
+use faio_core::error::FaioError;
 use faio_core::traits::CoverageAnalyzer;
 
 /// 覆盖率分析器：`ingest` 把原始数据归一化成快照，`gaps` 计算下一轮目标。
@@ -24,7 +24,7 @@ impl CoverageEngine {
         &self,
         kind: RawKind,
         text: &str,
-    ) -> Result<CoverageSnapshot, FuzzForgeError> {
+    ) -> Result<CoverageSnapshot, FaioError> {
         match kind {
             RawKind::Lcov => Ok(parse_lcov(text)),
             RawKind::LlvmCovJson => parse_llvm_cov_json(text),
@@ -36,8 +36,8 @@ impl CoverageAnalyzer for CoverageEngine {
     /// 解析原始覆盖率数据。
     ///
     /// - lcov 畸形行被跳过，始终返回 `Ok`（空输入 → 空快照）；
-    /// - llvm-cov JSON 非法时返回 [`FuzzForgeError::Coverage`]。
-    fn ingest(&self, raw: &CoverageRaw) -> Result<CoverageSnapshot, FuzzForgeError> {
+    /// - llvm-cov JSON 非法时返回 [`FaioError::Coverage`]。
+    fn ingest(&self, raw: &CoverageRaw) -> Result<CoverageSnapshot, FaioError> {
         self.ingest_text(raw.kind, &raw.text)
     }
 

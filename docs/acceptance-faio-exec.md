@@ -53,7 +53,7 @@ impl<A: LanguageAdapter> ProcessExecutor<A> {
 impl<A: LanguageAdapter + 'static> FuzzExecutor for ProcessExecutor<A> { /* build / run */ }
 
 pub async fn run_command(&CommandSpec, stdout: Option<&Path>, stderr: Option<&Path>)
-    -> Result<ProcessOutcome, FuzzForgeError>;
+    -> Result<ProcessOutcome, FaioError>;
 
 pub fn instance_seed(index: u16) -> u64;
 pub fn apply_instance_flags(spec: &mut CommandSpec, ctx: &InstanceContext);

@@ -3,7 +3,7 @@
 //! 三种实现，全部满足 [`faio_core::traits::LlmClient`]：
 //!
 //! - [`OpenAiLlmClient`]：真实 HTTP 客户端。超时 90 秒；网络/HTTP 失败后
-//!   指数退避重试（首次等 **2 秒**，默认共 6 次尝试），仍失败返回 [`faio_core::error::FuzzForgeError::Llm`]；
+//!   指数退避重试（首次等 **2 秒**，默认共 6 次尝试），仍失败返回 [`faio_core::error::FaioError::Llm`]；
 //! - [`ReplayLlmClient`]：从本地 JSON 文件按顺序回放响应，**完全不联网**，
 //!   供单测与离线回归使用；
 //! - [`RecordLlmClient`]：包装任意客户端，把每条响应追加录制到 JSON 文件，

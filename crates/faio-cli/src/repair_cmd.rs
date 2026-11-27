@@ -15,7 +15,7 @@ use faio_agents::environment::{AgentKind, Environment};
 use faio_agents::session::{AgentSession, CompletionRule, SessionConfig, ToolLlm};
 use faio_agents::tool::{CommandRunner, FileSandbox, ShellSpec, Tool, Toolbox};
 use faio_agents::tool_rust::CompileHarnessTool;
-use faio_core::FuzzForgeError;
+use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -43,19 +43,19 @@ struct Check {
     evidence: String,
 }
 
-pub async fn run(args: RepairArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzForgeError> {
+pub async fn run(args: RepairArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FaioError> {
     let triage_path = args
         .out
         .join("crash_reports")
         .join(format!("harness_{}_triage.md", args.harness));
     let triage = std::fs::read_to_string(&triage_path).map_err(|e| {
-        FuzzForgeError::config(format!(
+        FaioError::config(format!(
             "没有 triage 报告（{}）：先跑一轮让 triage 生成。{e}",
             triage_path.display()
         ))
     })?;
     if !triage.contains("harness-error") {
-        return Err(FuzzForgeError::config(
+        return Err(FaioError::config(
             "这不是 harness-error：Candidate/LibraryBug 不许改 harness（会埋掉真缺陷）".to_string(),
         ));
     }
@@ -76,7 +76,7 @@ pub async fn run(args: RepairArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzForg
     let mut session_note = "未调用 LLM（verify-only）".to_string();
     if !args.verify_only {
         let source = std::fs::read_to_string(&source_path)
-            .map_err(|e| FuzzForgeError::io(&source_path, e))?;
+            .map_err(|e| FaioError::io(&source_path, e))?;
         let snippet = window_of(&source, crash_line, 40);
         let (system, task) = build_prompt(&args, &triage, &snippet, crash_line);
         let cfg = SessionConfig {
@@ -93,7 +93,7 @@ pub async fn run(args: RepairArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzForg
         let outcome = session
             .run(llm.as_ref(), &system, &task)
             .await
-            .map_err(|e| FuzzForgeError::Llm(format!("repair 会话失败: {e}")))?;
+            .map_err(|e| FaioError::Llm(format!("repair 会话失败: {e}")))?;
         session_note = format!(
             "{}，{} tokens",
             if outcome.is_exited() {
@@ -171,12 +171,12 @@ pub async fn run(args: RepairArgs, llm: Arc<dyn ToolLlm>) -> Result<(), FuzzForg
         .out
         .join("crash_reports")
         .join(format!("harness_{}_repair.md", args.harness));
-    std::fs::write(&path, md.as_bytes()).map_err(|e| FuzzForgeError::io(&path, e))?;
+    std::fs::write(&path, md.as_bytes()).map_err(|e| FaioError::io(&path, e))?;
     println!("{md}");
     println!("repair 验收：{}", path.display());
 
     if checks.iter().any(|c| !c.ok) {
-        return Err(FuzzForgeError::State("repair 验收未通过".to_string()));
+        return Err(FaioError::State("repair 验收未通过".to_string()));
     }
     Ok(())
 }
@@ -317,7 +317,7 @@ fn parse_crash_line(triage: &str, id: &str) -> Option<usize> {
     None
 }
 
-async fn run_campaign(args: &RepairArgs) -> Result<String, FuzzForgeError> {
+async fn run_campaign(args: &RepairArgs) -> Result<String, FaioError> {
     use faio_exec::campaign_set::{run_campaign_set, CampaignSpec, CampaignStatus};
     let binary = args
         .src
@@ -328,7 +328,7 @@ async fn run_campaign(args: &RepairArgs) -> Result<String, FuzzForgeError> {
         .join("fuzzers")
         .join(format!("fuzzer_{}", args.harness));
     let corpus = work.join("corpus");
-    std::fs::create_dir_all(&corpus).map_err(|e| FuzzForgeError::io(&corpus, e))?;
+    std::fs::create_dir_all(&corpus).map_err(|e| FaioError::io(&corpus, e))?;
     let spec = CampaignSpec::new(
         args.harness.clone(),
         binary,

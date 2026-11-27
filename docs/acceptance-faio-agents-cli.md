@@ -112,7 +112,7 @@ no run found
 `RUST_LOG` 可覆盖）、配置校验、错误传播、非零退出码全部真实。
 
 - `entry::run` 当前返回
-  `FuzzForgeError::State("run not implemented yet: crate=...（编排实现由集成层注入）")`；
+  `FaioError::State("run not implemented yet: crate=...（编排实现由集成层注入）")`；
 - `entry::resume` 先检查 `manifest.json`，缺失时报 `no run found at ...`，
   存在时返回 `resume not implemented yet`；
 - CLI 对错误打印 `tracing::error!` 到 stderr 并返回退出码 `1`。
@@ -145,7 +145,7 @@ CLI 与测试无需改动。
 
 ### 3.2 `render.rs` — 模板渲染
 
-`render_harness(&HarnessSpec) -> Result<String, FuzzForgeError>`，纯字符串：
+`render_harness(&HarnessSpec) -> Result<String, FaioError>`，纯字符串：
 
 - 源码首行 `#![forbid(unsafe_code)]`；
 - 首字节 → `read_opcode`（数据耗尽用确定性 fallback）；
@@ -161,7 +161,7 @@ CLI 与测试无需改动。
   - `LeakCount` → 整轮结束后 `live_count() == 0`
   - `None`/空列表 → 只留 `// 未启用 oracle` 注释，不插任何断言
 - spec 不可渲染（空 ops / 重复 opcode / `max_ops == 0`）返回
-  `FuzzForgeError::Config`，不 panic；
+  `FaioError::Config`，不 panic；
 - method/args 做 Rust 字符串转义，防止元数据注入源码。
 
 **额外验证**：用 `render_sample` 临时 example 生成 deep/shallow/none 三份源码，
@@ -178,7 +178,7 @@ CLI 与测试无需改动。
 - 每轮 `loop { decide → 记录 → 执行阶段 → sink 记录 }`，直到 `Done`；
 - 轮次推进：第 N 轮结束后保留 signals/harness，重置本轮的一次性进度
   （fuzz/coverage/crash/report），下一轮从 Fuzz 重新开始，不重做 Recon/Harness；
-- 错误传播：任何阶段错误带 `FuzzForgeError`（含 `Stage`）原样返回；
+- 错误传播：任何阶段错误带 `FaioError`（含 `Stage`）原样返回；
   Build 非零退出、覆盖率命令失败、scaffold 缺 `#![forbid(unsafe_code)]`、
   生成器空产出（且无已有 target）都显式报错；
 - 防死循环：`MAX_STEPS_PER_ROUND = 64`，超过返回 State 错误；

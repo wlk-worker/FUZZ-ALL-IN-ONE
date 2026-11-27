@@ -71,7 +71,7 @@ test result: ok. 1 passed; 0 failed
 | 需求 | 实现 | 覆盖测试 |
 |---|---|---|
 | B1 从 `LlmConfig` 读 base_url / model / max_tokens / temperature；api_key 由调用方注入，绝不写日志/落盘 | `OpenAiLlmClient::new(config, api_key)`；请求级 `max_tokens != 0` 与合法 `temperature` 覆盖配置；`endpoint()` 幂等处理 `/chat/completions` 后缀；手写 `Debug` 把 key 显示为 `<redacted>`；代码中无任何 `tracing` 记录 key / prompt | `rejects_empty_required_config`、`endpoint_does_not_duplicate_suffix`、`body_uses_config_defaults_and_request_overrides`、`debug_does_not_leak_api_key` |
-| B2 超时 120 秒；失败重试 1 次（2 秒退避）；仍失败返回 `FuzzForgeError::Llm` | `DEFAULT_TIMEOUT = 120s` 设在 `reqwest::Client::builder()`；失败后 `tokio::time::sleep(2s)` 再发一次；第二次失败包装成 `Llm("重试后仍失败…")`；成功响应才计 token；`max_tokens_per_round` 在发请求前硬拦截 | `retries_once_then_succeeds_against_local_server`（本机临时 HTTP 服务：第一次 500、第二次 200）、`double_failure_returns_llm_error_offline`、`budget_guard_rejects_before_network` |
+| B2 超时 120 秒；失败重试 1 次（2 秒退避）；仍失败返回 `FaioError::Llm` | `DEFAULT_TIMEOUT = 120s` 设在 `reqwest::Client::builder()`；失败后 `tokio::time::sleep(2s)` 再发一次；第二次失败包装成 `Llm("重试后仍失败…")`；成功响应才计 token；`max_tokens_per_round` 在发请求前硬拦截 | `retries_once_then_succeeds_against_local_server`（本机临时 HTTP 服务：第一次 500、第二次 200）、`double_failure_returns_llm_error_offline`、`budget_guard_rejects_before_network` |
 | B3 累计 prompt/completion token 到原子计数器，暴露 `tokens_used()` | `TokenCounter`（`Arc<AtomicU64>`，`Relaxed` 累加，饱和不溢出）；HTTP 客户端与回放客户端都实现 `tokens_used()` | `counter::tests::accumulates_and_shares_across_clones`、`saturates_instead_of_overflowing`、`replay_accumulates_tokens`、`retries_once_then_succeeds_against_local_server` |
 | B4 必须实现 `ReplayLlmClient`（本地 JSON 顺序回放，供无网络单测）与 `RecordLlmClient`（响应写文件） | 回放文件支持 `{"schema_version":1,"responses":[…]}` 与裸数组两种形态；游标耗尽返回 `Llm` 错误；录制端每收到一条响应就原子重写（`.json.tmp` → `rename`），回放端可直接读取录制结果 | `replay_hits_responses_in_order`、`replay_reports_exhaustion`、`replay_accepts_bare_array_and_file`、`replay_rejects_invalid_json`、`record_then_replay_roundtrip`、`flush_writes_empty_recording` |
 
@@ -95,7 +95,7 @@ test result: ok. 1 passed; 0 failed
 
 - 命中数 = 该函数所有 region 的 `count` 之和（饱和加法）。
 - 文件路径取首个有效 region 的 `file_id` → `files[file_id].filename`；没有 region 时回退到函数级 `count` 和 `files[0]`。
-- 非空但非法 JSON、缺少 `data` 数组 → `FuzzForgeError::Coverage`；空文本 → 空快照。
+- 非空但非法 JSON、缺少 `data` 数组 → `FaioError::Coverage`；空文本 → 空快照。
 
 ### 4.3 缺口打分
 
