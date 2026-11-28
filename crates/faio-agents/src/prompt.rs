@@ -418,6 +418,10 @@ assert!(once == twice, \"ORACLE:Idempotent: 重复操作改变了可观察状态
 就写 `// ORACLE-COMMENT: 无可验证不变量，原因...` 并继续，**不要硬编一个错的**。
 
 {site_block}
+**注释写法**：body 会被工具拼到 `#![no_main]` + `use libfuzzer_sys::fuzz_target;` 之后，
+所以**不要写 `//!`**（内层文档注释只能出现在文件最前面，写了必报 `E0753`，白白浪费一轮编译）。
+要写注释一律用 `//`。
+
 ## 流程（照做，别跳；你只有 12 轮左右）
 0. **读源码最多 4 个动作**（find_file / open / search_file / goto），第 5 个动作必须是
    `write_file`：只写**第 1 版最小 harness（≤120 行、4 种操作）**，先编译通过再扩展。

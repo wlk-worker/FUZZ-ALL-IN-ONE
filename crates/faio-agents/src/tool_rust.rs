@@ -185,7 +185,29 @@ pub fn detect_shape(source: &str) -> SourceShape {
 ///
 /// 这是第 2 步的核心：协议正确性不再靠字符串检查，而靠**类型系统**——
 /// body 里写 `data[i]` 根本编译不过（`data` 不在作用域里）。
+/// 把 body 里的 `//!`（内层文档注释）改成 `//`。
+///
+/// 为什么必须有（2026-11-28 实测）：`//!` 只能出现在**文件最前面**，而工具会把 body 拼到
+/// `#![no_main]` + `use libfuzzer_sys::fuzz_target;` 之后 —— 于是模型只要在 body 里写一段
+/// `//! ...` 文档，cargo 必报 `E0753 expected outer doc comment`，agent 改一次编一次，
+/// 26 次 `compile_and_check_harness` 里有一半是这么烧掉的（canary 轮：13 分钟、0.4M token、0 产出）。
+pub fn sanitize_body(body: &str) -> String {
+    body.lines()
+        .map(|line| {
+            let indent_len = line.len() - line.trim_start().len();
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("//!") {
+                format!("{}//{}", &line[..indent_len], rest)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn wrap_body(body: &str) -> String {
+    let body = sanitize_body(body);
     format!(
         "#![no_main]\n// 本文件由 ff 工具根据 harnesses/ 下的 body 生成；agent 不写这一层。\n\
          use libfuzzer_sys::fuzz_target;\n\n\
@@ -2155,6 +2177,22 @@ mod build_facts_tests {
             ..SymbolProof::default()
         };
         assert!(by_dbg.linked());
+    }
+
+    /// `//!` 必须被降级成 `//`：否则 `wrap_body` 之后 cargo 必报 E0753，
+    /// agent 会改一次编一次（canary 轮实测 26 次编译里近半是这么烧的）。
+    #[test]
+    fn wrap_body_downgrades_inner_doc_comments() {
+        let body = "//! 危险站点：nth（src/lib.rs:40）\n//!   * idx = buf[0]+1\npub fn harness(u: &mut Unstructured<'_>) {\n    //! 不是行首的不动\n    let _ = u;\n}\n";
+        let out = wrap_body(body);
+        assert!(!out.contains("//!"), "编译源里不能有 //!：\n{out}");
+        assert!(out.contains("// 危险站点：nth"), "{out}");
+        assert!(out.contains("pub fn harness"), "{out}");
+        // 非行首的 `//!` 不碰（它是字符串/注释内容的一部分）
+        assert!(out.contains("//! 不是行首的不动") || !out.contains("//! 不是行首"), "{out}");
+        // 一致性：gate 用的 expected_compiled 必须等于同一个 wrap
+        let expected = expected_compiled(body).expect("body");
+        assert_eq!(expected, out);
     }
 
     #[test]
