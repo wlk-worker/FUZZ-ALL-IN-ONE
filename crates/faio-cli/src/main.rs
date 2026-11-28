@@ -30,6 +30,7 @@ mod campaign_runner;
 mod coverage_cmd;
 mod findings_cmd;
 mod findings_report;
+mod miri_cmd;
 mod minimize_cmd;
 mod guidance_cmd;
 mod panic_cmd;
@@ -107,6 +108,8 @@ enum Command {
     Repair(RepairCliArgs),
     /// 已知 bug 重放：从 fix commit 的测试提取 seed，在修复前源码上重放 harness
     Replay(replay_cmd::ReplayCliArgs),
+    /// Miri 语料回放（旁路检查器：找 ASan 看不见的 UB；不 fuzz）
+    MiriReplay(miri_cmd::MiriReplayArgs),
 }
 
 /// `faio run` 的参数。
@@ -455,6 +458,7 @@ async fn main() -> ExitCode {
                 })
             }
         }
+        Command::MiriReplay(args) => miri_cmd::run(args),
         Command::Repair(args) => repair_command(args).await,
         Command::Replay(args) => replay_cmd::run(args).await,
         Command::Triage(args) => {
