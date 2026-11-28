@@ -186,7 +186,7 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
         }
     }
     // 链接前修悬空 dev 软链（`link_args()` 是纯渲染 getter，不做 I/O；2026-11-21 评审）
-    for w in crate::build_heal::repair_link_dirs(&facts.link_flags) {
+    for w in crate::lang::c::build_heal::repair_link_dirs(&facts.link_flags) {
         eprintln!("[ff] 依赖目录软链: {w}");
     }
     parts.extend(facts.link_args());
@@ -332,7 +332,7 @@ impl Tool for CompileCHarnessTool {
         })?;
 
         // 形态检查：agent 自己写了入口时必须拒绝，否则会得到两个入口的非法 TU。
-        match crate::c_lang::detect_shape(&body) {
+        match crate::lang::c::lang::detect_shape(&body) {
             SourceShape::Body => {}
             SourceShape::LegacyFuzzTarget => {
                 return Err(ToolError::new(
@@ -343,13 +343,13 @@ impl Tool for CompileCHarnessTool {
             SourceShape::MissingEntry => {
                 return Err(ToolError::new(format!(
                     "没有找到入口函数。{}",
-                    crate::c_lang::body_contract()
+                    crate::lang::c::lang::body_contract()
                 )))
             }
         }
 
         // 注入共享内存镜像调用：进入目标之前把输入落到 /dev/shm
-        let compiled = crate::c_lang::inject_mirror_record(crate::c_lang::wrap_body(&body));
+        let compiled = crate::lang::c::lang::inject_mirror_record(crate::lang::c::lang::wrap_body(&body));
         let compiled_path = self.compiled_path(id);
         if let Some(parent) = compiled_path.parent() {
             std::fs::create_dir_all(parent)
@@ -388,11 +388,11 @@ impl Tool for CompileCHarnessTool {
                 incs.push(d);
             }
         }
-        let extra = crate::link_resolve::missing_lib_dirs(&facts.link_flags, &incs);
+        let extra = crate::lang::c::link_resolve::missing_lib_dirs(&facts.link_flags, &incs);
         if !extra.is_empty() {
             // **先判来源，再决定补不补**（2026-11-25 实测）。
             //
-            // 补进来的 `-L` 会被 `faio_core::build::rpath_args` 派生为 `-Wl,-rpath`，
+            // 补进来的 `-L` 会被 `faio_core::lang::c::build::rpath_args` 派生为 `-Wl,-rpath`，
             // 于是 harness 运行时就用该前缀下的库。gpac 那次：系统缺 openssl 开发包，
             // `missing_lib_dirs` 从 `-I.../miniconda3/include` 推出 `-L.../miniconda3/lib`，
             // 补完以后 libssl/libcrypto/libz/libstdc++ 全部来自 conda，而轮报告里
@@ -436,7 +436,7 @@ impl Tool for CompileCHarnessTool {
             .run(&ShellSpec {
                 command: cmd,
                 cwd: self.sb.src_root().to_path_buf(),
-                timeout: crate::c_lang::COMPILE_TIMEOUT,
+                timeout: crate::lang::c::lang::COMPILE_TIMEOUT,
             })
             .await
             .map_err(|e| ToolError::new(format!("编译命令无法执行：{e}")))?;
@@ -446,16 +446,16 @@ impl Tool for CompileCHarnessTool {
             // 在猜"main 冲突 / 缺符号 / 库坏"——因为这里只回一段裸输出（还只留前 225 行）。
             // 重复定义与缺库是可机械判定的，直接把类别说清楚，别再让模型从头猜。
             let raw = out.stderr_raw().to_string();
-            let cls = crate::archive_gate::classify_link_failure(&raw);
+            let cls = crate::lang::c::archive_gate::classify_link_failure(&raw);
             match &cls {
-                crate::archive_gate::LinkFailure::DuplicateDefinition { .. }
-                | crate::archive_gate::LinkFailure::MissingLibrary(_) => {
+                crate::lang::c::archive_gate::LinkFailure::DuplicateDefinition { .. }
+                | crate::lang::c::archive_gate::LinkFailure::MissingLibrary(_) => {
                     // 分类用全量、回话只给裁过的：vim 现场 9,705 行 / 2.11 MB，
                     // 全量回灌 ≈ 50 万 token/条（评审 B4）。
                     return Err(ToolError::new(format!(
                         "编译/链接失败。\n{}\n\n--- 原始输出（已裁，完整见构建日志） ---\n{}",
                         cls.headline(),
-                        crate::archive_gate::capped(&raw, 40, 20)
+                        crate::lang::c::archive_gate::capped(&raw, 40, 20)
                     )));
                 }
                 _ => {
@@ -494,7 +494,7 @@ impl Tool for CompileCHarnessTool {
             if !archive.is_empty() {
                 let target: std::collections::BTreeSet<String> =
                     archive.keys().cloned().collect();
-                let mut refs = crate::link_gate::referenced_symbols(&body, &target);
+                let mut refs = crate::lang::c::link_gate::referenced_symbols(&body, &target);
                 if let Some(bin) = binary_symbols(&self.sb, &self.runner, &binary_path).await {
                     if !bin.is_empty() {
                         refs.retain(|r| bin.contains(r));
@@ -503,7 +503,7 @@ impl Tool for CompileCHarnessTool {
                 if refs.is_empty() {
                     // 先落审计再早退：被拒却无痕迹，只能靠翻 transcript 反推（2026-11-24 实测）。
                     // 这里用 `judge` 的同一套结论类型，让 `reason` 与正常路径同口径。
-                    let verdict = crate::link_gate::judge(
+                    let verdict = crate::lang::c::link_gate::judge(
                         archive.len(),
                         &[],
                         &archive,
@@ -518,12 +518,12 @@ impl Tool for CompileCHarnessTool {
                     )));
                 }
                 let listing = call_site_listing(&self.sb, &self.runner, &refs).await;
-                let sites = crate::link_gate::parse_call_sites(&listing, &refs);
+                let sites = crate::lang::c::link_gate::parse_call_sites(&listing, &refs);
                 let empty = std::collections::BTreeSet::new();
                 let reachable: Vec<String> = refs
                     .iter()
                     .filter(|s| {
-                        crate::link_gate::is_reachable(
+                        crate::lang::c::link_gate::is_reachable(
                             archive.get(*s).map(|m| m.as_str()),
                             sites.get(*s).unwrap_or(&empty),
                         )
@@ -537,11 +537,11 @@ impl Tool for CompileCHarnessTool {
                     .collect();
                 let archive_members = archive
                     .values()
-                    .map(|m| crate::link_gate::member_stem(m))
+                    .map(|m| crate::lang::c::link_gate::member_stem(m))
                     .collect::<std::collections::BTreeSet<_>>()
                     .len();
-                let family = crate::link_gate::dominant_family(archive.keys().map(|k| k.as_str()));
-                let judgement = crate::link_gate::judge(
+                let family = crate::lang::c::link_gate::dominant_family(archive.keys().map(|k| k.as_str()));
+                let judgement = crate::lang::c::link_gate::judge(
                     archive_members,
                     &reachable,
                     &archive,
@@ -595,7 +595,7 @@ async fn archive_symbols(
         let spec = crate::tool::ShellSpec {
             command: format!(
                 "nm -A --defined-only -g {} 2>/dev/null",
-                crate::build_heal::sh_quote(&lib.display().to_string())
+                crate::lang::c::build_heal::sh_quote(&lib.display().to_string())
             ),
             cwd: sb.src_root().to_path_buf(),
             timeout: std::time::Duration::from_secs(180),
@@ -605,7 +605,7 @@ async fn archive_symbols(
             if o.is_truncated() {
                 continue;
             }
-            out.extend(crate::link_gate::parse_archive_symbols(o.stdout_raw()));
+            out.extend(crate::lang::c::link_gate::parse_archive_symbols(o.stdout_raw()));
         }
     }
     out
@@ -620,7 +620,7 @@ async fn binary_symbols(
     let spec = crate::tool::ShellSpec {
         command: format!(
             "nm {} 2>/dev/null | awk '{{print $NF}}'",
-            crate::build_heal::sh_quote(&binary.display().to_string())
+            crate::lang::c::build_heal::sh_quote(&binary.display().to_string())
         ),
         cwd: sb.src_root().to_path_buf(),
         timeout: std::time::Duration::from_secs(180),
@@ -659,7 +659,7 @@ async fn call_site_listing(
         return String::new();
     }
     let alt = syms.join("|");
-    let excludes: Vec<String> = crate::link_gate::SKIP_DIRS
+    let excludes: Vec<String> = crate::lang::c::link_gate::SKIP_DIRS
         .iter()
         .map(|d| format!("--exclude-dir={d}"))
         .collect();
@@ -667,7 +667,7 @@ async fn call_site_listing(
         "grep -rnE {} --include='*.c' --include='*.cc' --include='*.cpp' --include='*.cxx' \
          --include='*.m' --include='*.mm' '({alt})[ \\t]*\\(' {} 2>/dev/null | head -4000",
         excludes.join(" "),
-        crate::build_heal::sh_quote(&sb.src_root().display().to_string())
+        crate::lang::c::build_heal::sh_quote(&sb.src_root().display().to_string())
     );
     match runner
         .run(&crate::tool::ShellSpec {
@@ -688,7 +688,7 @@ fn audit_link(
     sb: &FileSandbox,
     refs: &[String],
     dead: &[String],
-    judgement: &crate::link_gate::Judgement,
+    judgement: &crate::lang::c::link_gate::Judgement,
 ) {
     let dir = sb.src_root().join(BUILD_DIR);
     let _ = std::fs::create_dir_all(&dir);
@@ -832,7 +832,7 @@ impl Tool for BuildScriptTool {
             let attempt = self
                 .runner
                 .run(&ShellSpec {
-                    command: crate::build_heal::build_command(&script, &build_dir),
+                    command: crate::lang::c::build_heal::build_command(&script, &build_dir),
                     cwd: self.sb.src_root().to_path_buf(),
                     timeout: BUILD_SCRIPT_TIMEOUT,
                 })
@@ -843,15 +843,15 @@ impl Tool for BuildScriptTool {
             }
             let script_text = std::fs::read_to_string(&script).unwrap_or_default();
             let log =
-                crate::build_heal::diagnostic_log(&attempt.render(), &build_dir, started);
-            let flags = crate::build_heal::failing_backends(&log, &script_text);
+                crate::lang::c::build_heal::diagnostic_log(&attempt.render(), &build_dir, started);
+            let flags = crate::lang::c::build_heal::failing_backends(&log, &script_text);
             let changed = if flags.is_empty() {
                 Vec::new()
             } else {
-                crate::build_heal::disable_backends(&script, &flags).unwrap_or_default()
+                crate::lang::c::build_heal::disable_backends(&script, &flags).unwrap_or_default()
             };
             // 关不掉 / 已经关到上限 → 如实失败（错误里带输出，LLM 才修得动）
-            if changed.is_empty() || disabled.len() + changed.len() > crate::build_heal::MAX_DISABLED_BACKENDS
+            if changed.is_empty() || disabled.len() + changed.len() > crate::lang::c::build_heal::MAX_DISABLED_BACKENDS
             {
                 // **失败回执要可执行**（2026-11-27）：脚本不完整也可以调用本工具，
                 // 失败只代表这一版没跑通，不作为最终判定；回执给"最后阶段 + 首个错误行 + 真尾部"。
@@ -863,13 +863,13 @@ impl Tool for BuildScriptTool {
                 let err_text = attempt.stderr_raw();
                 // **stderr 优先**：build.sh 常往 stdout 打进度横幅，真正的
                 // `configure: error:` 在 stderr 里；先扫 stdout 会被横幅抢先。
-                let first_err = crate::build_heal::first_error_line(err_text)
-                    .or_else(|| crate::build_heal::first_error_line(out_text))
+                let first_err = crate::lang::c::build_heal::first_error_line(err_text)
+                    .or_else(|| crate::lang::c::build_heal::first_error_line(out_text))
                     .unwrap_or_else(|| "（未匹配到 error/No such file 行，见尾部）".to_string());
                 let raw = format!("{out_text}\n{err_text}");
-                let stage = crate::build_heal::last_stage_marker(&raw)
+                let stage = crate::lang::c::build_heal::last_stage_marker(&raw)
                     .unwrap_or_else(|| "未报阶段".to_string());
-                let tail = crate::build_heal::tail_lines(&raw, 60);
+                let tail = crate::lang::c::build_heal::tail_lines(&raw, 60);
                 // 超时不是编译错误：7200s 超时后 status 常是 -1，不写清会误导模型去查编译错。
                 let timeout_note = if attempt.timed_out {
                     "（**构建超时，不是编译错误**：先看是否卡在依赖下载/configure，或换更省时的构建方式）"
@@ -887,7 +887,7 @@ impl Tool for BuildScriptTool {
             disabled.extend(changed);
         };
         // 记录自愈动作：能力报告/能力门要能看见"这一轮关掉了什么"
-        let _ = crate::build_heal::record_heals(&build_dir, &disabled);
+        let _ = crate::lang::c::build_heal::record_heals(&build_dir, &disabled);
 
         // 插桩证明：命令成功但零插桩，是本系统最贵的静默失败。
         let libs = collect_libs(&self.sb.src_root().join(BUILD_DIR));
@@ -1020,7 +1020,7 @@ impl BuildScriptTool {
         }
         parts.push("-Wl,--no-whole-archive".to_string());
         // 链接前修悬空 dev 软链（`link_args()` 是纯渲染 getter，不做 I/O；2026-11-21 评审）
-    for w in crate::build_heal::repair_link_dirs(&facts.link_flags) {
+    for w in crate::lang::c::build_heal::repair_link_dirs(&facts.link_flags) {
         eprintln!("[ff] 依赖目录软链: {w}");
     }
     parts.extend(facts.link_args());
@@ -1047,9 +1047,9 @@ impl BuildScriptTool {
         // 重复成员）藏掉。这里按**原始 stderr**（不截断）分类，且重复定义优先；
         // 但**回话只给裁过的**（vim 现场 2.11 MB ≈ 50 万 token，评审 B4）。
         let stderr = out.stderr_raw().to_string();
-        let cut = crate::archive_gate::capped(&stderr, 40, 20);
-        match crate::archive_gate::classify_link_failure(&stderr) {
-            crate::archive_gate::LinkFailure::DuplicateDefinition { count, sample } => {
+        let cut = crate::lang::c::archive_gate::capped(&stderr, 40, 20);
+        match crate::lang::c::archive_gate::classify_link_failure(&stderr) {
+            crate::lang::c::archive_gate::LinkFailure::DuplicateDefinition { count, sample } => {
                 return Err(format!(
                     "库不自洽：{} 个符号被多个成员重复定义（例如 {}）。\n\
                      归档里混进了非库单元（测试/入口程序/同一批源码的副本）——\
@@ -1059,22 +1059,22 @@ impl BuildScriptTool {
                     sample.join(", ")
                 ));
             }
-            crate::archive_gate::LinkFailure::MissingLibrary(libs) => {
+            crate::lang::c::archive_gate::LinkFailure::MissingLibrary(libs) => {
                 return Err(format!(
                     "链接器找不到库：{}。若开发包没装，属于**环境准备**（需要人工），\
                      不要用空桩或 `#include` 源码绕过。\n{cut}",
                     libs.join(", ")
                 ));
             }
-            crate::archive_gate::LinkFailure::UndefinedSymbols(_)
-            | crate::archive_gate::LinkFailure::Other => {}
+            crate::lang::c::archive_gate::LinkFailure::UndefinedSymbols(_)
+            | crate::lang::c::archive_gate::LinkFailure::Other => {}
         }
         // **未定义符号 → 补系统库**（2026-11-23 某 C 多媒体库实测，接上之前从未被调用的解析器）：
         // `config.mak` 里其实写着 `-lssl -lcrypto`，只是 facts.json 没抄。
         // 这类"外部库缺失"可机械判定，不该让 LLM 写空桩糊过去。
-        let syms = crate::link_resolve::undefined_symbols(&stderr);
+        let syms = crate::lang::c::link_resolve::undefined_symbols(&stderr);
         if !syms.is_empty() {
-            let add = crate::link_resolve::resolve(&syms, &facts.link_flags);
+            let add = crate::lang::c::link_resolve::resolve(&syms, &facts.link_flags);
             if !add.is_empty() {
                 if let Err(e) = append_link_flags(&dir, &add) {
                     return Err(format!("补链接库失败（写回 facts.json）：{e}"));
@@ -1086,7 +1086,7 @@ impl BuildScriptTool {
                 );
                 let facts2 = facts_from_dir(self.sb.src_root(), None);
                 // 与所有链接点一致：先修悬空软链再取 link_args（结构护栏）
-                for w in crate::build_heal::repair_link_dirs(&facts2.link_flags) {
+                for w in crate::lang::c::build_heal::repair_link_dirs(&facts2.link_flags) {
                     eprintln!("[ff] 依赖目录软链: {w}");
                 }
                 let mut parts2 = parts.clone();
@@ -1813,7 +1813,7 @@ fn find_compile_db(build_dir: &std::path::Path) -> Option<std::path::PathBuf> {
 fn compile_db_defines(build_dir: &std::path::Path) -> Option<Vec<(String, String)>> {
     let path = find_compile_db(build_dir)?;
     let text = std::fs::read_to_string(&path).ok()?;
-    let d = faio_core::build::defines_from_compile_db(&text);
+    let d = faio_core::lang::c::build::defines_from_compile_db(&text);
     (!d.is_empty()).then_some(d)
 }
 
@@ -2015,7 +2015,7 @@ mod acceptance_fixes_db_include_dirs {
         let dirs = compile_db_include_dirs(&build);
         assert_eq!(dirs, vec![inc.display().to_string()]);
         // facts 里没有这个前缀，只靠 db 推出来
-        let extra = crate::link_resolve::missing_lib_dirs(&["-lffssltest".to_string()], &dirs);
+        let extra = crate::lang::c::link_resolve::missing_lib_dirs(&["-lffssltest".to_string()], &dirs);
         assert_eq!(extra, vec![format!("-L{}", lib.display())]);
         let _ = std::fs::remove_dir_all(&d);
     }

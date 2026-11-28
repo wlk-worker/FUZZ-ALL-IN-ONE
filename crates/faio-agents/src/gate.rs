@@ -1173,7 +1173,7 @@ mod tests {
         std::fs::write(out.join("harnesses/harness_0001.rs"), body).unwrap();
         std::fs::write(
             src.join("fuzz/fuzz_targets/harness_0001.rs"),
-            crate::tool_rust::wrap_body(body),
+            crate::lang::rust::tool::wrap_body(body),
         )
         .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1237,7 +1237,7 @@ mod tests {
             std::fs::write(out.join(format!("harnesses/harness_{id}.rs")), body).unwrap();
             std::fs::write(
                 src.join(format!("fuzz/fuzz_targets/harness_{id}.rs")),
-                crate::tool_rust::wrap_body(body),
+                crate::lang::rust::tool::wrap_body(body),
             )
             .unwrap();
         }

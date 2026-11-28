@@ -216,7 +216,7 @@ impl HarnessGenerator for ProfileHarnessGenerator {
 pub enum AnyGenerator {
     Profile(ProfileHarnessGenerator),
     Files(FileHarnessGenerator),
-    Llm(crate::llm_generator::LlmHarnessGenerator),
+    Llm(crate::lang::rust::llm_generator::LlmHarnessGenerator),
 }
 
 impl AnyGenerator {
@@ -228,9 +228,9 @@ impl AnyGenerator {
     /// 接上 LLM：模型决定 ops 与 oracle，失败自动回退模板生成器。
     pub fn with_llm(
         workspace: impl Into<PathBuf>,
-        client: crate::llm_generator::Client,
+        client: crate::lang::rust::llm_generator::Client,
     ) -> Self {
-        Self::Llm(crate::llm_generator::LlmHarnessGenerator {
+        Self::Llm(crate::lang::rust::llm_generator::LlmHarnessGenerator {
             workspace: workspace.into(),
             client,
             max_attempts: 2,

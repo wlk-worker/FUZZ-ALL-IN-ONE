@@ -16,7 +16,7 @@
 //! JSON），但接口与调用顺序即最终契约。
 
 use crate::dispatch::{self, Action, WorkspaceState};
-use crate::render::FORBID_ATTR;
+use crate::lang::rust::render::FORBID_ATTR;
 use crate::report::{
     self, CoverageTotals, DuplicationNote, ReportData, ReproEntry, ReproGroup, TargetReport,
 };

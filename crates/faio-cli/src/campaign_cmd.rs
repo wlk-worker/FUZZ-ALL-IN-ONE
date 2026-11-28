@@ -104,7 +104,7 @@ pub async fn run(args: CampaignSetArgs) -> Result<(), FaioError> {
             .join("harnesses")
             .join(format!("harness_{id}.rs"));
         let text = std::fs::read_to_string(&src).unwrap_or_default();
-        if faio_agents::tool_rust::is_canonical_body(&text) {
+        if faio_agents::lang::rust::tool::is_canonical_body(&text) {
             canonical_ids.push(id.clone());
         } else {
             let b = shape.binary_path(&args.src, id);

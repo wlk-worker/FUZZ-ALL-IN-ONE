@@ -101,7 +101,7 @@ impl RustAdapter {
     /// **必须显式设置**：宿主环境里常见的 `CARGO_TARGET_DIR` 会被子进程继承，
     /// 导致 harness 二进制落到外面去（实测踩过：全都跑进 /tmp/target-lead）。
     pub fn fuzz_target_dir(&self) -> PathBuf {
-        faio_core::rust_target::target_dir(&self.workspace)
+        faio_core::lang::rust::target::target_dir(&self.workspace)
     }
 
     /// 二进制真实路径：不存在就是 `Err`。
@@ -109,7 +109,7 @@ impl RustAdapter {
     /// 旧实现探测一串候选、全落空时返回 `candidates[0]`，错误被推迟到 exec
     /// （表现为"spawn 失败"，而不是"这个 target 没编出来"）。
     pub fn binary_path(&self, target: &str) -> Result<PathBuf> {
-        let bin = faio_core::rust_target::binary(&self.workspace, target);
+        let bin = faio_core::lang::rust::target::binary(&self.workspace, target);
         if bin.is_file() {
             Ok(bin)
         } else {
@@ -315,7 +315,7 @@ impl LanguageAdapter for RustAdapter {
         let script = COVERAGE_SCRIPT
             .replace("__T__", &target)
             .replace("__CORPUS__", &corpus)
-            .replace("__TRIPLE__", faio_core::rust_target::TRIPLE)
+            .replace("__TRIPLE__", faio_core::lang::rust::target::TRIPLE)
             .replace(
                 "__FUZZ__",
                 &self.workspace.join(FUZZ_DIR).to_string_lossy(),
@@ -333,7 +333,7 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn coverage_raw_path(&self, ctx: &CoverageContext) -> PathBuf {
-        faio_core::rust_target::coverage_dir(&self.workspace, ctx.target.as_str()).join("cov.json")
+        faio_core::lang::rust::target::coverage_dir(&self.workspace, ctx.target.as_str()).join("cov.json")
     }
 
 }
@@ -348,19 +348,19 @@ impl faio_core::HarnessShape for RustAdapter {
     }
 
     fn detect_shape(&self, source: &str) -> faio_core::SourceShape {
-        faio_agents::tool_rust::detect_shape(source)
+        crate::lang::rust::tool::detect_shape(source)
     }
 
     fn wrap_body(&self, body: &str) -> String {
-        faio_agents::tool_rust::wrap_body(body)
+        crate::lang::rust::tool::wrap_body(body)
     }
 
     fn is_canonical_body(&self, source: &str) -> bool {
-        faio_agents::tool_rust::is_canonical_body(source)
+        crate::lang::rust::tool::is_canonical_body(source)
     }
 
     fn expected_compiled(&self, source: &str) -> Option<String> {
-        faio_agents::tool_rust::expected_compiled(source)
+        crate::lang::rust::tool::expected_compiled(source)
     }
 
     fn compiled_matches(&self, expected: &str, actual: &str) -> bool {
@@ -368,11 +368,11 @@ impl faio_core::HarnessShape for RustAdapter {
     }
 
     fn compile_timeout(&self) -> Duration {
-        faio_agents::tool_rust::COMPILE_TIMEOUT
+        crate::lang::rust::tool::COMPILE_TIMEOUT
     }
 
     fn fuzz_timeout(&self) -> Duration {
-        faio_agents::tool_rust::FUZZ_TIMEOUT
+        crate::lang::rust::tool::FUZZ_TIMEOUT
     }
 }
 

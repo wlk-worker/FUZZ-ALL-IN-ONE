@@ -21,7 +21,7 @@
 //! - 没有 crash 栈的输入**不算 hit**，也不写 findings；
 //! - 本命令只产出 `candidate` 级证据（`evidence_kind:"replay"`），不标 confirmed。
 
-use faio_agents::panic_table::PanicTable;
+use faio_agents::lang::rust::panic_table::PanicTable;
 use faio_agents::triage::{render_repair, triage, CrashEvidence, Replay, Triage};
 use faio_core::fuzzlog;
 use faio_core::{CommandSpec, FaioError, ProcessKind};
@@ -1267,7 +1267,7 @@ async fn build_target(
     let candidates = [
         fuzz_dir
             .join("target")
-            .join(faio_core::rust_target::TRIPLE)
+            .join(faio_core::lang::rust::target::TRIPLE)
             .join("release")
             .join(target),
         fuzz_dir.join("target/release").join(target),

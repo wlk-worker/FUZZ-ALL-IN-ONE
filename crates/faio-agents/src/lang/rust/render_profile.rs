@@ -14,7 +14,7 @@
 //! - oracle 只在能安全自动生成时插断言（`Invariant` + 画像含 `len`/`capacity`），
 //!   其它 oracle 只写注释，不生成可能误报的断言。
 
-use crate::render::{oracle_name, FORBID_ATTR};
+use crate::lang::rust::render::{oracle_name, FORBID_ATTR};
 use faio_core::{FaioError, OracleKind, ProfileOp, TargetProfile};
 use std::fmt::Write as _;
 

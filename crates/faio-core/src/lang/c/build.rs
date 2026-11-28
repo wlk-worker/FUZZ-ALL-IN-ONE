@@ -132,7 +132,7 @@ impl BuildFacts {
         // （-lz 存在与否不影响不含 zlib 符号的目标），所以统一补齐是安全的。
         // 悬空 `.so` 软链的修复**不在**这里做（2026-11-21 评审：`link_args()` 是
         // 纯渲染 getter，塞文件系统副作用会让测试/报告/dry-run 都去改磁盘）。
-        // 由调用方在链接前显式调用 `faio_agents::build_heal::repair_link_dirs`。
+        // 由调用方在链接前显式调用 `faio_agents::lang::c::build_heal::repair_link_dirs`。
         v
     }
 

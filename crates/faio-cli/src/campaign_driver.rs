@@ -511,14 +511,14 @@ fn coverage_timeout(out: &Path, src: &Path) -> std::time::Duration {
 /// 覆盖率构建规模：`compile_commands.json` 的条目数（= 要重新编译的 TU 数）。
 ///
 /// 查找顺序：`<out>/build/compile_commands.json`（产物目录），拿不到就退回
-/// `crate::coverage_c::discover_compile_db(src)` —— 必须是 **coverage 自己去发现的那份
+/// `crate::lang::c::coverage::discover_compile_db(src)` —— 必须是 **coverage 自己去发现的那份
 /// db**，否则预算会按错的规模推导（CMake 项目常把 db 落在 `build/cmake-build/`）。
 fn coverage_tu_count(out: &Path, src: &Path) -> Option<usize> {
     let direct = out.join("build").join("compile_commands.json");
     if let Some(n) = tu_count_in_db(&direct) {
         return Some(n);
     }
-    let db = crate::coverage_c::discover_compile_db(src)?;
+    let db = crate::lang::c::coverage::discover_compile_db(src)?;
     tu_count_in_db(&db)
 }
 
@@ -5589,7 +5589,7 @@ mod round_limit_tests {
 fn env_digest_of(src: &std::path::Path, build: &std::path::Path) -> String {
     let declared = faio_agents::env_guard::declared_prefixes(build);
     let policy = faio_agents::env_guard::EnvPolicy::new(src, build, &declared);
-    let compiler = crate::coverage_c::load_facts(src)
+    let compiler = crate::lang::c::coverage::load_facts(src)
         .and_then(|f| f.compiler)
         .unwrap_or_else(|| std::path::PathBuf::from("clang"));
     policy.env_digest(&compiler)

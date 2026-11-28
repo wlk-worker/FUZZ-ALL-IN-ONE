@@ -4,7 +4,7 @@
 //! - `CampaignRunner` 的实现者在 faio-cli 里，内部调 `faio_exec::campaign_set`；
 //! - faio-agents 只认下面这些纯数据类型，测试里可以用假 runner 精确构造故障。
 
-use crate::panic_table::CrashClass;
+use crate::lang::rust::panic_table::CrashClass;
 use async_trait::async_trait;
 use std::path::PathBuf;
 
@@ -562,7 +562,7 @@ mod tests {
             class: Some(CrashClass::ContractPanic {
                 file: "array_string.rs".to_string(),
                 line: 374,
-                kind: crate::panic_table::PanicKind::PanicOob,
+                kind: crate::lang::rust::panic_table::PanicKind::PanicOob,
             }),
             plateau: None,
             gate_reason: None,

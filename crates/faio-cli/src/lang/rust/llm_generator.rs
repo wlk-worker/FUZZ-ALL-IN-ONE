@@ -12,7 +12,7 @@
 //! 4. 线上用 `OpenAiLlmClient`，测试用 `ReplayLlmClient`（离线、确定性）。
 
 use crate::autoprofile;
-use crate::generator::{ensure_fuzz_target, FileHarnessGenerator, ProfileHarnessGenerator};
+use crate::lang::rust::generator::{ensure_fuzz_target, FileHarnessGenerator, ProfileHarnessGenerator};
 use crate::variant;
 use faio_core::{
     FaioError, Gap, HarnessContext, HarnessFlavor, HarnessGenerator, HarnessProposal,

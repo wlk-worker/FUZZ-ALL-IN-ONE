@@ -14,7 +14,7 @@
 use faio_agents::environment::{AgentKind, Environment};
 use faio_agents::session::{AgentSession, CompletionRule, SessionConfig, ToolLlm};
 use faio_agents::tool::{CommandRunner, FileSandbox, ShellSpec, Tool, Toolbox};
-use faio_agents::tool_rust::CompileHarnessTool;
+use faio_agents::lang::rust::tool::CompileHarnessTool;
 use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -263,7 +263,7 @@ async fn replay_check(args: &RepairArgs) -> Check {
             evidence: "未提供 crash 输入".to_string(),
         };
     };
-    let binary = faio_core::rust_target::binary(&args.src, &format!("harness_{}", args.harness));
+    let binary = faio_core::lang::rust::target::binary(&args.src, &format!("harness_{}", args.harness));
     if !binary.is_file() {
         return Check {
             name,
@@ -316,7 +316,7 @@ fn parse_crash_line(triage: &str, id: &str) -> Option<usize> {
 
 async fn run_campaign(args: &RepairArgs) -> Result<String, FaioError> {
     use faio_exec::campaign_set::{run_campaign_set, CampaignSpec, CampaignStatus};
-    let binary = faio_core::rust_target::binary(&args.src, &format!("harness_{}", args.harness));
+    let binary = faio_core::lang::rust::target::binary(&args.src, &format!("harness_{}", args.harness));
     let work = faio_core::layout::fuzzer_of(&args.out, &args.harness);
     let corpus = faio_core::layout::corpus_of(&args.out, &args.harness);
     std::fs::create_dir_all(&corpus).map_err(|e| FaioError::io(&corpus, e))?;

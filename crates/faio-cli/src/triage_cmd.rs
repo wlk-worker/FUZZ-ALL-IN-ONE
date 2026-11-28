@@ -7,7 +7,7 @@
 //!    改动摘要栏）；
 //! 4. 记录读取的 panic 表 sha256。
 
-use faio_agents::panic_table::PanicTable;
+use faio_agents::lang::rust::panic_table::PanicTable;
 use faio_agents::tool::{CommandRunner, ShellSpec};
 use faio_agents::triage::{render_repair, triage, triage_with, CrashEvidence, Replay};
 use faio_core::FaioError;
@@ -95,7 +95,7 @@ pub async fn run(args: TriageArgs, runner: &dyn CommandRunner) -> Result<(), Fai
     // C 的全部方言逻辑（LibraryBug 升级、anchor_from_assert、crate_frame）
     // 在 CLI 路径上完全不生效 —— 运维看到的报告不是管线据以决策的那份
     // （2026-11-19 评审：两套判定）。
-    let c_dialect = faio_agents::c_crash::CDialect {
+    let c_dialect = faio_agents::lang::c::crash::CDialect {
         src_marker: Some(Box::leak(
             args.src.display().to_string().into_boxed_str(),
         )),

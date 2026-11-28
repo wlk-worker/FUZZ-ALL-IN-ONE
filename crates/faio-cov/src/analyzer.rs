@@ -3,8 +3,8 @@
 //! 本结构无状态、可自由 `Clone`/`Copy`，适合放进 `Arc` 或直接按值传递。
 
 use crate::gaps::compute_gaps;
-use crate::lcov::parse_lcov;
-use crate::llvmcov::parse_llvm_cov_json;
+use crate::lang::c::lcov::parse_lcov;
+use crate::lang::rust::llvmcov::parse_llvm_cov_json;
 use faio_core::coverage::{CoverageRaw, CoverageSnapshot, Gap, RawKind};
 use faio_core::error::FaioError;
 use faio_core::traits::CoverageAnalyzer;

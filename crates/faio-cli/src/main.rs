@@ -21,15 +21,12 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-#[path = "lang/rust/adapter.rs"]
-mod adapter;
 mod autoprofile;
 mod campaign_cmd;
+mod lang;
 mod language;
 mod campaign_driver;
 mod campaign_runner;
-#[path = "lang/c/coverage.rs"]
-mod coverage_c;
 mod coverage_cmd;
 mod findings_cmd;
 mod findings_report;
@@ -41,10 +38,6 @@ mod repair_runner;
 mod replay_cmd;
 mod triage_cmd;
 mod guidance_prompt;
-#[path = "lang/rust/generator.rs"]
-mod generator;
-#[path = "lang/rust/llm_generator.rs"]
-mod llm_generator;
 mod runner;
 mod sink;
 mod source_context;
@@ -726,7 +719,7 @@ fn init_tracing() {
 /// - API key: `FAIO_LLM_API_KEY` → `OPENAI_API_KEY`
 /// - 端点:   `FAIO_LLM_BASE_URL` → `OPENAI_BASE_URL`
 /// - 模型:   `FAIO_LLM_MODEL` → `OPENAI_MODEL`
-fn llm_client_from_env() -> Option<llm_generator::Client> {
+fn llm_client_from_env() -> Option<crate::lang::rust::llm_generator::Client> {
     fn pick(names: &[&str]) -> Option<String> {
         names.iter().find_map(|name| {
             std::env::var(name)
@@ -744,7 +737,7 @@ fn llm_client_from_env() -> Option<llm_generator::Client> {
     };
     config.max_tokens = 2048;
     match faio_llm::OpenAiLlmClient::from_env(config) {
-        Ok(client) => Some(llm_generator::Client::Real(client)),
+        Ok(client) => Some(crate::lang::rust::llm_generator::Client::Real(client)),
         Err(error) => {
             tracing::warn!(%error, "LLM 客户端初始化失败，回退确定性路径");
             None
@@ -1152,20 +1145,20 @@ async fn execute(config: RunConfig) -> Result<(), FaioError> {
     let crate_id = CrateId::new(config.crate_name.clone());
     let store = faio_store::RunStore::open(&config.workdir);
 
-    let adapter = adapter::RustAdapter::new(&config.workspace);
+    let adapter = faio_agents::lang::rust::adapter::RustAdapter::new(&config.workspace);
     let generator = match llm_client_from_env() {
         Some(client) => {
             tracing::info!("LLM 已启用：harness 由模型生成，失败回退模板");
-            generator::AnyGenerator::with_llm(&config.workspace, client)
+            crate::lang::rust::generator::AnyGenerator::with_llm(&config.workspace, client)
         }
         None => {
             tracing::info!("未检测到 LLM 凭据：使用确定性的模板/自动推断路径");
-            generator::AnyGenerator::for_workspace(&config.workspace)
+            crate::lang::rust::generator::AnyGenerator::for_workspace(&config.workspace)
         }
     };
     let coverage = faio_cov::CoverageEngine::new();
     let executor =
-        faio_exec::ProcessExecutor::new(std::sync::Arc::new(adapter::RustAdapter::new(&config.workspace)));
+        faio_exec::ProcessExecutor::new(std::sync::Arc::new(faio_agents::lang::rust::adapter::RustAdapter::new(&config.workspace)));
     let sink = sink::StoreSink::new(store, crate_id);
 
     let deps = faio_agents::manager::Deps {

@@ -5,8 +5,7 @@
 
 pub mod artifact;
 pub mod blocker;
-#[path = "lang/c/build.rs"]
-pub mod build;
+
 pub mod budget;
 pub mod fork_plan;
 pub mod exitcode;
@@ -18,6 +17,7 @@ pub mod evidence;
 pub mod fingerprint;
 pub mod exec;
 pub mod fuzz;
+pub mod lang;
 pub mod fuzzlog;
 pub mod harness;
 pub mod ids;
@@ -27,8 +27,7 @@ pub mod outcome;
 pub mod policy;
 pub mod process_name;
 pub mod profile;
-#[path = "lang/rust/target.rs"]
-pub mod rust_target;
+
 pub mod signals;
 pub mod sp;
 pub mod state;
@@ -36,7 +35,7 @@ pub mod target;
 pub mod traits;
 pub mod unsafe_sites;
 
-pub use build::*;
+pub use lang::c::build::*;
 pub use budget::*;
 pub use config::*;
 pub use coverage::*;

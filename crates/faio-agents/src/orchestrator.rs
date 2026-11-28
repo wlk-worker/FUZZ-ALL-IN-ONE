@@ -18,7 +18,7 @@ use crate::evolve::{
     build_blockers, plan_variants, render_blocker_prompt, render_guidance, witness_gate, ApiId,
     BlockedVariant, Direction, DirectionSpec, GuidanceEvidence, VariantSpec,
 };
-use crate::panic_table::PanicTable;
+use crate::lang::rust::panic_table::PanicTable;
 use crate::prompt;
 use crate::session::{
     AgentSession, CompletionRule, SessionConfig, SessionOutcome, SessionStats, SubAgentRunner,
@@ -2830,14 +2830,14 @@ pub fn capability_report(
     // 这与 `coverage_c::normalize_stem` 是同一个坑。
     fn strip_src_ext(stem: &str) -> &str {
         // 扩展名归一只有一份实现（2026-11-21 评审：曾经四份各写一遍）
-        crate::build_heal::normalize_obj_stem(stem)
+        crate::lang::c::build_heal::normalize_obj_stem(stem)
     }
     // **必须用共享口径**（2026-11-21 v14 教训）：这里原来自己扫了一遍 `build/*.o`，
     // 于是和覆盖率犯同一个错 —— build.sh 没导出 .o 时两者一起瞎：
     // 覆盖率整槽跳过，能力报告报"158 个源文件全部没编进去"。归档回退在
     // `build_heal::built_object_stems` 里，全项目只有那一份实现。
-    let (stems, stem_source) = crate::build_heal::built_object_stems(&build);
-    if stem_source == crate::build_heal::StemSource::Archive {
+    let (stems, stem_source) = crate::lang::c::build_heal::built_object_stems(&build);
+    if stem_source == crate::lang::c::build_heal::StemSource::Archive {
         tracing::warn!(
             stems = stems.len(),
             "能力报告：build/ 下没有 .o，改用静态库成员名统计编译面"
@@ -3089,7 +3089,7 @@ pub fn capability_report(
     // 机械检测 + Builder 自报合并（2026-11-22 验收 R-10）：
     // 提示词让 Builder 写 `uninstrumented_libs`，但代码原来不读 —— 那个字段白写。
     // 现在两边取并集：机械检测抓"链进来了但没插桩"，自报补"Builder 知道但没链进来"的。
-    let mut uninstrumented = crate::build_heal::uninstrumented_libs(&dep_libs, &dep_link_flags);
+    let mut uninstrumented = crate::lang::c::build_heal::uninstrumented_libs(&dep_libs, &dep_link_flags);
     if let Ok(text) = std::fs::read_to_string(build.join("facts.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(arr) = v.get("uninstrumented_libs").and_then(|x| x.as_array()) {
@@ -3599,7 +3599,7 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
                     if l.contains("-fno-sanitize-recover=all") {
                         l = l.replace("-fno-sanitize-recover=all", "-fno-sanitize-recover=address");
                     } else if !l.contains("-fno-sanitize-recover") {
-                        extra.push_str(&format!(" {}", crate::c_tool::ubsan_hard_fail_flag()));
+                        extra.push_str(&format!(" {}", crate::lang::c::tool::ubsan_hard_fail_flag()));
                     } else {
                         // 裸 `-fno-sanitize-recover`（无值）：补成 address 口径
                         l = l.replace("-fno-sanitize-recover", "-fno-sanitize-recover=address");
@@ -3697,8 +3697,8 @@ pub fn ensure_ubsan_flags(build_sh: &std::path::Path) {
     // （bash 会直接 exit 1），先把尾部自检段摘掉 —— 不等失败再修。
     // 纯机制判定（do/done 深度），与文案无关。
     if let Ok(text) = std::fs::read_to_string(build_sh) {
-        if crate::build_heal::top_level_loop_control(&text).is_some() {
-            match crate::build_heal::strip_self_verify(build_sh) {
+        if crate::lang::c::build_heal::top_level_loop_control(&text).is_some() {
+            match crate::lang::c::build_heal::strip_self_verify(build_sh) {
                 Ok(true) => tracing::warn!(
                     path = %build_sh.display(),
                     "build.sh 含顶层 continue/break → 已在运行前摘掉自检段"
@@ -5262,7 +5262,7 @@ impl RoundDispatcher {
             // 判据只有权限/内核信号（见 `env_guard::is_permission_blocked`），
             // "缺头文件"这类可自修的情况不在此列。
             if crate::env_guard::is_permission_blocked(e) {
-                let probe = crate::build_heal::build_command(
+                let probe = crate::lang::c::build_heal::build_command(
                     &self.ctx.src.join("build/build.sh"),
                     &self.ctx.src.join("build"),
                 );
@@ -5569,7 +5569,7 @@ impl RoundDispatcher {
             {
                 continue;
             }
-            let Some(dups) = crate::archive_gate::scan_archive(lib) else {
+            let Some(dups) = crate::lang::c::archive_gate::scan_archive(lib) else {
                 tracing::warn!(
                     gate = "archive",
                     lib = %lib.display(),
@@ -5647,8 +5647,8 @@ impl RoundDispatcher {
         // 的尾部，但那个函数在"flag 已齐"时会提前 return，于是这条体检永远不跑。
         // 这里放在**所有跑 build.sh 的必经路径**上，纯机制判定（do/done 深度）。
         if let Ok(text) = std::fs::read_to_string(script) {
-            if crate::build_heal::top_level_loop_control(&text).is_some() {
-                match crate::build_heal::strip_self_verify(script) {
+            if crate::lang::c::build_heal::top_level_loop_control(&text).is_some() {
+                match crate::lang::c::build_heal::strip_self_verify(script) {
                     Ok(true) => tracing::warn!(
                         path = %script.display(),
                         "build.sh 含顶层 continue/break（运行前体检）→ 已摘掉尾部自检段"
@@ -5670,7 +5670,7 @@ impl RoundDispatcher {
         let mut last_err_sig: Option<u64> = None;
         for attempt in 1..=MAX_HEAL_ATTEMPTS {
             let attempt_started = std::time::SystemTime::now();
-            let cmd = crate::build_heal::build_command(script, &build_dir);
+            let cmd = crate::lang::c::build_heal::build_command(script, &build_dir);
             let spec = crate::tool::ShellSpec {
                 command: cmd,
                 cwd: self.ctx.src.clone(),
@@ -5681,7 +5681,7 @@ impl RoundDispatcher {
                     // **无条件调用**（2026-11-21 评审 P2）：上一轮关过后端、这一轮
                     // clean build 成功时也要清掉旧的 build_heals.json，否则能力报告
                     // 永远报 backends_disabled。
-                    let _ = crate::build_heal::record_heals(&build_dir, &disabled);
+                    let _ = crate::lang::c::build_heal::record_heals(&build_dir, &disabled);
                     if !disabled.is_empty() {
                         tracing::warn!(
                             disabled = ?disabled,
@@ -5692,7 +5692,7 @@ impl RoundDispatcher {
                 }
                 Ok(o) => {
                     let out = format!("{}\n{}", o.stdout, o.stderr);
-                    let log = crate::build_heal::diagnostic_log(&out, &build_dir, attempt_started);
+                    let log = crate::lang::c::build_heal::diagnostic_log(&out, &build_dir, attempt_started);
                     let script_text = std::fs::read_to_string(script).unwrap_or_default();
                     // 错误签名：只看"错误行"（去掉地址/数字/路径噪声后哈希）
                     let sig = {
@@ -5722,7 +5722,7 @@ impl RoundDispatcher {
                             "构建自愈无进展（同一错误集合重复）→ 停止重试并升级"
                         );
                         // 仍然先给"产物已就绪"一次机会
-                        if crate::build_heal::library_artifact_ok(&self.ctx.src) {
+                        if crate::lang::c::build_heal::library_artifact_ok(&self.ctx.src) {
                             tracing::warn!("自愈无进展，但静态库已就绪且带插桩 → 视为构建成功");
                             return Ok(());
                         }
@@ -5731,11 +5731,11 @@ impl RoundDispatcher {
                         ));
                     }
                     last_err_sig = Some(sig);
-                    let flags = crate::build_heal::failing_backends(&log, &script_text);
+                    let flags = crate::lang::c::build_heal::failing_backends(&log, &script_text);
                     let changed = if flags.is_empty() {
                         Vec::new()
                     } else {
-                        match crate::build_heal::disable_backends(script, &flags) {
+                        match crate::lang::c::build_heal::disable_backends(script, &flags) {
                             Ok(v) => v,
                             Err(e) => {
                                 return Err(format!(
@@ -5759,13 +5759,13 @@ impl RoundDispatcher {
                         //   B. exit≠0，但库其实已建好且带插桩（产物层验证）
                         let script_text_now = std::fs::read_to_string(script).unwrap_or_default();
                         let stray_loop_control =
-                            crate::build_heal::top_level_loop_control(&script_text_now).is_some();
-                        let artifact_ok = crate::build_heal::library_artifact_ok(&self.ctx.src);
+                            crate::lang::c::build_heal::top_level_loop_control(&script_text_now).is_some();
+                        let artifact_ok = crate::lang::c::build_heal::library_artifact_ok(&self.ctx.src);
                         if stray_loop_control
-                            || crate::build_heal::self_verify_failure(&log)
+                            || crate::lang::c::build_heal::self_verify_failure(&log)
                             || (artifact_ok && o.status != 0)
                         {
-                            match crate::build_heal::strip_self_verify(script) {
+                            match crate::lang::c::build_heal::strip_self_verify(script) {
                                 Ok(true) => {
                                     tracing::warn!(
                                         exit = o.status,
@@ -5781,8 +5781,8 @@ impl RoundDispatcher {
                                 }
                             }
                         }
-                        if crate::build_heal::fortify_macro_collision(&log) {
-                            match crate::build_heal::strip_fortify(script) {
+                        if crate::lang::c::build_heal::fortify_macro_collision(&log) {
+                            match crate::lang::c::build_heal::strip_fortify(script) {
                                 Ok(true) => {
                                     tracing::warn!(
                                         exit = o.status,
@@ -5800,7 +5800,7 @@ impl RoundDispatcher {
                         // 库 322 MB、插桩齐全、mtime 比脚本新，但脚本尾部自检
                         // 因为路径猜错 + 顶层 continue 而 exit 1。这种"假失败"
                         // 必须以产物定义成功，否则永远过不去（自愈顺序也救不了）。
-                        if crate::build_heal::library_artifact_ok(&self.ctx.src) {
+                        if crate::lang::c::build_heal::library_artifact_ok(&self.ctx.src) {
                             tracing::warn!(
                                 exit = o.status,
                                 "build.sh exit≠0，但静态库已重新生成且带插桩 → 视为构建成功（以产物为准）"
@@ -5837,7 +5837,7 @@ impl RoundDispatcher {
                 Err(e) => return Err(format!("build.sh 执行失败: {e}")),
             }
         }
-        if crate::build_heal::library_artifact_ok(&self.ctx.src) {
+        if crate::lang::c::build_heal::library_artifact_ok(&self.ctx.src) {
             tracing::warn!("自愈循环耗尽，但静态库已就绪且带插桩 → 视为构建成功");
             return Ok(());
         }
@@ -8726,7 +8726,7 @@ impl RoundDispatcher {
         let src_root_string: &'static str = Box::leak(
             self.cfg.src.display().to_string().into_boxed_str(),
         );
-        let c_dialect = crate::c_crash::CDialect {
+        let c_dialect = crate::lang::c::crash::CDialect {
             src_marker: Some(src_root_string),
         };
         let dialect: Option<&dyn faio_core::CrashDialect> = match evidence
@@ -13376,7 +13376,7 @@ impl RoundDispatcher {
             // 在这道门之前，no-op body 能过形态门、能编译、能过空 corpus smoke——
             // 结果是"跑成功但一行目标代码没执行"。
             if self.ctx.toolbox.lang.source_ext() == "rs" {
-                let library_types = crate::rust_gate::public_type_names(&self.cfg.src);
+                let library_types = crate::lang::rust::gate::public_type_names(&self.cfg.src);
                 let before_fake = admitted.len();
                 admitted.retain(|k| {
                     let id0: &String = &k.0;
@@ -13390,7 +13390,7 @@ impl RoundDispatcher {
                         return true;
                     };
                     if let Some(bad) =
-                        crate::rust_gate::fake_harness_violation_with_types(&text, &library_types)
+                        crate::lang::rust::gate::fake_harness_violation_with_types(&text, &library_types)
                     {
                         tracing::warn!(
                             step = "gate:fake_harness",
@@ -14093,7 +14093,7 @@ impl SubAgentRunner for RoundDispatcher {
                 // 最坏 = 单槽预算（stage_budget(harness)，约 1500s）+ 精英回滚重编译（1200s）+ 余量
                 let worst = stage_budget(AgentKind::Harness)
                     .as_secs()
-                    .saturating_add(crate::tool_rust::COMPILE_TIMEOUT.as_secs())
+                    .saturating_add(crate::lang::rust::tool::COMPILE_TIMEOUT.as_secs())
                     .saturating_add(300);
                 // FAIO_DISPATCH_HARNESS_SECS 的推导值有上限（2026-11-19 实测）：
                 // 原来按 `worst = 各阶段之和 + COMPILE_TIMEOUT + 300` 推出来是 2400s，
@@ -15567,10 +15567,10 @@ mod tests {
                             corpus_files: 0,
                             crashes: vec![PathBuf::from("/tmp/crash-0a")],
                             panic_at: Some(self.panic_at.clone()),
-                            class: Some(crate::panic_table::CrashClass::ContractPanic {
+                            class: Some(crate::lang::rust::panic_table::CrashClass::ContractPanic {
                                 file: "array_string.rs".to_string(),
                                 line: 374,
-                                kind: crate::panic_table::PanicKind::PanicOob,
+                                kind: crate::lang::rust::panic_table::PanicKind::PanicOob,
                             }),
                             plateau: None,
                             gate_reason: None,
@@ -18969,7 +18969,7 @@ pub fn sample_api_names(names: &std::collections::BTreeSet<String>, limit: usize
     let mut groups: std::collections::BTreeMap<String, Vec<&String>> =
         std::collections::BTreeMap::new();
     for n in names {
-        let key = crate::link_gate::prefix_family(n)
+        let key = crate::lang::c::link_gate::prefix_family(n)
             .map(|f| f.to_string())
             .unwrap_or_else(|| format!("\u{1}{n}"));
         groups.entry(key).or_default().push(n);
@@ -19026,7 +19026,7 @@ mod acceptance_fixes_api_sampling {
         assert!(gf >= 30, "少数族必须被覆盖：gf={gf}");
         let families: std::collections::BTreeSet<&str> = picked
             .iter()
-            .filter_map(|n| crate::link_gate::prefix_family(n))
+            .filter_map(|n| crate::lang::c::link_gate::prefix_family(n))
             .collect();
         assert!(families.len() >= 3, "必须覆盖 ≥3 个前缀族：{families:?}");
         // 确定性：同样输入两次结果必须一致
@@ -19223,7 +19223,7 @@ mod archive_wiring_tests {
             let _ = std::fs::remove_dir_all(&d);
             return;
         }
-        let dups = crate::archive_gate::scan_archive(&lib).expect("nm 应可用");
+        let dups = crate::lang::c::archive_gate::scan_archive(&lib).expect("nm 应可用");
         assert!(
             dups.iter().any(|d| d.symbol == "dup_sym"),
             "同一强符号出现在两个成员里必须被报出来：{dups:?}"

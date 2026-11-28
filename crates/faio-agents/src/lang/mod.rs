@@ -58,7 +58,7 @@ impl LangToolFactory for RustToolFactory {
         sb: &FileSandbox,
         runner: &Arc<dyn CommandRunner>,
     ) -> Option<Arc<dyn Tool>> {
-        crate::tool_rust::make(name, sb, runner)
+        crate::lang::rust::tool::make(name, sb, runner)
     }
 }
 
@@ -170,7 +170,7 @@ pub fn find_harness_source(dir: &Path, id: &str) -> Option<std::path::PathBuf> {
 ///
 /// 只实现产品路径需要的部分；旧路径那八个方法（`build_spec` / `instance_spec` /
 /// `coverage_spec` …）用 trait 的默认实现——它们属于 `faio run`，由
-/// `faio-cli::adapter::RustAdapter` 负责。默认实现是**显式报错**，所以哪天有人
+/// `faio_agents::lang::rust::adapter::RustAdapter` 负责。默认实现是**显式报错**，所以哪天有人
 /// 误从产品路径调到旧方法，会立刻失败而不是静默给出空命令。
 pub struct RustLanguage;
 
@@ -180,19 +180,19 @@ impl faio_core::HarnessShape for RustLanguage {
     }
 
     fn detect_shape(&self, source: &str) -> faio_core::SourceShape {
-        crate::tool_rust::detect_shape(source)
+        crate::lang::rust::tool::detect_shape(source)
     }
 
     fn wrap_body(&self, body: &str) -> String {
-        crate::tool_rust::wrap_body(body)
+        crate::lang::rust::tool::wrap_body(body)
     }
 
     fn is_canonical_body(&self, source: &str) -> bool {
-        crate::tool_rust::is_canonical_body(source)
+        crate::lang::rust::tool::is_canonical_body(source)
     }
 
     fn expected_compiled(&self, source: &str) -> Option<String> {
-        crate::tool_rust::expected_compiled(source)
+        crate::lang::rust::tool::expected_compiled(source)
     }
 
     fn compiled_matches(&self, expected: &str, actual: &str) -> bool {
@@ -206,15 +206,15 @@ impl faio_core::HarnessShape for RustLanguage {
     }
 
     fn binary_path(&self, src_root: &Path, id: &str) -> std::path::PathBuf {
-        faio_core::rust_target::binary(src_root, &format!("harness_{id}"))
+        faio_core::lang::rust::target::binary(src_root, &format!("harness_{id}"))
     }
 
     fn compile_timeout(&self) -> Duration {
-        crate::tool_rust::COMPILE_TIMEOUT
+        crate::lang::rust::tool::COMPILE_TIMEOUT
     }
 
     fn fuzz_timeout(&self) -> Duration {
-        crate::tool_rust::FUZZ_TIMEOUT
+        crate::lang::rust::tool::FUZZ_TIMEOUT
     }
 }
 
@@ -369,3 +369,6 @@ mod tests {
         assert!(f.make("compile_and_check_harness", &sb, &runner).is_none());
     }
 }
+
+pub mod c;
+pub mod rust;

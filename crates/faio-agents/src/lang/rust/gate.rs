@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::tool_rust::{detect_shape, SourceShape};
+use crate::lang::rust::tool::{detect_shape, SourceShape};
 
 /// 一条"这个 harness 是假的"的机械证据。
 #[derive(Debug, Clone, PartialEq, Eq)]

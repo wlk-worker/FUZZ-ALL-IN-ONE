@@ -3,8 +3,8 @@
 //! 这是"换语言"在 CLI 层唯一需要改的地方。编排、预算、gate、triage 全部共用，
 //! 差异只体现在这两个对象上。
 
-use faio_agents::c_lang::CxxLanguage;
-use faio_agents::c_tool::CToolFactory;
+use faio_agents::lang::c::lang::CxxLanguage;
+use faio_agents::lang::c::tool::CToolFactory;
 use faio_agents::lang::{default_language, default_tool_factory, LangToolFactory};
 use faio_core::{FaioError, HarnessShape};
 use std::path::PathBuf;

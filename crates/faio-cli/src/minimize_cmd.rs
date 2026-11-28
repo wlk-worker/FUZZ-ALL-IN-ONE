@@ -65,7 +65,7 @@ pub async fn run(args: MinimizeArgs) -> Result<(), FaioError> {
     let minimized = std::fs::read(&min_path).map_err(|e| FaioError::io(&min_path, e))?;
 
     // 三次重放：最小化后必须仍然崩，且栈顶一致
-    let binary = faio_core::rust_target::binary(&args.src, &format!("harness_{}", args.harness));
+    let binary = faio_core::lang::rust::target::binary(&args.src, &format!("harness_{}", args.harness));
     let binary = if binary.is_file() {
         binary
     } else {

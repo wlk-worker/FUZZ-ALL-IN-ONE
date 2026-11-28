@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::tool::CommandRunner;
-use faio_core::{layout, rust_target};
+use faio_core::lang::rust::target as rust_target;
+use faio_core::layout;
 
 /// 编译超时（FuzzAgent 1200s）。
 pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(1200);
@@ -166,7 +167,7 @@ pub fn ensure_arbitrary_dep(manifest: &str) -> String {
 /// 源码形态（第 2 步 wrapper 协议的单一判据）。
 ///
 /// 定义在 `faio_core::traits`——`gate` 与 `orchestrator` 要按它分流，换语言时
-/// 不应该改这两个模块。这里是 re-export，保持既有调用方（`crate::tool_rust::SourceShape`）可用。
+/// 不应该改这两个模块。这里是 re-export，保持既有调用方（`crate::lang::rust::tool::SourceShape`）可用。
 pub use faio_core::SourceShape;
 
 /// 判断 harness 源码属于哪种形态（去注释/字符串后判定，防注释绕过）。

@@ -5,7 +5,7 @@
 //!
 //! 章节固定为：概览 / Targets / 覆盖率 / Top gaps / Crash / 复现 / 实例配额建议。
 
-use crate::render::oracle_name;
+use crate::lang::rust::render::oracle_name;
 use faio_core::{CrashArtifact, Gap, HarnessFlavor, OracleKind, RoundId, TargetId};
 use std::fmt::Write as _;
 use std::path::PathBuf;

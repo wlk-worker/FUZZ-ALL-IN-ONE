@@ -1,0 +1,9 @@
+//! Rust 侧实现。共用层（编排/判定/提示词）不在这里。
+
+pub mod adapter;
+pub mod gate;
+pub mod panic_table;
+pub mod render;
+pub mod render_profile;
+pub mod tool;
+pub mod prompt;

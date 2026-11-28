@@ -14,7 +14,7 @@
 //! 必须保留触发路径。
 
 use crate::oracle::{self, OracleFailure};
-use crate::panic_table::{documented_panic_at, CrashClass, PanicTable};
+use crate::lang::rust::panic_table::{documented_panic_at, CrashClass, PanicTable};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -800,7 +800,7 @@ fn mechanical_triage(ev: &CrashEvidence, table: &PanicTable) -> Result<Triage, T
                 .find_map(|r| location_from_top(r.stack_top.as_deref()));
             if let (Some(src), Some(loc)) = (&ev.crate_src, loc.clone()) {
                 if let Some((looked, line)) = split_location(&loc) {
-                    let conds = crate::panic_table::documented_panic_at(
+                    let conds = crate::lang::rust::panic_table::documented_panic_at(
                         &src.display().to_string(),
                         &looked,
                         line,
@@ -1571,8 +1571,8 @@ fn truncate(s: &str) -> String {
 pub use faio_core::fuzzlog::{location_from_top, message_from_text, normalize_top};
 
 /// panic message -> 类别（用于与文档承诺比对）。
-pub fn panic_category(message: &str) -> Option<crate::panic_table::DocCondition> {
-    use crate::panic_table::DocCondition;
+pub fn panic_category(message: &str) -> Option<crate::lang::rust::panic_table::DocCondition> {
+    use crate::lang::rust::panic_table::DocCondition;
     let m = message.to_lowercase();
     if m.contains("index") || m.contains("out of bounds") || m.contains("range") || m.contains("slice") {
         return Some(DocCondition::Index);
@@ -1832,7 +1832,7 @@ mod tests {
     fn c_sanitizer_memory_error_becomes_library_bug_with_dialect() {
         let ev = c_evidence_with_asan();
         let table = PanicTable::default();
-        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let d = crate::lang::c::crash::CDialect { src_marker: Some("/src") };
 
         // 没有方言时：没有 panic 原文 → Unclassified（现状）
         let plain = triage_with(&ev, &table, None).expect("triage");
@@ -1865,7 +1865,7 @@ mod tests {
                     .to_string(),
             );
         }
-        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let d = crate::lang::c::crash::CDialect { src_marker: Some("/src") };
         let t = triage_with(&ev, &PanicTable::default(), Some(&d)).expect("triage");
         assert_eq!(t.verdict, Verdict::LibraryBug, "{}", t.rationale);
         assert!(t.anchor.contains("webp_dec.c:322"), "锚点={}", t.anchor);
@@ -1888,7 +1888,7 @@ mod tests {
             r.stack_top = Some("==1==ERROR: AddressSanitizer: heap-use-after-free".to_string());
             r.message = Some(log.to_string());
         }
-        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let d = crate::lang::c::crash::CDialect { src_marker: Some("/src") };
         let t = triage_with(&ev2, &PanicTable::default(), Some(&d)).expect("triage");
         assert_eq!(t.verdict, Verdict::LibraryBug, "{}", t.rationale);
         assert!(
@@ -1906,7 +1906,7 @@ mod tests {
             r.stack_top = Some(top.to_string());
             r.message = Some("    #0 0x1 in parse /src/src/parse.c:77:11".to_string());
         }
-        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let d = crate::lang::c::crash::CDialect { src_marker: Some("/src") };
         let t = triage_with(&ev, &PanicTable::default(), Some(&d)).expect("triage");
         assert_eq!(
             t.verdict,
@@ -1924,7 +1924,7 @@ mod tests {
             r.message =
                 Some("    #0 0x1 in LLVMFuzzerTestOneInput /out/build/harness_0001.c:9:3".to_string());
         }
-        let d = crate::c_crash::CDialect { src_marker: Some("/src") };
+        let d = crate::lang::c::crash::CDialect { src_marker: Some("/src") };
         let t = triage_with(&ev, &PanicTable::default(), Some(&d)).expect("triage");
         assert_eq!(
             t.verdict,
@@ -1936,7 +1936,7 @@ mod tests {
     fn _unused_placeholder() {}
 
     use super::*;
-    use crate::panic_table::PanicTable;
+    use crate::lang::rust::panic_table::PanicTable;
 
     /// 临时源码树：只放一个契约 panic 站点（arrayvec.rs:4）。
     /// 每次调用用独立目录——并行测试共用同一个目录会互相删掉对方刚建的文件。

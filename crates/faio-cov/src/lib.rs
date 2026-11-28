@@ -30,18 +30,17 @@
 //! assert_eq!(gaps[0].function, "foo");
 //! ```
 
+pub mod lang;
 pub mod unsafe_cov;
 pub mod analyzer;
 pub mod ownership;
 pub mod gaps;
-#[path = "lang/c/lcov.rs"]
-pub mod lcov;
-#[path = "lang/rust/llvmcov.rs"]
-pub mod llvmcov;
+
+
 pub mod profile;
 pub mod scope;
 
 pub use analyzer::CoverageEngine;
 pub use gaps::{compute_gaps, MAX_REACHABLE_NEIGHBOURS};
-pub use lcov::parse_lcov;
-pub use llvmcov::parse_llvm_cov_json;
+pub use lang::c::lcov::parse_lcov;
+pub use lang::rust::llvmcov::parse_llvm_cov_json;

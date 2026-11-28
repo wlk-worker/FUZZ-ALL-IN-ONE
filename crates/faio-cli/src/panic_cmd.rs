@@ -3,7 +3,7 @@
 //! 为什么要单独一条命令：M5 的 triage 只读**带 sha256** 的那份表。表错了，
 //! 契约内 panic 会被判成 Candidate（疑似真缺陷）——这是最坏的一类假阳性。
 
-use faio_agents::panic_table::PanicTable;
+use faio_agents::lang::rust::panic_table::PanicTable;
 use faio_core::FaioError;
 use std::path::Path;
 

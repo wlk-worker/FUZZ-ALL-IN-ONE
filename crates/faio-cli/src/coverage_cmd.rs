@@ -254,12 +254,12 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                 std::env::var("CC")
                     .ok()
                     .or_else(|| {
-                        crate::coverage_c::load_facts(&args.src)
+                        crate::lang::c::coverage::load_facts(&args.src)
                             .and_then(|f| f.compiler.map(|c| c.to_string_lossy().into_owned()))
                     })
                     .unwrap_or_else(|| "clang".to_string()),
             );
-            match crate::coverage_c::prepare(
+            match crate::lang::c::coverage::prepare(
                 &args.src, &cov_root, &id, &corpus, &compiler, runner,
             )
             .await
@@ -360,8 +360,8 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
 
         // 两条路径都由唯一 layout 给出：profdata 在 fuzz 工程目录下，
         // 插桩二进制在 cargo-fuzz 自己的 coverage profile 目录下。
-        let profdata = faio_core::rust_target::profdata(&args.src, &target);
-        let covbin = faio_core::rust_target::coverage_binary(&args.src, &target);
+        let profdata = faio_core::lang::rust::target::profdata(&args.src, &target);
+        let covbin = faio_core::lang::rust::target::coverage_binary(&args.src, &target);
         if !profdata.is_file() || !covbin.is_file() {
             tracing::warn!(harness = %id, "coverage 跳过：缺 profdata 或插桩二进制");
             skipped.push(id.clone());

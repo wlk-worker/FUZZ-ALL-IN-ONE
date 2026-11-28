@@ -76,14 +76,14 @@ pub fn find_source(src: &Path, stem: &str) -> Option<PathBuf> {
 ///
 /// CMake/Ninja 的产物是 `<src>.o`（如 `box.cc.o`），`file_stem()` 只去掉 `.o`，
 /// 所以还要再剥一层源扩展名才能和"源文件名（不含扩展名）"对齐。
-/// 扩展名归一（**全项目一份实现**：`faio_agents::build_heal::normalize_obj_stem`）。
+/// 扩展名归一（**全项目一份实现**：`faio_agents::lang::c::build_heal::normalize_obj_stem`）。
 fn normalize_stem(stem: &str) -> &str {
-    faio_agents::build_heal::normalize_obj_stem(stem)
+    faio_agents::lang::c::build_heal::normalize_obj_stem(stem)
 }
 
 /// `build/*.o` → 源文件名（不含扩展名），排序稳定（实现见 `faio_agents::build_heal`）。
 pub fn object_stems(build_dir: &Path) -> Vec<String> {
-    faio_agents::build_heal::object_stems(build_dir)
+    faio_agents::lang::c::build_heal::object_stems(build_dir)
 }
 
 /// 从 `build/*.a` 的**归档成员名**反推 TU 清单（`object_stems` 的回退）。
@@ -98,7 +98,7 @@ pub fn object_stems(build_dir: &Path) -> Vec<String> {
 /// 归档成员名是**链接进静态库的那批对象**，与"真实构建产出"完全等价，
 /// 且不需要知道目标布局：`ar t 某 C/C++ 媒体库.a` → `box.cc.o` → `box`。
 pub fn archive_source_stems(build_dir: &Path) -> Vec<String> {
-    faio_agents::build_heal::archive_source_stems(build_dir)
+    faio_agents::lang::c::build_heal::archive_source_stems(build_dir)
 }
 
 /// 读 `build/facts.json`。缺失或解析失败返回 `None`（调用方要显式告警）。
@@ -898,10 +898,10 @@ pub async fn prepare(
         // 链接报 ~900 条 `undefined reference to SSL_*`，整轮 coverage 记 null →
         // 每轮 `coverage_degraded_zero_guidance` → 停链（r1/r2/r3 共 7 轮全死在这）。
         // harness 链接侧走 `faio_agents::link_resolve`，覆盖率这里以前没有这条路。
-        let syms = faio_agents::link_resolve::undefined_symbols(&out.stderr);
+        let syms = faio_agents::lang::c::link_resolve::undefined_symbols(&out.stderr);
         let mut retried_ok = false;
         if !syms.is_empty() {
-            let extra = faio_agents::link_resolve::resolve(&syms, &link_flags);
+            let extra = faio_agents::lang::c::link_resolve::resolve(&syms, &link_flags);
             if extra.is_empty() {
                 tracing::warn!(
                     harness = %id,
@@ -1062,11 +1062,11 @@ fn cov_compile_jobs() -> u32 {
 /// 覆盖率链接需要一起编进来的运行时源（mirror 常带、guard 跟随开关）。
 fn runtime_source_paths() -> Vec<std::path::PathBuf> {
     let mut v: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(m) = faio_agents::c_tool::mirror_runtime_source() {
+    if let Some(m) = faio_agents::lang::c::tool::mirror_runtime_source() {
         v.push(m);
     }
-    if faio_agents::c_tool::guard_input_enabled() {
-        if let Some(g) = faio_agents::c_tool::guard_runtime_source() {
+    if faio_agents::lang::c::tool::guard_input_enabled() {
+        if let Some(g) = faio_agents::lang::c::tool::guard_runtime_source() {
             v.push(g);
         }
     }
@@ -1101,7 +1101,7 @@ fn render_cov_script(
     let mut s = String::from("set -eu\n");
     // 私有依赖前缀的头文件搜索路径（多架构/版本化子目录）必须带进覆盖率构建，
     // 否则逐 TU 重建会 `jconfig.h / openjpeg.h not found`（见 build_heal 注释）。
-    for line in faio_agents::build_heal::env_export_lines(&src.join("build")) {
+    for line in faio_agents::lang::c::build_heal::env_export_lines(&src.join("build")) {
         s.push_str(&line);
         s.push('\n');
     }
@@ -1200,11 +1200,11 @@ fn render_cov_script(
     ));
     // 链接前修悬空 dev 软链（`libdav1d.so -> libdav1d.so.5` 之类），
     // 否则 `fuzz_cov_*` 链接直接 `cannot find -lXXX`。
-    for w in faio_agents::build_heal::repair_link_dirs(link_flags) {
+    for w in faio_agents::lang::c::build_heal::repair_link_dirs(link_flags) {
         tracing::warn!(dep = %w, "覆盖率链接：依赖目录软链已修复/无法修复");
     }
     // 与 harness 共用同一套渲染（rpath + 系统库补齐），见 `complete_link_flags`
-    let links = faio_core::build::complete_link_flags(link_flags).join(" ");
+    let links = faio_core::lang::c::build::complete_link_flags(link_flags).join(" ");
     // `--whole-archive`：把**全部**对象拉进二进制，否则静态库只拉取被引用的对象，
     // 分母会变成"被引用子集"，新 harness 打到新代码时那些分支会被算成"分母外"。
     // `-x c` … `-x none` 是必须的：compiler 可能是 clang++，而 harness 是 C 文件，
@@ -1216,8 +1216,8 @@ fn render_cov_script(
     // 运行时源列表（编译行由下面的 `runtime_source_paths()` 逐份生成）
 
     let mut oracle_arg = String::new();
-    if faio_agents::c_tool::oracle_enabled() {
-        if let Some(h) = faio_agents::c_tool::oracle_header_source() {
+    if faio_agents::lang::c::tool::oracle_enabled() {
+        if let Some(h) = faio_agents::lang::c::tool::oracle_header_source() {
             oracle_arg = format!("-include '{}'", h.display());
         }
     }
@@ -1253,7 +1253,7 @@ fn render_cov_script(
     //   guard 的入口也被改名 → 链接期 "multiple definition of LLVMFuzzerTestOneInput"
     //   同时 "undefined reference to ff_harness_body"
     // → 每个 harness 的插桩构建都挂在链接上（r2 全程 coverage=null 的第二个根因）。
-    let body_define = if faio_agents::c_tool::guard_input_enabled() {
+    let body_define = if faio_agents::lang::c::tool::guard_input_enabled() {
         "-DLLVMFuzzerTestOneInput=ff_harness_body"
     } else {
         ""
