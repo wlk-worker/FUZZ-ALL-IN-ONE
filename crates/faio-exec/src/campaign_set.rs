@@ -1221,8 +1221,18 @@ fn kind_label(kind: ArtifactKind) -> &'static str {
     }
 }
 
-/// 一次重放的 stderr → 站点键（复用 `faio_core::fuzzlog`，不写第三份解析器）。
+/// 一次重放的 stderr → 站点键。
+///
+/// **先走指纹解析**（`faio_core::fingerprint`）：Rust panic 的报告只有
+/// `panicked at file:line:col`，既没有 `#0 ` 也没有 `ERROR:` 行，
+/// `fuzzlog::first_site` 对它返回 None → 所有崩溃被并成一组的 `<unknown-site>`。
+/// 实测（2026-11-28）：arrayvec 618 个 artifact 撞了两个站点，`sites` 只有 1 条、
+/// 第二组永远进不了 confirmed（证据没丢，但确认被压制）。
 fn site_key(text: &str) -> Option<String> {
+    if let Some(fp) = faio_core::fingerprint::of_replay(text) {
+        // 指纹的 site 是 `file:line`（已去掉列号），可直接当聚类键。
+        return Some(fp.site);
+    }
     let raw_top = text
         .lines()
         .find(|l| l.trim_start().starts_with("#0 "))
@@ -3477,6 +3487,19 @@ exit 1
     /// 被"把 flood 当证据"的改动破过两次：`flood` 只数 crash/leak，用它判
     /// "抓到东西了吗"，只产出资源型产物的轮次会直接进 `Aborted; break`。
     /// 字符串级测试守不住分支结构，所以这里造一个真的只产 `oom-` 的靶跑端到端。
+    /// 站点聚类必须能分开 Rust panic 的两个行号：否则 `sites` 塌成一条，
+    /// 第二组只进 same_site，永远不会被确认。
+    #[test]
+    fn site_key_separates_rust_panic_lines() {
+        let a = "thread '<unnamed>' panicked at fuzz_targets/harness_0004.rs:150:17:\nassertion `left == right` failed: x\n";
+        let b = "thread '<unnamed>' panicked at fuzz_targets/harness_0004.rs:208:9:\nindex out of bounds: the len is 0\n";
+        let ka = site_key(a).expect("site a");
+        let kb = site_key(b).expect("site b");
+        assert!(ka.ends_with("harness_0004.rs:150"), "{ka}");
+        assert!(kb.ends_with("harness_0004.rs:208"), "{kb}");
+        assert_ne!(ka, kb, "两个站点不能被并成一组");
+    }
+
     #[tokio::test]
     async fn oom_only_exit_is_measured_not_aborted() {
         let dir = base("oom-only");
