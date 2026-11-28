@@ -856,8 +856,24 @@ fn abort_attribution(ev: &CrashEvidence) -> Option<Attribution> {
 
 /// 语义归因：只看证据，不改变机械 Verdict。
 fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
-    // 1) oracle 断言失败优先：这是语义发现（库契约被违反），不是 harness 写错。
+    // 1) oracle 断言失败：断言本身写在 harness 里，所以失败帧在 `fuzz_targets/` 是常态。
+    //    它只证明"期望值与实际值不等"，证明不了"库违反了契约"——期望值可能来自
+    //    harness 自建模型（std 参照实现、手写期望）。2026-11-28 arrayvec 实测：
+    //    `pop_at` 是 drain/shift 语义，harness 拿 `Vec::swap_remove` 当期望值，
+    //    却被判成 library-contract（假阳性）。没有库侧帧就只到 suspected。
     if let Some(failure) = detect_oracle_failure(ev) {
+        let locations = panic_locations(ev);
+        if !locations.iter().any(|loc| !is_harness_path(loc)) {
+            return Attribution {
+                kind: AttributionKind::Unknown,
+                oracle: Some(failure.kind),
+                reason: format!(
+                    "oracle 断言失败（{}）但失败帧在 harness（{}）：期望值可能来自 harness 自建模型，缺库侧证据，进 suspected",
+                    oracle::kind_name(failure.kind),
+                    locations.first().map(String::as_str).unwrap_or("<无位置>")
+                ),
+            };
+        }
         return Attribution {
             kind: AttributionKind::LibraryContract,
             oracle: Some(failure.kind),
@@ -934,8 +950,12 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
             }
         }
     }
+    // 7) 机械判了 candidate/library-bug，但一个库帧都解析不出来：位置证据不足。
+    //    以前这里直接判 library-contract —— 那等于"没有库内证据也算库的缺陷"。
     if matches!(t.verdict, Verdict::Candidate | Verdict::LibraryBug) {
-        return Attribution::library_contract("机械判定为疑似库缺陷，但缺少可解析的库帧");
+        return Attribution::unknown(
+            "机械判定为疑似库缺陷，但没有任何可解析的库帧：位置证据不足，进 suspected",
+        );
     }
     Attribution::unknown("证据不足，无法做语义归因")
 }
@@ -1900,6 +1920,88 @@ mod tests {
         let t = triage(&e, &table()).expect("triage");
         assert_eq!(t.verdict, Verdict::HarnessError);
         assert!(t.anchor.contains("harness_0008.rs:6"));
+    }
+
+    /// 2026-11-28 arrayvec 实测（假阳性回归）：harness 用 `Vec::swap_remove` 当期望值，
+    /// 而 `arrayvec::pop_at` 是 drain/shift 语义 → 断言在 harness 帧失败。
+    /// 机械判定（candidate）不变，归因必须是 unknown：断言在 harness 里，库侧没有证据。
+    #[test]
+    fn oracle_assert_failing_in_harness_frame_is_unknown() {
+        let d = std::env::temp_dir().join(format!("faio-oracle-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("tmp");
+        let hsrc = d.join("harness_0004.rs");
+        std::fs::write(&hsrc, "// ORACLE:Invariant: len <= capacity\n").expect("write");
+        let e = CrashEvidence {
+            harness_id: "0004".to_string(),
+            artifact: PathBuf::from("/tmp/crash-00123e18"),
+            binary: PathBuf::from("/tmp/harness_0004"),
+            panic_at: Some("fuzz_targets/harness_0004.rs:150:17".to_string()),
+            replays: (0..3)
+                .map(|_| Replay {
+                    exit_code: 77,
+                    stack_top: Some(
+                        "thread '<unnamed>' panicked at fuzz_targets/harness_0004.rs:150:17:"
+                            .to_string(),
+                    ),
+                    message: Some(
+                        "assertion `left == right` failed: ORACLE:Invariant: len <= capacity\n  left: Some(47)\n right: Some(160)"
+                            .to_string(),
+                    ),
+                    raw_stderr: None,
+                })
+                .collect(),
+            table_sha: "deadbeef".to_string(),
+            crate_src: None,
+            harness_src: Some(hsrc),
+        };
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Candidate, "机械判定不该被改：{t:?}");
+        assert_eq!(
+            t.attribution.kind,
+            AttributionKind::Unknown,
+            "harness 帧的 oracle 断言不能判 library-contract：{}",
+            t.attribution.reason
+        );
+        assert_eq!(
+            t.attribution.oracle,
+            Some(faio_core::OracleKind::Invariant),
+            "oracle 种类必须保留"
+        );
+        assert!(t.attribution.reason.contains("harness"), "{}", t.attribution.reason);
+    }
+
+    /// 机械判了 candidate，但 ASan 报告里一个可解析帧都没有 → 证据不足，只能 suspected。
+    #[test]
+    fn candidate_without_any_library_frame_is_unknown() {
+        let e = CrashEvidence {
+            harness_id: "0005".to_string(),
+            artifact: PathBuf::from("/tmp/crash-0005"),
+            binary: PathBuf::from("/tmp/harness_0005"),
+            panic_at: None,
+            replays: (0..3)
+                .map(|i| Replay {
+                    exit_code: 1,
+                    stack_top: None,
+                    message: Some(format!(
+                        "=={}==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x0",
+                        2000 + i
+                    )),
+                    raw_stderr: None,
+                })
+                .collect(),
+            table_sha: "deadbeef".to_string(),
+            crate_src: None,
+            harness_src: None,
+        };
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.verdict, Verdict::Candidate, "{t:?}");
+        assert_eq!(
+            t.attribution.kind,
+            AttributionKind::Unknown,
+            "没有库帧不能判 library-contract：{}",
+            t.attribution.reason
+        );
+        assert!(t.attribution.reason.contains("库帧"), "{}", t.attribution.reason);
     }
 
     #[test]

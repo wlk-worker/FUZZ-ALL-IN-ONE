@@ -127,4 +127,53 @@ pub mod layout {
     pub fn fuzzer_dir(root: &std::path::Path, target: &str) -> std::path::PathBuf {
         root.join(FUZZERS).join(target)
     }
+
+    /// fuzzer 目录下的语料子目录名。**唯一**的语料目录名，不得再有别名。
+    ///
+    /// 2026-11-28 实测：`tool_rust` 写 `fuzzing_corpus`，而 coverage 与精英继承
+    /// 读 `corpus` —— 语料进不了覆盖率，下一轮继承读到空目录，两处都静默。
+    pub const CORPUS: &str = "corpus";
+
+    /// 一路 campaign 的工作目录：`<root>/fuzzers/fuzzer_<harness_id>`。
+    pub fn fuzzer_of(root: &std::path::Path, harness_id: &str) -> std::path::PathBuf {
+        fuzzer_dir(root, &format!("fuzzer_{harness_id}"))
+    }
+
+    /// 一路 campaign 的唯一语料目录：`<root>/fuzzers/fuzzer_<harness_id>/corpus`。
+    pub fn corpus_of(root: &std::path::Path, harness_id: &str) -> std::path::PathBuf {
+        fuzzer_of(root, harness_id).join(CORPUS)
+    }
+
+    /// 全局共享层的语料目录：`<root>/fuzzers/global/corpus`。
+    ///
+    /// 全局层在 B' 已删除（`budget.rs` 的 `global_secs` 恒 0），这里只作为**历史产物**
+    /// 的读取回退；命名上也不带 `fuzzer_` 前缀，所以不能与 `corpus_of` 混用。
+    pub fn global_corpus(root: &std::path::Path) -> std::path::PathBuf {
+        root.join(FUZZERS).join("global").join(CORPUS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layout;
+    use std::path::Path;
+
+    #[test]
+    fn corpus_dir_is_derived_from_one_place() {
+        let root = Path::new("/r/r1");
+        assert_eq!(
+            layout::corpus_of(root, "0001"),
+            Path::new("/r/r1/fuzzers/fuzzer_0001/corpus")
+        );
+        // `fuzzer_of` 与 `fuzzer_dir` 必须指同一个目录，否则两条命名又分叉。
+        assert_eq!(
+            layout::fuzzer_of(root, "0001"),
+            layout::fuzzer_dir(root, "fuzzer_0001")
+        );
+        // 全局层不是 `fuzzer_global`：它没有 `fuzzer_` 前缀，必须单独一条。
+        assert_eq!(
+            layout::global_corpus(root),
+            Path::new("/r/r1/fuzzers/global/corpus")
+        );
+    }
 }

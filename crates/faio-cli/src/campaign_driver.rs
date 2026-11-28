@@ -14,7 +14,7 @@
 //! - **断点续跑**：`rN/round_report.md` 已存在就跳过该轮，从下一个未完成轮继续；
 //! - 汇总写 `<base>/report.md`（每轮 measured/tokens/llm_error/分母 + 合计）。
 
-use faio_core::FaioError;
+use faio_core::{layout, FaioError};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
@@ -2922,9 +2922,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
                 let src = faio_agents::lang::find_harness_source(&out.join("harnesses"), &c.id)
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
-                let corpus = out
-                    .join(format!("fuzzers/fuzzer_{}", c.id))
-                    .join("corpus");
+                let corpus = layout::corpus_of(&out, &c.id);
                 PoolEntry {
                     harness_id: c.id.clone(),
                     source_path: src,
@@ -3264,11 +3262,8 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
             harness_dir.display()
         )));
     };
-    let corpus = out.join(format!("fuzzers/fuzzer_{id}")).join("corpus");
-    let lineage = std::fs::read_to_string(
-        out.join(format!("fuzzers/fuzzer_{id}"))
-            .join("lineage.json"),
-    )
+    let corpus = layout::corpus_of(&out, id);
+    let lineage = std::fs::read_to_string(layout::fuzzer_of(&out, id).join("lineage.json"))
     .ok()
     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
     .and_then(|v| {

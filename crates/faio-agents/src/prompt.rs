@@ -332,20 +332,9 @@ pub fn harness_prompt(
 | `LeakCount` | Drop 后存活资源计数归零 | `ORACLE:LeakCount: 存活资源计数未归零` |
 | `Invariant` | 从类型关系推导的不变量 | `ORACLE:Invariant: len <= capacity` |
 
-三种可直接抄的形态（挑一个能落地的）：
+两种可直接抄的形态（挑一个能落地的）：
 
-1. **与 std 参照实现对比**（最便宜，适用容器/字节操作）：
-
-```rust
-// 同一串操作喂给 crate 和 Vec，每一步后比较
-let mut mine: bytes::BytesMut = bytes::BytesMut::new();
-let mut model: Vec<u8> = Vec::new();
-// ...对两者做同样的 extend / truncate / split...
-// ORACLE:Invariant: len <= capacity
-assert_eq!(mine.len(), model.len(), \"ORACLE:Invariant: len <= capacity\");
-```
-
-2. **往返**（适用同时有 encode 与 decode 的库）：
+1. **往返**（适用同时有 encode 与 decode 的库）：
 
 ```rust
 let encoded = value.encode();
@@ -354,7 +343,7 @@ let back = decode(&encoded);
 assert!(back == value, \"ORACLE:RoundTrip: encode/decode 后快照不一致\");
 ```
 
-3. **重复操作幂等**（适用 set/insert/归一化这类 API）：
+2. **重复操作幂等**（适用 set/insert/归一化这类 API）：
 
 ```rust
 let once = normalize(&input);
@@ -366,7 +355,9 @@ assert!(once == twice, \"ORACLE:Idempotent: 重复操作改变了可观察状态
 **三条硬要求（违反会制造假阳性，比没有 oracle 更糟）**：
 
 1. 断言只能拿 **crate 自己算出来的两个值**比较。不要用「输入里随便选一个字节」当期望值
-   ——那是 harness 自证，不是不变量。
+   ——那是 harness 自证，不是不变量。**更不要拿 std（`Vec`/`String`/`HashMap`）或别的库
+   当参照实现**：不同 crate 的语义本来就不同。实测：`arrayvec::pop_at` 是 drain/shift，
+   而 `Vec::swap_remove` 是 swap —— 用后者当期望值必然假阳性，还会被记成库的契约缺陷。
 2. 先确认这条不变量**在正常输入上成立**。不确定就写成
    `// ORACLE-COMMENT: <你的猜想>` 注释，**不要**写成断言。错的不变量会让整个 harness
    变成假阳性制造机，且会被当成库的语义缺陷。

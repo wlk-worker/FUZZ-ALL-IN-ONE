@@ -566,7 +566,7 @@ async fn stage_fuzz(
     let duration = std::time::Duration::from_secs(config.fuzz_duration_secs);
     let instance_context = InstanceContext {
         binary: fuzz_dir.join("fuzz_target"),
-        corpus: fuzz_dir.join("corpus"),
+        corpus: fuzz_dir.join(layout::CORPUS),
         artifact_dir: config.workdir.join(layout::CRASHES).join(target.as_str()),
         instance: InstanceId::new("plan"),
         seed: 0,
@@ -761,7 +761,7 @@ fn build_report_data(
             .workdir
             .join(layout::HARNESSES)
             .join(format!("{}.rs", meta.target));
-        let corpus = fuzz_dir.join("corpus");
+        let corpus = fuzz_dir.join(layout::CORPUS);
         let profdata = fuzz_dir.join("coverage.profdata");
         let coverage_context = CoverageContext {
             workspace: config.workspace.clone(),

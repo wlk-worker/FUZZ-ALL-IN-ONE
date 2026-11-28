@@ -229,8 +229,11 @@ pub enum StopReason {
     Interrupted,
     /// 种子语料自崩（入口/语料问题，不是 fuzz 结论）
     SeedSelfCrash,
-    /// 撞 artifact 上限
+    /// 撞 artifact 上限（真正的洪泛：还在不断出现**新**指纹）
     ArtifactCap,
+    /// 新证据枯竭：撞上限时，片日志里没有任何新指纹 —— 只是同一个崩溃被反复撞到。
+    /// 必须与 `ArtifactCap` 分开，否则报告会把"重复输入"写成"崩溃太多"。
+    NoveltyExhausted,
 }
 
 impl StopReason {
@@ -244,6 +247,7 @@ impl StopReason {
             StopReason::Interrupted => "interrupted",
             StopReason::SeedSelfCrash => "seed_self_crash",
             StopReason::ArtifactCap => "artifact_cap",
+            StopReason::NoveltyExhausted => "novelty_exhausted",
         }
     }
 
@@ -1743,6 +1747,9 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     let mut reported_crashes_total: u64 = 0;
     // 停片原因：默认"跑满上限"，各停机点覆盖（见 StopReason 注释）。
     let mut stop_reason = StopReason::SliceCeiling;
+    // **崩溃指纹账本**（P0-4）：同一处断言的 N 个输入是 1 条证据。只从片日志里读，
+    // 所以是**下界**（实测 618 个输入只留下 17 条 panic 行）。
+    let mut fp_seen: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
         let artifacts_before_slice = crash_artifacts_in(&spec.artifact_root);
@@ -1887,6 +1894,22 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
             }
         }
         let combined = format!("{stdout}\n{stderr}");
+        // 本片日志里**新**出现的指纹数。0 表示这一片只是在反复撞已知崩溃：
+        // 那是"新证据枯竭"，不是"崩溃洪泛"，停链原因必须区分（P0-4）。
+        let mut no_new_fingerprint = false;
+        {
+            let fps = faio_core::fingerprint::in_text(&combined);
+            let mut fresh = 0usize;
+            for key in fps.keys() {
+                if !fp_seen.contains_key(key) {
+                    fresh += 1;
+                }
+            }
+            for (key, n) in fps {
+                *fp_seen.entry(key).or_insert(0) += n;
+            }
+            no_new_fingerprint = fresh == 0 && !fp_seen.is_empty();
+        }
 
         execs = execs.saturating_add(parse_execs(&combined).unwrap_or(0));
         if let Some(v) = last_metric(&combined, "exec/s") {
@@ -2156,19 +2179,24 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     slice,
                     artifacts = n,
                     cap,
-                    "artifact 超上限（大概率在反复撞同一个崩溃）→ 停止该 lane"
+                    no_new_fingerprint,
+                    "artifact 超上限（新指纹枯竭 = 反复撞同一个崩溃）→ 停止该 lane"
                 );
                 if let Some(state) = spec.log_dir.ancestors().nth(3).map(|p| p.join("state")) {
                     let _ = std::fs::create_dir_all(&state);
                     let _ = std::fs::write(
                         state.join(format!("artifact_cap_{}.json", spec.id)),
                         format!(
-                            "{{\"harness\":\"{}\",\"slice\":{},\"artifacts\":{},\"cap\":{}}}\n",
-                            spec.id, slice, n, cap
+                            "{{\"harness\":\"{}\",\"slice\":{},\"artifacts\":{},\"cap\":{},\"new_fingerprint\":{}}}\n",
+                            spec.id, slice, n, cap, !no_new_fingerprint
                         ),
                     );
                 }
-                stop_reason = StopReason::ArtifactCap;
+                stop_reason = if no_new_fingerprint {
+                    StopReason::NoveltyExhausted
+                } else {
+                    StopReason::ArtifactCap
+                };
                 break;
             }
         }
@@ -2231,7 +2259,11 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                         );
                         // P5 闭环：判到饱和就停，而不是继续跑满剩余切片
                         if plateau.reached {
-                            stop_reason = StopReason::ArtifactCap;
+                            stop_reason = if no_new_fingerprint {
+                                StopReason::NoveltyExhausted
+                            } else {
+                                StopReason::ArtifactCap
+                            };
                             break;
                         }
                         continue;
@@ -2243,16 +2275,18 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     //
                     // 上限之内继续跑（有机会发现**别的**崩溃），超过就停这个槽位，
                     // 把剩余预算留给其它槽位/下一轮。`FAIO_MAX_ARTIFACTS_PER_SLOT` 可调。
-                    let cap: u64 = std::env::var("FAIO_MAX_ARTIFACTS_PER_SLOT")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(64);
+                    // 上限与 `artifact_cap()` 同源（默认 256）：这里曾经写死 64，
+                    // 于是"每片 50~60 个不同崩溃"的健康槽位会被误停。
+                    let Some(cap) = artifact_cap() else {
+                        break;
+                    };
                     if n_crash > cap {
                         tracing::warn!(
                             code,
                             artifacts = n_crash,
                             cap,
-                            "本槽位 artifact 已超上限（大概率在反复撞同一个崩溃）→ 停止该槽位"
+                            no_new_fingerprint,
+                            "本槽位 artifact 已超上限（新指纹枯竭 = 反复撞同一个崩溃）→ 停止该槽位"
                         );
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
@@ -2270,7 +2304,11 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                             &mut plateau,
                             grew_now as i64,
                         );
-                        stop_reason = StopReason::ArtifactCap;
+                        stop_reason = if no_new_fingerprint {
+                            StopReason::NoveltyExhausted
+                        } else {
+                            StopReason::ArtifactCap
+                        };
                         break;
                     }
                     tracing::warn!(
@@ -2488,6 +2526,30 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
             "UBSan 观测（recover 模式不产生 artifact）：已记账到 ub_sightings.json"
         );
     }
+    // **指纹账本**（P0-4）：报告口径用它回答"几条证据 / 几个输入"。
+    // 没有指纹（比如 C 语言路径没有 panic 行）时不写文件，报告据 null 保持"未测量"。
+    if !fp_seen.is_empty() {
+        if let Some(fdir) = spec.log_dir.ancestors().nth(1) {
+            let inputs = count_crash_flood(&spec.artifact_root);
+            let items = fp_seen
+                .iter()
+                .map(|(key, n)| {
+                    let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("{{\"key\": \"{escaped}\", \"occurrences\": {n}}}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!(
+                "{{\n  \"harness\": \"{}\",\n  \"unique_fingerprints\": {},\n  \"inputs\": {},\n  \"source\": \"slice_logs\",\n  \"fingerprints\": [{}]\n}}\n",
+                spec.id,
+                fp_seen.len(),
+                inputs,
+                items
+            );
+            let _ = std::fs::write(fdir.join("crash_fingerprints.json"), body);
+        }
+    }
+
     Ok(CampaignOutcome {
         id: spec.id,
         status,
@@ -2626,7 +2688,16 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                         sites,
                         items
                     );
-                    let _ = std::fs::write(spec.artifact_root.join("suspected_crashes.json"), body);
+                    // **不能写进 artifact_root**：那是 libFuzzer 的产目录，任何
+                    // 非 artifact 文件都会被下游的文件计数当成一条崩溃
+                    // （2026-11-28 实测：618 个输入 + 这本账 = 报出 619）。
+                    let ledger = spec
+                        .log_dir
+                        .ancestors()
+                        .nth(1)
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| spec.artifact_root.clone());
+                    let _ = std::fs::write(ledger.join("suspected_crashes.json"), body);
                 }
                 report.confirmed
             }

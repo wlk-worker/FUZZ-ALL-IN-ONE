@@ -10,7 +10,7 @@
 //! 归属过滤用 `<src>/src/` 作为 marker：harness 与依赖 crate 都不计入。
 
 use faio_agents::tool::{CommandRunner, ShellSpec};
-use faio_core::FaioError;
+use faio_core::{layout, FaioError};
 use faio_cov::profile::{parse_export, parse_lcov_profile, short_name, CoverageProfile};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -157,11 +157,11 @@ fn list_corpora(out: &Path, only: Option<&str>) -> Vec<(String, PathBuf)> {
         let non_empty = |d: &Path| {
             d.is_dir() && std::fs::read_dir(d).map(|it| it.count()).unwrap_or(0) > 0
         };
-        let own = e.path().join("corpus");
+        let own = e.path().join(layout::CORPUS);
         let corpus = if non_empty(&own) {
             own
         } else {
-            let g = out.join("fuzzers").join("global").join("corpus");
+            let g = layout::global_corpus(out);
             if non_empty(&g) {
                 g
             } else {
@@ -355,15 +355,10 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             continue;
         }
 
-        let profdata = args
-            .src
-            .join("fuzz/coverage")
-            .join(&target)
-            .join("coverage.profdata");
-        let covbin = args
-            .src
-            .join("fuzz/target/x86_64-unknown-linux-gnu/coverage/x86_64-unknown-linux-gnu/release")
-            .join(&target);
+        // 两条路径都由唯一 layout 给出：profdata 在 fuzz 工程目录下，
+        // 插桩二进制在 cargo-fuzz 自己的 coverage profile 目录下。
+        let profdata = faio_core::rust_target::profdata(&args.src, &target);
+        let covbin = faio_core::rust_target::coverage_binary(&args.src, &target);
         if !profdata.is_file() || !covbin.is_file() {
             tracing::warn!(harness = %id, "coverage 跳过：缺 profdata 或插桩二进制");
             skipped.push(id.clone());

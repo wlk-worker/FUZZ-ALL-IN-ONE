@@ -194,9 +194,7 @@ impl faio_core::HarnessShape for RustLanguage {
     }
 
     fn binary_path(&self, src_root: &Path, id: &str) -> std::path::PathBuf {
-        src_root
-            .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-            .join(format!("harness_{id}"))
+        faio_core::rust_target::binary(src_root, &format!("harness_{id}"))
     }
 
     fn compile_timeout(&self) -> Duration {

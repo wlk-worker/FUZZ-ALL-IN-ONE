@@ -6,26 +6,30 @@ use faio_core::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 覆盖率采集脚本模板。`__T__` 换成 target 名，`__CORPUS__` 换成本轮语料目录。
+/// 覆盖率采集脚本模板。`__T__` 换成 target 名，`__CORPUS__` 换成本轮语料目录，
+/// `__FUZZ__` 换成 `<crate>/fuzz`，`__TRIPLE__` 换成宿主机 triple。
 ///
 /// 刻意不含 `{}`（Rust format 占位符）以便安全地做字符串替换。
+///
+/// 语料目录直接作为位置参数交给 `cargo fuzz coverage`：不再复制到 `fuzz/corpus/<T>`
+/// —— 那是第三套语料命名，而且 `cp -fn … || true` 会把"复制 0 个文件"变成成功。
 const COVERAGE_SCRIPT: &str = r#"set -eu
-TRIPLE=x86_64-unknown-linux-gnu
+TRIPLE=__TRIPLE__
 T=__T__
 SRC=__CORPUS__
 ROOT=__ROOT__
-mkdir -p fuzz/corpus/$T
-if [ -d "$SRC" ]; then cp -fn "$SRC"/* fuzz/corpus/$T/ 2>/dev/null || true; fi
-cargo +nightly fuzz coverage $T
-PD=fuzz/coverage/$T/coverage.profdata
+FUZZ=__FUZZ__
+if [ ! -d "$SRC" ]; then echo "coverage: 语料目录不存在 $SRC" >&2; exit 1; fi
+cd "$FUZZ"
+cargo +nightly fuzz coverage $T "$SRC"
+PD=coverage/$T/coverage.profdata
 CV=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov
-RAW=fuzz/coverage/$T/cov.raw.json
-OUT=fuzz/coverage/$T/cov.json
-BIN=
-for CAND in $CARGO_TARGET_DIR/$TRIPLE/coverage/$TRIPLE/release/$T target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/coverage/$TRIPLE/release/$T fuzz/target/$TRIPLE/release/$T; do
-  if [ -f "$CAND" ]; then BIN=$CAND; break; fi
-done
-if [ -z "$BIN" ]; then echo "coverage: no instrumented binary for $T" >&2; exit 1; fi
+RAW=coverage/$T/cov.raw.json
+OUT=coverage/$T/cov.json
+# cargo fuzz coverage 自己给 cargo 传 --target-dir（<cwd>/target/<triple>/coverage），
+# 插桩产物位置与 CARGO_TARGET_DIR 无关（cargo-fuzz 0.13 project.rs::target_dir）。
+BIN=target/$TRIPLE/coverage/$TRIPLE/release/$T
+if [ ! -f "$BIN" ]; then echo "coverage: 没有插桩二进制 $BIN" >&2; exit 1; fi
 "$CV" export -format=text -instr-profile "$PD" "$BIN" > "$RAW"
 ROOT=$ROOT RAW=$RAW OUT=$OUT python3 - <<'PYEOF'
 import json, os, subprocess
@@ -74,8 +78,6 @@ PYEOF
 
 /// cargo-fuzz 工程相对目标 crate 根目录的位置。
 const FUZZ_DIR: &str = "fuzz";
-/// libFuzzer 二进制的相对路径（cargo fuzz build 的产物）。
-const BIN_REL: &str = "fuzz/target/x86_64-unknown-linux-gnu/release";
 
 #[derive(Debug, Clone)]
 pub struct RustAdapter {
@@ -92,40 +94,28 @@ impl RustAdapter {
         }
     }
 
-    /// 固定的 fuzz 构建目录。
+    /// 固定的 fuzz 构建目录（唯一布局，见 `faio_core::rust_target`）。
     ///
     /// **必须显式设置**：宿主环境里常见的 `CARGO_TARGET_DIR` 会被子进程继承，
     /// 导致 harness 二进制落到外面去（实测踩过：全都跑进 /tmp/target-lead）。
     pub fn fuzz_target_dir(&self) -> PathBuf {
-        self.workspace.join("target").join("faio-fuzz")
+        faio_core::rust_target::target_dir(&self.workspace)
     }
 
-    /// 二进制真实路径（cargo-fuzz 把产物放在 `<crate>/fuzz/target/...`）。
-    pub fn binary_path(&self, target: &str) -> PathBuf {
-        Self::binary_path_in(&self.workspace, target)
-    }
-
-    /// cargo-fuzz 的产物位置随 workspace 布局而变，按优先级探测：
-    /// 1. fuzz 是独立工程 → `<crate>/fuzz/target/...`
-    /// 2. fuzz 是 workspace 成员 → `<crate>/target/...`
-    fn binary_path_in(workspace: &Path, target: &str) -> PathBuf {
-        let fixed = workspace.join("target").join("faio-fuzz");
-        let candidates = [
-            fixed.join("x86_64-unknown-linux-gnu/release").join(target),
-            fixed
-                .join("x86_64-unknown-linux-gnu/coverage/x86_64-unknown-linux-gnu/release")
-                .join(target),
-            workspace.join(BIN_REL).join(target),
-            workspace
-                .join("target/x86_64-unknown-linux-gnu/release")
-                .join(target),
-        ];
-        for candidate in &candidates {
-            if candidate.is_file() {
-                return candidate.clone();
-            }
+    /// 二进制真实路径：不存在就是 `Err`。
+    ///
+    /// 旧实现探测一串候选、全落空时返回 `candidates[0]`，错误被推迟到 exec
+    /// （表现为"spawn 失败"，而不是"这个 target 没编出来"）。
+    pub fn binary_path(&self, target: &str) -> Result<PathBuf> {
+        let bin = faio_core::rust_target::binary(&self.workspace, target);
+        if bin.is_file() {
+            Ok(bin)
+        } else {
+            Err(FaioError::state(format!(
+                "找不到 fuzz 二进制 `{}`（先 `cargo +nightly fuzz build {target}`）",
+                bin.display()
+            )))
         }
-        candidates[0].clone()
     }
 }
 
@@ -275,7 +265,7 @@ impl LanguageAdapter for RustAdapter {
                 .and_then(|parent| parent.file_name())
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            self.binary_path(target)
+            self.binary_path(target)?
         };
         let cwd = binary
             .parent()
@@ -319,10 +309,15 @@ impl LanguageAdapter for RustAdapter {
         // 3. 用 llvm-cov 导出 JSON。
         // 注意：不吞 stderr——失败时要把真实原因带回 stderr_tail，否则只会看到空的 Exited(1)。
         let target = ctx.target.as_str().to_string();
-        let corpus = ctx.fuzz_dir.join("corpus").to_string_lossy().to_string();
+        let corpus = ctx.fuzz_dir.join(layout::CORPUS).to_string_lossy().to_string();
         let script = COVERAGE_SCRIPT
             .replace("__T__", &target)
             .replace("__CORPUS__", &corpus)
+            .replace("__TRIPLE__", faio_core::rust_target::TRIPLE)
+            .replace(
+                "__FUZZ__",
+                &self.workspace.join(FUZZ_DIR).to_string_lossy(),
+            )
             .replace("__ROOT__", &self.workspace.to_string_lossy());
 
         Ok(CommandSpec::new("bash", &self.workspace)
@@ -336,11 +331,7 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn coverage_raw_path(&self, ctx: &CoverageContext) -> PathBuf {
-        self.workspace
-            .join(FUZZ_DIR)
-            .join("coverage")
-            .join(ctx.target.as_str())
-            .join("cov.json")
+        faio_core::rust_target::coverage_dir(&self.workspace, ctx.target.as_str()).join("cov.json")
     }
 
 }

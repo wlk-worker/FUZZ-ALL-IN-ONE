@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::tool::CommandRunner;
+use faio_core::{layout, rust_target};
 
 /// 编译超时（FuzzAgent 1200s）。
 pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(1200);
@@ -52,11 +53,12 @@ pub fn harness_source_path(sb: &FileSandbox, id: &str) -> PathBuf {
     sb.out_root().join("harnesses").join(format!("harness_{id}.rs"))
 }
 
-/// fuzz 目标的二进制路径（cargo fuzz 的固定布局）。
+/// fuzz 目标的二进制路径（唯一布局：`faio_core::rust_target`）。
+///
+/// 曾经这里、`lang::binary_path`、adapter、coverage_cmd 各写一份 triple 路径，
+/// 于是"编出来的二进制"和"判新鲜度/覆盖率找的二进制"可以不是同一个文件。
 fn target_binary(sb: &FileSandbox, id: &str) -> PathBuf {
-    sb.src_root()
-        .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-        .join(format!("harness_{id}"))
+    rust_target::binary(sb.src_root(), &format!("harness_{id}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -376,11 +378,16 @@ impl Tool for CompileHarnessTool {
         if stale.exists() {
             let _ = std::fs::remove_file(&stale);
         }
+        // 显式给 target 目录：`fuzz/` 是独立 cargo 工程，宿主环境里继承来的
+        // `CARGO_TARGET_DIR` 会把产物挪到别处，而二进制/新鲜度判据都按
+        // `<src>/fuzz/target` 算 —— 那会让工具找不到自己刚编出来的东西。
+        let target_dir = rust_target::target_dir(&self.sb.src_root());
         let out = self
             .runner
             .run(&ShellSpec {
                 command: format!(
-                    "cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}"
+                    "CARGO_TARGET_DIR='{}' cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}",
+                    target_dir.display()
                 ),
                 cwd: fuzz_dir.clone(),
                 timeout: COMPILE_TIMEOUT,
@@ -986,8 +993,8 @@ impl Tool for RunFuzzTargetTool {
             )));
         }
 
-        let work = self.sb.out_root().join("fuzzers").join(format!("fuzzer_{id}"));
-        let corpus = work.join("fuzzing_corpus");
+        let work = layout::fuzzer_of(&self.sb.out_root(), &id);
+        let corpus = layout::corpus_of(&self.sb.out_root(), &id);
         let artifacts = work.join("crashes");
         let logs = work.join("logs");
         for d in [&corpus, &artifacts, &logs] {

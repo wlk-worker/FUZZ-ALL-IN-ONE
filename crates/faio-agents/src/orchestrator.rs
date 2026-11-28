@@ -30,6 +30,7 @@ use crate::triage::{triage, CrashEvidence, Replay, Triage};
 use async_trait::async_trait;
 use faio_core::blocker::Blocker;
 use faio_core::budget::BudgetPlan;
+use faio_core::layout;
 use faio_core::FaioError;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -5043,6 +5044,23 @@ pub fn executor_dispatch_secs(
     fuzz_wall.saturating_add(1800).max(1800)
 }
 
+/// 只数真正的 artifact 文件：`crash-` / `leak-` / `oom-` / `timeout-` / `slow-unit-`。
+///
+/// 账本 JSON（`suspected_crashes.json`、`crash_fingerprints.json`）不是证据。
+fn count_crash_inputs(dir: &Path) -> u64 {
+    const PREFIX: [&str; 5] = ["crash-", "leak-", "oom-", "timeout-", "slow-unit-"];
+    std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    PREFIX.iter().any(|p| n.starts_with(p))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
 fn coverage_prereq_error(out: &Path) -> Option<String> {
     let fuzzers = out.join("fuzzers");
     if !fuzzers.is_dir() {
@@ -5055,9 +5073,9 @@ fn coverage_prereq_error(out: &Path) -> Option<String> {
     // `coverage_cmd::list_corpora` 早就会回退到 global，这里再不认就是
     // 「明明有语料却报没有」。
     let has_corpus = std::fs::read_dir(&fuzzers)
-        .map(|it| it.flatten().any(|e| e.path().join("corpus").is_dir()))
+        .map(|it| it.flatten().any(|e| e.path().join(layout::CORPUS).is_dir()))
         .unwrap_or(false)
-        || fuzzers.join("global/corpus").is_dir();
+        || layout::global_corpus(out).is_dir();
     if !has_corpus {
         return Some(format!(
             "{} 下没有任何 fuzzer_*/corpus/（先跑 executor 再算 coverage）",
@@ -8797,7 +8815,7 @@ impl RoundDispatcher {
                 tracing::warn!(harness = %id, "已准入但二进制比源码旧，跳过");
                 continue;
             }
-            let work = root.join("fuzzers").join(format!("fuzzer_{id}"));
+            let work = layout::fuzzer_of(root, &id);
             // 规则 3：二进制快照。harness_<id> 这个名字跨轮复用，r2 重编译会覆盖 r1 的产物，
             // 导致历史 crash 不可复核（实测：r1 的 crash 用现在的二进制跑 exit=0）。
             let snapshot = work.join(format!("harness_{id}"));
@@ -8821,7 +8839,7 @@ impl RoundDispatcher {
             };
             let source_text = std::fs::read_to_string(&source).unwrap_or_default();
             let canonical = self.ctx.toolbox.lang.is_canonical_body(&source_text);
-            let corpus = work.join("corpus");
+            let corpus = layout::corpus_of(root, &id);
             let corpus_existed = std::fs::read_dir(&corpus)
                 .map(|mut it| it.next().is_some())
                 .unwrap_or(false);
@@ -10715,27 +10733,35 @@ impl RoundDispatcher {
         // list_harnesses 返回完整路径；这里要的是 id。
         let ids = list_harness_ids(&root.join("harnesses"));
         let mut slots = serde_json::Map::new();
-        let mut crash_total = 0usize;
+        // 证据数（按唯一指纹计）与输入数（落盘 artifact 文件数）必须分开记账。
+        let mut crash_total = 0u64;
+        let mut input_total = 0u64;
+        let mut unique_total = 0u64;
         for id in &ids {
             let source = crate::lang::find_harness_source(&root.join("harnesses"), id).is_some();
             let binary = self.ctx.toolbox.lang.binary_path(&self.ctx.src, id).is_file();
-            let (campaign, crashes) = match attribution.iter().find(|r| &r.id == id) {
-                Some(r) => (
-                    format!("{:?}", r.state),
-                    std::fs::read_dir(
-                        root.join("fuzzers").join(format!("fuzzer_{id}")).join("crashes"),
-                    )
-                    .map(|it| it.flatten().count())
-                    .unwrap_or(0),
-                ),
-                None => ("not_run".to_string(), 0),
+            // **输入数 ≠ 证据数**（P0-4）：旧实现数 artifact 目录里的**所有文件**，
+            // 把账本 JSON 也算成一条崩溃（实测 618 个输入 + 1 本账 = 报出 619）。
+            let fuzzer_dir = layout::fuzzer_of(root, id);
+            let (campaign, inputs, unique) = match attribution.iter().find(|r| &r.id == id) {
+                Some(r) => {
+                    let inputs = count_crash_inputs(&fuzzer_dir.join("crashes"));
+                    let unique = std::fs::read_to_string(fuzzer_dir.join("crash_fingerprints.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("unique_fingerprints").and_then(|x| x.as_u64()));
+                    (format!("{:?}", r.state), inputs, unique)
+                }
+                None => ("not_run".to_string(), 0, None),
             };
-            crash_total += crashes;
+            crash_total += unique.unwrap_or(inputs);
+            input_total += inputs;
+            unique_total += unique.unwrap_or(0);
             let product = if !source {
                 "no_source"
             } else if !binary {
                 "no_binary"
-            } else if campaign == "Measured" || crashes > 0 {
+            } else if campaign == "Measured" || inputs > 0 {
                 "ok"
             } else {
                 "campaign_failed"
@@ -10746,7 +10772,12 @@ impl RoundDispatcher {
                     "source": source,
                     "binary": binary,
                     "campaign": campaign,
-                    "crashes": crashes,
+                    // 证据数：同一指纹的 N 个输入算 1 条
+                    "crashes": unique.unwrap_or(inputs),
+                    // 输入数：实际落盘的 artifact 文件数
+                    "crash_inputs": inputs,
+                    // 唯一指纹数；null = 没有指纹账本（无法去重，别当 0 读）
+                    "unique_fingerprints": unique,
                     "product": product,
                 }),
             );
@@ -10786,7 +10817,15 @@ impl RoundDispatcher {
         };
         let body = serde_json::json!({
             "round": root.file_name().map(|n| n.to_string_lossy().to_string()),
-            "products": {"status": products, "measured": measured, "crashes": crash_total},
+            "products": {
+                "status": products,
+                "measured": measured,
+                // 证据数（按唯一指纹计）
+                "crashes": crash_total,
+                // 输入数（落盘 artifact 文件数）
+                "crash_inputs": input_total,
+                "unique_fingerprints": unique_total,
+            },
             "measurement": {"status": measurement, "raw": measurement_raw},
             "progress": {"status": progress},
             "action": action,
@@ -11081,7 +11120,7 @@ impl RoundDispatcher {
         }
         if let Ok(it) = std::fs::read_dir(root.join("fuzzers")) {
             for entry in it.flatten() {
-                if has_file(&entry.path().join("corpus")) {
+                if has_file(&entry.path().join(layout::CORPUS)) {
                     return true;
                 }
             }
@@ -11765,7 +11804,11 @@ impl RoundDispatcher {
         // ---- 6) 疑似证据可见性（S4）：不再零读者 ----
         let mut suspected: Vec<serde_json::Value> = Vec::new();
         for plan in plans.iter().filter(|p| !denied.contains(&p.id)) {
-            let p = plan.artifacts.join("suspected_crashes.json");
+            // 账本在 fuzzer 目录，不在 artifact_root（那里只放 libFuzzer 产物）。
+            let p = match plan.artifacts.parent() {
+                Some(dir) => dir.join("suspected_crashes.json"),
+                None => plan.artifacts.join("suspected_crashes.json"),
+            };
             let Ok(text) = std::fs::read_to_string(&p) else {
                 continue;
             };

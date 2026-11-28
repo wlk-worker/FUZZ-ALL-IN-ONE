@@ -374,6 +374,16 @@ mod tests {
             crate::campaign::fuzz_state(true, Some("slice_ceiling"), 4, Some(10)),
             FuzzState::BudgetSpent
         );
+        // 新证据枯竭与饱和同类：片数/覆盖达标才算干
+        assert_eq!(
+            crate::campaign::fuzz_state(true, Some("novelty_exhausted"), 4, Some(10)),
+            FuzzState::Dry
+        );
+        assert_eq!(
+            crate::campaign::fuzz_state(true, Some("novelty_exhausted"), 1, Some(10)),
+            FuzzState::Unknown,
+            "片数不足时不许判干"
+        );
         // 中断类永不算干
         for reason in ["interrupted", "seed_self_crash", "artifact_cap"] {
             assert_eq!(
