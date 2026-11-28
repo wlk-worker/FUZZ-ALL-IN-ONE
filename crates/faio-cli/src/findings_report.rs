@@ -81,13 +81,24 @@ fn group_key(h: &Hit) -> (Bucket, bool, String) {
 }
 
 /// 从重放栈顶取 `path:line` 锚点。
+///
+/// **不只认 Rust**：`vim`/`gpac`/`tcpreplay` 这些 C/C++ 目标的栈顶是
+/// `media_tools/mpeg2_ps.c:1826`（相对路径，没有 `.rs:`、也不一定以 `src/` 开头）。
+/// 旧实现只认 `.rs:`/`src/`，于是 C 侧 5 条 confirmed 的锚点全部落空，
+/// 报告里全写成「（锚点未解析）」——证据在、读数没了。
 fn anchor_of(stack_top: &str) -> String {
     let t = stack_top.trim();
     if t.is_empty() {
         return String::new();
     }
     let tail = t.rsplit(" at ").next().unwrap_or(t).trim().trim_end_matches(':');
-    if !(tail.contains(".rs:") || tail.starts_with("src/")) {
+    let looks_like_source = [
+        ".rs:", ".c:", ".cc:", ".cpp:", ".cxx:", ".h:", ".hh:", ".hpp:", ".m:", ".mm:",
+    ]
+    .iter()
+    .any(|ext| tail.contains(ext))
+        || tail.starts_with("src/");
+    if !looks_like_source {
         return String::new();
     }
     let parts: Vec<&str> = tail.rsplitn(3, ':').collect();
@@ -775,6 +786,27 @@ mod tests {
 }
 
 /// 2026-11-26：契约违约必须单独成栏（降档不删除）。
+    /// C/C++ 目标的锚点必须能解析：相对路径 + `.c:line` 是常态。
+    #[test]
+    fn anchor_of_accepts_c_paths() {
+        assert_eq!(
+            anchor_of("media_tools/mpeg2_ps.c:1826"),
+            "media_tools/mpeg2_ps.c:1826"
+        );
+        assert_eq!(
+            anchor_of("/home/wlk/runs/tcpreplay-1/src/src/tcpedit/plugins/dlt_plugins.c:257"),
+            "/home/wlk/runs/tcpreplay-1/src/src/tcpedit/plugins/dlt_plugins.c:257"
+        );
+        // Rust 侧不回归
+        // Rust 侧：去掉列号（`file:line:col` → `file:line`），不回归
+        assert_eq!(
+            anchor_of("thread 'x' panicked at fuzz_targets/harness_0004.rs:150:17:"),
+            "fuzz_targets/harness_0004.rs:150"
+        );
+        // 非源码锚点仍返回空
+        assert_eq!(anchor_of("libc abort"), "");
+    }
+
 #[cfg(test)]
 mod harness_contract_bucket_tests {
     use super::*;
