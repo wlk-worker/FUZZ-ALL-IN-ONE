@@ -572,6 +572,117 @@ fn round_timeout_secs(fuzz_secs: u64, k: u32) -> u64 {
     budget.round_deadline().max(90 * 60)
 }
 
+/// 目录是不是**virtual workspace**（有 `[workspace]`、没有 `[package]`）。
+///
+/// 为什么重要（2026-11-28 salvo 实测）：virtual workspace 里 `cargo fuzz init` 会报
+/// `failed to find a workspace root` —— 它要给"root package"加依赖，而根根本没有
+/// package。必须先手工 bootstrap。
+fn is_virtual_workspace(dir: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    text.lines().any(|l| l.trim() == "[workspace]")
+        && !text.lines().any(|l| l.trim() == "[package]")
+}
+
+/// `--src` 若指向 workspace **成员**（自身有 `[package]` 但用 `{ workspace = true }`
+/// 继承版本/edition），返回它的 workspace 根。
+///
+/// 单拷成员目录必然编译失败（继承的字段找不到 workspace），所以必须上溯。
+fn workspace_root_of(src: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(src.join("Cargo.toml")).ok()?;
+    let inherits = text.contains("workspace = true");
+    if !inherits {
+        return None;
+    }
+    let mut cur = src.parent();
+    for _ in 0..3 {
+        let dir = cur?;
+        if is_virtual_workspace(dir) {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// 在 workspace 里找 `[package] name = "<crate_name>"` 的成员目录（深度 ≤3）。
+fn workspace_member(root: &std::path::Path, crate_name: &str) -> Option<std::path::PathBuf> {
+    fn scan(dir: &std::path::Path, depth: usize, want: &str) -> Option<std::path::PathBuf> {
+        if depth > 3 {
+            return None;
+        }
+        // 中间目录（`crates/`）可能没有 Cargo.toml：不能因此中止递归，
+        // 否则 workspace 的成员永远找不到（2026-11-28 salvo 实测）。
+        let text = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        let mut in_package = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_package = t == "[package]";
+                continue;
+            }
+            if in_package {
+                if let Some(rest) = t.strip_prefix("name") {
+                    let v = rest.trim_start().trim_start_matches('=').trim();
+                    if v.trim_matches('"') == want {
+                        return Some(dir.to_path_buf());
+                    }
+                }
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return None;
+        };
+        let mut subdirs: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| !n.starts_with('.') && n != "target" && n != "fuzz")
+                        .unwrap_or(false)
+            })
+            .collect();
+        subdirs.sort();
+        for d in subdirs {
+            if let Some(hit) = scan(&d, depth + 1, want) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+    scan(root, 0, crate_name)
+}
+
+/// 手工 bootstrap fuzz 工程（virtual workspace 下 `cargo fuzz init` 不可用）。
+///
+/// 只写 `fuzz/Cargo.toml` 与 `fuzz/fuzz_targets/`：`[[bin]]` 由写 harness 的工具
+/// 幂等注册（`tool_rust::ensure_bin`），这里不预置，避免与它抢同一把 manifest 锁。
+fn bootstrap_workspace_fuzz(
+    work_src: &std::path::Path,
+    member: &std::path::Path,
+    crate_name: &str,
+) -> Result<(), FaioError> {
+    let fuzz = work_src.join("fuzz");
+    std::fs::create_dir_all(fuzz.join("fuzz_targets"))
+        .map_err(|e| FaioError::io(&fuzz, e))?;
+    let rel = member
+        .strip_prefix(work_src)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    let manifest = format!(
+        "[package]\nname = \"{crate_name}-fuzz\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+         [package.metadata]\ncargo-fuzz = true\n\n\
+         [dependencies]\nlibfuzzer-sys = \"0.4\"\narbitrary = {{ version = \"1\", features = [\"derive\"] }}\n\
+         {crate_name} = {{ path = \"{rel}\" }}\n\n\
+         [profile.release]\ndebug = 1\n"
+    );
+    std::fs::write(fuzz.join("Cargo.toml"), manifest)
+        .map_err(|e| FaioError::io(&fuzz.join("Cargo.toml"), e))
+}
+
 /// 把"本轮截止"导出给子进程：agent-round 的派活超时与阶段额度都读它，
 /// 不再各写一套 `+1800` / `+480`（ADR-0001 I1/I2）。
 ///
@@ -1296,6 +1407,15 @@ pub async fn run(args: CampaignArgs) -> Result<(), FaioError> {
         println!("[campaign] 工作副本与 --src 不一致，重建");
         let _ = std::fs::remove_dir_all(&work_src);
     }
+    // **workspace 成员 → 上溯到根**（2026-11-28 salvo 实测）：成员用
+    // `{ workspace = true }` 继承版本/edition，单拷成员必然 "failed to find a workspace root"。
+    let src_root = workspace_root_of(&args.src).unwrap_or_else(|| args.src.clone());
+    if src_root != args.src {
+        println!(
+            "[campaign] --src 是 workspace 成员，改用 workspace 根 {}",
+            src_root.display()
+        );
+    }
     // 语言探测：没有 Cargo.toml 但有 .c/.h 源文件 → 按 C 处理。
     // Rust 项目一定先命中 Cargo.toml，所以下面的分支对它恒为假。
     let c_project = !args.src.join("Cargo.toml").is_file() && has_c_sources(&args.src);
@@ -1314,6 +1434,20 @@ pub async fn run(args: CampaignArgs) -> Result<(), FaioError> {
                 .map_err(|e| FaioError::State(format!("建 {d}/ 失败: {e}")))?;
         }
         println!("[campaign] C 项目：已准备 harnesses/ 与 build/");
+    } else if !work_src.join("fuzz/Cargo.toml").is_file() && is_virtual_workspace(&work_src) {
+        // virtual workspace：没有 root package，`cargo fuzz init` 必然失败。
+        // 找 `--crate` 对应的成员，手工建 fuzz 工程（依赖路径指到成员目录）。
+        let Some(member) = workspace_member(&work_src, &args.crate_name) else {
+            return Err(FaioError::State(format!(
+                "workspace 里找不到包 `{}`：`--crate` 要填成员的 package 名（不是目录名）",
+                args.crate_name
+            )));
+        };
+        bootstrap_workspace_fuzz(&work_src, &member, &args.crate_name)?;
+        println!(
+            "[campaign] workspace 模式：已手工 bootstrap fuzz 工程（member={}）",
+            member.display()
+        );
     } else if !work_src.join("fuzz/Cargo.toml").is_file() {
         let out = tokio::process::Command::new("cargo")
             .arg("+nightly")
@@ -4850,6 +4984,45 @@ mod tests {
         assert!(hit.contains("## 目标 API 组"), "原有三节必须保留：{hit}");
         let other = std::fs::read_to_string(dst.join("harness_0002_s1_guidance.md")).expect("md2");
         assert!(!other.contains("覆盖门"), "不相关的 lane 不能被追加：{other}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// workspace 支持（2026-11-28 salvo 实测）：virtual workspace 要能识别，
+    /// 成员目录要能被找到，且 `--src` 指向成员时要上溯到根。
+    #[test]
+    fn virtual_workspace_is_detected_and_member_found() {
+        let base = std::env::temp_dir().join(format!("faio-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("crates/core")).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(
+            base.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"salvo_core\"\nversion = { workspace = true }\n",
+        )
+        .unwrap();
+        assert!(is_virtual_workspace(&base), "有 [workspace] 无 [package] 必须判为 virtual");
+        let member = workspace_member(&base, "salvo_core").expect("应找到成员");
+        assert!(member.ends_with("crates/core"), "{}", member.display());
+        // 成员目录上溯到根
+        assert_eq!(
+            workspace_root_of(&base.join("crates/core")),
+            Some(base.clone())
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 手工 bootstrap 出来的 fuzz 工程必须把依赖路径指到成员目录（不是 `..`）。
+    #[test]
+    fn workspace_bootstrap_points_dependency_at_member() {
+        let base = std::env::temp_dir().join(format!("faio-wsb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let member = base.join("crates/core");
+        std::fs::create_dir_all(&member).unwrap();
+        bootstrap_workspace_fuzz(&base, &member, "salvo_core").expect("bootstrap");
+        let m = std::fs::read_to_string(base.join("fuzz/Cargo.toml")).unwrap();
+        assert!(m.contains("salvo_core = { path = \"crates/core\" }"), "{m}");
+        assert!(m.contains("cargo-fuzz = true"), "{m}");
+        assert!(base.join("fuzz/fuzz_targets").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -270,6 +270,20 @@ pub fn wrap_body(body: &str) -> String {
          if u.len() < 3 {{\n        return None;\n    }}\n    \
          let rec: [u8; 3] = u.arbitrary().ok()?;\n    \
          Some(Op {{ code: rec[0], a: rec[1], b: rec[2] }})\n}}\n\n\
+         /// 读完剩余全部字节（包含已消费的部分之外的所有剩余）。\n\
+         ///\n\
+         /// 为什么由工具提供：`Unstructured::take_rest(self)` **按值消费**，\n\
+         /// 模型按直觉写 `u.take_rest()` 会得到 `E0507: cannot move out of *u`。\n\
+         /// 这里用 `mem::replace` 换走原对象再消费，调用方永远不会踩这个坑。\n\
+         pub fn rest(u: &mut arbitrary::Unstructured<'_>) -> Vec<u8> {{\n    \
+         let owned = std::mem::replace(u, arbitrary::Unstructured::new(&[]));\n    \
+         owned.take_rest().to_vec()\n}}\n\n\
+         /// 看 n 个字节但不消费；不够时返回空切片（**不是 Option**，调用方不必 unwrap）。\n\
+         pub fn peek<'a>(u: &mut arbitrary::Unstructured<'a>, n: usize) -> &'a [u8] {{\n    \
+         u.peek_bytes(n).unwrap_or(&[])\n}}\n\n\
+         /// 消费 n 个字节；不够时返回已取到的部分。\n\
+         pub fn take_bytes(u: &mut arbitrary::Unstructured<'_>, n: usize) -> Vec<u8> {{\n    \
+         u.bytes(n).map(|b| b.to_vec()).unwrap_or_default()\n}}\n\n\
          {body}\n\n\
          fuzz_target!(|data: &[u8]| {{\n    \
          let mut u = arbitrary::Unstructured::new(data);\n    \
@@ -2171,6 +2185,13 @@ op 字节：0x00 push、0x01 insert
         let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    while let Some(op) = next_op(u) { let _ = op.code; }\n}\n";
         let wrapped = wrap_body(body);
         assert!(wrapped.contains("pub fn next_op"), "{wrapped}");
+        // 方案 1：字节读取 helper 必须由 wrapper 提供（模型写不出正确签名）
+        assert!(wrapped.contains("pub fn rest("), "{wrapped}");
+        assert!(wrapped.contains("pub fn peek<"), "{wrapped}");
+        assert!(wrapped.contains("pub fn take_bytes("), "{wrapped}");
+        assert!(wrapped.contains("std::mem::replace(u,"), "rest 必须换走对象（Unstructured 没有 Default）");
+        assert!(wrapped.contains("unwrap_or(&[])"), "peek 不许返回 Option");
+        assert!(!wrapped.contains("u.take_rest().to_vec()"), "不许把按值消费写成方法调用");
         assert!(wrapped.contains("pub struct Op"), "{wrapped}");
         assert!(wrapped.contains("let rec: [u8; 3]"), "{wrapped}");
         assert!(wrapped.contains("u.len() < 3"), "空输入必须终止 next_op: {wrapped}");
