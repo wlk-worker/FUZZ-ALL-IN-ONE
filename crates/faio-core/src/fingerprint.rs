@@ -337,8 +337,16 @@ pub fn in_text(text: &str) -> BTreeMap<String, u64> {
 }
 
 /// **一次重放**的 stderr → 1 条指纹。报告口径只用这个。
+///
+/// 优先取 panic / ASan 段：UBSan recover 模式下，崩溃之前会先打一串
+/// `runtime error:`（同一个站点、不同输入），若按"第一段"取，会把手里所有崩溃
+/// 都折叠成同一条 ubsan 指纹 → 指纹种数恒为 1。
 pub fn of_replay(text: &str) -> Option<CrashFingerprint> {
-    fingerprints_in(text).into_iter().next().map(|(fp, _)| fp)
+    let fps = fingerprints_in(text);
+    fps.iter()
+        .find(|(fp, _)| fp.category != "ubsan")
+        .or_else(|| fps.first())
+        .map(|(fp, _)| fp.clone())
 }
 
 /// 单条指纹（第一个可解析的报告），旧名保留。
@@ -420,6 +428,31 @@ READ of size 4 at 0x602000000010 thread T0
         assert!(a.contains("asan-segv"), "{a}");
         assert!(b.contains("asan-global-overflow"), "{b}");
         assert_ne!(a, b);
+    }
+
+    /// UBSan recover：崩溃前先打一串 `runtime error:`，指纹必须取 panic 段。
+    #[test]
+    fn replay_prefers_panic_over_ubsan_recover_lines() {
+        let log = MakeLog::text();
+        let fp = of_replay(&log).expect("fingerprint");
+        assert!(
+            fp.key().contains("fuzz_targets/harness_0004.rs:150"),
+            "{}",
+            fp.key()
+        );
+        assert_eq!(fp.category, "oracle-invariant");
+    }
+
+    struct MakeLog;
+    impl MakeLog {
+        fn text() -> String {
+            String::from(
+                "x.rs:12:5: runtime error: load of value 70, which is not a valid value\n\
+                 x.rs:12:5: runtime error: load of value 71, which is not a valid value\n\
+                 thread '<unnamed>' panicked at fuzz_targets/harness_0004.rs:150:17:\n\
+                 assertion `left == right` failed: ORACLE:Invariant: len <= capacity\n",
+            )
+        }
     }
 
     #[test]
