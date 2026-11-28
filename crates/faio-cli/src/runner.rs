@@ -224,6 +224,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// **不误杀**：短暂停住（< 看门狗阈值）后自己继续的命令必须正常完成。
+    ///
+    /// 看门狗要求**连续 3 个整秒**都读到 `T` 才动手，所以 `kill -STOP` + `kill -CONT`
+    /// 这种一闪而过的暂停不会被判死。这条同时锁住"阈值不能退化成 1 次采样"。
+    #[tokio::test]
+    async fn briefly_stopped_child_is_not_killed() {
+        let dir = std::env::temp_dir().join(format!("ff-runner-cont-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let spec = ShellSpec {
+            // 必须由**外部**发 CONT：shell 自己停住之后，后面那行它自己执行不到。
+            // 这正是 SIGTTIN 的真实形态 —— 停住只有外部能解，不判死就是真死锁。
+            command: "( sleep 1; kill -CONT $$ ) & kill -STOP $$; sleep 2; echo alive".to_string(),
+            cwd: dir.clone(),
+            timeout: Duration::from_secs(30),
+        };
+        let out = TokioRunner.run(&spec).await.expect("run");
+        assert!(!out.timed_out, "短暂停住不该被判超时: {out:?}");
+        assert!(out.success(), "应当正常退出: {out:?}");
+        assert!(out.stdout.contains("alive"), "命令必须跑完: {}", out.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 被停住（stopped）的子进程必须秒级判死，而不是等到 `timeout_s` 上限。
     ///
     /// 回归 2026-11-29 cpp-httplib R1：Builder 执行 `sudo apt-get` 后整个进程组进入
