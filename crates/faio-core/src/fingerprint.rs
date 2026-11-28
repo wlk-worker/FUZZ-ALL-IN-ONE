@@ -9,6 +9,15 @@
 //! 指纹 =（崩溃站点, 断言/报告类别）：站点回答"崩在哪"，类别回答"怎么崩的"。
 //! 同一行的不同断言、不同 ASan 类型必须分开；同一个断言的数值差异必须合并
 //! （`left: Some(47)` / `Some(160)` 是同一条指纹）。
+//!
+//! **两个口径，别混用**：
+//! - [`of_replay`]：一次重放的 stderr → 1 条指纹。**报告口径**（`crash_fingerprints.json`）
+//!   只认这个：重放是实测，不是"日志里看见没有"。
+//! - [`in_text`]/[`fingerprints_in`]：从一整段片日志里抽指纹，用于提示与趋势。
+//!   它是**下界**（日志可能没把每次崩溃打全），不得单独用来判"没有新证据"。
+//!
+//! 已知限制（P1 待办）：站点可能是 harness 行号（`fuzz_targets/harness_0004.rs:150`），
+//! 而 harness 每轮重写、行号会变 → 跨轮去重需要库侧锚点（`api@file:line`）。
 
 use std::collections::BTreeMap;
 
@@ -17,7 +26,8 @@ use std::collections::BTreeMap;
 pub struct CrashFingerprint {
     /// 崩溃站点 `file:line`（列号丢弃：同一行的不同列是同一个位置）。
     pub site: String,
-    /// 断言/报告类别（稳定字符串，不含具体数值）。
+    /// 断言/报告类别。通用 panic 类别会再拼上"消息模板"（数值已抹掉），
+    /// 以便区分同一行的两个不同断言。
     pub category: String,
 }
 
@@ -26,15 +36,14 @@ impl CrashFingerprint {
         format!("{}@{}", self.category, self.site)
     }
 
-    fn new(category: &str, site: String) -> Self {
-        Self {
-            site,
-            category: category.to_string(),
-        }
+    fn new(category: String, site: String) -> Self {
+        Self { site, category }
     }
 }
 
 /// 这条帧/路径是不是运行时（不是被测代码）：libFuzzer、libc、sanitizer 自身。
+///
+/// **只用于 ASan 帧筛选**：panic 站点里出现 `::` 是正常 Rust 路径，不能按它丢指纹。
 fn is_runtime_path(site: &str) -> bool {
     const RUNTIME: [&str; 10] = [
         "libfuzzer",
@@ -106,10 +115,11 @@ fn site_in_frame(line: &str) -> Option<String> {
 pub fn site_of_line(line: &str) -> Option<String> {
     crate::fuzzlog::location_from_top(Some(line))
         .or_else(|| crate::fuzzlog::first_site(line))
+        .or_else(|| site_in_frame(line))
         .map(|loc| normalize_site(&loc))
 }
 
-/// 断言/报告类别。**只认稳定语义，数值一律丢弃。**
+/// 断言/报告**类别**（粗分类，稳定字符串，不含具体数值）。
 pub fn category_of(message: &str) -> &'static str {
     let m = message.to_lowercase();
 
@@ -143,9 +153,21 @@ pub fn category_of(message: &str) -> &'static str {
             return match ty.as_str() {
                 "heap-buffer-overflow" => "asan-heap-overflow",
                 "stack-buffer-overflow" => "asan-stack-overflow",
+                "global-buffer-overflow" => "asan-global-overflow",
+                "container-overflow" => "asan-container-overflow",
+                "dynamic-stack-buffer-overflow" => "asan-stack-overflow",
                 "heap-use-after-free" | "use-after-free" => "asan-use-after-free",
-                "double-free" => "asan-double-free",
                 "stack-use-after-return" => "asan-use-after-return",
+                "stack-use-after-scope" => "asan-use-after-scope",
+                "double-free" | "attempting double-free" => "asan-double-free",
+                "invalid-free" | "attempting free on address" | "bad-free" => "asan-invalid-free",
+                "stack-overflow" => "asan-stack-overflow-crash",
+                "SEGV" | "unknown-crash" | "DEADLYSIGNAL" => "asan-segv",
+                "negative-size-param" => "asan-negative-size",
+                "memcpy-param-overlap" => "asan-overlap",
+                "initialization-order-fiasco" => "asan-init-order",
+                "odr-violation" => "asan-odr",
+                "alloc-dealloc-mismatch" => "asan-alloc-mismatch",
                 _ => "asan-other",
             };
         }
@@ -200,13 +222,49 @@ pub fn category_of(message: &str) -> &'static str {
     "panic"
 }
 
+/// 消息模板：抹掉数字、折叠空白、截断。用于区分同一行的两个不同断言。
+fn template_of(message: &str) -> String {
+    let head = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut out = String::new();
+    let mut last_digit = false;
+    for c in head.trim().chars() {
+        if c.is_ascii_digit() {
+            if !last_digit {
+                out.push('#');
+                last_digit = true;
+            }
+            continue;
+        }
+        last_digit = false;
+        out.push(if c.is_whitespace() { ' ' } else { c });
+    }
+    let mut s = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 64 {
+        s = s.chars().take(64).collect();
+    }
+    s
+}
+
+/// 类别键：通用 panic 类别拼上消息模板（`assert` 一行两条断言要能分开），
+/// 其余类别本身已经足够具体（ASan 类型 / oracle 种类 / 越界类别）。
+fn category_key(kind: &'static str, message: &str) -> String {
+    let generic = matches!(kind, "assert" | "assert-eq" | "panic");
+    if !generic {
+        return kind.to_string();
+    }
+    let t = template_of(message);
+    if t.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind}/{t}")
+    }
+}
+
 /// 一段日志里出现的全部指纹，按指纹键排序：`[(指纹, 次数)]`。
 ///
-/// 这是**片日志口径**：libFuzzer 崩一次打一段报告，日志里有几条就记几条；
-/// 同一个崩溃的多次出现折叠成一条（次数累加）。
-///
-/// 注意这是**下界**：日志可能没把每次崩溃都打全（实测 618 个输入只留下 17 条
-/// panic 行），所以它只能用来"减少"证据数，不能用来"增加"。
+/// **提示口径**：libFuzzer 崩一次打一段报告，日志里有几条就记几条；同一个崩溃的多次
+/// 出现折叠成一条（次数累加）。这是**下界**（实测 618 个输入只留下 9 条 panic 行），
+/// 只能用来提示趋势，不能用来判"没有新证据"——那要用 [`of_replay`]。
 pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut counts: BTreeMap<CrashFingerprint, u64> = BTreeMap::new();
@@ -214,36 +272,40 @@ pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
     while i < lines.len() {
         let line = lines[i];
         let mut site: Option<String> = None;
-        let mut category: Option<&'static str> = None;
+        let mut category: Option<String> = None;
 
         if line.contains("panicked at ") {
             site = site_of_line(line);
-            // 类别在紧随其后的消息行上（panic 头行只有位置）。
-            let mut cat = category_of(line);
-            if cat == "panic" {
-                for next in lines.iter().skip(i + 1).take(4) {
-                    if next.contains("panicked at ") || next.trim_start().starts_with("thread ") {
-                        break;
-                    }
-                    let c = category_of(next);
-                    if c != "panic" {
-                        cat = c;
-                        break;
-                    }
+            // 消息在紧随其后的行上（panic 头行只有位置）。
+            let mut msg = String::new();
+            for next in lines.iter().skip(i + 1).take(4) {
+                if next.contains("panicked at ") || next.trim_start().starts_with("thread ") {
+                    break;
+                }
+                if msg.is_empty() && !next.trim().is_empty() {
+                    msg = next.trim().to_string();
                 }
             }
-            category = Some(cat);
+            let mut kind = if msg.is_empty() {
+                category_of(line)
+            } else {
+                category_of(&msg)
+            };
+            if kind == "panic" && !msg.is_empty() {
+                kind = category_of(line);
+            }
+            category = Some(category_key(kind, &msg));
         } else if line.contains("runtime error:") {
             site = site_of_line(line);
-            category = Some("ubsan");
+            category = Some("ubsan".to_string());
         } else if line.contains("ERROR: AddressSanitizer") || line.contains("ERROR: LeakSanitizer")
         {
-            category = Some(category_of(line));
+            category = Some(category_of(line).to_string());
             for next in lines.iter().skip(i + 1).take(16) {
                 if next.contains("ERROR:") {
                     break;
                 }
-                let Some(s) = site_of_line(next).or_else(|| site_in_frame(next)) else {
+                let Some(s) = site_of_line(next) else {
                     continue;
                 };
                 if is_runtime_path(&s) {
@@ -255,7 +317,7 @@ pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
         }
 
         if let (Some(site), Some(category)) = (site, category) {
-            if !is_runtime_path(&site) {
+            if !site.is_empty() {
                 *counts
                     .entry(CrashFingerprint::new(category, site))
                     .or_insert(0) += 1;
@@ -266,7 +328,7 @@ pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
     counts.into_iter().collect()
 }
 
-/// `指纹键 → 次数`（落盘/对账用）。
+/// `指纹键 → 次数`（日志提示口径）。
 pub fn in_text(text: &str) -> BTreeMap<String, u64> {
     fingerprints_in(text)
         .into_iter()
@@ -274,9 +336,14 @@ pub fn in_text(text: &str) -> BTreeMap<String, u64> {
         .collect()
 }
 
-/// 单条指纹（第一个可解析的报告）。
-pub fn of_text(text: &str) -> Option<CrashFingerprint> {
+/// **一次重放**的 stderr → 1 条指纹。报告口径只用这个。
+pub fn of_replay(text: &str) -> Option<CrashFingerprint> {
     fingerprints_in(text).into_iter().next().map(|(fp, _)| fp)
+}
+
+/// 单条指纹（第一个可解析的报告），旧名保留。
+pub fn of_text(text: &str) -> Option<CrashFingerprint> {
+    of_replay(text)
 }
 
 #[cfg(test)]
@@ -311,12 +378,21 @@ index out of bounds: the len is 0 but the index is 3
         );
     }
 
-    /// 同一行、不同断言类别 → 必须是两条指纹（否则会把两种缺陷合成一条）。
+    /// 同一行、不同断言消息 → 必须是两条指纹（否则两种缺陷被合成一条）。
     #[test]
-    fn same_site_different_category_is_a_different_fingerprint() {
-        let a = CrashFingerprint::new("assert-eq", "src/x.rs:10".to_string());
-        let b = CrashFingerprint::new("capacity", "src/x.rs:10".to_string());
-        assert_ne!(a.key(), b.key());
+    fn same_line_different_assert_message_is_a_different_fingerprint() {
+        let mk = |msg: &str| {
+            let log = format!("thread 'x' panicked at src/x.rs:10:5:\n  {msg}\n");
+            of_replay(&log).map(|f| f.key()).unwrap_or_default()
+        };
+        let a = mk("assertion failed: a.len() == 2");
+        let b = mk("assertion failed: b.len() == 3");
+        assert_ne!(a, b, "不同断言消息不能被合并");
+        // 同一断言、不同数值 → 同一条
+        assert_eq!(
+            mk("assertion failed: a.len() == 2"),
+            mk("assertion failed: a.len() == 5")
+        );
     }
 
     #[test]
@@ -334,6 +410,18 @@ READ of size 4 at 0x602000000010 thread T0
         assert_eq!(key, "asan-use-after-free@/x/src/arrayvec.rs:443");
     }
 
+    /// 不同 ASan 类型不能合并（OOB 写 ≠ 空指针解引用）。
+    #[test]
+    fn asan_kinds_are_not_merged() {
+        let segv = "==1==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008\n    #0 0x1 in foo /x/src/lib.rs:12:5\n";
+        let oob = "==1==ERROR: AddressSanitizer: global-buffer-overflow on address 0x1\n    #0 0x1 in foo /x/src/lib.rs:12:5\n";
+        let a = of_replay(segv).map(|f| f.key()).unwrap_or_default();
+        let b = of_replay(oob).map(|f| f.key()).unwrap_or_default();
+        assert!(a.contains("asan-segv"), "{a}");
+        assert!(b.contains("asan-global-overflow"), "{b}");
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn column_is_dropped_but_line_is_kept() {
         assert_eq!(
@@ -347,6 +435,7 @@ READ of size 4 at 0x602000000010 thread T0
     fn empty_log_has_no_fingerprint() {
         assert!(in_text("").is_empty());
         assert!(in_text("INFO: Seed: 1\n#2 INITED cov: 73\n").is_empty());
+        assert!(of_replay("").is_none());
         assert!(of_text("").is_none());
     }
 }

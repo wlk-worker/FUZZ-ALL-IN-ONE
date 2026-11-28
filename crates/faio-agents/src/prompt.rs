@@ -355,9 +355,11 @@ assert!(once == twice, \"ORACLE:Idempotent: 重复操作改变了可观察状态
 **三条硬要求（违反会制造假阳性，比没有 oracle 更糟）**：
 
 1. 断言只能拿 **crate 自己算出来的两个值**比较。不要用「输入里随便选一个字节」当期望值
-   ——那是 harness 自证，不是不变量。**更不要拿 std（`Vec`/`String`/`HashMap`）或别的库
-   当参照实现**：不同 crate 的语义本来就不同。实测：`arrayvec::pop_at` 是 drain/shift，
-   而 `Vec::swap_remove` 是 swap —— 用后者当期望值必然假阳性，还会被记成库的契约缺陷。
+   ——那是 harness 自证，不是不变量。**不要拿 std（`Vec`/`String`/`HashMap`）或别的库当
+   参照实现**：不同 crate 的语义本来就不同。实测：`arrayvec::pop_at` 是 drain/shift，
+   而 `Vec::swap_remove` 是 swap —— 用后者当期望值必然假阳性。
+   确实需要外部参照时，必须在断言上一行写 `// ORACLE-SOURCE: <crate 自己文档/测试里的出处>`；
+   这类断言只会进「疑似」（归因 unknown），不会算成库的契约缺陷。
 2. 先确认这条不变量**在正常输入上成立**。不确定就写成
    `// ORACLE-COMMENT: <你的猜想>` 注释，**不要**写成断言。错的不变量会让整个 harness
    变成假阳性制造机，且会被当成库的语义缺陷。

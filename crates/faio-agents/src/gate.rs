@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const GATE_SCHEMA_VERSION: u32 = 1;
-const BIN_REL: &str = "fuzz/target/x86_64-unknown-linux-gnu/release";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactKey {

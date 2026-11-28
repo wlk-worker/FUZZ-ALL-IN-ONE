@@ -263,10 +263,7 @@ async fn replay_check(args: &RepairArgs) -> Check {
             evidence: "未提供 crash 输入".to_string(),
         };
     };
-    let binary = args
-        .src
-        .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-        .join(format!("harness_{}", args.harness));
+    let binary = faio_core::rust_target::binary(&args.src, &format!("harness_{}", args.harness));
     if !binary.is_file() {
         return Check {
             name,
@@ -319,15 +316,9 @@ fn parse_crash_line(triage: &str, id: &str) -> Option<usize> {
 
 async fn run_campaign(args: &RepairArgs) -> Result<String, FaioError> {
     use faio_exec::campaign_set::{run_campaign_set, CampaignSpec, CampaignStatus};
-    let binary = args
-        .src
-        .join("fuzz/target/x86_64-unknown-linux-gnu/release")
-        .join(format!("harness_{}", args.harness));
-    let work = args
-        .out
-        .join("fuzzers")
-        .join(format!("fuzzer_{}", args.harness));
-    let corpus = work.join("corpus");
+    let binary = faio_core::rust_target::binary(&args.src, &format!("harness_{}", args.harness));
+    let work = faio_core::layout::fuzzer_of(&args.out, &args.harness);
+    let corpus = faio_core::layout::corpus_of(&args.out, &args.harness);
     std::fs::create_dir_all(&corpus).map_err(|e| FaioError::io(&corpus, e))?;
     let spec = CampaignSpec::new(
         args.harness.clone(),

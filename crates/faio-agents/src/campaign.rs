@@ -359,9 +359,10 @@ pub fn fuzz_state(
     match reason {
         "slice_ceiling" => FuzzState::BudgetSpent,
         "interrupted" | "seed_self_crash" | "artifact_cap" => FuzzState::Interrupted,
-        // `novelty_exhausted`：撞 artifact 上限时**没有出现新指纹**，说明这一路只是在
-        // 反复撞同一个崩溃 —— 与其它饱和判据同类（仍需片数/覆盖做证据门槛）。
-        "marginal" | "saturated" | "zero_edge_streak" | "converged" | "novelty_exhausted" => {
+        // `novelty_exhausted`（新证据枯竭）**不在这里**：它与 `StopReason::is_dry()`
+        // 保持同一口径（false）。"这批输入重复多"不等于"这个方向挖干了"——判干会让
+        // 方向分配永久停止投放，而证据只是"取证重放里同一处崩溃被撞 >=4 次"。
+        "marginal" | "saturated" | "zero_edge_streak" | "converged" => {
             if valid_slices < 3 || coverage.unwrap_or(0) == 0 {
                 // 片数不足/零覆盖：不够"干"的证据
                 FuzzState::Unknown

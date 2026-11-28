@@ -435,6 +435,14 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     if let Some(sec) = render_resource_artifacts(base) {
         out.push_str(&sec);
     }
+    // **降档必须写清楚**（2026-11-28）：oracle 断言失败而失败帧落在 `fuzz_targets/` 时
+    // 归因是 `unknown`（`code=harness_model_expected`），不是 library-contract。
+    // 报告要明说，否则读者会以为"疑似"里都是库缺陷。
+    out.push_str(
+        "\n> 口径说明：oracle 断言失败但失败帧落在 `fuzz_targets/` 的条目按 `unknown` 归因\n\
+         > （期望值可能来自 harness 自建模型），只进第四节疑似，不计入库契约缺陷；\n\
+         > 指纹数与输入数是两个量（见 `crash_fingerprints.json` 的 `unique_fingerprints` 与 `inputs`）。\n",
+    );
     out
 }
 

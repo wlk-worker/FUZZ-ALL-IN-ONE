@@ -3,6 +3,7 @@
 //! 铁律：本 crate 零 I/O、不依赖 tokio。
 //! 所有跨 crate 的接口都定义在 `traits` 模块里，**只有 Lead 能改**。
 
+pub mod artifact;
 pub mod blocker;
 pub mod build;
 pub mod budget;

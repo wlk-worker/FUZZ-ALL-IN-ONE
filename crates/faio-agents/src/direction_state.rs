@@ -374,16 +374,15 @@ mod tests {
             crate::campaign::fuzz_state(true, Some("slice_ceiling"), 4, Some(10)),
             FuzzState::BudgetSpent
         );
-        // 新证据枯竭与饱和同类：片数/覆盖达标才算干
-        assert_eq!(
-            crate::campaign::fuzz_state(true, Some("novelty_exhausted"), 4, Some(10)),
-            FuzzState::Dry
-        );
-        assert_eq!(
-            crate::campaign::fuzz_state(true, Some("novelty_exhausted"), 1, Some(10)),
-            FuzzState::Unknown,
-            "片数不足时不许判干"
-        );
+        // 新证据枯竭**不判干**（与 StopReason::is_dry() 同一口径）：它只说明"这批输入
+        // 重复多"，不是"这个方向挖干了"。判干会让方向分配永久停止投放。
+        for slices in [1u32, 4u32] {
+            assert_eq!(
+                crate::campaign::fuzz_state(true, Some("novelty_exhausted"), slices, Some(10)),
+                FuzzState::Unknown,
+                "novelty_exhausted 不得判干（slices={slices}）"
+            );
+        }
         // 中断类永不算干
         for reason in ["interrupted", "seed_self_crash", "artifact_cap"] {
             assert_eq!(

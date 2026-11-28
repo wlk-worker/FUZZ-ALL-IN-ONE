@@ -774,16 +774,10 @@ pub fn artifact_kind(name: &str) -> ArtifactKind {
 /// （上游对 CPU/内存放大给过 advisory）。`slow-unit-` 不进这里：
 /// 它不是崩溃，是"性能信号"，由单独的 slow-unit 通道记账。
 pub fn is_crash_evidence(name: &str) -> bool {
-    // `seed_*` 也算：种子语料自己就能崩，那是**真实崩溃**（责任交给 triage 判：
-    // 库内还是 harness）。原来它被无视，于是"每片 1 exec 的空转槽"找不到原因。
-    matches!(
-        artifact_kind(name),
-        ArtifactKind::Crash
-            | ArtifactKind::Leak
-            | ArtifactKind::Timeout
-            | ArtifactKind::Oom
-            | ArtifactKind::SeedCrash
-    )
+    // 口径只在 `faio_core::artifact` 定义一次：三处读者（artifact 上限、指纹账本的
+    // inputs、round_outcome 的 crash_inputs）曾经各写一份前缀表，同一轮给出互相矛盾的
+    // "输入数"。`seed_*` 也算崩溃（种子自己就崩，责任交 triage 判）。
+    faio_core::artifact::is_crash_evidence(name)
 }
 
 /// 把语料收敛到 `cap` 份（保留体积最小的），其余移入 `<corpus>.cold/`。
@@ -1203,6 +1197,10 @@ pub struct ConfirmReport {
     pub probe_coverage: f64,
     /// (站点, 探测样本数, 是否确认)
     pub sites: Vec<(String, u64, bool)>,
+    /// 重放口径指纹：`指纹键 → 首次探测命中次数`。报告口径只认这个。
+    pub fingerprints: std::collections::BTreeMap<String, u64>,
+    /// 探测到崩溃但解析不出指纹的次数（保守计为一个"未知类别"）。
+    pub unparsed: u64,
 }
 
 /// 分区键（确定顺序 + 可读）：崩溃证据按类别各自配额，避免 `crash-` 洪泛饿死 `leak-`。
@@ -1401,6 +1399,11 @@ pub(crate) fn confirm_crash_artifacts_with(
             ReplayOutcome::Crashed(text) => {
                 costs.push(t0.elapsed().as_secs_f64());
                 probed_paths.insert(art.clone());
+                // **重放口径的指纹**（P0-4）：日志只是提示，这里才是实测。
+                match faio_core::fingerprint::of_replay(&text) {
+                    Some(fp) => *report.fingerprints.entry(fp.key()).or_insert(0) += 1,
+                    None => report.unparsed += 1,
+                }
                 let site = site_key(&text).unwrap_or_else(|| "<unknown-site>".to_string());
                 let key = (*kind, site.clone());
                 if let Some(g) = groups.get_mut(&key) {
@@ -1747,9 +1750,6 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     let mut reported_crashes_total: u64 = 0;
     // 停片原因：默认"跑满上限"，各停机点覆盖（见 StopReason 注释）。
     let mut stop_reason = StopReason::SliceCeiling;
-    // **崩溃指纹账本**（P0-4）：同一处断言的 N 个输入是 1 条证据。只从片日志里读，
-    // 所以是**下界**（实测 618 个输入只留下 17 条 panic 行）。
-    let mut fp_seen: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
         let artifacts_before_slice = crash_artifacts_in(&spec.artifact_root);
@@ -1894,22 +1894,6 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
             }
         }
         let combined = format!("{stdout}\n{stderr}");
-        // 本片日志里**新**出现的指纹数。0 表示这一片只是在反复撞已知崩溃：
-        // 那是"新证据枯竭"，不是"崩溃洪泛"，停链原因必须区分（P0-4）。
-        let mut no_new_fingerprint = false;
-        {
-            let fps = faio_core::fingerprint::in_text(&combined);
-            let mut fresh = 0usize;
-            for key in fps.keys() {
-                if !fp_seen.contains_key(key) {
-                    fresh += 1;
-                }
-            }
-            for (key, n) in fps {
-                *fp_seen.entry(key).or_insert(0) += n;
-            }
-            no_new_fingerprint = fresh == 0 && !fp_seen.is_empty();
-        }
 
         execs = execs.saturating_add(parse_execs(&combined).unwrap_or(0));
         if let Some(v) = last_metric(&combined, "exec/s") {
@@ -2179,24 +2163,19 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     slice,
                     artifacts = n,
                     cap,
-                    no_new_fingerprint,
-                    "artifact 超上限（新指纹枯竭 = 反复撞同一个崩溃）→ 停止该 lane"
+                    "artifact 超上限（大概率在反复撞同一个崩溃）→ 停止该 lane"
                 );
                 if let Some(state) = spec.log_dir.ancestors().nth(3).map(|p| p.join("state")) {
                     let _ = std::fs::create_dir_all(&state);
                     let _ = std::fs::write(
                         state.join(format!("artifact_cap_{}.json", spec.id)),
                         format!(
-                            "{{\"harness\":\"{}\",\"slice\":{},\"artifacts\":{},\"cap\":{},\"new_fingerprint\":{}}}\n",
-                            spec.id, slice, n, cap, !no_new_fingerprint
+                            "{{\"harness\":\"{}\",\"slice\":{},\"artifacts\":{},\"cap\":{}}}\n",
+                            spec.id, slice, n, cap
                         ),
                     );
                 }
-                stop_reason = if no_new_fingerprint {
-                    StopReason::NoveltyExhausted
-                } else {
-                    StopReason::ArtifactCap
-                };
+                stop_reason = StopReason::ArtifactCap;
                 break;
             }
         }
@@ -2259,11 +2238,9 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                         );
                         // P5 闭环：判到饱和就停，而不是继续跑满剩余切片
                         if plateau.reached {
-                            stop_reason = if no_new_fingerprint {
-                                StopReason::NoveltyExhausted
-                            } else {
-                                StopReason::ArtifactCap
-                            };
+                            // 片级限流不是"新证据枯竭"：它只说明这一片写太多，
+                            // 其余片还会继续跑（除非已判饱和）。
+                            stop_reason = StopReason::ArtifactCap;
                             break;
                         }
                         continue;
@@ -2277,16 +2254,16 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     // 把剩余预算留给其它槽位/下一轮。`FAIO_MAX_ARTIFACTS_PER_SLOT` 可调。
                     // 上限与 `artifact_cap()` 同源（默认 256）：这里曾经写死 64，
                     // 于是"每片 50~60 个不同崩溃"的健康槽位会被误停。
-                    let Some(cap) = artifact_cap() else {
-                        break;
-                    };
+                    // `FAIO_MAX_ARTIFACTS_PER_SLOT=0` = **关闭上限**（返回 None），
+                    // 不能当成"停链"：那会让关掉开关的轮次在第一次崩溃就结束，
+                    // 而且不设 stop_reason，最后被上报成 `slice_ceiling`（预算跑完）。
+                    let cap = artifact_cap().unwrap_or(u64::MAX);
                     if n_crash > cap {
                         tracing::warn!(
                             code,
                             artifacts = n_crash,
                             cap,
-                            no_new_fingerprint,
-                            "本槽位 artifact 已超上限（新指纹枯竭 = 反复撞同一个崩溃）→ 停止该槽位"
+                            "本槽位 artifact 已超上限（大概率在反复撞同一个崩溃）→ 停止该槽位"
                         );
                         if let Some(last) = slice_stats.last_mut() {
                             last.valid = last.execs > 0;
@@ -2304,11 +2281,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                             &mut plateau,
                             grew_now as i64,
                         );
-                        stop_reason = if no_new_fingerprint {
-                            StopReason::NoveltyExhausted
-                        } else {
-                            StopReason::ArtifactCap
-                        };
+                        stop_reason = StopReason::ArtifactCap;
                         break;
                     }
                     tracing::warn!(
@@ -2526,92 +2499,17 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
             "UBSan 观测（recover 模式不产生 artifact）：已记账到 ub_sightings.json"
         );
     }
-    // **指纹账本**（P0-4）：报告口径用它回答"几条证据 / 几个输入"。
-    // 没有指纹（比如 C 语言路径没有 panic 行）时不写文件，报告据 null 保持"未测量"。
-    if !fp_seen.is_empty() {
-        if let Some(fdir) = spec.log_dir.ancestors().nth(1) {
-            let inputs = count_crash_flood(&spec.artifact_root);
-            let items = fp_seen
-                .iter()
-                .map(|(key, n)| {
-                    let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
-                    format!("{{\"key\": \"{escaped}\", \"occurrences\": {n}}}")
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let body = format!(
-                "{{\n  \"harness\": \"{}\",\n  \"unique_fingerprints\": {},\n  \"inputs\": {},\n  \"source\": \"slice_logs\",\n  \"fingerprints\": [{}]\n}}\n",
-                spec.id,
-                fp_seen.len(),
-                inputs,
-                items
-            );
-            let _ = std::fs::write(fdir.join("crash_fingerprints.json"), body);
-        }
-    }
-
-    Ok(CampaignOutcome {
-        id: spec.id,
-        status,
-        slices_run,
-        execs,
-        last_exec_per_sec: last_eps,
-        budget_utilization: {
-            let planned = spec.duration.as_secs_f64() * spec.slices as f64;
-            if planned > 0.0 {
-                (spent_total.as_secs_f64() / planned).min(1.0)
-            } else {
-                0.0
-            }
-        },
-        site_share: {
-            let total: u64 = ub_sites.values().sum();
-            let top = ub_sites.values().copied().max().unwrap_or(0);
-            if total > 0 { top as f64 / total as f64 } else { 0.0 }
-        },
-        seed_self_crash,
-        stop_reason,
-        valid_slices,
-        execs_at_first_crash,
-        slow_units: {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(&spec.artifact_root)
-                .map(|rd| {
-                    rd.flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.is_file()
-                                && artifact_kind(
-                                    &p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default(),
-                                ) == ArtifactKind::SlowUnit
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            v.sort();
-            v
-        },
-        ub_sites: ub_sites.clone(),
-        corpus_files: count_files(&spec.corpus).unwrap_or_else(|| {
-            tracing::warn!(dir = %spec.corpus.display(), "语料目录读失败：corpus_files 记为 0（仅展示用）");
-            0
-        }),
-        new_units,
-        coverage,
-        features,
-        peak_rss_kb,
-        // **崩溃确认闸门**（2026-11-18 评审 P0-2，按「不丢证据」口径）：
-        // fork 模式下的 artifact 不保证可复现（实测 277 个全都不复现），
-        // 若不确认就让它们驱动 repair/measured，会白烧一整轮。
-        // 三分后：只有 Confirmed 进 crashes；其余写入 suspected_crashes.json 保留证据。
-        crashes: {
-            // 先看有没有 artifact；确认阶段整体挪进 spawn_blocking，
-            // 否则同步轮询（每 20ms 醒一次）会占住 tokio worker：
-            // 最坏 cap×tries×timeout = 50×3×60s = 2.5h 占一个线程（评审 R5）。
+    // **崩溃确认闸门**（2026-11-18 评审 P0-2，按「不丢证据」口径）：
+    // fork 模式下的 artifact 不保证可复现（实测 277 个全都不复现），若不确认就让它们
+    // 驱动 repair/measured，会白烧一整轮。三分后：只有 Confirmed 进 crashes，其余写
+    // `suspected_crashes.json` 保留证据。
+    //
+    // **指纹账本也在这里产出**（P0-4，重放口径）：日志里能看到几条 panic 是下界
+    // （实测 618 个输入只留 9 条），不能用它判"没有新证据"。
+    let confirm = {
             let all = list_artifacts(&spec.artifact_root);
             if all.is_empty() {
-                Vec::new()
+                None
             } else {
                 let tries: u32 = std::env::var("FAIO_CRASH_CONFIRM_TRIES")
                     .ok()
@@ -2699,9 +2597,125 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                         .unwrap_or_else(|| spec.artifact_root.clone());
                     let _ = std::fs::write(ledger.join("suspected_crashes.json"), body);
                 }
-                report.confirmed
+            Some(report)
+        }
+    };
+
+    // 撞 artifact 上限时，用**重放取证**判"新证据枯竭"（不看日志）：
+    // 同一处崩溃在取证重放里平均被撞 >=4 次 → 那不是洪泛，是一次崩溃的重复输入。
+    // 证据不足（探测数 <8、或解析不出指纹）一律保持 `artifact_cap`。
+    if let Some(report) = &confirm {
+        let probed = report.fingerprints.values().copied().sum::<u64>() + report.unparsed;
+        let distinct = report.fingerprints.len() as u64 + u64::from(report.unparsed > 0);
+        if stop_reason == StopReason::ArtifactCap && novelty_is_exhausted(probed, distinct) {
+            tracing::warn!(
+                harness = %spec.id,
+                probed,
+                distinct,
+                "artifact 上限：取证重放里平均每条指纹被撞 >=4 次 → 记 novelty_exhausted"
+            );
+            stop_reason = StopReason::NoveltyExhausted;
+        }
+    }
+
+    // **指纹账本（重放口径）**：报告只读这个文件，不读日志。
+    // `schema_version` / `round` 是给 P1 的跨轮升级缝：当前站点可能落在 harness 行号上，
+    // 跨轮去重要先换成库侧锚点（`api@file:line`）。
+    if let Some(report) = &confirm {
+        if !report.fingerprints.is_empty() {
+            if let Some(fdir) = spec.log_dir.ancestors().nth(1) {
+                let round = spec
+                    .log_dir
+                    .ancestors()
+                    .nth(3)
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let inputs = count_crash_inputs(&spec.artifact_root);
+                let probed =
+                    report.fingerprints.values().copied().sum::<u64>() + report.unparsed;
+                let items = report
+                    .fingerprints
+                    .iter()
+                    .map(|(key, n)| {
+                        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+                        format!("{{\"key\": \"{escaped}\", \"probes\": {n}}}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let body = format!(
+                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"probed\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
+                    spec.id,
+                    round,
+                    inputs,
+                    report.fingerprints.len(),
+                    probed,
+                    report.unparsed,
+                    report.probe_coverage,
+                    stop_reason.label(),
+                    items
+                );
+                let _ = std::fs::write(fdir.join("crash_fingerprints.json"), body);
+            }
+        }
+    }
+
+    Ok(CampaignOutcome {
+        id: spec.id,
+        status,
+        slices_run,
+        execs,
+        last_exec_per_sec: last_eps,
+        budget_utilization: {
+            let planned = spec.duration.as_secs_f64() * spec.slices as f64;
+            if planned > 0.0 {
+                (spent_total.as_secs_f64() / planned).min(1.0)
+            } else {
+                0.0
             }
         },
+        site_share: {
+            let total: u64 = ub_sites.values().sum();
+            let top = ub_sites.values().copied().max().unwrap_or(0);
+            if total > 0 { top as f64 / total as f64 } else { 0.0 }
+        },
+        seed_self_crash,
+        stop_reason,
+        valid_slices,
+        execs_at_first_crash,
+        slow_units: {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&spec.artifact_root)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && artifact_kind(
+                                    &p.file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                ) == ArtifactKind::SlowUnit
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        },
+        ub_sites: ub_sites.clone(),
+        corpus_files: count_files(&spec.corpus).unwrap_or_else(|| {
+            tracing::warn!(dir = %spec.corpus.display(), "语料目录读失败：corpus_files 记为 0（仅展示用）");
+            0
+        }),
+        new_units,
+        coverage,
+        features,
+        peak_rss_kb,
+        // 只有 Confirmed 进 crashes（其余进 suspected_crashes.json）。
+        crashes: confirm
+            .as_ref()
+            .map(|r| r.confirmed.clone())
+            .unwrap_or_default(),
         plateau,
         plateau_v2: judge_plateau(&slice_stats).label(),
         exit_code,
@@ -3914,8 +3928,34 @@ fn count_crash_flood(dir: &std::path::Path) -> u64 {
         .map(|rd| {
             rd.flatten()
                 .filter(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n.starts_with("crash-") || n.starts_with("leak-")
+                    faio_core::artifact::is_flood_evidence(&e.file_name().to_string_lossy())
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+/// "撞上限时是否只是同一处崩溃的重复输入"——**重放口径**的判据。
+///
+/// `probed`：取证重放里崩掉的输入数；`distinct`：这些崩溃的指纹种数（解析不出指纹的
+/// 记为 1 种未知类别，保守）。
+///
+/// 判据：平均每条指纹被撞 >=4 次（`distinct * 4 <= probed`）且至少重放过 8 个。
+/// 不足 8 个或指纹不可解析时一律返回 false —— "没看见"不等于"没有新证据"。
+pub fn novelty_is_exhausted(probed: u64, distinct: u64) -> bool {
+    probed >= 8 && distinct > 0 && distinct.saturating_mul(4) <= probed
+}
+
+/// 崩溃证据文件数（`faio_core::artifact::is_crash_evidence`：crash/leak/timeout/oom/seed）。
+///
+/// 与 artifact 上限用的 [`count_crash_flood`] **不是同一个量**：后者只数 crash/leak
+/// （洪泛判据），这里数的是"可交付的崩溃证据"（报告口径）。
+fn count_crash_inputs(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    faio_core::artifact::is_crash_evidence(&e.file_name().to_string_lossy())
                 })
                 .count() as u64
         })
@@ -3950,6 +3990,50 @@ pub fn count_crash_files(dir: &std::path::Path) -> u64 {
                 .count() as u64
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod artifact_fingerprint_tests {
+    use super::*;
+
+    /// 撞上限时，"同一处崩溃的 618 个输入"不算新证据；真洪泛与新证据不足都不算枯竭。
+    #[test]
+    fn novelty_rule_needs_replay_evidence() {
+        // arrayvec 实录：256 个取证件、2 种指纹 → 平均 128 次/种 → 枯竭
+        assert!(novelty_is_exhausted(256, 2));
+        assert!(novelty_is_exhausted(8, 2));
+        // 真洪泛：256 个取证件、100 种指纹 → 仍有新证据，保持 artifact_cap
+        assert!(!novelty_is_exhausted(256, 100));
+        // 证据不足：探测太少、或一种指纹都没有 → 不许判枯竭
+        assert!(!novelty_is_exhausted(4, 1));
+        assert!(!novelty_is_exhausted(256, 0));
+    }
+
+    /// 报告口径的 inputs 只数崩溃证据：账本 JSON 与 slow-unit 都不是证据
+    /// （旧实现把 618 个输入 + 1 本账算成 619）。
+    #[test]
+    fn crash_inputs_exclude_ledgers_and_slow_units() {
+        let d = std::env::temp_dir().join(format!("faio-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        for n in [
+            "crash-0011",
+            "crash-0012",
+            "leak-0013",
+            "oom-0014",
+            "slow-unit-0015",
+            "suspected_crashes.json",
+            "crash_fingerprints.json",
+            "seed_0016",
+        ] {
+            std::fs::write(d.join(n), b"x").expect("write");
+        }
+        // crash×2 + leak + oom + seed = 5
+        assert_eq!(count_crash_inputs(&d), 5);
+        // 洪泛判据只认 crash/leak = 3
+        assert_eq!(count_crash_flood(&d), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]

@@ -3514,10 +3514,14 @@ fn triage_cell(out: &Path) -> String {
     if let Ok(it) = std::fs::read_dir(out.join("fuzzers")) {
         for e in it.flatten() {
             if let Ok(c) = std::fs::read_dir(e.path().join("crashes")) {
+                // 只数崩溃证据文件（与 `round_outcome.crash_inputs` 同一谓词）；
+                // 以前数目录里所有文件，把账本 JSON 也算进去（实测报出 619）。
                 crashes += c
                     .flatten()
                     .filter(|f| f.path().is_file())
-                    .filter(|f| f.file_name().to_string_lossy().strip_prefix('.').is_none())
+                    .filter(|f| {
+                        faio_core::artifact::is_crash_evidence(&f.file_name().to_string_lossy())
+                    })
                     .count();
             }
         }

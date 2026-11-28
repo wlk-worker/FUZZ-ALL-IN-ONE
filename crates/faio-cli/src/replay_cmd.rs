@@ -1266,7 +1266,9 @@ async fn build_target(
     }
     let candidates = [
         fuzz_dir
-            .join("target/x86_64-unknown-linux-gnu/release")
+            .join("target")
+            .join(faio_core::rust_target::TRIPLE)
+            .join("release")
             .join(target),
         fuzz_dir.join("target/release").join(target),
         fuzz_dir.join("target/debug").join(target),

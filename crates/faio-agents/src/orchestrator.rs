@@ -5048,13 +5048,13 @@ pub fn executor_dispatch_secs(
 ///
 /// 账本 JSON（`suspected_crashes.json`、`crash_fingerprints.json`）不是证据。
 fn count_crash_inputs(dir: &Path) -> u64 {
-    const PREFIX: [&str; 5] = ["crash-", "leak-", "oom-", "timeout-", "slow-unit-"];
+    // 口径只在 `faio_core::artifact` 定义一次（crash/leak/timeout/oom/seed）。
+    // `slow-unit-` 不是崩溃，账本 JSON 也不是证据。
     std::fs::read_dir(dir)
         .map(|it| {
             it.flatten()
                 .filter(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    PREFIX.iter().any(|p| n.starts_with(p))
+                    faio_core::artifact::is_crash_evidence(&e.file_name().to_string_lossy())
                 })
                 .count() as u64
         })
@@ -10733,10 +10733,13 @@ impl RoundDispatcher {
         // list_harnesses 返回完整路径；这里要的是 id。
         let ids = list_harness_ids(&root.join("harnesses"));
         let mut slots = serde_json::Map::new();
-        // 证据数（按唯一指纹计）与输入数（落盘 artifact 文件数）必须分开记账。
-        let mut crash_total = 0u64;
+        // **单位严格分离**（P0-4 R2）：`crash_inputs` 是输入数（精确），
+        // `evidence_fingerprints` 是证据数（重放口径）。两者不得互相回退：
+        // 没有账本时证据数写 null，而不是拿输入数顶替（那正是 619 的老错法）。
         let mut input_total = 0u64;
         let mut unique_total = 0u64;
+        let mut ledgers = 0usize;
+        let mut evidence_partial = false;
         for id in &ids {
             let source = crate::lang::find_harness_source(&root.join("harnesses"), id).is_some();
             let binary = self.ctx.toolbox.lang.binary_path(&self.ctx.src, id).is_file();
@@ -10754,9 +10757,17 @@ impl RoundDispatcher {
                 }
                 None => ("not_run".to_string(), 0, None),
             };
-            crash_total += unique.unwrap_or(inputs);
             input_total += inputs;
-            unique_total += unique.unwrap_or(0);
+            match unique {
+                Some(u) => {
+                    unique_total += u;
+                    ledgers += 1;
+                }
+                // 有输入却没账本 = 这一路的证据数不可比；整体口径降级为 partial，
+                // 不拿输入数冒充证据数。
+                None if inputs > 0 => evidence_partial = true,
+                None => {}
+            }
             let product = if !source {
                 "no_source"
             } else if !binary {
@@ -10772,12 +10783,11 @@ impl RoundDispatcher {
                     "source": source,
                     "binary": binary,
                     "campaign": campaign,
-                    // 证据数：同一指纹的 N 个输入算 1 条
-                    "crashes": unique.unwrap_or(inputs),
-                    // 输入数：实际落盘的 artifact 文件数
+                    // 输入数：落盘的崩溃证据文件数（精确）
                     "crash_inputs": inputs,
-                    // 唯一指纹数；null = 没有指纹账本（无法去重，别当 0 读）
-                    "unique_fingerprints": unique,
+                    // 证据数：唯一指纹（重放口径）；null = 没有账本，无法去重
+                    "evidence_fingerprints": unique,
+                    "evidence_status": if unique.is_some() { "replays" } else { "none" },
                     "product": product,
                 }),
             );
@@ -10789,7 +10799,7 @@ impl RoundDispatcher {
         // 轴 1：产物。有没有可交付的东西（测到了，或者至少有崩溃证据）。
         let products = if ids.is_empty() {
             "empty"
-        } else if measured > 0 || crash_total > 0 {
+        } else if measured > 0 || input_total > 0 {
             "complete"
         } else {
             "partial"
@@ -10820,11 +10830,21 @@ impl RoundDispatcher {
             "products": {
                 "status": products,
                 "measured": measured,
-                // 证据数（按唯一指纹计）
-                "crashes": crash_total,
-                // 输入数（落盘 artifact 文件数）
+                // 输入数（精确）
                 "crash_inputs": input_total,
-                "unique_fingerprints": unique_total,
+                // 证据数（唯一指纹，重放口径）；任一路缺账本则整体 null（不混单位求和）
+                "evidence_fingerprints": if evidence_partial {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(unique_total)
+                },
+                "evidence_status": if evidence_partial {
+                    "partial"
+                } else if ledgers > 0 {
+                    "replays"
+                } else {
+                    "none"
+                },
             },
             "measurement": {"status": measurement, "raw": measurement_raw},
             "progress": {"status": progress},
@@ -11804,10 +11824,17 @@ impl RoundDispatcher {
         // ---- 6) 疑似证据可见性（S4）：不再零读者 ----
         let mut suspected: Vec<serde_json::Value> = Vec::new();
         for plan in plans.iter().filter(|p| !denied.contains(&p.id)) {
-            // 账本在 fuzzer 目录，不在 artifact_root（那里只放 libFuzzer 产物）。
-            let p = match plan.artifacts.parent() {
-                Some(dir) => dir.join("suspected_crashes.json"),
-                None => plan.artifacts.join("suspected_crashes.json"),
+            // 账本在 fuzzer 目录（新位置），旧轮写在 artifact_root 里 —— 两个都认，
+            // 否则续跑旧 base 时"疑似证据"会静默消失。
+            let candidates: Vec<std::path::PathBuf> = match plan.artifacts.parent() {
+                Some(dir) => vec![
+                    dir.join("suspected_crashes.json"),
+                    plan.artifacts.join("suspected_crashes.json"),
+                ],
+                None => vec![plan.artifacts.join("suspected_crashes.json")],
+            };
+            let Some(p) = candidates.into_iter().find(|p| p.is_file()) else {
+                continue;
             };
             let Ok(text) = std::fs::read_to_string(&p) else {
                 continue;
@@ -11843,14 +11870,52 @@ impl RoundDispatcher {
             }
         }
         if !capped.is_empty() {
+            // **停链原因不能一概写"洪泛"**（P0-4 R2）：撞上限的 lane 分两类 ——
+            // `artifact_cap`（还在出现新指纹）与 `novelty_exhausted`（同一处崩溃被反复撞）。
+            // 最终原因在指纹账本的 `stop_reason` 里，按它分计数与措辞。
+            let out_root = state_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| state_dir.clone());
+            let mut exhausted = 0usize;
+            for c in &capped {
+                let body = c.get("body").and_then(|b| b.as_str()).unwrap_or("");
+                let id = body
+                    .split("\"harness\":\"")
+                    .nth(1)
+                    .and_then(|r| r.split('"').next())
+                    .unwrap_or_default();
+                let ledger = layout::fuzzer_of(&out_root, id).join("crash_fingerprints.json");
+                let novel = std::fs::read_to_string(&ledger)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| {
+                        v.get("stop_reason")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s == "novelty_exhausted")
+                    })
+                    .unwrap_or(false);
+                if novel {
+                    exhausted += 1;
+                }
+            }
+            let flood = capped.len().saturating_sub(exhausted);
             tracing::warn!(
                 lanes = capped.len(),
-                "本轮有 lane 因 artifact 洪泛被截断（详见 state/artifact_caps.json）"
+                novelty_exhausted = exhausted,
+                flood,
+                "本轮有 lane 因 artifact 上限被截断（新证据枯竭 {} / 真洪泛 {}；详见 state/artifact_caps.json）",
+                exhausted,
+                flood
             );
             let _ = std::fs::write(
                 state_dir.join("artifact_caps.json"),
-                serde_json::to_vec_pretty(&serde_json::json!({ "stopped": capped }))
-                    .unwrap_or_default(),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "stopped": capped,
+                    "novelty_exhausted": exhausted,
+                    "flood": flood,
+                }))
+                .unwrap_or_default(),
             );
         }
 

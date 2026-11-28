@@ -14,22 +14,23 @@ use std::time::Duration;
 /// 语料目录直接作为位置参数交给 `cargo fuzz coverage`：不再复制到 `fuzz/corpus/<T>`
 /// —— 那是第三套语料命名，而且 `cp -fn … || true` 会把"复制 0 个文件"变成成功。
 const COVERAGE_SCRIPT: &str = r#"set -eu
-TRIPLE=__TRIPLE__
-T=__T__
-SRC=__CORPUS__
-ROOT=__ROOT__
-FUZZ=__FUZZ__
+TRIPLE="__TRIPLE__"
+T="__T__"
+SRC="__CORPUS__"
+ROOT="__ROOT__"
+FUZZ="__FUZZ__"
 if [ ! -d "$SRC" ]; then echo "coverage: 语料目录不存在 $SRC" >&2; exit 1; fi
 cd "$FUZZ"
-cargo +nightly fuzz coverage $T "$SRC"
-PD=coverage/$T/coverage.profdata
-CV=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov
-RAW=coverage/$T/cov.raw.json
-OUT=coverage/$T/cov.json
+cargo +nightly fuzz coverage "$T" "$SRC"
+PD="coverage/$T/coverage.profdata"
+CV="$(rustc --print sysroot)/lib/rustlib/$TRIPLE/bin/llvm-cov"
+RAW="coverage/$T/cov.raw.json"
+OUT="coverage/$T/cov.json"
 # cargo fuzz coverage 自己给 cargo 传 --target-dir（<cwd>/target/<triple>/coverage），
 # 插桩产物位置与 CARGO_TARGET_DIR 无关（cargo-fuzz 0.13 project.rs::target_dir）。
-BIN=target/$TRIPLE/coverage/$TRIPLE/release/$T
-if [ ! -f "$BIN" ]; then echo "coverage: 没有插桩二进制 $BIN" >&2; exit 1; fi
+BIN="target/$TRIPLE/coverage/$TRIPLE/release/$T"
+if [ ! -f "$BIN" ] && [ -f "target/$TRIPLE/release/$T" ]; then BIN="target/$TRIPLE/release/$T"; fi
+if [ ! -f "$BIN" ]; then echo "coverage: 没有插桩二进制（$T）" >&2; exit 1; fi
 "$CV" export -format=text -instr-profile "$PD" "$BIN" > "$RAW"
 ROOT=$ROOT RAW=$RAW OUT=$OUT python3 - <<'PYEOF'
 import json, os, subprocess

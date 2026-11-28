@@ -131,6 +131,15 @@ pub struct Attribution {
     /// oracle-assert 时记录触发断言的 oracle 种类。
     #[serde(default)]
     pub oracle: Option<faio_core::OracleKind>,
+    /// 归因的**原因码**（机器可路由）：`library_frame` / `harness_frame` /
+    /// `harness_model_expected` / `no_library_frame` / `early_signal` / `flaky` /
+    /// `no_text` / `unknown`（旧数据为空串）。
+    ///
+    /// 为什么需要：`unknown` 是两种完全不同的情况——"证据不足，不知道"与"期望值可能来自
+    /// harness 自建模型，不敢下结论"。都写成一句人读的话，P1 的通道拆分与 repair 路由
+    /// 无法按类别处理。
+    #[serde(default)]
+    pub code: String,
     /// 人读的归因理由（不是机械判据）。
     #[serde(default)]
     pub reason: String,
@@ -141,6 +150,7 @@ impl Attribution {
         Self {
             kind: AttributionKind::HarnessViolation,
             oracle: None,
+            code: "harness_frame".to_string(),
             reason: reason.into(),
         }
     }
@@ -149,6 +159,7 @@ impl Attribution {
         Self {
             kind: AttributionKind::LibraryContract,
             oracle: None,
+            code: "library_frame".to_string(),
             reason: reason.into(),
         }
     }
@@ -157,6 +168,17 @@ impl Attribution {
         Self {
             kind: AttributionKind::Unknown,
             oracle: None,
+            code: "unknown".to_string(),
+            reason: reason.into(),
+        }
+    }
+
+    /// `unknown` 带原因码：证据不足也要能按类别路由。
+    pub fn unknown_code(code: &str, reason: impl Into<String>) -> Self {
+        Self {
+            kind: AttributionKind::Unknown,
+            oracle: None,
+            code: code.to_string(),
             reason: reason.into(),
         }
     }
@@ -347,6 +369,7 @@ pub fn triage_with(
                 mechanical.attribution = Attribution {
                     kind: AttributionKind::LibraryContract,
                     oracle: None,
+                    code: "library_frame".to_string(),
                     reason: format!(
                         "UBSan 报告位置 {anchor} 落在被测库内，且不是 harness 文件"
                     ),
@@ -389,6 +412,7 @@ pub fn triage_with(
     mechanical.hint = "按 ASan 报告的类型修边界检查；先用最小化输入确认能稳定复现".to_string();
     mechanical.attribution = Attribution {
         kind: AttributionKind::LibraryContract,
+        code: "library_frame".to_string(),
         reason: format!("sanitizer 硬证据：{}", fault.class),
         ..Attribution::default()
     };
@@ -862,11 +886,27 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     //    `pop_at` 是 drain/shift 语义，harness 拿 `Vec::swap_remove` 当期望值，
     //    却被判成 library-contract（假阳性）。没有库侧帧就只到 suspected。
     if let Some(failure) = detect_oracle_failure(ev) {
+        // **机械判决优先**（2026-11-28 复评 B5）：ContractPanic / harness 源码行已经被
+        // 机械判定成 harness 违约时，oracle 启发式不能把它降级成 unknown —— 那会让
+        // "该重写 harness"和"该上报库"两个动作失去判据。
+        if t.verdict == Verdict::HarnessError {
+            return Attribution {
+                kind: AttributionKind::HarnessViolation,
+                oracle: Some(failure.kind),
+                code: "harness_frame".to_string(),
+                reason: format!(
+                    "oracle 断言失败（{}）但机械判定已是 harness 违约（锚点 {}）",
+                    oracle::kind_name(failure.kind),
+                    t.anchor
+                ),
+            };
+        }
         let locations = panic_locations(ev);
         if !locations.iter().any(|loc| !is_harness_path(loc)) {
             return Attribution {
                 kind: AttributionKind::Unknown,
                 oracle: Some(failure.kind),
+                code: "harness_model_expected".to_string(),
                 reason: format!(
                     "oracle 断言失败（{}）但失败帧在 harness（{}）：期望值可能来自 harness 自建模型，缺库侧证据，进 suspected",
                     oracle::kind_name(failure.kind),
@@ -877,6 +917,7 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
         return Attribution {
             kind: AttributionKind::LibraryContract,
             oracle: Some(failure.kind),
+            code: "library_frame".to_string(),
             reason: format!(
                 "oracle 断言失败（{}）：{}",
                 oracle::kind_name(failure.kind),
@@ -916,9 +957,10 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     if message.trim().is_empty() && locations.is_empty() {
         let exit = ev.replays.first().map(|r| r.exit_code).unwrap_or(0);
         if exit < 0 || exit >= 128 {
-            return Attribution::unknown(format!(
-                "被信号打断（exit={exit}）但没有可定位的原文：证据不足，进 suspected"
-            ));
+            return Attribution::unknown_code(
+                "early_signal",
+                format!("被信号打断（exit={exit}）但没有可定位的原文：证据不足，进 suspected"),
+            );
         }
         return Attribution::harness_violation("没有 panic 原文/栈（early crash），视为 harness 侧问题");
     }
@@ -928,7 +970,7 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     }
     // 5) Flaky：语义不定，保持 Unknown。
     if t.verdict == Verdict::Flaky {
-        return Attribution::unknown("非确定性崩溃，语义归因待定");
+        return Attribution::unknown_code("flaky", "非确定性崩溃，语义归因待定");
     }
     // 6) 库帧 panic：文档没有 # Panics => 库契约候选。
     if let Some(loc) = locations.first() {
@@ -953,11 +995,12 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     // 7) 机械判了 candidate/library-bug，但一个库帧都解析不出来：位置证据不足。
     //    以前这里直接判 library-contract —— 那等于"没有库内证据也算库的缺陷"。
     if matches!(t.verdict, Verdict::Candidate | Verdict::LibraryBug) {
-        return Attribution::unknown(
+        return Attribution::unknown_code(
+            "no_library_frame",
             "机械判定为疑似库缺陷，但没有任何可解析的库帧：位置证据不足，进 suspected",
         );
     }
-    Attribution::unknown("证据不足，无法做语义归因")
+    Attribution::unknown_code("no_text", "证据不足，无法做语义归因")
 }
 
 /// 从重放日志里取**第一个用户帧**的 `文件:行`。
