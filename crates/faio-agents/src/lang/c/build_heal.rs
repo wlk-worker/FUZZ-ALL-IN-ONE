@@ -1772,8 +1772,8 @@ mod tests {
     #[test]
     fn every_link_site_repairs_dangling_symlinks() {
         let root = env!("CARGO_MANIFEST_DIR");
-        let c_tool = std::fs::read_to_string(format!("{root}/src/c_tool.rs")).expect("c_tool.rs");
-        let cov = std::fs::read_to_string(format!("{root}/../faio-cli/src/coverage_c.rs"))
+        let c_tool = std::fs::read_to_string(format!("{root}/src/lang/c/tool.rs")).expect("c_tool.rs");
+        let cov = std::fs::read_to_string(format!("{root}/../faio-cli/src/lang/c/coverage.rs"))
             .expect("coverage_c.rs");
         // 链接点的两种形态：harness 走 `.link_args()`，覆盖率走 `complete_link_flags(`
         let sites =

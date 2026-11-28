@@ -202,7 +202,7 @@ pub fn oracle_enabled() -> bool {
 
 /// `ffz_oracle.h` 的位置（与 guard/mirror 同一套候选路径）。
 pub fn oracle_header_source() -> Option<std::path::PathBuf> {
-    materialize_embedded("ffz_oracle.h", include_str!("../../faio-exec/src/ffz_oracle.h"))
+    materialize_embedded("ffz_oracle.h", include_str!("../../../../faio-exec/src/lang/c/ffz_oracle.h"))
 }
 
 /// `guard page` 输入包装是否启用（默认启用，`FAIO_GUARD_INPUT=0` 关闭）。
@@ -216,7 +216,7 @@ pub fn guard_input_enabled() -> bool {
 
 /// `ffz_guard.c` 的位置（与 `ffz_mirror.c` 同一套候选路径）。
 pub fn guard_runtime_source() -> Option<std::path::PathBuf> {
-    materialize_embedded("ffz_guard.c", include_str!("../../faio-exec/src/ffz_guard.c"))
+    materialize_embedded("ffz_guard.c", include_str!("../../../../faio-exec/src/lang/c/ffz_guard.c"))
 }
 
 /// 共享内存镜像运行时的 C 源文件位置。
@@ -224,7 +224,7 @@ pub fn guard_runtime_source() -> Option<std::path::PathBuf> {
 /// 依次找：仓库内 `crates/faio-exec/src/ffz_mirror.c`、可执行文件同目录旁、`/usr/share/fuzz-all-in-one/`。
 /// 找不到返回 `None`，镜像机制静默不启用（不能因为可选机制让 harness 编不过）。
 pub fn mirror_runtime_source() -> Option<std::path::PathBuf> {
-    materialize_embedded("ffz_mirror.c", include_str!("../../faio-exec/src/ffz_mirror.c"))
+    materialize_embedded("ffz_mirror.c", include_str!("../../../../faio-exec/src/lang/c/ffz_mirror.c"))
 }
 
 /// 把内嵌的 C 运行时物化到进程级临时目录（内容不变就不重写）。

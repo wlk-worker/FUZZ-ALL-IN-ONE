@@ -1,3 +1,15 @@
+//! 语言实现目录。
+//!
+//! 文件通过 `lib.rs` 的 `#[path]` 挂载，**模块名保持不变**（`crate::c_tool` 仍可用），
+//! 所以搬目录不会牵动全仓 `use` 路径；`c/` 与 `rust/` 本身不是 Rust 模块。
+//!
+//! - `c/`：`c_lang`(lang.rs) / `c_tool`(tool.rs) / `c_crash`(crash.rs) /
+//!   `archive_gate` / `link_gate` / `link_resolve` / `build_heal`
+//! - `rust/`：`tool_rust`(tool.rs) / `rust_gate`(gate.rs) / `render` /
+//!   `render_profile` / `panic_table`
+//!
+//! 共用层（编排/契约/判定/提示词）留在 `src/` 顶层：`gate`(准入咽喉)、`prompt`、
+//! `evolve`、`orchestrator`、`triage`、`findings`、`api_surface`(两语言都抽)。
 //! 语言专用的工具工厂（`faio campaign` 路径的第二个接缝）。
 //!
 //! # 为什么只留这一个东西

@@ -21,12 +21,14 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+#[path = "lang/rust/adapter.rs"]
 mod adapter;
 mod autoprofile;
 mod campaign_cmd;
 mod language;
 mod campaign_driver;
 mod campaign_runner;
+#[path = "lang/c/coverage.rs"]
 mod coverage_c;
 mod coverage_cmd;
 mod findings_cmd;
@@ -39,7 +41,9 @@ mod repair_runner;
 mod replay_cmd;
 mod triage_cmd;
 mod guidance_prompt;
+#[path = "lang/rust/generator.rs"]
 mod generator;
+#[path = "lang/rust/llm_generator.rs"]
 mod llm_generator;
 mod runner;
 mod sink;

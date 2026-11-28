@@ -271,7 +271,7 @@ mod tests {
         let cov = root
             .parent()
             .unwrap()
-            .join("faio-cli/src/coverage_c.rs");
+            .join("faio-cli/src/lang/c/coverage.rs");
         let src = std::fs::read_to_string(&cov).expect("读 coverage_c.rs");
         // 不允许出现裸的 link_flags.join(" ") —— 那会丢掉 rpath
         assert!(

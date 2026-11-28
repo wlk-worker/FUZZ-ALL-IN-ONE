@@ -34,7 +34,9 @@ pub mod unsafe_cov;
 pub mod analyzer;
 pub mod ownership;
 pub mod gaps;
+#[path = "lang/c/lcov.rs"]
 pub mod lcov;
+#[path = "lang/rust/llvmcov.rs"]
 pub mod llvmcov;
 pub mod profile;
 pub mod scope;

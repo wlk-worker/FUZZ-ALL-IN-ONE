@@ -5,6 +5,7 @@
 
 pub mod artifact;
 pub mod blocker;
+#[path = "lang/c/build.rs"]
 pub mod build;
 pub mod budget;
 pub mod fork_plan;
@@ -26,6 +27,7 @@ pub mod outcome;
 pub mod policy;
 pub mod process_name;
 pub mod profile;
+#[path = "lang/rust/target.rs"]
 pub mod rust_target;
 pub mod signals;
 pub mod sp;
