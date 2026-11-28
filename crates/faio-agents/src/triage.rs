@@ -887,6 +887,28 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     //    却被判成 library-contract（假阳性）。没有库侧帧就只到 suspected。
     if let Some(failure) = detect_oracle_failure(ev) {
         let marker_only = failure.marker_only;
+        // **收紧自声明通道**（2026-11-28 复核 agent-136）：`ORACLE:` 前缀是 LLM 自己写进
+        // 断言消息的，任意断言都能带；而 `oracle-assert` 在 `HARD_EVIDENCE_KINDS` 白名单里，
+        // 于是一条"模型认为这该成立"的断言可以冒充结构化硬证据。要求 harness 源码里
+        // 有 `ORACLE-SOURCE:` 出处（库文档/测试），否则只到 suspected。
+        let has_source = ev
+            .harness_src
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.contains("ORACLE-SOURCE:"))
+            .unwrap_or(false);
+        if !marker_only && !has_source {
+            return Attribution {
+                kind: AttributionKind::Unknown,
+                oracle: None,
+                code: "oracle_no_source".to_string(),
+                reason: format!(
+                    "oracle 断言失败（{}）但 harness 里没有 `ORACLE-SOURCE:` 出处：\
+                     期望值是模型自声明，不能升格成硬证据，进 suspected",
+                    oracle::kind_name(failure.kind)
+                ),
+            };
+        }
         // **机械判决优先**（2026-11-28 复评 B5）：ContractPanic / harness 源码行已经被
         // 机械判定成 harness 违约时，oracle 启发式不能把它降级成 unknown —— 那会让
         // "该重写 harness"和"该上报库"两个动作失去判据。
@@ -2015,12 +2037,49 @@ mod tests {
             "harness 帧的 oracle 断言不能判 library-contract：{}",
             t.attribution.reason
         );
-        assert_eq!(
-            t.attribution.oracle,
-            Some(faio_core::OracleKind::Invariant),
-            "oracle 种类必须保留"
-        );
-        assert!(t.attribution.reason.contains("harness"), "{}", t.attribution.reason);
+        // 没有 `ORACLE-SOURCE:` 出处 → 自声明，连 oracle 字段都不盖章
+        assert_eq!(t.attribution.code, "oracle_no_source", "{}", t.attribution.reason);
+        assert_eq!(t.attribution.oracle, None);
+    }
+
+    /// 有 `ORACLE-SOURCE:` 出处、但失败帧仍在 harness → 归因 harness_model_expected，
+    /// oracle 种类保留（可供人工复核），但不进库契约。
+    #[test]
+    fn oracle_with_source_but_harness_frame_is_model_expected() {
+        let d = std::env::temp_dir().join(format!("faio-oracle-src-{}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("tmp");
+        let hsrc = d.join("harness_0004.rs");
+        std::fs::write(
+            &hsrc,
+            "// ORACLE:Invariant: len <= capacity\n// ORACLE-SOURCE: arrayvec docs, `len <= capacity`\n",
+        )
+        .expect("write");
+        let e = CrashEvidence {
+            harness_id: "0004".to_string(),
+            artifact: PathBuf::from("/tmp/crash-src"),
+            binary: PathBuf::from("/tmp/harness_0004"),
+            panic_at: Some("fuzz_targets/harness_0004.rs:150:17".to_string()),
+            replays: (0..3)
+                .map(|_| Replay {
+                    exit_code: 77,
+                    stack_top: Some(
+                        "thread '<unnamed>' panicked at fuzz_targets/harness_0004.rs:150:17:"
+                            .to_string(),
+                    ),
+                    message: Some(
+                        "assertion `left == right` failed: ORACLE:Invariant: len <= capacity"
+                            .to_string(),
+                    ),
+                    raw_stderr: None,
+                })
+                .collect(),
+            table_sha: "deadbeef".to_string(),
+            crate_src: None,
+            harness_src: Some(hsrc),
+        };
+        let t = triage(&e, &table()).expect("triage");
+        assert_eq!(t.attribution.code, "harness_model_expected", "{}", t.attribution.reason);
+        assert_eq!(t.attribution.oracle, Some(faio_core::OracleKind::Invariant));
     }
 
     /// 机械判了 candidate，但 ASan 报告里一个可解析帧都没有 → 证据不足，只能 suspected。
@@ -2443,13 +2502,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// `ORACLE:` 前缀是模型自声明：没有 `ORACLE-SOURCE:` 出处时**不能**升格成库契约，
+    /// 即使失败帧落在库行（2026-11-28 复核 agent-136：它在 `HARD_EVIDENCE_KINDS` 白名单里）。
     #[test]
-    fn attribution_oracle_assert_is_library_contract_with_kind() {
+    fn attribution_oracle_without_source_is_unknown() {
         let e = attribution_evidence(
             Some("/w/src/lib.rs:10:5"),
             crate::oracle::canonical_message(faio_core::OracleKind::Invariant),
             [77, 77, 77],
         );
+        let t = triage(&e, &PanicTable::default()).expect("triage");
+        assert_eq!(t.attribution.kind, AttributionKind::Unknown, "{t:?}");
+        assert_eq!(t.attribution.oracle, None, "自声明不盖章");
+        assert_eq!(t.attribution.code, "oracle_no_source", "{t:?}");
+    }
+
+    /// 有 `ORACLE-SOURCE:` 出处、且失败帧在库行 → 仍是库契约（收紧不等于删通道）。
+    #[test]
+    fn attribution_oracle_with_source_and_library_frame_is_library_contract() {
+        let d = std::env::temp_dir().join(format!("ff-oracle-src2-{}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("dir");
+        let hsrc = d.join("harness_0001.rs");
+        std::fs::write(&hsrc, "// ORACLE-SOURCE: docs: len <= capacity\n").expect("write");
+        let mut e = attribution_evidence(
+            Some("/w/src/lib.rs:10:5"),
+            crate::oracle::canonical_message(faio_core::OracleKind::Invariant),
+            [77, 77, 77],
+        );
+        e.harness_src = Some(hsrc);
         let t = triage(&e, &PanicTable::default()).expect("triage");
         assert_eq!(
             t.attribution.kind,
@@ -2457,7 +2537,6 @@ mod tests {
             "{t:?}"
         );
         assert_eq!(t.attribution.oracle, Some(faio_core::OracleKind::Invariant));
-        assert!(t.attribution.reason.contains("oracle"), "{t:?}");
     }
 
     #[test]
