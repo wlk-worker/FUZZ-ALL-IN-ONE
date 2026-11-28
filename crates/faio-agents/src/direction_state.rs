@@ -294,8 +294,15 @@ impl DirectionLedger {
             FuzzState::Dry => DirectionStatus::Dry,
             FuzzState::BudgetSpent => DirectionStatus::BudgetSpent,
             FuzzState::Interrupted => DirectionStatus::Interrupted,
-            // 不知道就不改（已消费的保持消费；在跑的保持 leased）
-            FuzzState::Unknown => e.status(),
+            // 不知道就不覆盖已知状态（Dry/GateRejected/BudgetSpent 都保留）；
+            // **但必须释放租约**：`Leased` 是死状态 —— `lease()` 拒绝它、
+            // `available()` 排除它、`register()` 也不会重置 —— 留在 `Leased` 的方向
+            // 从此既不会再被投放，也不叫已消费（2026-11-28 复核 B：
+            // `novelty_exhausted → Unknown` 就是这样把方向永久卡住的）。
+            FuzzState::Unknown => match e.status() {
+                DirectionStatus::Leased => DirectionStatus::Pooled,
+                other => other,
+            },
         });
     }
 
@@ -437,6 +444,46 @@ mod tests {
         assert_eq!(back.rows["fp_dry"].status(), DirectionStatus::Dry);
         assert_eq!(back.rows["fp_budget"].status(), DirectionStatus::BudgetSpent);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Unknown` 必须把租约放回池子：否则方向永久停在 `Leased`（不可领、也不叫已消费）。
+    #[test]
+    fn settle_unknown_releases_lease_instead_of_parking_it() {
+        let mut l = DirectionLedger::default();
+        l.register("fp", "dir");
+        assert!(l.lease("fp"));
+        assert_eq!(l.rows["fp"].status(), DirectionStatus::Leased);
+        assert!(!l.available().contains(&"fp".to_string()), "租出中不可再领");
+
+        // novelty_exhausted / 旧数据 / 测不到 → Unknown
+        l.settle_fuzz("fp", FuzzState::Unknown, 1, 10, 0, None, None, None, 10);
+        assert_eq!(
+            l.rows["fp"].status(),
+            DirectionStatus::Pooled,
+            "Unknown 必须释放租约，不能留在 Leased"
+        );
+        assert!(
+            l.available().contains(&"fp".to_string()),
+            "释放后应回到可领池"
+        );
+
+        // 已消费的状态不许被 Unknown 复活
+        l.settle_fuzz("fp", FuzzState::Dry, 4, 10, 5, None, None, None, 10);
+        l.settle_fuzz("fp", FuzzState::Unknown, 1, 0, 0, None, None, None, 0);
+        assert_eq!(l.rows["fp"].status(), DirectionStatus::Dry);
+    }
+
+    /// 租约是"同一方向不许同时派给两个槽"的唯一拦截点：第二次必须失败。
+    #[test]
+    fn lease_refuses_a_second_holder() {
+        let mut l = DirectionLedger::default();
+        l.register("fp", "dir");
+        assert!(l.lease("fp"), "第一次领走");
+        assert!(!l.lease("fp"), "已在别人手里，不能再领");
+        assert!(!l.available().contains(&"fp".to_string()));
+        // 结算成 Unknown 之后可以再领
+        l.settle_fuzz("fp", FuzzState::Unknown, 1, 1, 0, None, None, None, 1);
+        assert!(l.lease("fp"), "释放后可以再领");
     }
 
     #[test]

@@ -12121,7 +12121,20 @@ impl RoundDispatcher {
             let Some(d) = s.direction.as_ref() else { continue };
             let id = format!("{:04}", base + s.slot);
             ledger.register(&d.fingerprint, &d.label());
-            ledger.lease(&d.fingerprint);
+            // **不许吞返回值**：这里是"同一方向不许同时派给两个槽"的唯一拦截点。
+            // 失败意味着该方向已被别的槽占用（或已消费）——至少要留痕，不能静默重复劳动。
+            if !ledger.lease(&d.fingerprint) {
+                tracing::warn!(
+                    slot = s.slot,
+                    fingerprint = %d.fingerprint,
+                    status = %ledger
+                        .rows
+                        .get(&d.fingerprint)
+                        .map(|r| r.status().label())
+                        .unwrap_or("-"),
+                    "方向领走失败：已被占用或已消费（本槽与它重复劳动）"
+                );
+            }
             let pick = DirPick {
                 id,
                 slot: s.slot,
@@ -12178,7 +12191,15 @@ impl RoundDispatcher {
         };
         if let Some(i) = avail(&entries, &ledger) {
             let mut p = entries[i].clone();
-            ledger.lease(&p.fingerprint);
+            // `avail()` 已经过滤过同一谓词；这里再失败说明状态在两步之间变了
+            // （并发/重复登记）——**不派发**，否则同一方向会被两个槽同时跑。
+            if !ledger.lease(&p.fingerprint) {
+                tracing::warn!(
+                    fingerprint = %p.fingerprint,
+                    "方向领走失败（与 avail 判定不一致），本轮不派发这个方向"
+                );
+                return None;
+            }
             let _ = ledger.save();
             p.id = String::new();
             p.slot = 0;
@@ -12234,7 +12255,13 @@ impl RoundDispatcher {
         write_dir_plan_file(root, &entries);
         let i = avail(&entries, &ledger)?;
         let mut p = entries[i].clone();
-        ledger.lease(&p.fingerprint);
+        if !ledger.lease(&p.fingerprint) {
+            tracing::warn!(
+                fingerprint = %p.fingerprint,
+                "方向领走失败（与 avail 判定不一致），本轮不派发这个方向"
+            );
+            return None;
+        }
         let _ = ledger.save();
         p.id = String::new();
         p.slot = 0;
