@@ -11883,7 +11883,15 @@ impl RoundDispatcher {
             .filter(|(_, p)| !denied.contains(&p.id))
             .map(|(i, plan)| {
                 let mut sp = plan.clone();
-                sp.duration_secs = (budget.sp_secs / u64::from(slices)).max(1);
+                // **可用路数 < 计划路数时，把预算还给活着的 lane**（2026-11-28 审计 #13）：
+                // 原来每路恒定 `sp_secs/slices`，于是"只编出 2 个可用 harness"时，
+                // 另外 2 路的墙钟直接蒸发；难写 crate 上有效 fuzz 时间被稀释。
+                // 现在按 `sp_secs × sp_count / live` 重算，总预算不变。
+                let total_lane_secs = budget
+                    .sp_secs
+                    .saturating_mul(u64::from(budget.sp_count.max(1)));
+                let per_lane_secs = (total_lane_secs / u64::from(live.max(1))).max(1);
+                sp.duration_secs = (per_lane_secs / u64::from(slices)).max(1);
                 sp.slices = slices;
                 sp.independent_corpus = true;
                 sp.identity = identity.get(&plan.id).cloned().unwrap_or_default();

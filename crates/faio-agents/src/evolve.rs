@@ -974,11 +974,47 @@ pub fn is_subsequence(needle: &[String], hay: &[String]) -> bool {
 ///
 /// 比 `call_seq` 更强：改 `STEPS`、改 `take`、改循环条件都不会改变调用序列，
 /// 但会改变输入映射。这里按**原始行**做子序列检查：允许插入，不允许改/删/重排。
+/// 取 `STEPS` 常量（`#define STEPS 12` / `const STEPS: usize = 12`）。
+fn steps_bound(src: &str) -> Option<u64> {
+    for line in src.lines() {
+        let l = line.trim();
+        let rest = if let Some(r) = l.strip_prefix("#define STEPS ") {
+            Some(r)
+        } else if let Some(r) = l.split_once("STEPS") {
+            // `const STEPS: usize = 12;` / `let steps = 12;`
+            r.1.split('=').nth(1)
+        } else {
+            None
+        };
+        if let Some(r) = rest {
+            let num: String = r
+                .trim()
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = num.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 pub fn elite_lines_preserved(elite: &str, candidate: &str) -> bool {
+    // **允许把序列长度调大**（2026-11-28 审计）：`STEPS` 被精英行检查一起锁死，
+    // 于是每次追加都只跑同样 12 步，序列长度空间恒定；而 Rust 容器危险态
+    // （push 到 cap 再 insert、drain 中途插入）往往需要更长序列。
+    // 规则：只允许**增大**，减小仍判违约。
+    if let (Some(e), Some(c)) = (steps_bound(elite), steps_bound(candidate)) {
+        if c < e {
+            return false;
+        }
+    }
     let cand: Vec<&str> = candidate.lines().collect();
     let mut j = 0usize;
     for line in elite.lines() {
-        if line.trim().is_empty() {
+        if line.trim().is_empty() || steps_bound(line).is_some() {
             continue;
         }
         while j < cand.len() && cand[j] != line {
@@ -2050,6 +2086,16 @@ pub fn lineage_line(
                 None => println!("{site}\n    => (未抽到)"),
             }
         }
+    }
+
+    /// 2026-11-28 审计：`STEPS` **只允许增大**（原来被精英行检查锁死）。
+    #[test]
+    fn elite_lines_allows_larger_steps_but_rejects_smaller() {
+        let elite = "#define STEPS 12\nstatic void deepen_a(void) { }\n";
+        let bigger = "#define STEPS 20\nstatic void deepen_a(void) { }\n";
+        let smaller = "#define STEPS 6\nstatic void deepen_a(void) { }\n";
+        assert!(elite_lines_preserved(elite, bigger), "增大 STEPS 必须放行");
+        assert!(!elite_lines_preserved(elite, smaller), "减小 STEPS 必须拒绝");
     }
 
     #[test]
