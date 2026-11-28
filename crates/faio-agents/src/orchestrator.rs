@@ -1894,7 +1894,13 @@ pub fn module_path_hit(file: &std::path::Path, module: &str) -> bool {
             x => norm.push(x),
         }
     }
-    norm.len() >= want.len() && norm[norm.len() - want.len()..] == want[..]
+    // 注意：`want` 是**目录**，而 `norm` 末段是文件名 —— 必须去掉文件再比，
+    // 否则 `/w/openssl/crypto/asn1/a_object.c` 与 `crypto/asn1` 永远不相等
+    // （2026-11-28 首次实装时踩到：`target_resolvable` 对所有模块都判 false）。
+    let dir_len = norm.len().saturating_sub(1);
+    let dir = &norm[..dir_len];
+    (dir.len() >= want.len() && dir[dir.len() - want.len()..] == want[..])
+        || s.contains(&format!("/{}/", want.join("/")))
 }
 
 fn api_impl_files(
@@ -1954,6 +1960,44 @@ fn collect_impl_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>
 /// 组装 `decide_explore` 的输入：
 ///   slots      ← 池内每个 harness 的覆盖/模块/上轮边际增量
 ///   uncovered  ← 上一轮覆盖报告里"0 覆盖"的模块，按大小降序
+/// 模块键的词法规整：折叠 `.`/`..`、去掉前导 `src/`、去掉重复斜杠。
+///
+/// 2026-11-28 openssl 实测：探索靶点被写成 `build/obj/../../crypto/x509`，
+/// 这种键既写进了 prompt，也让 `module_path_hit` 逻辑上不可能命中 →
+/// 槽先花完 spawn+编译钱，再被判 `explore_miss_target` 剔除。
+pub fn normalize_module_key(m: &str) -> String {
+    let trimmed = m.trim().trim_start_matches("./");
+    let mut out: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    let joined = out.join("/");
+    joined.strip_prefix("src/").unwrap_or(&joined).to_string()
+}
+
+/// 靶点是否**可解析**：归一后非空，且至少有一个可调用 API 的实现文件落在该模块里。
+///
+/// 只归一不够——`apis=0 direct=0` 的模块（实测 `build/obj/../../crypto/x509`）
+/// 从一出生就打不到，必须在建槽前拒掉，而不是 spawn 完再判。
+pub fn target_resolvable(
+    module: &str,
+    impl_files: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> bool {
+    let norm = normalize_module_key(module);
+    if norm.is_empty() {
+        return false;
+    }
+    impl_files
+        .values()
+        .any(|f| module_path_hit(f, &norm))
+}
+
 fn explore_slots_and_uncovered(
     base: &std::path::Path,
     round: u32,
@@ -7171,20 +7215,24 @@ impl RoundDispatcher {
                         api_impl_files(&self.ctx.src, &names)
                     })
                     .unwrap_or_default();
-                let filtered: Vec<(String, u64)> = unc
+                // **归一 + 可解析**（2026-11-28）：旧代码在过滤为空时退回原始 `unc`，
+                // 于是 `build/obj/../../crypto/x509` 这种"没人能解析"的键也能当靶点，
+                // spawn 完才发现打不到（且 prompt 里写的是脏路径）。
+                let mut filtered: Vec<(String, u64)> = unc
                     .iter()
-                    .filter(|(m, _)| {
-                        impls
-                            .values()
-                            .any(|f| module_path_hit(f, m))
-                    })
-                    .cloned()
+                    .map(|(m, n)| (normalize_module_key(m), *n))
+                    .filter(|(m, _)| target_resolvable(m, &impls))
                     .collect();
+                filtered.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                filtered.dedup_by(|a, b| a.0 == b.0);
                 if filtered.is_empty() {
-                    unc.clone() // 一个都够不着时退回原始列表（别让探索槽消失）
-                } else {
-                    filtered
+                    tracing::warn!(
+                        candidates = unc.len(),
+                        "探索靶点：没有一个模块能解析出可调用 API，本轮不建探索槽\
+                         （宁可少一路，也不产出一个注定 explore_miss_target 的槽）"
+                    );
                 }
+                filtered
             };
             // **必须把过滤后的 reachable 传进去**：decide_explore 内部所有分支都用
             // uncovered[0] 当靶点，传原始 unc 会让"够得着"过滤在主路径上变成死代码
@@ -18704,10 +18752,10 @@ pub fn linkable_header_names(
 }
 
     #[test]
-
     /// `API_PROBE=1 cargo test -p faio-agents probe_real_api_surface -- --ignored --nocapture`
     #[test]
     #[ignore]
+
     fn probe_real_api_surface() {
         if std::env::var("API_PROBE").is_err() {
             return;
@@ -19571,5 +19619,30 @@ mod r2_review_tests {
         assert!(back[1].id.is_empty());
         assert_eq!(back[1].fingerprint, "fp-b");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod explore_target_tests {
+    use super::*;
+
+    /// 2026-11-28 openssl 实测：探索靶点曾被写成 `build/obj/../../crypto/x509`
+    /// （写入 prompt、且逻辑上不可能命中），spawn 完才发现打不到。
+    #[test]
+    fn explore_target_is_normalized_and_must_resolve() {
+        assert_eq!(
+            normalize_module_key("build/obj/../../crypto/x509"),
+            "crypto/x509"
+        );
+        assert_eq!(normalize_module_key("./src/crypto/asn1"), "crypto/asn1");
+
+        let mut impls = std::collections::BTreeMap::new();
+        impls.insert(
+            "ASN1_get_object".to_string(),
+            std::path::PathBuf::from("/w/openssl/crypto/asn1/a_object.c"),
+        );
+        assert!(target_resolvable("build/obj/../../crypto/asn1", &impls));
+        assert!(!target_resolvable("build/obj/../../crypto/x509", &impls));
+        assert!(!target_resolvable("", &impls));
     }
 }
