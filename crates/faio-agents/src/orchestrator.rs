@@ -1869,7 +1869,32 @@ pub fn module_path_hit(file: &std::path::Path, module: &str) -> bool {
             .map(|d| d.ends_with("src"))
             .unwrap_or(false);
     }
-    s.contains(&format!("/{module}/")) || s.ends_with(&format!("/{module}"))
+    // **尾部段比较**（2026-11-28）：`..`/`src/` 前缀差异不该让命中失效；
+    // 但不能放宽成子串（`contains("graph")` 会误中 `digraph.c`）。
+    let want: Vec<&str> = module
+        .trim_start_matches("src/")
+        .split('/')
+        .filter(|x| !x.is_empty() && *x != ".." && *x != ".")
+        .collect();
+    if want.is_empty() {
+        return false;
+    }
+    let have: Vec<&str> = s.split('/').filter(|x| !x.is_empty()).collect();
+    if want.len() > have.len() {
+        return false;
+    }
+    // 允许目标路径里夹 `build/obj/../..` 这类段：先词法规整再比尾部
+    let mut norm: Vec<&str> = Vec::new();
+    for seg in have {
+        match seg {
+            "." => {}
+            ".." => {
+                norm.pop();
+            }
+            x => norm.push(x),
+        }
+    }
+    norm.len() >= want.len() && norm[norm.len() - want.len()..] == want[..]
 }
 
 fn api_impl_files(
@@ -12999,6 +13024,17 @@ impl RoundDispatcher {
         // 结构性剔除（槽间复制 / 同质 / 探索槽没打到目标）跨 wave 保持：
         // 这些不是"内容错"，再派一次也只会更重复，不能每一波都重新参与准入。
         let hard_dropped = sweep.dropped.clone();
+        // 结构性剔除直接**停槽**（双保险，不依赖 judge 字符串）：`is_stopped` 会阻断
+        // 后续 wave 的重派（2026-11-28 openssl r2：同一槽被重派 43 次）。
+        if !hard_dropped.is_empty() {
+            // 用与重试循环同一个入口（`RetryBook::load`），避免第二份内存副本
+            // 与磁盘状态分叉；`is_stopped` 在 `rejects.retain` 处阻断重派。
+            let mut book = crate::revision::RetryBook::load(self.ctx.env.root());
+            for id in &hard_dropped {
+                book.stop(id);
+            }
+            let _ = book.save();
+        }
         let mut admitted: Vec<(String, String)> = Vec::new();
         // 已通过 smoke 的槽（跨 wave 累积）：重试波只补测新准入的槽。
         let mut smoke_passed: std::collections::BTreeSet<String> =

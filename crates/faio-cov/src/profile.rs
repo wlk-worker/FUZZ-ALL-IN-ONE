@@ -452,11 +452,36 @@ impl TapSort for Vec<LevelEntry> {
     }
 }
 
+/// 词法规整：折叠 `.` 与 `..`，不碰文件系统。
+///
+/// 为什么（2026-11-28 openssl 实测）：build.sh 用相对对象路径编译，lcov 的 `SF:` 是
+/// `build/obj/../../crypto/x509/x509_vfy.c`；`module_of` 原样返回这段做模块键，
+/// 于是 `module_path_hit` 拿 `..` 去匹配绝对路径**逻辑上不可能命中** →
+/// 探索槽先花完编译+覆盖率钱，再被判"未打到目标模块"剔除。
+fn normalize_rel(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
 /// `.../src/arrayvec/foo.rs` → `arrayvec`；`.../src/lib.rs` → `(root)`。
+///
+/// 键的形态**只有一种**：`src/` 之后的相对目录（无 `src/` 时用相对仓根）。
+/// 之前 `orchestrator::explore_slots_and_uncovered` 用 `src/<rel>`、这里返回 `<rel>`，
+/// 两套约定导致哪怕没有 `..` 也永远对不上（`resolved=26` 却 0 命中）。
 fn module_of(file: &str) -> String {
-    let after_src = match file.find("/src/") {
-        Some(i) => &file[i + 5..],
-        None => file,
+    let normalized = normalize_rel(file);
+    let after_src = match normalized.find("src/") {
+        Some(i) => &normalized[i + 4..],
+        None => normalized.as_str(),
     };
     match after_src.rfind('/') {
         Some(i) => after_src[..i].to_string(),
@@ -1505,5 +1530,22 @@ SF:/usr/include/x.h\nFN:1,g\nBRDA:1,0,0,1\nend_of_record\n";
         assert_eq!((b.true_count, b.false_count), (0, 0));
         assert_eq!(b.count, 0);
         assert!(b.has_untaken_direction());
+    }
+}
+
+#[cfg(test)]
+mod module_key_tests {
+    use super::*;
+
+    /// 2026-11-28 openssl 实测：相对对象路径会让 `.`/`..` 进模块键，
+    /// 使 `module_path_hit` 逻辑上不可能命中。
+    #[test]
+    fn module_of_normalizes_dotdot_paths() {
+        assert_eq!(
+            module_of("build/obj/../../crypto/x509/x509_vfy.c"),
+            "crypto/x509"
+        );
+        assert_eq!(module_of("/w/openssl/src/crypto/asn1/a_int.c"), "crypto/asn1");
+        assert_eq!(module_of("/w/x/src/lib.rs"), "(root)");
     }
 }

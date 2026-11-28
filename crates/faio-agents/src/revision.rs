@@ -36,10 +36,16 @@ impl RejectEvidence {
     /// 其余（编译 / smoke / 契约 / op_dropped / elite_lines / fabricated）都是
     /// 机械可修的，按用户流程重试。
     pub fn retryable(&self) -> bool {
+        // **`gate:dropped_` 必须终态**（2026-11-28 openssl r2 实测）：`gate.admit_all`
+        // 把 `sweep.dropped` 里的槽统一写成 `quarantined("dropped_repair_failures")`，
+        // 而这个 judge 原来可重试 → 同一槽被重派 43 次（每 2–3 分钟一次）。
+        // 结构性剔除（复制/同质/探索未命中/修复上限）不是"内容错"，
+        // 输入指纹没变时重派等于把纯函数求值 N 遍。
         !(self.judge.starts_with("duplicate_slot")
             || self.judge.starts_with("homogeneous")
             || self.judge.starts_with("explore_miss")
-            || self.judge.starts_with("prune_"))
+            || self.judge.starts_with("prune_")
+            || self.judge.starts_with("gate:dropped_"))
     }
 }
 
@@ -589,6 +595,10 @@ impl RetryBook {
                         "total": s.total,
                         "stopped": s.stopped,
                         "last_judge": s.last_judge,
+                        // **必须落盘**（2026-11-28）：原来 save() 漏了这个字段，load() 缺省补 0，
+                        // 于是 `MAX_SAME_JUDGE=3` 在任何路径上都是摆设（openssl 0004 同一 judge
+                        // 重派 43 次就是证据：retry_state.json 里根本没有这个字段）。
+                        "same_judge_streak": s.same_judge_streak,
                         "last_tokens": s.last_tokens,
                         "last_elapsed_ms": s.last_elapsed_ms,
                     }),
@@ -1233,5 +1243,29 @@ mod tests {
         // 没有空行也不能 panic / 丢内容
         let t2 = insert_contract_after_marker("no-marker", "H", "N");
         assert!(t2.starts_with("no-marker") && t2.contains('H') && t2.ends_with('N'), "{t2}");
+    }
+}
+
+#[cfg(test)]
+mod dropped_judge_tests {
+    use super::*;
+
+    /// 2026-11-28 openssl r2：`gate:dropped_` 必须终态（同一槽被重派 43 次）。
+    #[test]
+    fn dropped_judge_is_not_retryable() {
+        let bad = RejectEvidence {
+            truncated: false,
+            judge: "gate:dropped_repair_failures".to_string(),
+            detail: String::new(),
+            one_line_fix: String::new(),
+        };
+        assert!(!bad.retryable(), "结构性剔除不许进重试队列");
+        let ok = RejectEvidence {
+            truncated: false,
+            judge: "compile_error".to_string(),
+            detail: String::new(),
+            one_line_fix: String::new(),
+        };
+        assert!(ok.retryable(), "编译错仍应可修");
     }
 }
