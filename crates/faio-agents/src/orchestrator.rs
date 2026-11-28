@@ -11939,17 +11939,19 @@ impl RoundDispatcher {
                     flood_marked += 1;
                 }
             }
-            // 三桶：枯竭 / 真洪泛 / 证据不足（novelty 判不了，既不是枯竭也不是洪泛）。
+            // 三桶：枯竭 / **仅撞上限**（账本写 artifact_cap，但可能只是判据证据不足）/
+            // 无账本（连原因都不知道）。不能把后两类都叫"真洪泛"——artifact_cap 同时是
+            // novelty 判据不成立时的保守默认值。
             let unclassified = capped.len().saturating_sub(exhausted + flood_marked);
-            let flood = flood_marked;
+            let cap_only = flood_marked;
             tracing::warn!(
                 lanes = capped.len(),
                 novelty_exhausted = exhausted,
-                flood,
+                cap_only,
                 unclassified,
-                "本轮有 lane 因 artifact 上限被截断（新证据枯竭 {} / 真洪泛 {} / 证据不足 {}；详见 state/artifact_caps.json）",
+                "本轮有 lane 因 artifact 上限被截断（新证据枯竭 {} / 仅撞上限 {} / 无账本 {}；详见 state/artifact_caps.json）",
                 exhausted,
-                flood,
+                cap_only,
                 unclassified
             );
             let _ = std::fs::write(
@@ -11957,7 +11959,7 @@ impl RoundDispatcher {
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "stopped": capped,
                     "novelty_exhausted": exhausted,
-                    "flood": flood,
+                    "cap_only": cap_only,
                     "unclassified": unclassified,
                 }))
                 .unwrap_or_default(),

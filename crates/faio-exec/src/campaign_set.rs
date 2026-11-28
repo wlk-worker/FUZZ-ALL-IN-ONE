@@ -720,8 +720,11 @@ pub fn timeout_exit_is_measurable(combined: &str, execs: u64) -> bool {
     if execs == 0 {
         return false;
     }
+    // libFuzzer 的汇总串是 `out-of-memory`（不是 `oom`）：漏了它，OOM 退出会落到
+    // "非 0 退出且没有 crash artifact"分支，被误判成没测量。
     let summary = combined.contains("SUMMARY: libFuzzer: timeout")
-        || combined.contains("SUMMARY: libFuzzer: oom");
+        || combined.contains("SUMMARY: libFuzzer: oom")
+        || combined.contains("out-of-memory");
     let has_stats = combined.contains("stat::number_of_executed_units")
         || combined.contains("stat::average_exec_per_sec");
     summary && has_stats
@@ -1201,6 +1204,8 @@ pub struct ConfirmReport {
     pub fingerprints: std::collections::BTreeMap<String, u64>,
     /// 探测到崩溃但解析不出指纹的次数（保守计为一个"未知类别"）。
     pub unparsed: u64,
+    /// 参与探测分母的 artifact 总数（`probe_coverage` 的分母，写进账本供打折）。
+    pub probe_total: u64,
 }
 
 /// 分区键（确定顺序 + 可读）：崩溃证据按类别各自配额，避免 `crash-` 洪泛饿死 `leak-`。
@@ -1445,6 +1450,7 @@ pub(crate) fn confirm_crash_artifacts_with(
         }
     }
     let probed = probed_paths.len();
+    report.probe_total = n_total as u64;
     report.probe_coverage = if n_total == 0 {
         1.0
     } else {
@@ -1756,10 +1762,13 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     let mut capped_by_artifact_limit = false;
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
-        // 上限/片级限流的分子只用 `count_crash_flood`（crash/leak）：
-        // `oom-`/`timeout-` 是合法的资源型探索面，用它们停链就是误伤。
-        // 报告口径的 `crash_inputs` 才用 `is_crash_evidence`（含资源类与 seed）。
-        let artifacts_before_slice = count_crash_flood(&spec.artifact_root);
+        // **两个量，各有各的读者**（别拿洪泛数当"抓到东西了吗"）：
+        // - `evidence_before_slice`：全类崩溃证据（crash/leak/timeout/oom/seed），
+        //   用来判"这一片有没有产出"；
+        // - `flood_before_slice`：只 crash/leak，用来判"是不是同一个崩溃反复撞"
+        //   （上限/片级限流）。`oom-`/`timeout-` 是合法的资源型探索面，用它们停链就是误伤。
+        let evidence_before_slice = crash_artifacts_in(&spec.artifact_root);
+        let flood_before_slice = count_crash_flood(&spec.artifact_root);
         // 本片起点：`coverage`/`features` 此时还是上一片的末值。
         let cov_before = coverage;
         let ft_before = features;
@@ -2001,7 +2010,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                 replay_secs,
                 entered_fuzz_loop: slice_execs > 0,
                 artifacts_new: crash_artifacts_in(&spec.artifact_root)
-                    .saturating_sub(artifacts_before_slice),
+                    .saturating_sub(evidence_before_slice),
                 // **实测耗时**，不是计划时长（2026-11-24 实测）：崩退/续跑会让它
                 // 远小于 slice_duration，用计划值会把"出洞多、崩得多、早退多"的槽
                 // 的边际率系统性低估。
@@ -2095,7 +2104,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     0
                 };
                 let new_artifacts = crash_artifacts_in(&spec.artifact_root)
-                    .saturating_sub(artifacts_before_slice);
+                    .saturating_sub(evidence_before_slice);
                 if !slice_should_continue(
                     completed,
                     3.min(spec.slices as usize),
@@ -2211,10 +2220,16 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                 // 有 crash artifact = 真的抓到了东西：这是最有价值的结果，
                 // 不能因为"进程非 0 退出"就判成没测量（2026-11-16 基准 D1 实测：
                 // 1685 个 artifact 全被丢掉）。
-                let n_crash = count_crash_flood(&spec.artifact_root);
-                if n_crash > 0 {
-                    // 单片限流：本片新增 artifact 超过上限 → 本片到此为止（不停整个槽位）
-                    let slice_new = n_crash.saturating_sub(artifacts_before_slice);
+                //
+                // **两个量不能混**（2026-11-28 复评）：`evidence` 判"抓到没有"（全类，
+                // 只产出 oom-/timeout- 的轮次也是抓到了资源耗尽类证据）；
+                // `flood` 只判"是不是同一个崩溃反复撞"（crash/leak）。
+                // 用 flood 判"抓到没有"会把 OOM 退出直接判成 Aborted 并终止 lane。
+                let evidence = crash_artifacts_in(&spec.artifact_root);
+                let flood = count_crash_flood(&spec.artifact_root);
+                if evidence > 0 {
+                    // 单片限流：本片新增洪泛 artifact 超过上限 → 本片到此为止
+                    let slice_new = flood.saturating_sub(flood_before_slice);
                     if slice_new > max_artifacts_per_slice {
                         tracing::warn!(
                             code,
@@ -2266,10 +2281,10 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     // 不能当成"停链"：那会让关掉开关的轮次在第一次崩溃就结束，
                     // 而且不设 stop_reason，最后被上报成 `slice_ceiling`（预算跑完）。
                     let cap = artifact_cap().unwrap_or(u64::MAX);
-                    if n_crash > cap {
+                    if flood > cap {
                         tracing::warn!(
                             code,
-                            artifacts = n_crash,
+                            artifacts = flood,
                             cap,
                             "本槽位 artifact 已超上限（大概率在反复撞同一个崩溃）→ 停止该槽位"
                         );
@@ -2295,7 +2310,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     }
                     tracing::warn!(
                         code,
-                        artifacts = n_crash,
+                        evidence,
+                        flood,
                         "本片产出了崩溃证据：按 Measured 记，继续下一片（不因一次崩溃结束整个槽位）"
                     );
                     // **不 break**（2026-11-21 实测）：libFuzzer 默认遇到第一个 crash 就退出，
@@ -2617,7 +2633,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
         let probed = report.fingerprints.values().copied().sum::<u64>() + report.unparsed;
         let distinct = report.fingerprints.len() as u64 + u64::from(report.unparsed > 0);
         if capped_by_artifact_limit
-            && novelty_is_exhausted(probed, distinct, report.unparsed, report.probe_coverage)
+            && novelty_is_exhausted(probed, distinct, report.unparsed, report.probe_total)
         {
             tracing::warn!(
                 harness = %spec.id,
@@ -2655,12 +2671,13 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     .collect::<Vec<_>>()
                     .join(",");
                 let body = format!(
-                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"probed\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
+                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"sampled\": \"sha1-order\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"probed\": {},\n  \"probe_total\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
                     spec.id,
                     round,
                     inputs,
                     report.fingerprints.len(),
                     probed,
+                    report.probe_total,
                     report.unparsed,
                     report.probe_coverage,
                     stop_reason.label(),
@@ -3951,18 +3968,27 @@ fn count_crash_flood(dir: &std::path::Path) -> u64 {
 /// - `probed`：取证重放里崩掉的输入数
 /// - `distinct`：这些崩溃解析出的指纹种数
 /// - `unparsed`：崩了但解析不出指纹的次数
-/// - `coverage`：探测覆盖率（探到的 artifact / 全部 artifact）
+/// - `probe_total`：参与探测分母的 artifact 总数
 ///
 /// 四道闸（缺一不可）：
 /// 1. `unparsed == 0`：只要有一个崩溃解析不出指纹，就**不能**说"没有新证据"——
 ///    SIGSEGV 无 ASan 文本、abort 无消息、单输入超时都算这一类。
 /// 2. `1 <= distinct <= 3`：几十种独立崩溃还判枯竭是最强的假阴性。
 /// 3. `probed >= 8`：样本太少时"重复"没有统计意义。
-/// 4. `coverage >= 0.4`：只探了 20% 就断言"没有新证据"站不住（618 个 artifact 的
-///    确认上限是 256 → 0.41，刚好够）。
+/// 4. `probed / probe_total >= 0.4`：只探了 20% 就断言"没有新证据"站不住
+///    （618 个 artifact 的确认上限是 256 → 0.414，刚好够）。
+///    抽样按 artifact 名（输入 sha1）排序取前 `hard_cap` 个，等价于对全体输入做随机抽样：
+///    一个占比 >=5% 的指纹在 256 个随机样本里被漏掉的概率约 `0.95^256 ≈ 2e-6`。
+///    **注意与 hard_cap 的耦合**：输入数 > 640 时 256/inputs < 0.4，这路永远判不出枯竭，
+///    只会落 `artifact_cap` —— 那是保守方向，不是 bug。
 ///
 /// 满足后还要"平均每条指纹被撞 >=4 次"（`distinct * 4 <= probed`）。
-pub fn novelty_is_exhausted(probed: u64, distinct: u64, unparsed: u64, coverage: f64) -> bool {
+pub fn novelty_is_exhausted(
+    probed: u64,
+    distinct: u64,
+    unparsed: u64,
+    probe_total: u64,
+) -> bool {
     if unparsed > 0 {
         return false;
     }
@@ -3972,7 +3998,8 @@ pub fn novelty_is_exhausted(probed: u64, distinct: u64, unparsed: u64, coverage:
     if probed < 8 {
         return false;
     }
-    if !(coverage >= 0.4) {
+    // 整数比较，避免 0.4 的浮点边界抖动：probed/probe_total < 0.4 ⇔ probed*10 < total*4
+    if probe_total == 0 || probed.saturating_mul(10) < probe_total.saturating_mul(4) {
         return false;
     }
     distinct.saturating_mul(4) <= probed
@@ -4028,35 +4055,46 @@ pub fn count_crash_files(dir: &std::path::Path) -> u64 {
 mod artifact_fingerprint_tests {
     use super::*;
 
+    /// libFuzzer 的 OOM 汇总是 `out-of-memory`（不是 `oom`）：漏了它，OOM 退出会落到
+    /// "非 0 退出且没有 crash artifact"分支被判成没测量。
+    #[test]
+    fn oom_summary_is_measurable() {
+        let log = "SUMMARY: libFuzzer: out-of-memory\nstat::number_of_executed_units: 120\n";
+        assert!(timeout_exit_is_measurable(log, 120));
+        assert!(!timeout_exit_is_measurable(log, 0), "零 execs 仍不算测量");
+    }
+
     /// 撞上限时，"同一处崩溃的 618 个输入"不算新证据；真洪泛与新证据不足都不算枯竭。
     #[test]
     fn novelty_rule_needs_replay_evidence() {
-        // arrayvec 实录：256 个取证件（覆盖率 0.41）、2 种指纹、全部可解析 → 枯竭
-        assert!(novelty_is_exhausted(256, 2, 0, 0.414));
+        // arrayvec 实录：探了 256/618、2 种指纹、全部可解析 → 枯竭
+        assert!(novelty_is_exhausted(256, 2, 0, 618));
         // 真洪泛：还有几十种独立崩溃 → 保持 artifact_cap
-        assert!(!novelty_is_exhausted(256, 60, 0, 1.0));
-        assert!(!novelty_is_exhausted(256, 100, 0, 1.0));
+        assert!(!novelty_is_exhausted(256, 60, 0, 256));
+        assert!(!novelty_is_exhausted(256, 100, 0, 256));
         // 指纹种数上限：4 种以上不再算"同一处崩溃的重复输入"
-        assert!(!novelty_is_exhausted(256, 4, 0, 1.0));
+        assert!(!novelty_is_exhausted(256, 4, 0, 256));
         // 样本太少 / 一种指纹都没有
-        assert!(!novelty_is_exhausted(4, 1, 0, 1.0));
-        assert!(!novelty_is_exhausted(256, 0, 0, 1.0));
+        assert!(!novelty_is_exhausted(4, 1, 0, 4));
+        assert!(!novelty_is_exhausted(256, 0, 0, 256));
     }
 
     /// 有一个崩溃解析不出指纹就**不许**判枯竭：SIGSEGV / abort / 单输入超时都算这一类。
     #[test]
     fn novelty_rule_rejects_unparsed_crashes() {
-        assert!(!novelty_is_exhausted(256, 1, 1, 1.0));
+        assert!(!novelty_is_exhausted(256, 1, 1, 256));
         // 8 条重放全解析不出 → 以前会被当成 distinct=1 判枯竭
-        assert!(!novelty_is_exhausted(8, 1, 8, 1.0));
+        assert!(!novelty_is_exhausted(8, 1, 8, 8));
     }
 
     /// 探测覆盖率不足时不许判枯竭：没探到的输入里可能还有新缺陷。
     #[test]
     fn novelty_rule_requires_probe_coverage() {
-        assert!(!novelty_is_exhausted(256, 2, 0, 0.2));
-        assert!(!novelty_is_exhausted(64, 1, 0, 0.39));
-        assert!(novelty_is_exhausted(64, 1, 0, 0.4));
+        assert!(!novelty_is_exhausted(256, 2, 0, 1280));
+        assert!(!novelty_is_exhausted(64, 1, 0, 161));
+        assert!(novelty_is_exhausted(64, 1, 0, 160));
+        // 输入数 > 640 时 256/hard_cap 覆盖不到 0.4 → 只落 artifact_cap（保守）
+        assert!(!novelty_is_exhausted(256, 2, 0, 700));
     }
 
     /// 报告口径的 inputs 只数崩溃证据：账本 JSON 与 slow-unit 都不是证据
