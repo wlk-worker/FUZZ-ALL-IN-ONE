@@ -1725,6 +1725,18 @@ fn classify_output_kind(text: &str) -> String {
     if text.contains("panicked at") {
         return "panic".to_string();
     }
+    // **与 `findings::base_evidence_kind` 对齐**（2026-11-28）：裸信号不再落 "unknown"。
+    // 两个入口对同一崩溃给出不同 kind，会让"这轮到底发现了什么"无法统计。
+    if text.contains("SIGSEGV")
+        || text.contains("Segmentation fault")
+        || text.contains("SIGABRT")
+        || text.contains("Aborted")
+    {
+        return "signal-segv".to_string();
+    }
+    if text.contains("signal") || text.contains("core dumped") {
+        return "signal-other".to_string();
+    }
     "unknown".to_string()
 }
 
@@ -2574,5 +2586,21 @@ mod contract_ok_tests {
         std::fs::create_dir_all(&e).unwrap();
         assert_eq!(harness_contract_ok(&e, "0001"), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod signal_kind_tests {
+    use super::*;
+
+    /// 2026-11-28：裸信号必须与 `faio_agents::findings::base_evidence_kind` 同口径。
+    #[test]
+    fn signal_segv_kind_matches_findings() {
+        let t = "timeout: the monitored command dumped core\nSegmentation fault\n";
+        assert_eq!(classify_output_kind(t), "signal-segv");
+        assert_eq!(
+            faio_agents::findings::base_evidence_kind(t),
+            "signal-segv"
+        );
     }
 }

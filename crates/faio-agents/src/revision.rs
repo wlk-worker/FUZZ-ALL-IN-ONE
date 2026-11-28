@@ -49,6 +49,39 @@ impl RejectEvidence {
     }
 }
 
+/// 追加一行重派台账（`state/retry_ledger.jsonl`）。
+///
+/// 为什么必须有台账（2026-11-28 openssl r2）：同一槽被重派 43 次，事后只能靠 grep
+/// 日志数出来；一旦日志滚动或 judge 改名，同类 bug 就再也查不到。台账是**唯一可统计**的证据。
+pub fn append_ledger(
+    root: &std::path::Path,
+    id: &str,
+    judge: &str,
+    action: &str,
+    attempt: u32,
+    stopped: bool,
+) {
+    let path = root.join("state/retry_ledger.jsonl");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let row = serde_json::json!({
+        "ts": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        "harness": id,
+        "judge": judge,
+        "action": action,
+        "attempt": attempt,
+        "stopped": stopped,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{row}");
+    }
+}
+
 use crate::lang::c_like;
 
 /// 构建一次重试任务（三阶段之一）。

@@ -13686,6 +13686,17 @@ impl RoundDispatcher {
                 break;
             }
             let book = crate::revision::RetryBook::load(self.ctx.env.root());
+            // 台账：把这次要重派的每个 (id, judge, 动作) 落一行（append-only）。
+            for (id, ev) in &rejects {
+                crate::revision::append_ledger(
+                    self.ctx.env.root(),
+                    id,
+                    &ev.judge,
+                    if book.is_stopped(id) { "stopped" } else { "retry" },
+                    0,
+                    book.is_stopped(id),
+                );
+            }
             rejects.retain(|(id, _)| !book.is_stopped(id));
             if rejects.is_empty() {
                 break;

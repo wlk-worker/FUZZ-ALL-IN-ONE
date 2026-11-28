@@ -107,7 +107,15 @@ pub fn base_evidence_kind(panic_line: &str) -> &'static str {
         || panic_line.contains("LeakSanitizer")
         || panic_line.contains("MemorySanitizer");
     if !sanitizer {
-        return "signal";
+        // **裸信号单独一档**（2026-11-28）：无 ASan 文本 = 拿不到类型化四要素，
+        // 默认只到 candidate。SIGSEGV/SIGABRT 与其它信号分开，便于统计与取证。
+        // 注意：这类崩溃**可能是环境敏感**（实测同一输入仅改 ASAN_OPTIONS 就 exit 0），
+        // 所以落盘前必须过 3/3 重放 + 环境稳定性，不能直接进账本。
+        let segv = panic_line.contains("SIGSEGV")
+            || panic_line.contains("Segmentation fault")
+            || panic_line.contains("SIGABRT")
+            || panic_line.contains("Aborted");
+        return if segv { "signal-segv" } else { "signal" };
     }
     let typed_mem = matches!(
         faio_core::crash::MemoryFault::parse(panic_line),
