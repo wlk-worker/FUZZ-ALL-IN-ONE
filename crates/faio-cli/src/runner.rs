@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use faio_agents::tool::{CommandRunner, ShellOutput, ShellSpec};
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -26,9 +26,15 @@ impl CommandRunner for TokioRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // 独立进程组：超时时能连同它拉起的子进程一起杀掉
-            .process_group(0)
             .kill_on_drop(true);
+
+        // **独立会话**（而不是 `process_group(0)`）：既让超时能连坐整组子进程，
+        // 又把控制终端摘掉 —— `sudo`/`passwd`/`read` 读 `/dev/tty` 会立即失败，
+        // 不会触发 SIGTTIN 把整个进程组停住（见 `detach_from_terminal` 的注释）。
+        // 注意：`setsid()` 在"已经是进程组组长"时会 EPERM，所以必须**替代**
+        // `process_group(0)`，两者不能同时用。
+        #[cfg(unix)]
+        faio_exec::process::detach_from_terminal(command.as_std_mut());
 
         let mut child = command
             .spawn()
@@ -38,6 +44,39 @@ impl CommandRunner for TokioRunner {
         let mut stderr_pipe = child.stderr.take().ok_or("stderr 管道缺失")?;
         let out_task = tokio::spawn(async move { read_capped(stdout_pipe).await });
         let err_task = tokio::spawn(async move { read_capped(stderr_pipe).await });
+
+        // **停住即判死**（2026-11-29 实测）：被 SIGTTIN/SIGSTOP 停住的子进程不烧 CPU、
+        // 也永远不会自己结束，`wait()` 会一直等到 agent 给的那个 timeout_s 上限
+        // （Builder 那次传了 5400s，于是白等 8 分钟）。这里每秒看一次 /proc 状态，
+        // 连续 3 次 T（stopped）就判超时并杀掉整个进程组。
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        let watchdog = child.id().map(|pid| {
+            let flag = std::sync::Arc::clone(&stopped);
+            tokio::spawn(async move {
+                use std::sync::atomic::Ordering;
+                let mut strikes = 0u32;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    match faio_exec::process::proc_state(pid) {
+                        Some('T') | Some('t') => {
+                            strikes += 1;
+                            if strikes >= 3 {
+                                flag.store(true, Ordering::SeqCst);
+                                faio_exec::process::kill_group(pid);
+                                return;
+                            }
+                        }
+                        // 正常跑（R/S/D）就清零，别把偶发的短停积累成误杀。
+                        Some(_) => strikes = 0,
+                        // 读不到 /proc = 已退出，看门狗无事可做。
+                        None => return,
+                    }
+                }
+            })
+        });
+        #[cfg(not(unix))]
+        let stopped = stopped;
 
         let waited = tokio::time::timeout(spec.timeout, child.wait()).await;
         let (status, timed_out) = match waited {
@@ -73,6 +112,13 @@ impl CommandRunner for TokioRunner {
             }
         };
 
+        #[cfg(unix)]
+        if let Some(w) = watchdog {
+            w.abort();
+        }
+        let was_stopped = stopped.load(std::sync::atomic::Ordering::SeqCst);
+        let timed_out = timed_out || was_stopped;
+
         // 读取兜底：即使有孤儿进程仍持有管道，也不能无限等（超时场景专用）。
         let grace = std::time::Duration::from_secs(5);
         let (stdout, out_trunc) = match tokio::time::timeout(grace, out_task).await {
@@ -83,6 +129,13 @@ impl CommandRunner for TokioRunner {
             Ok(v) => v.unwrap_or_default(),
             Err(_) => (String::new(), false),
         };
+
+        let mut stderr = stderr;
+        if was_stopped {
+            stderr.push_str(
+                "\n[ff-runner: 子进程被暂停（stopped，通常是命令在读 /dev/tty），已判超时并杀掉整个进程组]\n",
+            );
+        }
 
         Ok(ShellOutput {
             status,
@@ -137,6 +190,69 @@ mod tests {
 
     use super::*;
     use std::time::Duration;
+
+    /// 子进程必须**没有控制终端**：否则 `sudo`/`passwd` 读 `/dev/tty` 会被 SIGTTIN 停住。
+    #[tokio::test]
+    async fn child_runs_in_its_own_session_without_a_terminal() {
+        let dir = std::env::temp_dir().join(format!("ff-runner-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let spec = ShellSpec {
+            command: "echo tty=$(ps -o tty= -p $$ | tr -d ' '); echo sid=$(ps -o sid= -p $$ | tr -d ' '); echo pid=$$"
+                .to_string(),
+            cwd: dir.clone(),
+            timeout: Duration::from_secs(20),
+        };
+        let out = TokioRunner.run(&spec).await.expect("run");
+        assert!(out.success(), "{out:?}");
+        assert!(
+            out.stdout.contains("tty=?"),
+            "子进程不应有控制终端（否则 sudo 会被 SIGTTIN 停住）: {}",
+            out.stdout
+        );
+        // 会话首进程 = 自己，这样 kill_group(pid) 的 -pid 才覆盖整棵子树。
+        let sid = out
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("sid="))
+            .expect("sid");
+        let pid = out
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("pid="))
+            .expect("pid");
+        assert_eq!(sid, pid, "子进程必须是新会话的首进程");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 被停住（stopped）的子进程必须秒级判死，而不是等到 `timeout_s` 上限。
+    ///
+    /// 回归 2026-11-29 cpp-httplib R1：Builder 执行 `sudo apt-get` 后整个进程组进入
+    /// T 态，`wait()` 永不返回，agent 挂到 5400s 上限，白等 8 分钟。
+    #[tokio::test]
+    async fn stopped_child_is_killed_instead_of_waiting_for_the_full_timeout() {
+        let dir = std::env::temp_dir().join(format!("ff-runner-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let spec = ShellSpec {
+            // 自己停自己，模拟 SIGTTIN 那条路径。
+            command: "kill -STOP $$; sleep 60".to_string(),
+            cwd: dir.clone(),
+            timeout: Duration::from_secs(120), // 远大于看门狗阈值
+        };
+        let started = std::time::Instant::now();
+        let out = TokioRunner.run(&spec).await.expect("run");
+        let took = started.elapsed();
+        assert!(out.timed_out, "停住的子进程必须判超时: {out:?}");
+        assert!(
+            took < Duration::from_secs(30),
+            "看门狗应在秒级生效，实际 {took:?}"
+        );
+        assert!(
+            out.stderr.contains("stopped"),
+            "stderr 必须留下可审计的原因: {}",
+            out.stderr
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn timeout_reaps_child_process() {

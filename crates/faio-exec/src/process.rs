@@ -276,6 +276,48 @@ async fn terminate_group(pid: u32, child: &mut tokio::process::Child) {
 /// —— faio-cli、包住它的 strace、bench 的 bash 会在同一毫秒一起消失
 /// （2026-11-18 用 strace 抓到：`kill(0, SIGKILL)`，文件半行截断）。
 #[cfg(unix)]
+/// 读取 `/proc/<pid>/stat` 的进程状态字符（`R`/`S`/`D`/`T`/`Z`…）。
+///
+/// 只用于判定"子进程是不是被停住了"。第 3 个字段前面是 `(comm)`，而 comm 里
+/// 可能含空格和括号（实测 `bash -lc "..."` 的 comm 就是可执行名或被裁剪的命令），
+/// 所以必须从**最后一个 `)`** 之后开始切，不能按空格数位置。
+pub fn proc_state(pid: u32) -> Option<char> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let idx = text.rfind(')')?;
+    text[idx + 1..]
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+/// 把子进程放进**新会话**（`setsid`）：它不再有控制终端。
+///
+/// 为什么必须这么做（2026-11-29 cpp-httplib R1 实测）：Builder agent 在无 TTY 的
+/// 环境里执行 `sudo apt-get install ...`，sudo 去打开 `/dev/tty` 读密码时触发
+/// SIGTTIN，整个进程组进入 **T（stopped）** 态；`kill_on_drop` 与超时只在
+/// `wait()` 返回后才生效，而停住的进程永远不会返回 —— 于是 agent 的 bash 工具
+/// 一直挂到它自己给的那个 `timeout_s` 上限（这次被传成 5400s），白卡 8 分钟，
+/// 日志一行不动，看起来像"卡死"。
+///
+/// setsid 之后 sudo 打开 `/dev/tty` 会**立即失败**（`no tty present`），命令快速
+/// 返回非零，agent 拿得到 observation 自己改方案。同时子进程成为新会话与新进程组
+/// 的首进程，超时路径里的 [`kill_group`] 仍覆盖它的全部后代。
+#[cfg(unix)]
+pub fn detach_from_terminal(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `pre_exec` 里只调用 async-signal-safe 的 setsid(2)，不做内存分配、
+    // 不获取锁、不访问 Rust 运行时。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub fn kill_group(pid: u32) {
     signal_group(pid, libc::SIGKILL);
 }
@@ -295,6 +337,13 @@ mod tests {
     use crate::test_support::TestDir;
     use std::path::PathBuf;
     use std::time::Instant;
+
+    /// `proc_state` 必须能读到自己（`/proc/self/stat` 的 comm 里可能带空格）。
+    #[test]
+    fn proc_state_reads_own_state() {
+        let st = super::proc_state(std::process::id()).expect("读自己状态");
+        assert!(matches!(st, 'R' | 'S' | 'D'), "状态字符异常: {st}");
+    }
 
     fn sh_spec(dir: &Path, script: &str, timeout_ms: u64) -> CommandSpec {
         CommandSpec::new("sh", dir)
