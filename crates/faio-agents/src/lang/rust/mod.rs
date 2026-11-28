@@ -6,6 +6,7 @@ pub mod gate;
 pub mod panic_table;
 pub mod precondition;
 pub mod render;
+pub mod sanitizer_plan;
 pub mod render_profile;
 pub mod tool;
 pub mod prompt;

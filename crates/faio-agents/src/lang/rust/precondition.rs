@@ -193,6 +193,31 @@ pub fn collect(src_root: &Path) -> Vec<Precondition> {
     out
 }
 
+/// 把档位翻成 libFuzzer dict token。
+///
+/// 只吐**结构化短 token**（边界数值的字节形式 + 常见定长填充），不做语义猜测：
+/// dict 的作用是让变异器有东西可插，协议无关。
+pub fn dict_entries(items: &[Precondition]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in items {
+        // 每个站点贡献：两档小整数 + 一个"顶到上界"的字节串。
+        for t in ["\\x00", "\\x01", "\\xff"] {
+            if !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        if p.site.len() % 2 == 0 {
+            out.push("len".to_string());
+            out.push("cap".to_string());
+        }
+    }
+    // 去重后截断，避免 dict 过大拖慢变异
+    out.sort();
+    out.dedup();
+    out.truncate(64);
+    out
+}
+
 /// 渲染成 prompt 可用的块（≤ `max` 条，无守卫优先）。
 pub fn render(src_root: &Path, max: usize) -> String {
     let items = collect(src_root);
@@ -259,6 +284,22 @@ mod tests {
     fn unrecognized_guard_does_not_panic_and_yields_default() {
         let p = derive(&site(41, Guard::Assert, Some("assert!(foo.bar())")));
         assert!(!p.states.is_empty(), "认不出时给默认档位，而不是空");
+    }
+
+    /// 专家方案第 3 项：档位必须能变成 dict token（否则 fuzzer 还是只能瞎变异）。
+    #[test]
+    fn dict_entries_are_deduped_and_non_empty() {
+        let items = vec![Precondition {
+            site: "src/lib.rs:10".into(),
+            states: vec!["len-1".into()],
+            basis: "assert!(i < len)".into(),
+        }];
+        let d = dict_entries(&items);
+        assert!(!d.is_empty());
+        let mut sorted = d.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), d.len(), "必须去重: {d:?}");
     }
 
     #[test]

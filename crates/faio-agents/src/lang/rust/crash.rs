@@ -72,6 +72,19 @@ fn frame_location(line: &str) -> Option<String> {
     best
 }
 
+/// sanitizer 报告里第一个**库内**帧（跳过 harness/噪声）。
+fn summarised_frame(d: &RustDialect, output: &str) -> Option<String> {
+    for line in output.lines() {
+        let Some(loc) = frame_location(line) else {
+            continue;
+        };
+        if d.frame_is_owned(&loc) {
+            return Some(loc);
+        }
+    }
+    None
+}
+
 /// panic 位置：`panicked at <path>:<line>:<col>:` 或 `panicked at <path>:<col>:`。
 fn panic_location(output: &str) -> Option<String> {
     for line in output.lines() {
@@ -93,6 +106,44 @@ impl CrashDialect for RustDialect {
     }
 
     fn fault(&self, output: &str) -> Option<Fault> {
+        // ②' `-Zub-checks`：unsafe 前置条件被违反（ASan 静默的那一类）。
+        // 输出形如 `error: Undefined Behavior: unsafe precondition(s) violated ... --> src/lib.rs:44:9`。
+        if output.contains("unsafe precondition(s) violated") {
+            let mut f = Fault::new(
+                FaultClass::Undefined,
+                "unsafe precondition(s) violated（-Zub-checks）",
+            );
+            if let Some(loc) = output
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("--> ").map(|s| s.trim().to_string()))
+            {
+                if self.frame_is_owned(&loc) {
+                    f = f.with_anchor(loc.clone()).with_crate_frame(loc);
+                }
+            }
+            return Some(f);
+        }
+        // ②'' MSan / TSan：与 ASan 同属 sanitizer 证据，但 RustDialect 原来的文本
+        //      识别只认 ASan 与 panic，会把它们判成 Unknown（等于白跑一轮）。
+        if output.contains("MemorySanitizer: use-of-uninitialized-value")
+            || output.contains("use-of-uninitialized-value")
+        {
+            let mut f = Fault::new(
+                FaultClass::MemorySafety(MemoryFault::UseOfUninitialized),
+                "MemorySanitizer: use-of-uninitialized-value",
+            );
+            if let Some(loc) = summarised_frame(self, output) {
+                f = f.with_anchor(loc.clone()).with_crate_frame(loc);
+            }
+            return Some(f);
+        }
+        if output.contains("ThreadSanitizer: data race") || output.contains("WARNING: ThreadSanitizer") {
+            let mut f = Fault::new(FaultClass::Undefined, "ThreadSanitizer: data race");
+            if let Some(loc) = summarised_frame(self, output) {
+                f = f.with_anchor(loc.clone()).with_crate_frame(loc);
+            }
+            return Some(f);
+        }
         // ① ASan（可带类型）
         if let Some(memory) = MemoryFault::parse(output) {
             let mut anchor = None;
@@ -194,6 +245,15 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /w/crate/src/lib.rs:60:18
         let out = "thread 'main' panicked at /w/crate/src/lib.rs:42:9:\n index out of bounds";
         let f = d().fault(out).expect("应识别 panic");
         assert_eq!(f.anchor.as_deref(), Some("/w/crate/src/lib.rs:42:9"));
+    }
+
+    /// 专家方案第 4 项：`-Zub-checks` 的报告必须被认成 UB（带库锚点），不是 Unknown。
+    #[test]
+    fn ub_checks_report_is_undefined_with_anchor() {
+        let out = "error: Undefined Behavior: unsafe precondition(s) violated: slice::get_unchecked\n  --> /w/crate/src/lib.rs:44:9\n";
+        let f = d().fault(out).expect("应识别 ub-checks 报告");
+        assert_eq!(f.class, FaultClass::Undefined);
+        assert_eq!(f.anchor.as_deref(), Some("/w/crate/src/lib.rs:44:9"));
     }
 
     #[test]

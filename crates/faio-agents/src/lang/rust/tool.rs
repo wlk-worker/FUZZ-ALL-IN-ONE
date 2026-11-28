@@ -379,11 +379,23 @@ impl Tool for CompileHarnessTool {
 
     async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
         let id = safe_id(&str_arg(args, "harness_id")?)?;
+        // **轮级 sanitizer 计划优先于默认值**（2026-11-28 第 2/6 项）：
+        // 计划由 `state/sanitizer_plan.json` 给出（address → memory → thread 轮转），
+        // agent 显式传参时才覆盖它 —— 否则模型会永远只跑默认的 address。
+        let planned = std::fs::read_to_string(self.sb.out_root().join("state/sanitizer_plan.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| {
+                v.get("sanitizer")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "address".to_string());
         let sanitizer = args
             .get("sanitizer")
             .and_then(|v| v.as_str())
-            .unwrap_or("address")
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or(planned);
 
         let source = harness_source_path(&self.sb, &id);
         if !source.is_file() {
@@ -460,7 +472,11 @@ impl Tool for CompileHarnessTool {
             .runner
             .run(&ShellSpec {
                 command: format!(
-                    "CARGO_TARGET_DIR='{}' cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}",
+                    // `RUSTFLAGS` 会被 cargo-fuzz **追加**（project.rs 读 env 再拼自己的
+                    // sanitizer flags），所以 `-Zub-checks` 能真正进编译：
+                    // 它把"safe API 之前被违反的 unsafe 前置条件"变成报告，
+                    // 而不是被 ASan 静默（`get_unchecked` 越界但仍在分配内就属于这种）。
+                    "RUSTFLAGS='-Zub-checks' CARGO_TARGET_DIR='{}' cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}",
                     target_dir.display()
                 ),
                 cwd: fuzz_dir.clone(),
@@ -975,6 +991,28 @@ impl RunFuzzTargetTool {
     }
 }
 
+/// 由 `precondition.rs` 生成 `-dict` 文件；返回是否可用。
+///
+/// 为什么是 dict 而不是"写几个种子文件"：种子必须满足 harness 自己的输入协议，
+/// 而我们不知道协议细节；dict 只影响变异时的插入 token，协议无关，风险最低。
+fn ensure_precondition_dict(sb: &FileSandbox, path: &Path) -> bool {
+    let items = crate::lang::rust::precondition::collect(&sb.src_root());
+    let tokens = crate::lang::rust::precondition::dict_entries(&items);
+    if tokens.is_empty() {
+        return false;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut body = String::new();
+    for t in &tokens {
+        // libFuzzer dict 语法：一行一个带引号的 token
+        let escaped = t.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("\"{escaped}\"\n"));
+    }
+    std::fs::write(path, body).is_ok()
+}
+
 fn count_ext_local(dir: &Path, ext: &str) -> usize {
     match std::fs::read_dir(dir) {
         Ok(it) => it
@@ -1076,15 +1114,26 @@ impl Tool for RunFuzzTargetTool {
                 .map_err(|e| ToolError::new(format!("建目录 `{}` 失败: {e}", d.display())))?;
         }
 
+        // 前置条件 → dict（专家方案第 3 项）：档位从"准入门槛"变成"喂给 fuzzer 的 token"。
+        let dict_path = self.sb.out_root().join("dictionary/preconditions.dict");
+        let dict_arg = if ensure_precondition_dict(&self.sb, &dict_path) {
+            format!("-dict='{}' ", dict_path.display())
+        } else {
+            String::new()
+        };
         let binary_sha256 = sha256_file(&bin);
         let started = SystemTime::now();
         let out = self
             .runner
             .run(&ShellSpec {
                 command: format!(
-                    "{} -max_total_time={} -print_final_stats=1 -artifact_prefix={}/ {}",
+                    // `-use_value_profile=1`：把"比较进度"纳入反馈（Rust 的守卫全是
+                    // `len == cap` / `n <= remaining` 这类比较，纯随机字节碰不到）。
+                    // `-dict=`：前置条件档位（`precondition.rs`）落成的 token 表。
+                    "{} -max_total_time={} -use_value_profile=1 -print_final_stats=1 {}-artifact_prefix={}/ {}",
                     bin.display(),
                     budget,
+                    dict_arg,
                     artifacts.display(),
                     corpus.display()
                 ),

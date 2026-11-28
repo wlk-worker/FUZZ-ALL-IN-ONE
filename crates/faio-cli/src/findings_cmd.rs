@@ -484,6 +484,10 @@ fn build_finding(
         // **harness 契约违约单独一档**（2026-11-26）：FAKED_STATE / ARTIFACT-SKIP /
         // 语义归因 harness-violation 任一路成立，即降档；证据与复现全部保留。
         FindingTriage::HarnessContract
+    } else if evidence_kind == "tsan-race" && crate_frame_in_src && bytes > 0 {
+        // 竞争不可能 3/3 稳定重现：用"库内帧 + 有输入"即可落人工核查档，
+        // 不进 headline，但绝不因为不稳重现而消失。
+        FindingTriage::NeedsManualTriage
     } else if reproducible && crate_frame_in_src && verdict == "library-bug" {
         // **可复现 + 崩在库帧 + triage 判 library-bug，但证据类型不够硬**
         // → 落 `NeedsManualTriage`，不是 `Candidate`（2026-11-19 评审）。
@@ -782,6 +786,11 @@ fn classify_evidence_kind(triage_text: &str, meta: &TriageMeta) -> &'static str 
     // 现在只有上面 TYPED 白名单里的**带类型**错误才算硬证据。
     if trusted && lowered.contains("use-after-poison") {
         return "sanitizer";
+    }
+    // **TSan 的数据竞争单独一类**（2026-11-28 第 6 项）：它不可 3/3 稳定重现，
+    // 不能进硬证据白名单，但必须留档（`NeedsManualTriage`），否则会被 flaky 判据吃掉。
+    if trusted && lowered.contains("threadsanitizer") && lowered.contains("data race") {
+        return "tsan-race";
     }
     // oracle 也必须是结构化产者签名：agent 可写 JSON 里一行 "oracle" 不能直接晋升
     // （专家实测：无 source、无 ASan 的 oracle 键即可伪造 confirmed）。
