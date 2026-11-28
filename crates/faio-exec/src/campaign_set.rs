@@ -2681,11 +2681,12 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     .collect::<Vec<_>>()
                     .join(",");
                 let body = format!(
-                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"sampled\": \"stride-over-sha1-order\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"probed\": {},\n  \"probe_total\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
+                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"sampled\": \"stride-over-sha1-order\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"crashed_probes\": {},\n  \"probed\": {},\n  \"probe_total\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
                     spec.id,
                     round,
                     inputs,
                     report.fingerprints.len(),
+                    probed,
                     probed,
                     report.probe_total,
                     report.unparsed,

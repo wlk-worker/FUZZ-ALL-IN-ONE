@@ -907,7 +907,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// 证据用：当前二进制是哪个、什么时候构建的、仓库 HEAD 是什么。
 /// 验收时要能回答"这份产物是哪个 commit 的二进制跑出来的"。
+/// 本进程的二进制 / git 溯源。**只取一次**（`OnceLock`）。
+///
+/// 为什么必须缓存：manifest 是每轮结束才被重写的。若那时再从 `current_exe()` 现算，
+/// 运行中重编过二进制就会写出 `binary: ".../faio (deleted)"`、`binary_sha256: ""`、
+/// 以及"写报告那一刻的 git HEAD"——2026-11-28 实测 smoke4 的 manifest 就是这样，
+/// 结果它无法证明自己是哪版二进制跑的。
 fn provenance_fields() -> serde_json::Value {
+    static ONCE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    ONCE.get_or_init(compute_provenance).clone()
+}
+
+fn compute_provenance() -> serde_json::Value {
     let exe = std::env::current_exe().ok();
     let (binary, sha, built) = match &exe {
         Some(p) => (
@@ -1970,6 +1981,19 @@ fn aggregate_fingerprints(base: &std::path::Path) {
             lanes.push((id, v));
         }
         if lanes.is_empty() {
+            // **0 崩溃轮次也要在 .md 里留下口径**：否则读者看不出"口径已生效"，
+            // 只会看到整节消失（smoke4 这类干净轮就是这种情况）。
+            let rp = out.join("round_report.md");
+            if let Ok(mut text) = std::fs::read_to_string(&rp) {
+                if !text.contains("## 崩溃证据口径") {
+                    text.push_str(
+                        "\n## 崩溃证据口径（重放取证）\n\n\
+                         本轮无崩溃输入：`crash_inputs = 0`、`evidence_status = none`（没有账本，\
+                         不是漏写；`null` 表示\"有输入但不可加总\"）。\n",
+                    );
+                    let _ = std::fs::write(&rp, text);
+                }
+            }
             continue;
         }
         lanes.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1999,8 +2023,8 @@ fn aggregate_fingerprints(base: &std::path::Path) {
                      `crash_inputs` 是落盘崩溃证据的**输入数**；`证据数` 只统计被重放探测到的\n\
                      崩溃解析出的唯一指纹，是**下界**、**不是独立缺陷数**，不能与输入数相加或互换。\n\
                      `证据数=null` 表示该槽有崩溃输入但没有可比账本。\n\n\
-                     | harness | crash_inputs | 证据数 | probed | probe_coverage | stop_reason |\n\
-                     |---|---|---|---|---|---|\n",
+                     | harness | crash_inputs | 证据数 | crashed_probes | probe_total | probe_coverage | stop_reason |\n\
+                     |---|---|---|---|---|---|---|\n",
                 );
                 for (id, v) in &lanes {
                     let num = |k: &str| {
@@ -2019,10 +2043,11 @@ fn aggregate_fingerprints(base: &std::path::Path) {
                         .and_then(|x| x.as_str())
                         .unwrap_or("-");
                     text.push_str(&format!(
-                        "| {id} | {} | {} | {} | {} | {} |\n",
+                        "| {id} | {} | {} | {} | {} | {} | {} |\n",
                         num("inputs"),
                         num("unique_fingerprints"),
-                        num("probed"),
+                        num("crashed_probes"),
+                        num("probe_total"),
                         cov,
                         reason
                     ));
@@ -4774,6 +4799,40 @@ mod tests {
     /// 真实形状来自 `/home/wlk/runs/该次运行`：r1/r2 是 degraded+continued=true
     /// （coverage 传感器全挂，`coverage/` 里只有 attempt.json），续跑会跳过它们，
     /// 但它们不是"完成"；`degraded+continued=false` 是链停，续跑必须重做。
+    /// 0 崩溃的轮次也要在 .md 里留下口径，否则读者以为整节被漏写。
+    #[test]
+    fn zero_crash_round_still_states_evidence_status() {
+        let base = std::env::temp_dir().join(format!("faio-fp-zero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("r1/fuzzers")).expect("dirs");
+        std::fs::write(base.join("r1/round_report.md"), "# 报告\n").expect("report");
+
+        aggregate_fingerprints(&base);
+
+        let md = std::fs::read_to_string(base.join("r1/round_report.md")).expect("md");
+        assert!(md.contains("本轮无崩溃输入"), "{md}");
+        assert!(md.contains("evidence_status = none"), "{md}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 溯源信息必须只取一次：运行中重编二进制时，后取的那次会得到
+    /// `... (deleted)` 与空 sha（实测 smoke4 的 manifest 就是这样）。
+    #[test]
+    fn provenance_is_captured_once_and_complete() {
+        let a = provenance_fields();
+        let b = provenance_fields();
+        assert_eq!(a, b, "两次调用必须完全一致（缓存）");
+        let sha = a.get("binary_sha256").and_then(|x| x.as_str()).unwrap_or("");
+        assert_eq!(sha.len(), 64, "二进制 sha 必须是 64 位十六进制: {a}");
+        assert!(
+            !a.get("binary")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .contains("(deleted)"),
+            "不能记录已删除的路径: {a}"
+        );
+    }
+
     /// 指纹账本必须有 .md 读者：否则报告里只剩"618 个 artifact"。
     #[test]
     fn fingerprint_ledger_is_rendered_into_round_report() {
@@ -4785,7 +4844,7 @@ mod tests {
         std::fs::write(base.join("r1/round_report.md"), "# 报告\n").expect("report");
         std::fs::write(
             lane.join("crash_fingerprints.json"),
-            r#"{"schema_version":1,"harness":"0004","round":"r1","source":"replays","inputs":618,"unique_fingerprints":2,"probed":256,"unparsed":0,"probe_coverage":0.414,"stop_reason":"novelty_exhausted","fingerprints":[]}"#,
+            r#"{"schema_version":1,"harness":"0004","round":"r1","source":"replays","sampled":"stride-over-sha1-order","inputs":618,"unique_fingerprints":2,"crashed_probes":256,"probed":256,"probe_total":618,"unparsed":0,"probe_coverage":0.414,"stop_reason":"novelty_exhausted","fingerprints":[]}"#,
         )
         .expect("ledger");
 
@@ -4793,7 +4852,10 @@ mod tests {
 
         let md = std::fs::read_to_string(base.join("r1/round_report.md")).expect("md");
         assert!(md.contains("## 崩溃证据口径"), "{md}");
-        assert!(md.contains("| 0004 | 618 | 2 | 256 | 0.414 | novelty_exhausted |"), "{md}");
+        assert!(
+            md.contains("| 0004 | 618 | 2 | 256 | 618 | 0.414 | novelty_exhausted |"),
+            "{md}"
+        );
         // 口径说明必须在 .md 里，不能只躺在注释
         assert!(md.contains("下界") && md.contains("不是独立缺陷数"), "{md}");
         let summary = std::fs::read_to_string(base.join("r1/state/crash_fingerprints.json"))
