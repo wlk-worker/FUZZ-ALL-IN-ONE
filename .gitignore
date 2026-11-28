@@ -62,3 +62,5 @@ coverage/
 /experiments/
 /bench/
 /docs/
+/scripts/
+/.githooks/

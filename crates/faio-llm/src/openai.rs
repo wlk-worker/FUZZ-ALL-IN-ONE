@@ -1081,7 +1081,7 @@ mod tool_tests {
     }
 
     /// 真实端点验收（默认忽略）：证明模型接受 `tools` 字段并回 `tool_calls`。
-    /// 跑法：`source scripts/llm-env.sh && cargo test -p faio-llm -- --ignored live_tool_call`
+    /// 跑法：设好 `OPENAI_*` 环境变量后 `cargo test -p faio-llm -- --ignored live_tool_call`
     #[test]
     #[ignore = "需要真实 LLM 端点"]
     fn live_tool_call_roundtrip() {

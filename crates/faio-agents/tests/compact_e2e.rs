@@ -6,7 +6,7 @@
 //! 2. `converges_and_swaps_with_real_harness`——真实 ASan harness 上反复续跑到 Done，
 //!    校验留存比例、实测 ms/份、control 清理，以及"未 Done 时语料从未被替换"。
 //!
-//! 都不随 `cargo test` 默认跑（`#[ignore]`），用 `scripts/accept-corpus-compact.sh`：
+//! 都不随 `cargo test` 默认跑（`#[ignore]`），需手动设置环境变量运行：
 //!
 //! ```bash
 //! FAIO_TEST_MERGE_BIN=$R/r2/fuzzers/fuzzer_0001/harness_0001 \
@@ -118,7 +118,7 @@ fn corpus_dir_from_env(tag: &str) -> (PathBuf, PathBuf) {
 
 /// 确定性用例：小预算 → Defer；预算装得下但进程比超时慢 → Partial，且语料一文件不动。
 #[tokio::test]
-#[ignore = "见 scripts/accept-corpus-compact.sh"]
+#[ignore = "手动运行：需要真实 harness 与环境变量"]
 async fn deferred_and_timeout_never_touch_corpus() {
     let (_real_bin, dir) = corpus_dir_from_env("defer");
     let before = names(&dir);
