@@ -417,6 +417,27 @@ impl Tool for CompileHarnessTool {
         let body = std::fs::read_to_string(&source)
             .map_err(|e| ToolError::new(format!("读取 `{}` 失败: {e}", source.display())))?;
 
+        // **目标身份只在这里取一次**（`<base>/manifest.json` 的 `crate` = `--crate`）。
+        // 上轮 bug 的形态就是"第二份 target 定义"（manifest 启发式 vs CLI），此处不许重犯。
+        let target_crate = crate_name_from_round(self.sb.out_root());
+
+        // **越界 import 在写盘与编译之前就拒**（2026-11-28 rig 实测）：
+        // 0001/0004 因 `use rig_agent::` 编译失败 → 被分类成 `dependency_missing`
+        // → 又白烧 3 轮构建策略重编（每路约 2 分钟）。这里拒掉则既不落盘、也不改 manifest、
+        // 也不进构建策略循环。
+        if let Some(target) = &target_crate {
+            if let Some(bad) = crate::lang::rust::scope::harness_scope_violation_for(
+                self.sb.src_root(),
+                target,
+                &body,
+            ) {
+                return Err(ToolError::new(format!(
+                    "{}（{}）\n修法：{}",
+                    bad.detail, bad.judge, bad.fix
+                )));
+            }
+        }
+
         let fuzz_dir = self.sb.src_root().join("fuzz");
         let manifest = fuzz_dir.join("Cargo.toml");
         if !manifest.is_file() {
@@ -549,7 +570,12 @@ impl Tool for CompileHarnessTool {
             let diag = tail_lines(&combined, COMPILE_DIAG_LINES);
             // R4：把 cargo 输出**分类**成可执行的修法，而不是让 agent 从 200 行 stderr 里猜。
             // 这次失败同时落一份 JSON 证据（同签名停止/复盘时要能查到"当时到底报了哪一类"）。
-            let failure = classify_cargo_failure(&combined);
+            let failure = refine_off_target(
+                classify_cargo_failure(&combined),
+                &combined,
+                self.sb.src_root(),
+                target_crate.as_deref(),
+            );
             let report = json!({
                 "schema_version": 1,
                 "lang": "rust",
@@ -613,7 +639,7 @@ impl Tool for CompileHarnessTool {
         // `crate=salvo_jwt_auth` 且 `linked=true` —— 闸门把**错的 crate** 认证成"目标已链接"）。
         // 权威来源是 campaign 写在 `<base>/manifest.json` 的 `crate` 字段（= args.crate_name）；
         // 拿不到（单测 / M1 路径）才退回 manifest 启发式，并在 facts 里标明来源。
-        let (crate_name, crate_source) = match crate_name_from_round(self.sb.out_root()) {
+        let (crate_name, crate_source) = match target_crate.clone() {
             Some(name) => (name, "round_manifest"),
             None => (
                 target_crate_name(&manifest_text).unwrap_or_else(|| "<unknown>".to_string()),
@@ -1104,10 +1130,102 @@ fn ensure_precondition_dict(sb: &FileSandbox, path: &Path) -> bool {
 /// **profile/flag 冲突与缓存污染**。判据：
 /// - 出现真正的 rust 代码错误（`error[E0xxx]`）→ **不重试**（那是 agent 的代码问题）；
 /// - 否则若提到 `-Z` / sanitizer / RUSTFLAGS / build-std / unsupported / profile → 换策略。
+/// 把"缺依赖"细分成"缺的是 workspace 兄弟成员"。
+///
+/// 为什么要细分（2026-11-28 rig 实测）：harness 写了 `use rig_agent::…`，cargo 报
+/// `no matching package named \`rig-agent\` found`，分类学只能落到 `dependency_missing`，
+/// hint 让 agent 去"检查版本/路径约束"——于是它去改 manifest，而不是删 import。
+/// 判据纯文本：从报错里抽出缺的包名，若它在 workspace 禁集里且不是目标 → 越界。
+fn refine_off_target(
+    failure: BuildFailure,
+    output: &str,
+    src_root: &Path,
+    target: Option<&str>,
+) -> BuildFailure {
+    if failure.kind != "dependency_missing" {
+        return failure;
+    }
+    let Some(target) = target else {
+        return failure;
+    };
+    let Some(foreign) = crate::lang::rust::scope::foreign_idents(src_root, target) else {
+        return failure;
+    };
+    let missing = extract_missing_package(output);
+    let Some(missing) = missing else {
+        return failure;
+    };
+    let m = missing.replace('-', "_");
+    if foreign.iter().any(|f| f.replace('-', "_") == m) {
+        return BuildFailure {
+            kind: "off_target_dependency",
+            hint: "缺的是 workspace 兄弟成员：删掉对它的引用，只调用目标包的公开 API（不要改 manifest）",
+        };
+    }
+    failure
+}
+
+/// 从 cargo 报错里抽"缺的包名"：`no matching package named \`X\` found` 或
+/// `use of undeclared crate or module \`X\``。
+fn extract_missing_package(output: &str) -> Option<String> {
+    for key in [
+        "no matching package named `",
+        "use of undeclared crate or module `",
+        "unresolved import `",
+    ] {
+        if let Some(pos) = output.find(key) {
+            let rest = &output[pos + key.len()..];
+            if let Some(end) = rest.find('`') {
+                let name = rest[..end].trim();
+                // `unresolved import` 可能是 `a::b::c`，取根
+                let root = name.split("::").next().unwrap_or(name).trim();
+                if !root.is_empty() {
+                    return Some(root.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 剥掉 cargo-fuzz 在错误尾部回显的**命令行**。
+///
+/// 为什么必须先剥（2026-11-28 rig 实测）：`cargo fuzz build` 失败时会把整条命令打到
+/// stderr 尾巴上，里面含 `-Zsanitizer=address` / `RUSTFLAGS='-Zub-checks'` /
+/// `CARGO_TARGET_DIR=…`。关键词匹配会因此**永远命中**，三轮策略重编必跑（每路约 2 分钟），
+/// 哪怕错因是 `no matching package named`（与 flag 毫无关系）。
+fn strip_command_echo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let l = line.trim_start();
+        let is_echo = l.starts_with("Error: failed to build fuzz script")
+            || l.contains("cargo +nightly fuzz build")
+            || l.contains("cargo fuzz build")
+            || l.starts_with("RUSTFLAGS=")
+            || l.contains("RUSTFLAGS='")
+            || l.starts_with("CARGO_TARGET_DIR=")
+            || l.starts_with("Command:");
+        if is_echo {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn build_error_supports_retry(text: &str) -> bool {
     if text.contains("error[E0") {
         return false;
     }
+    // 依赖解析失败与 sanitizer/flag/profile **无关**：换策略重编必然白跑。
+    if text.contains("no matching package named")
+        || text.contains("failed to select a version")
+        || text.contains("use of undeclared crate or module")
+    {
+        return false;
+    }
+    let text = &strip_command_echo(text);
     [
         "-Z",
         "Zsanitizer",
@@ -2399,6 +2517,47 @@ mod build_facts_tests {
     /// `//!` 必须被降级成 `//`：否则 `wrap_body` 之后 cargo 必报 E0753，
     /// agent 会改一次编一次（canary 轮实测 26 次编译里近半是这么烧的）。
     /// #4 回归：只有"环境/flag 类"失败才换策略重编；真正的代码错误不重试。
+    /// ① 回归：命令行回显不能让"与 flag 无关"的失败被当成可换策略重编。
+    #[test]
+    fn command_echo_does_not_make_failures_retryable() {
+        let with_echo = "error: no matching package named `rig-agent` found\n\
+                         Error: failed to build fuzz script: cargo +nightly fuzz build --sanitizer=address harness_0001\n\
+                         RUSTFLAGS='-Zub-checks' CARGO_TARGET_DIR=/x cargo +nightly fuzz build\n";
+        assert!(!build_error_supports_retry(with_echo), "缺依赖不许换策略重编");
+        // 真正的 flag 问题仍然要能重编（否则 -Zub-checks 冲突无法自愈）
+        let real = "error: the option `Z` is only accepted on the nightly compiler\n";
+        assert!(build_error_supports_retry(real));
+    }
+
+    /// ③ 回归：缺的包是 workspace 兄弟成员 → 改判 off_target_dependency。
+    #[test]
+    fn missing_member_package_is_off_target() {
+        let base = std::env::temp_dir().join(format!("faio-offtarget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("crates/a")).unwrap();
+        std::fs::create_dir_all(base.join("crates/b")).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(base.join("crates/a/Cargo.toml"), "[package]\nname = \"tgt-a\"\n").unwrap();
+        std::fs::write(base.join("crates/b/Cargo.toml"), "[package]\nname = \"tgt-b\"\n").unwrap();
+        let out = "error: no matching package named `tgt-b` found\nlocation searched: /x/fuzz\n";
+        let f = refine_off_target(
+            BuildFailure { kind: "dependency_missing", hint: "x" },
+            out,
+            &base,
+            Some("tgt-a"),
+        );
+        assert_eq!(f.kind, "off_target_dependency");
+        // 非成员包仍是 dependency_missing（不误伤）
+        let f2 = refine_off_target(
+            BuildFailure { kind: "dependency_missing", hint: "x" },
+            "error: no matching package named `serde_x` found\n",
+            &base,
+            Some("tgt-a"),
+        );
+        assert_eq!(f2.kind, "dependency_missing");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn build_retry_only_for_infra_failures() {
         assert!(build_error_supports_retry("error: the option `Z` is only accepted on the nightly"));
