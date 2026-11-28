@@ -4,8 +4,6 @@ FUZZ-ALL-IN-ONE 是一个面向本地源码的覆盖率引导模糊测试框架�
 
 项目的轮次编排参考了 FuzzAgent。项目最初面向 Rust（`cargo-fuzz`），当前重心在 C/C++（Clang + libFuzzer）；两条后端共享同一套编排核心，Rust 侧仍在补齐最新机制。大语言模型负责提出测试入口、种子和覆盖率引导建议。构建、执行、覆盖率计算和结果分类由本地工具与程序规则完成。
 
-> 完整项目说明（架构、一轮生命周期、核心机制、设计哲学、真实证据、讲法与局限）：[`docs/PROJECT-OVERVIEW.md`](docs/PROJECT-OVERVIEW.md)。
-
 ## 主要能力
 
 - **语言适配。** Rust 路径使用 `cargo-fuzz` 和 libFuzzer。C/C++ 路径使用 Clang、libFuzzer 和 AddressSanitizer，具体可用性取决于目标项目的构建方式、依赖和可调用接口。
@@ -64,10 +62,6 @@ cargo test --locked -p faio-core -p faio-store -p faio-cov -p faio-testkit
 | [`faio-store`](crates/faio-store) | 文件布局、原子写入、事件日志和恢复索引。 |
 | [`faio-llm`](crates/faio-llm) | OpenAI 兼容模型客户端、调用计数及响应录制和回放。 |
 | [`faio-testkit`](crates/faio-testkit) | 供离线测试使用的确定性内存替身。 |
-
-- 语言适配的接口与构建系统设计见 [C/C++ 语言适配的架构评估](docs/2026-11-13-c-cpp-extension-architecture.md)。
-- 原子写入、轮次提交与恢复约定见 [文件状态和测试替身设计](docs/acceptance-faio-store.md)。
-- 构建缓存和运行产物的存储说明见 [WSL2 磁盘预算与产物管理](docs/disk-budget-wsl2.md)。
 
 ## 运行边界
 

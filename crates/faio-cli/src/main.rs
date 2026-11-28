@@ -1,6 +1,6 @@
 //! `ff` — FUZZ-ALL-IN-ONE 命令行入口。
 //!
-//! 子命令（与 `docs/plan-v1.md` 的 CLI 约定一致）：
+//! 子命令：
 //!
 //! ```text
 //! faio run     --crate <name> [--rounds N] [--fuzz-secs N] [--instances N] [--workdir PATH]

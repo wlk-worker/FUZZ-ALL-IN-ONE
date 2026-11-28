@@ -1,6 +1,6 @@
 //! P0-A 第 1 步：准入白名单（GateReport / gate/<id>.json / verify_plan）。
 //!
-//! 设计要点（见 `docs/p0a-step1-contract.md`）：
+//! 设计要点：
 //! - 准入是**单一咽喉**：`build_plans` 只接受 `admit_all` 返回的 id；
 //! - 凭据按轮存放（`<out>/gate/`），key = 源码 sha + 二进制 sha + seeds sha + 协议 + 策略；
 //! - 结构不合格 → `quarantined`；body（wrapper V1）发证据资格，Legacy 放行但 `evidence_eligible=false`；

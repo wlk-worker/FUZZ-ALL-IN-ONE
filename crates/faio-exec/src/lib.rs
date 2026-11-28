@@ -9,7 +9,7 @@
 //! 3. 起 `ctx.instances` 个 libFuzzer 实例：**共享同一个 corpus 目录**，每个实例独立的
 //!    `artifact_dir`、独立的 stdout/stderr 日志文件、不同的 `-seed`。
 //!
-//! # 硬约束（来自 `docs/plan-v1.md` §5.8 / §5.9）
+//! # 硬约束
 //!
 //! - **绝不用 PTY**：stdout/stderr 直接重定向到文件。PTY 命令结束标记丢失会死锁，
 //!   这是 FuzzAgent 上卡死 57 分钟的根因；
