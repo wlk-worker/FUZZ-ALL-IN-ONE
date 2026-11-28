@@ -175,6 +175,85 @@ fn append_unsafe_gate(base: &Path, n: u32, dest_dir: &Path) {
             "unsafe 覆盖门红灯已追加进下一轮 guidance（重写指令，不是判决）"
         );
     }
+    append_reachability_gate(base, n, dest_dir);
+}
+
+/// 把上一轮"目标 API 一个都没执行到"的 lane 追加进下一轮 guidance。
+///
+/// 审计 #3 的消费端：`state/reachability.json` 若没人读，又变成"只写不读的死文件"。
+/// 判据：`reached == 0`（这路在包装层空转，不是"没漏洞"）。
+fn append_reachability_gate(base: &Path, n: u32, dest_dir: &Path) {
+    if n <= 1 {
+        return;
+    }
+    let path = base
+        .join(format!("r{}", n - 1))
+        .join("state/reachability.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(lanes) = v.get("lanes").and_then(|x| x.as_array()) else {
+        return;
+    };
+    let mut appended = 0usize;
+    for lane in lanes {
+        if lane.get("reached").and_then(|x| x.as_u64()) != Some(0) {
+            continue;
+        }
+        let Some(id) = lane.get("harness").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let unreached: Vec<String> = lane
+            .get("unreached")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .take(8)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let instruction = format!(
+            "## 可达性门：上轮一个目标 API 都没被执行到\n\n             harness `{id}` 调用的 API 中 **0 个**在覆盖率里出现过行命中 —— 这路是在包装层空转，\n             不是「目标没有漏洞」。必须做到：先用真实输入把下面任一个 API 执行到，再谈覆盖：\n{}\n             如果这些 API 确实不可达，在 reason 里写明「哪一个 + 卡在哪一步」。\n",
+            unreached
+                .iter()
+                .map(|u| format!("- `{u}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let Ok(rd) = std::fs::read_dir(dest_dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p
+                .file_name()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !name.starts_with(&format!("harness_{id}_")) || !name.ends_with(".md") {
+                continue;
+            }
+            let Ok(existing) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            if existing.contains("可达性门：上轮一个目标 API 都没被执行到") {
+                continue;
+            }
+            let _ = std::fs::write(&p, format!("{existing}\n\n{instruction}"));
+            appended += 1;
+        }
+    }
+    if appended > 0 {
+        tracing::warn!(
+            appended,
+            round = n,
+            "可达性红灯已追加进下一轮 guidance（reached=0 ≠ 没有漏洞）"
+        );
+    }
 }
 
 /// 本轮输入必须与上一轮产物逐字节一致，否则"进化链"是假的。

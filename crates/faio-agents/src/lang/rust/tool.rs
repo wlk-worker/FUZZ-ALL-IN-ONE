@@ -478,25 +478,74 @@ impl Tool for CompileHarnessTool {
         // `CARGO_TARGET_DIR` 会把产物挪到别处，而二进制/新鲜度判据都按
         // `<src>/fuzz/target` 算 —— 那会让工具找不到自己刚编出来的东西。
         let target_dir = rust_target::target_dir(&self.sb.src_root());
-        let out = self
-            .runner
-            .run(&ShellSpec {
-                command: format!(
-                    // `RUSTFLAGS` 会被 cargo-fuzz **追加**（project.rs 读 env 再拼自己的
-                    // sanitizer flags），所以 `-Zub-checks` 能真正进编译：
-                    // 它把"safe API 之前被违反的 unsafe 前置条件"变成报告，
-                    // 而不是被 ASan 静默（`get_unchecked` 越界但仍在分配内就属于这种）。
-                    "RUSTFLAGS='-Zub-checks' CARGO_TARGET_DIR='{}' cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}",
-                    target_dir.display()
-                ),
-                cwd: fuzz_dir.clone(),
-                timeout: COMPILE_TIMEOUT,
-            })
-            .await
-            .map_err(ToolError::new)?;
-
-        if !out.success() {
+        // **构建策略循环**（审计 2026-11-28 #4）：C 的 `build_heal` 会修环境再编；
+        // Rust 的等价物是"profile/flag 冲突就降级重编"，而不是原地重试同一条命令。
+        //   ① 默认：带 `-Zub-checks`（把 unsafe 前置条件违反变成报告）
+        //   ② 去掉 `-Zub-checks`（nightly 不认这个 flag / 与 sanitizer 冲突时）
+        //   ③ `cargo clean` 后不带 flag（缓存污染，实测会让指纹误判）
+        let mut built = false;
+        let mut used_strategy = "ub-checks";
+        // 成功那次的 ShellOutput（后续报告要用 elapsed_ms / status）
+        let mut build_elapsed_ms: u128 = 0;
+        let mut last_failure: Option<(String, String, i32, bool)> = None;
+        for (clean_first, flags, label) in [
+            (false, "-Zub-checks", "ub-checks"),
+            (false, "", "no-ub-checks"),
+            (true, "", "clean"),
+        ] {
+            if clean_first {
+                let _ = self
+                    .runner
+                    .run(&ShellSpec {
+                        command: format!(
+                            "CARGO_TARGET_DIR='{}' cargo clean",
+                            target_dir.display()
+                        ),
+                        cwd: fuzz_dir.clone(),
+                        timeout: COMPILE_TIMEOUT,
+                    })
+                    .await;
+            }
+            let flag_prefix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!("RUSTFLAGS='{flags}' ")
+            };
+            let out = self
+                .runner
+                .run(&ShellSpec {
+                    command: format!(
+                        // `RUSTFLAGS` 会被 cargo-fuzz **追加**（`project.rs:304` 读 env 再拼
+                        // 自己的 sanitizer flags），所以 `-Zub-checks` 能真正进编译。
+                        "{flag_prefix}CARGO_TARGET_DIR='{}' cargo +nightly fuzz build --sanitizer={sanitizer} harness_{id}",
+                        target_dir.display()
+                    ),
+                    cwd: fuzz_dir.clone(),
+                    timeout: COMPILE_TIMEOUT,
+                })
+                .await
+                .map_err(ToolError::new)?;
+            if out.success() {
+                built = true;
+                used_strategy = label;
+                build_elapsed_ms = out.elapsed_ms;
+                break;
+            }
             let combined = format!("{}\n{}", out.stdout, out.stderr);
+            let retry = build_error_supports_retry(&combined);
+            last_failure = Some((combined, label.to_string(), out.status, out.timed_out));
+            if !retry {
+                break;
+            }
+            tracing::warn!(
+                harness = %id,
+                strategy = label,
+                "构建失败但属于 profile/flag 类 → 换构建策略重编"
+            );
+        }
+        if !built {
+            let (combined, _strategy, status, timed_out) =
+                last_failure.unwrap_or_default();
             let diag = tail_lines(&combined, COMPILE_DIAG_LINES);
             // R4：把 cargo 输出**分类**成可执行的修法，而不是让 agent 从 200 行 stderr 里猜。
             // 这次失败同时落一份 JSON 证据（同签名停止/复盘时要能查到"当时到底报了哪一类"）。
@@ -505,8 +554,8 @@ impl Tool for CompileHarnessTool {
                 "schema_version": 1,
                 "lang": "rust",
                 "harness_id": id,
-                "exit": out.status,
-                "timed_out": out.timed_out,
+                "exit": status,
+                "timed_out": timed_out,
                 "kind": failure.kind,
                 "hint": failure.hint,
                 "tail": diag,
@@ -529,8 +578,8 @@ impl Tool for CompileHarnessTool {
             );
             return Err(ToolError::new(format!(
                 "编译失败（exit={}，timed_out={}）\n失败类别：{}\n修复建议：{}\n分类证据：`{}`\n诊断尾部：\n{}",
-                out.status,
-                out.timed_out,
+                status,
+                timed_out,
                 failure.kind,
                 failure.hint,
                 fail_path.display(),
@@ -580,7 +629,7 @@ impl Tool for CompileHarnessTool {
                 "linked": proof.linked(),
                 "verifiable": proof.total_symbols > 0,
             },
-            "built_ms": out.elapsed_ms,
+            "built_ms": build_elapsed_ms,
             "built_at": SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -617,7 +666,7 @@ impl Tool for CompileHarnessTool {
             "编译通过：harness_{id}（sanitizer={sanitizer}，{}ms，sha256={}）\n\
              链接证明：目标 crate `{}` 在调试信息里出现 {} 次 / 调试源码引用 {} 条（总符号 {}）\n\
              源码已搬到 `{}`，`[[bin]]` 已注册；构建事实已写 `{}`。",
-            out.elapsed_ms,
+            build_elapsed_ms,
             if sha.is_empty() { "<读取失败>".to_string() } else { sha },
             proof.crate_name,
             proof.crate_symbols,
@@ -1021,6 +1070,33 @@ fn ensure_precondition_dict(sb: &FileSandbox, path: &Path) -> bool {
         body.push_str(&format!("\"{escaped}\"\n"));
     }
     std::fs::write(path, body).is_ok()
+}
+
+/// 构建失败是否属于"换构建策略可能救回来"的那类。
+///
+/// C 侧对构建失败有 `build_heal`（改环境再编）；Rust 没有 build.sh，但有它的等价物：
+/// **profile/flag 冲突与缓存污染**。判据：
+/// - 出现真正的 rust 代码错误（`error[E0xxx]`）→ **不重试**（那是 agent 的代码问题）；
+/// - 否则若提到 `-Z` / sanitizer / RUSTFLAGS / build-std / unsupported / profile → 换策略。
+fn build_error_supports_retry(text: &str) -> bool {
+    if text.contains("error[E0") {
+        return false;
+    }
+    [
+        "-Z",
+        "Zsanitizer",
+        "sanitizer",
+        "RUSTFLAGS",
+        "build-std",
+        "unsupported",
+        "unrecognized",
+        "profile",
+        "unstable",
+        "nightly",
+        "option `Z`",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
 }
 
 fn count_ext_local(dir: &Path, ext: &str) -> usize {
@@ -2296,6 +2372,16 @@ mod build_facts_tests {
 
     /// `//!` 必须被降级成 `//`：否则 `wrap_body` 之后 cargo 必报 E0753，
     /// agent 会改一次编一次（canary 轮实测 26 次编译里近半是这么烧的）。
+    /// #4 回归：只有"环境/flag 类"失败才换策略重编；真正的代码错误不重试。
+    #[test]
+    fn build_retry_only_for_infra_failures() {
+        assert!(build_error_supports_retry("error: the option `Z` is only accepted on the nightly"));
+        assert!(build_error_supports_retry("error: unsupported sanitizer `memory` for target"));
+        assert!(build_error_supports_retry("warning: RUSTFLAGS ignored"));
+        assert!(!build_error_supports_retry("error[E0507]: cannot move out of `*u`"));
+        assert!(!build_error_supports_retry("error[E0499]: cannot borrow `*u` as mutable more than once"));
+    }
+
     #[test]
     fn wrap_body_downgrades_inner_doc_comments() {
         let body = "//! 危险站点：nth（src/lib.rs:40）\n//!   * idx = buf[0]+1\npub fn harness(u: &mut Unstructured<'_>) {\n    //! 不是行首的不动\n    let _ = u;\n}\n";

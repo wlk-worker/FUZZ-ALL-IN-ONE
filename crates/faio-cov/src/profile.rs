@@ -344,6 +344,13 @@ pub struct Denominator {
     pub functions: Vec<String>,
     /// 参与并集的 harness 编号（可审计：分母从哪来）。
     pub sources: Vec<String>,
+    /// **无守卫 unsafe 站点集合**（`file:line:callee`），与分支分母同一次冻结。
+    ///
+    /// 为什么放进分母（2026-11-28 审计 #6）：unsafe 覆盖原来另算一套，于是同一轮里
+    /// agent 会同时收到"覆盖涨了"和"站点没打到"两条不同尺度的信号。把站点集合也
+    /// 冻结进 denominator，命中率才跨轮可比，漂移也能被显式报出来。
+    #[serde(default)]
+    pub unsafe_sites: Vec<String>,
 }
 
 impl CoverageProfile {
@@ -372,6 +379,7 @@ impl Denominator {
             key_kind: "json_v1".to_string(),
             functions: functions.into_iter().collect(),
             sources: sources.to_vec(),
+            unsafe_sites: Vec::new(),
         }
     }
 

@@ -367,6 +367,15 @@ impl faio_core::HarnessShape for RustAdapter {
         expected == actual
     }
 
+    /// 形态不合格时回灌给 agent 的契约。
+    ///
+    /// 审计 2026-11-28：trait 默认是 `None`（`faio-core/traits.rs:229`），C 侧实现了
+    /// （`lang/c/lang.rs:229`），**Rust 侧漏了** —— 于是 Rust harness 被判形态不合格时
+    /// 拿不到"应该长什么样"的契约，只能靠模型猜。
+    fn body_contract(&self) -> Option<&'static str> {
+        Some(crate::lang::rust::tool::body_contract())
+    }
+
     fn compile_timeout(&self) -> Duration {
         crate::lang::rust::tool::COMPILE_TIMEOUT
     }

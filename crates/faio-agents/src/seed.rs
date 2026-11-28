@@ -63,7 +63,19 @@ fn harvest_crate_assets(src: &Path, dir: &Path) -> usize {
     const MAX_EACH: u64 = 1 << 20; // 1 MiB
     const MAX_TOTAL: u64 = 8 << 20; // 8 MiB
     let mut found: Vec<PathBuf> = Vec::new();
-    for sub in ["tests", "fixtures", "testdata", "assets", "examples", "benches"] {
+    // Rust 的样本常放在 `tests/`、`test/`、`fuzz/corpus/`、`corpus/`；
+    // C 的在 `tests|fixtures|testdata|assets|examples`。两类都收，收割器本身语言无关。
+    for sub in [
+        "tests",
+        "test",
+        "fixtures",
+        "testdata",
+        "assets",
+        "examples",
+        "benches",
+        "fuzz/corpus",
+        "corpus",
+    ] {
         walk_assets(&src.join(sub), &mut found, 0);
     }
     found.extend(include_bytes_refs(src));

@@ -452,6 +452,15 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     if let Some(sec) = render_suspected_summary(base) {
         out.push_str(&sec);
     }
+    // **UB 运行期检查与 Miri 回放必须有读者**（2026-11-28 审计 #5）：
+    // 这两类证据结构上进不了 `HARD_EVIDENCE_KINDS` 白名单（白名单只认
+    // sanitizer / oracle-assert），如果不单列一节，投入等于白跑。
+    if let Some(sec) = render_ub_checks(base) {
+        out.push_str(&sec);
+    }
+    if let Some(sec) = render_miri_replay(base) {
+        out.push_str(&sec);
+    }
     // **降档必须写清楚**（2026-11-28）：oracle 断言失败而失败帧落在 `fuzz_targets/` 时
     // 归因是 `unknown`（`code=harness_model_expected`），不是 library-contract。
     // 报告要明说，否则读者会以为"疑似"里都是库缺陷。
@@ -466,6 +475,140 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
          >   （期望值可能来自 harness 自建模型），只进第四节疑似，不计入库契约缺陷。\n",
     );
     out
+}
+
+/// 扫各轮 `findings/*.json`，把 `evidence_kind == "ub-precondition"` 的单列一节。
+///
+/// 为什么单列：这类是 `-Zub-checks` 报的"unsafe 前置条件被违反"，不是 sanitizer 报告，
+/// 结构上进不了 confirmed 白名单；但它是真 UB，必须逐条可见。
+fn render_ub_checks(base: &Path) -> Option<String> {
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return None;
+    };
+    let mut rounds: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix('r'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some()
+        })
+        .collect();
+    rounds.sort();
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    for r in &rounds {
+        let Ok(it) = std::fs::read_dir(r.join("findings")) else {
+            continue;
+        };
+        for e in it.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if v.get("evidence_kind").and_then(|x| x.as_str()) != Some("ub-precondition") {
+                continue;
+            }
+            let round = r.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let api = v
+                .get("api_impl")
+                .and_then(|x| x.as_str())
+                .unwrap_or("(unknown)")
+                .to_string();
+            let input = v
+                .get("trigger_input")
+                .and_then(|x| x.get("file"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("(no input)")
+                .to_string();
+            rows.push((round, api, input));
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(
+        "\n## 七、UB 运行期检查（`-Zub-checks`，不计入 headline）\n\n         这些是 **unsafe 前置条件被违反**（ASan 可能静默的那一类）。白名单只认          sanitizer/oracle-assert，所以它们不会进 confirmed——但它们是真 UB，必须逐条可见。\n\n",
+    );
+    for (round, api, input) in rows.iter().take(50) {
+        out.push_str(&format!("- `{round}` `{api}`：输入 `{input}`\n"));
+    }
+    Some(out)
+}
+
+/// 读各轮 `state/miri_replay.json`，渲染 Miri 回放结果（N/M 必须同时出现）。
+fn render_miri_replay(base: &Path) -> Option<String> {
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return None;
+    };
+    let mut rounds: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix('r'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some()
+        })
+        .collect();
+    rounds.sort();
+    let mut total_n = 0u64;
+    let mut total_m = 0u64;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut status = String::new();
+    for r in &rounds {
+        let p = r.join("state/miri_replay.json");
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        total_n += v.get("replayed").and_then(|x| x.as_u64()).unwrap_or(0);
+        total_m += v.get("ub").and_then(|x| x.as_u64()).unwrap_or(0);
+        if status.is_empty() {
+            status = v
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("ok")
+                .to_string();
+        }
+        if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+            for it in items {
+                let anchor = it
+                    .get("anchor")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("(无锚点)")
+                    .to_string();
+                let kind = it
+                    .get("ub_kind")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("miri UB")
+                    .to_string();
+                rows.push((kind, anchor));
+            }
+        }
+    }
+    if total_n == 0 && rows.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n## 八、Miri 回放（旁路检查器，不计入 headline）\n\n         已回放 **{total_n}** 条语料，命中 UB **{total_m}** 条（status={status}）。\n         这两个数必须同时读：`{total_n}=0` 表示没跑，不表示没有 UB。\n\n",
+    ));
+    for (kind, anchor) in rows.iter().take(50) {
+        out.push_str(&format!("- `{anchor}`：{kind}\n"));
+    }
+    Some(out)
 }
 
 /// 读一份 `suspected_summary.json` 的文本，抽出 (lane, artifact, verdict, site, reason)。
@@ -666,6 +809,40 @@ mod tests {
         assert_eq!(rows[0].2, "flaky");
         assert_eq!(rows[0].3.as_deref(), Some("src/lib.rs:60"));
         assert_eq!(rows[1].3, None);
+    }
+
+    /// #5 回归：Miri 回放必须渲染出 N 与 M 两个数（只报 M=0 等于"看不见的零"）。
+    #[test]
+    fn miri_replay_section_reports_replayed_and_ub_counts() {
+        let base = std::env::temp_dir().join(format!("faio-miri-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("r1/state")).unwrap();
+        std::fs::write(
+            base.join("r1/state/miri_replay.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "status": "ok",
+                "replayed": 7,
+                "ub": 1,
+                "inputs_considered": 9,
+                "items": [{"harness": "0001", "artifact": "/x/crash-a", "ub_kind": "Undefined Behavior: out of bounds", "anchor": "src/lib.rs:44:9"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sec = render_miri_replay(&base).expect("应渲染");
+        assert!(sec.contains("已回放 **7**"), "{sec}");
+        assert!(sec.contains("命中 UB **1**"), "{sec}");
+        assert!(sec.contains("src/lib.rs:44:9"), "{sec}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn miri_section_absent_without_file() {
+        let base = std::env::temp_dir().join(format!("faio-miri-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(render_miri_replay(&base).is_none());
     }
 
     #[test]

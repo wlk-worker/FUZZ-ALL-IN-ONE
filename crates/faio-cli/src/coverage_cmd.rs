@@ -341,6 +341,22 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         let profile = parse_export(&export.stdout, &marker)?;
         // unsafe 覆盖率：llvm-cov 的**区域命中** × 站点清单。
         // 分支覆盖率回答不了这个（`get_unchecked` 那类行通常没有分支）。
+        // 逐行命中落盘（`profile.json` 只有分支三元组，没有"任意行"的命中；
+        // 可达性证明需要任意行 → 这里存一份原始行表，供同轮与后续轮复核）。
+        {
+            let hits = faio_cov::unsafe_cov::line_hits_from_export(
+                &export.stdout,
+                &args.src.display().to_string(),
+            );
+            let rows: Vec<serde_json::Value> = hits
+                .iter()
+                .map(|((f, l), c)| serde_json::json!([f, l, c]))
+                .collect();
+            let _ = std::fs::write(
+                cov_root.join("line_hits.json"),
+                serde_json::to_vec_pretty(&rows).unwrap_or_default(),
+            );
+        }
         let uncov = faio_cov::unsafe_cov::report_for(&args.src, &export.stdout);
         if uncov.total > 0 {
             let body = faio_cov::unsafe_cov::to_json(&uncov, &id, &cov_root.join("unsafe.json"));
@@ -412,6 +428,88 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         }
     }
 
+    // **可达性证明**（审计 2026-11-28 #3）：C 用 archive→member→call-site 证明
+    // "目标函数被链接"；Rust 的 `symbol_proof` 只能证明"crate 被链接"。
+    // 这里用覆盖率阶段的**逐行命中**证明"harness 调用的 API 真的被执行了"，
+    // 结论落 `state/reachability.json`（0 命中 = 这路在包装层空转）。
+    let mut reach_rows: Vec<serde_json::Value> = Vec::new();
+    for (id, cov_root, _) in &collected {
+        let Some(src_path) =
+            faio_agents::lang::find_harness_source(&args.out.join("harnesses"), id)
+        else {
+            continue;
+        };
+        let text = std::fs::read_to_string(&src_path).unwrap_or_default();
+        let called = faio_agents::evolve::call_seq(&text);
+        if called.is_empty() {
+            continue;
+        }
+        let defs = api_definitions(&args.src, &called);
+        let hits = lane_line_hits(cov_root);
+        let mut reached: Vec<String> = Vec::new();
+        let mut unreached: Vec<String> = Vec::new();
+        for name in &called {
+            let mut hit = false;
+            if let Some(locs) = defs.get(name) {
+                for (file, line) in locs {
+                    if hits.iter().any(|(f, l, _)| f.ends_with(file) && l == line) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if hit {
+                reached.push(name.clone());
+            } else {
+                unreached.push(name.clone());
+            }
+        }
+        let rate = if called.is_empty() {
+            0.0
+        } else {
+            reached.len() as f64 / called.len() as f64
+        };
+        reach_rows.push(serde_json::json!({
+            "harness": id,
+            "called": called.len(),
+            "reached": reached.len(),
+            "rate": rate,
+            "unreached": unreached,
+        }));
+    }
+    if !reach_rows.is_empty() {
+        let reached_any = reach_rows
+            .iter()
+            .filter(|r| r.get("reached").and_then(|x| x.as_u64()).unwrap_or(0) > 0)
+            .count();
+        let body = serde_json::json!({
+            "schema_version": 1,
+            "source": "逐行命中 × harness 调用序列",
+            "lanes": reach_rows,
+            "lanes_with_any_reach": reached_any,
+            "note": "reached=0 表示这路没有执行到任何被调 API（在包装层空转）",
+        });
+        let _ = std::fs::create_dir_all(args.out.join("state"));
+        let _ = std::fs::write(
+            args.out.join("state/reachability.json"),
+            serde_json::to_vec_pretty(&body).unwrap_or_default(),
+        );
+        tracing::info!(
+            lanes = reach_rows.len(),
+            reached_any,
+            "可达性证明（目标 API 行是否被执行）"
+        );
+    }
+
+    // **unsafe 站点集合与分支分母一起冻结**（审计 #6）：同一份口径，跨轮可比。
+    let mut unsafe_site_keys: Vec<String> = per_lane_unsafe
+        .iter()
+        .flat_map(|(_, r)| r.sites.iter())
+        .filter(|s| s.guard.memory_safety_surface())
+        .map(|s| format!("{}:{}:{}", s.file, s.line, s.callee))
+        .collect();
+    unsafe_site_keys.sort();
+    unsafe_site_keys.dedup();
     // 固定 crate 级分母：所有已测 harness 的并集，冻结一次。
     // 不固定分母的话，一个"链接更少"的 harness 会拿到更高的百分比（100% 只是分母缩水）。
     if collected.is_empty() {
@@ -469,6 +567,28 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     if denominator.key_kind.is_empty() {
         denominator.key_kind = "unknown_legacy".to_string();
     }
+    // **unsafe 站点集合**：首次冻结时写入；后续轮只比对漂移（口径必须同一份）。
+    let mut unsafe_sites_drift = false;
+    if denominator.unsafe_sites.is_empty() {
+        denominator.unsafe_sites = unsafe_site_keys.clone();
+    } else if denominator.unsafe_sites != unsafe_site_keys {
+        unsafe_sites_drift = true;
+        let drifted = serde_json::json!({
+            "schema_version": 1,
+            "frozen": denominator.unsafe_sites,
+            "current": unsafe_site_keys,
+            "note": "无守卫站点集合变了：源码改过或扫描口径变了；命中率跨轮不可比",
+        });
+        let _ = std::fs::write(
+            args.out.join("state/unsafe_sites_drift.json"),
+            serde_json::to_vec_pretty(&drifted).unwrap_or_default(),
+        );
+        tracing::warn!(
+            frozen = denominator.unsafe_sites.len(),
+            current = unsafe_site_keys.len(),
+            "无守卫站点集合与冻结分母不一致：已写 state/unsafe_sites_drift.json"
+        );
+    }
     let kind_mismatch = denominator.key_kind != key_kind;
     if kind_mismatch {
         tracing::warn!(
@@ -506,6 +626,77 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         )?;
     }
     Ok(())
+}
+
+/// 读 `<cov_root>/line_hits.json`：`[[file, line, count], ...]`。
+fn lane_line_hits(cov_root: &Path) -> Vec<(String, u32, u64)> {
+    let Ok(text) = std::fs::read_to_string(cov_root.join("line_hits.json")) else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(arr) = rows.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in arr {
+        let Some(t) = r.as_array() else { continue };
+        if t.len() < 3 {
+            continue;
+        }
+        let Some(file) = t[0].as_str() else { continue };
+        let Some(line) = t[1].as_u64() else { continue };
+        let count = t[2].as_u64().unwrap_or(0);
+        out.push((file.to_string(), line as u32, count));
+    }
+    out
+}
+
+/// 扫 crate 源码里 `fn <name>(` 的定义位置：名字 → [(相对路径, 行号)]。
+///
+/// 只做机械匹配（不解析语法）：可达性证明要的是"这个函数定义在哪几行"，
+/// 精度足够；找不到定义的名字在结果里缺席，调用方按"不可达"处理。
+fn api_definitions(
+    src: &Path,
+    names: &[String],
+) -> std::collections::BTreeMap<String, Vec<(String, u32)>> {
+    use std::collections::BTreeMap;
+    let mut out: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+    walk(&src.join("src"), &mut files);
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        let rel = f
+            .strip_prefix(src)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| f.display().to_string());
+        for (i, line) in text.lines().enumerate() {
+            for name in names {
+                if line.contains(&format!("fn {name}(")) || line.contains(&format!("fn {name}<")) {
+                    out.entry(name.clone())
+                        .or_default()
+                        .push((rel.clone(), (i + 1) as u32));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn write_report(
@@ -608,6 +799,45 @@ mod header_scan_tests {
         assert!(names.contains(&"heif_context_alloc".to_string()), "{names:?}");
         assert!(names.contains(&"heif_free".to_string()), "{names:?}");
         assert!(!names.contains(&"internal_only".to_string()), "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+
+#[cfg(test)]
+mod reachability_tests {
+    use super::*;
+
+    #[test]
+    fn lane_line_hits_reads_triples() {
+        let d = std::env::temp_dir().join(format!("faio-lh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("line_hits.json"),
+            r#"[["/w/crate/src/lib.rs", 60, 7], ["/w/crate/src/lib.rs", 61, 0]]"#,
+        )
+        .unwrap();
+        let hits = lane_line_hits(&d);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].1, 60);
+        assert_eq!(hits[0].2, 7);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn api_definitions_finds_fn_lines() {
+        let d = std::env::temp_dir().join(format!("faio-def-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(
+            d.join("src/lib.rs"),
+            "pub fn parse_header(buf: &[u8]) -> u8 { 0 }\nfn helper() {}\n",
+        )
+        .unwrap();
+        let defs = api_definitions(&d, &["parse_header".to_string(), "helper".to_string()]);
+        assert_eq!(defs["parse_header"][0].1, 1);
+        assert_eq!(defs["helper"][0].1, 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

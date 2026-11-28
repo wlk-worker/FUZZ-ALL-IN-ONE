@@ -133,6 +133,11 @@ pub struct RoundInputs {
     pub k_actual: u32,
     /// 本轮已经派过几次 campaign-set（0 = 初次，>=1 = 修复后重跑）。
     pub repair_attempts: u32,
+    /// 被 `GiveUp` 停手的槽位数（同一判据连续被拒达上限）。
+    ///
+    /// 审计 2026-11-28：`GiveUp` 只落在槽级状态，轮判定完全看不见它 ——
+    /// 于是"4 个槽全放弃"仍可能报 complete，"0 发现"因此不可解释。
+    pub giveup_slots: u32,
     /// 本轮 guidance 方向**总共打中多少个站点**（`direction_gain.json` 里各槽 hit 之和）。
     ///
     /// `None` = 没有账本（LLM fallback / 全 fallback / 首轮）→ **不参与判据**。
@@ -308,6 +313,11 @@ pub fn decide_round(i: RoundInputs) -> RoundVerdict {
             true,
             "coverage_degraded_zero_guidance",
         );
+    }
+    // **有槽被 GiveUp 停手 = 本轮没有全部跑完**：即使别的槽测到了，也不能报 complete。
+    // 判据取"至少一个槽放弃"，因为放弃意味着那个方向**从未得出任何结论**。
+    if i.giveup_slots > 0 {
+        return verdict(Stage::CoverageDegraded, "degraded", true, "giveup_slots");
     }
     // 专家 G1：complete 不能只看“有 campaign + 3 份 guidance”。
     // 槽位数超过 K（旧轮残留/重复源码）或没有任何有效变体，都不是完成。
@@ -10975,6 +10985,15 @@ impl RoundDispatcher {
             .unwrap_or(false);
         RoundInputs {
             harnesses_new,
+            giveup_slots: self
+                .slot_status
+                .lock()
+                .map(|m| {
+                    m.values()
+                        .filter(|v| v.as_str() == "retry_exhausted")
+                        .count() as u32
+                })
+                .unwrap_or(0),
             measured,
             ran_campaign,
             has_candidate,
