@@ -75,7 +75,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// 启动一次新的 fuzz run
+    /// 单目标、单轮、可无 LLM 的确定性端到端 run
+    ///
+    /// **职责边界**（2026-11-28 架构复核裁定）：`run` 负责"给定一个目标，零 LLM
+    /// 也能把 harness→编译→fuzz→收证据跑一遍且产物可复现"；跨轮、guidance、
+    /// 精英/方向账本、反造假门、confirmed 判定与证据链一律走 `faio campaign`。
+    /// 两者共用 `LanguageAdapter` 这层注入点，不共用编排。
     Run(RunArgs),
     /// 从 workdir 的落盘状态续跑（幂等，已完成阶段不重做）
     Resume(WorkdirArgs),
@@ -108,6 +113,9 @@ enum Command {
 }
 
 /// `faio run` 的参数。
+///
+/// 作用域：**单目标、单轮、无 LLM 可跑**（拿不到凭据时用确定性模板/自动推断生成器）。
+/// 需要多轮演化、guidance、方向账本或 confirmed 证据链时用 `faio campaign`。
 #[derive(Debug, Args)]
 struct RunArgs {
     /// 目标 crate 名称
