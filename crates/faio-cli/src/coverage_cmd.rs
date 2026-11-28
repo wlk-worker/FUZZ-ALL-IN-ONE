@@ -235,6 +235,9 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
 
     let mut collected: Vec<(String, PathBuf, faio_cov::profile::CoverageProfile)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    // **unsafe 覆盖门**（2026-11-28 复核 agent-136/134）：每路的"无守卫 unchecked 站点
+    // 被执行了几个"。0 不代表目标干净，只代表没进危险面。
+    let mut per_lane_unsafe: Vec<(String, faio_cov::unsafe_cov::UnsafeCovReport)> = Vec::new();
     // 本轮覆盖率键的量纲：C 走 lcov，Rust 走 JSON。
     let mut key_kind = "json_v1";
     for (id, corpus) in targets {
@@ -399,7 +402,71 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         }
 
         let profile = parse_export(&export.stdout, &marker)?;
+        // unsafe 覆盖率：llvm-cov 的**区域命中** × 站点清单。
+        // 分支覆盖率回答不了这个（`get_unchecked` 那类行通常没有分支）。
+        let uncov = faio_cov::unsafe_cov::report_for(&args.src, &export.stdout);
+        if uncov.total > 0 {
+            let body = faio_cov::unsafe_cov::to_json(&uncov, &id, &cov_root.join("unsafe.json"));
+            let _ = std::fs::write(
+                cov_root.join("unsafe.json"),
+                serde_json::to_vec_pretty(&body).unwrap_or_default(),
+            );
+            tracing::info!(
+                harness = %id,
+                total = uncov.total,
+                unguarded_total = uncov.unguarded_total,
+                unguarded_hit = uncov.unguarded_hit,
+                "unsafe 覆盖（无守卫站点被执行个数）"
+            );
+        }
+        per_lane_unsafe.push((id.clone(), uncov));
         collected.push((id, cov_root, profile));
+    }
+
+    // **unsafe 覆盖门**：红灯（无守卫站点一个都没被执行）只触发重写指令，不判死。
+    // 判死会让整轮零产出；重写才会把"没进危险面"变成下一轮的输入约束。
+    if !per_lane_unsafe.is_empty() {
+        let merged = faio_cov::unsafe_cov::merge(
+            &per_lane_unsafe.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(),
+        );
+        let failures = faio_cov::unsafe_cov::gate_failures(&per_lane_unsafe);
+        let state_dir = args.out.join("state");
+        let _ = std::fs::create_dir_all(&state_dir);
+        let gate = serde_json::json!({
+            "schema_version": 1,
+            "total": merged.total,
+            "unguarded_total": merged.unguarded_total,
+            "unguarded_hit": merged.unguarded_hit,
+            "danger_zone_entered": merged.danger_zone_entered(),
+            "failed_lanes": failures.iter().map(|(id, r)| serde_json::json!({
+                "harness": id,
+                "unguarded_total": r.unguarded_total,
+                "unguarded_hit": r.unguarded_hit,
+            })).collect::<Vec<_>>(),
+        });
+        let _ = std::fs::write(
+            state_dir.join("unsafe_gate.json"),
+            serde_json::to_vec_pretty(&gate).unwrap_or_default(),
+        );
+        if !failures.is_empty() {
+            let mut text = String::from(
+                "# 覆盖门：本轮有 lane 没有进入危险面（这是重写指令，不是判决）\n\n",
+            );
+            for (id, r) in &failures {
+                text.push_str(&format!("## harness_{id}\n\n"));
+                text.push_str(&r.render_gate_instruction());
+                text.push('\n');
+            }
+            let gdir = args.out.join("coverage_guidance");
+            let _ = std::fs::create_dir_all(&gdir);
+            let _ = std::fs::write(gdir.join("unsafe_gate.md"), &text);
+            tracing::warn!(
+                lanes = failures.len(),
+                unguarded_total = merged.unguarded_total,
+                unguarded_hit = merged.unguarded_hit,
+                "unsafe 覆盖门：有 lane 没进危险面 → 已写重写指令到 coverage_guidance/unsafe_gate.md"
+            );
+        }
     }
 
     // 固定 crate 级分母：所有已测 harness 的并集，冻结一次。

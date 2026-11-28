@@ -30,6 +30,7 @@
 //! assert_eq!(gaps[0].function, "foo");
 //! ```
 
+pub mod unsafe_cov;
 pub mod analyzer;
 pub mod ownership;
 pub mod gaps;
