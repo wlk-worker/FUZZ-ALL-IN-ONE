@@ -206,62 +206,9 @@ pub struct Plateau {
 // 「不知道」必须和「没进展」分开——否则没测到的轮次会被记成挖干净了。
 // ------------------------------------------------------------------
 
-/// 本槽为什么停片。
-///
-/// 2026-11-26：以前 10 个停机点全压成一个 `plateau.reached: bool`，下游无法区分
-/// "挖干净了"和"崩了/撞 artifact 上限了"——而这是判断"方向是否已被充分 fuzz"的
-/// 唯一证据源（专家复核：没有 stop_reason 的任何"充分"定义都是在猜）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason {
-    /// 边际收敛（本片新边 < 上一片 10% 且无新 artifact）——政策判干
-    Marginal,
-    /// judge_plateau 判饱和（尾窗零边 / 速率远低于均值）
-    Saturated,
-    /// 连续 3 片零新边（慢 harness 兜底）
-    ZeroEdgeStreak,
-    /// ETR / 语料速率收敛（已测够）
-    Converged,
-    /// 跑满切片上限：预算花完了，**不代表挖干**
-    #[default]
-    SliceCeiling,
-    /// 崩溃 / 超时 / spawn 失败 / 守恒熔断
-    Interrupted,
-    /// 种子语料自崩（入口/语料问题，不是 fuzz 结论）
-    SeedSelfCrash,
-    /// 撞 artifact 上限（真正的洪泛：还在不断出现**新**指纹）
-    ArtifactCap,
-    /// 新证据枯竭：撞上限时，片日志里没有任何新指纹 —— 只是同一个崩溃被反复撞到。
-    /// 必须与 `ArtifactCap` 分开，否则报告会把"重复输入"写成"崩溃太多"。
-    NoveltyExhausted,
-}
-
-impl StopReason {
-    pub fn label(self) -> &'static str {
-        match self {
-            StopReason::Marginal => "marginal",
-            StopReason::Saturated => "saturated",
-            StopReason::ZeroEdgeStreak => "zero_edge_streak",
-            StopReason::Converged => "converged",
-            StopReason::SliceCeiling => "slice_ceiling",
-            StopReason::Interrupted => "interrupted",
-            StopReason::SeedSelfCrash => "seed_self_crash",
-            StopReason::ArtifactCap => "artifact_cap",
-            StopReason::NoveltyExhausted => "novelty_exhausted",
-        }
-    }
-
-    /// 是否属于"政策判干"（可以作为"这个方向不值得再投"的证据）。
-    pub fn is_dry(self) -> bool {
-        matches!(
-            self,
-            StopReason::Marginal
-                | StopReason::Saturated
-                | StopReason::ZeroEdgeStreak
-                | StopReason::Converged
-        )
-    }
-}
+/// campaign 为什么停（**定义在 `faio_core::fuzz`**：判据与 `fuzz_state` 必须同层，
+/// 否则 exec 侧 `is_dry()` 与 agents 侧 `fuzz_state()` 会各写一份、互相打架）。
+pub use faio_core::fuzz::StopReason;
 
 /// 切片是否继续（2026-11-26 用户裁决）。
 ///

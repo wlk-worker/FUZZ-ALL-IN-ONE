@@ -16,6 +16,7 @@ pub mod error;
 pub mod evidence;
 pub mod fingerprint;
 pub mod exec;
+pub mod fuzz;
 pub mod fuzzlog;
 pub mod harness;
 pub mod ids;

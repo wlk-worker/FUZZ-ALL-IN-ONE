@@ -307,72 +307,12 @@ pub fn render_repair(r: &CampaignResult) -> String {
     s
 }
 
-/// 一次投放的"干没干"结论（2026-11-26 用户裁决 + 专家复核）。
+/// 干没干 / 判干口径**定义在 `faio_core::fuzz`**。
 ///
-/// 以前用 `saturated` 标签当"充分"，实测 r4 四路 0/4 满足（3 路卡 ETR=0.755，
-/// 1 路卡 improving）——那是把"跑得高效"判成"不够充分"。现在改为看**政策为什么
-/// 停**：只有"政策判干"的停机原因 + ≥3 个有效片 + 有覆盖 才算 Dry。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FuzzState {
-    /// 本次投放已被政策判定"不值得再投"（sat/marginal/zero_edge/converged）
-    Dry,
-    /// 预算花完了（跑满切片上限）——**不算干**
-    BudgetSpent,
-    /// 崩溃/超时/种子自崩/artifact 上限——**永不算干**
-    Interrupted,
-    /// 旧数据或没测到
-    Unknown,
-}
-
-impl FuzzState {
-    pub fn label(self) -> &'static str {
-        match self {
-            FuzzState::Dry => "dry",
-            FuzzState::BudgetSpent => "budget_spent",
-            FuzzState::Interrupted => "interrupted",
-            FuzzState::Unknown => "unknown",
-        }
-    }
-
-    /// 能不能据此"消费"这个方向（不再投）。
-    pub fn consumed(self) -> bool {
-        matches!(self, FuzzState::Dry)
-    }
-}
-
-/// 把一次 campaign 的结果映射成"干没干"。
-///
-/// 判据（缺一不可）：Measured ∧ 政策判干的停机原因 ∧ 有效片 ≥3 ∧ 覆盖 >0。
-/// "不知道"必须和"没进展"分开：旧数据/无覆盖一律 Unknown/Interrupted，绝不判 Dry。
-pub fn fuzz_state(
-    measured: bool,
-    stop_reason: Option<&str>,
-    valid_slices: u32,
-    coverage: Option<u64>,
-) -> FuzzState {
-    if !measured {
-        return FuzzState::Interrupted;
-    }
-    let Some(reason) = stop_reason else {
-        return FuzzState::Unknown;
-    };
-    match reason {
-        "slice_ceiling" => FuzzState::BudgetSpent,
-        "interrupted" | "seed_self_crash" | "artifact_cap" => FuzzState::Interrupted,
-        // `novelty_exhausted`（新证据枯竭）**不在这里**：它与 `StopReason::is_dry()`
-        // 保持同一口径（false）。"这批输入重复多"不等于"这个方向挖干了"——判干会让
-        // 方向分配永久停止投放，而证据只是"取证重放里同一处崩溃被撞 >=4 次"。
-        "marginal" | "saturated" | "zero_edge_streak" | "converged" => {
-            if valid_slices < 3 || coverage.unwrap_or(0) == 0 {
-                // 片数不足/零覆盖：不够"干"的证据
-                FuzzState::Unknown
-            } else {
-                FuzzState::Dry
-            }
-        }
-        _ => FuzzState::Unknown,
-    }
-}
+/// 原来 `StopReason` 在 faio-exec、`fuzz_state` 在这里，exec 只依赖 core 无法复用上层
+/// 判据 → 同一语义两份实现，实测反向过一次（`novelty_exhausted` 一边 false 一边 Dry）。
+pub use faio_core::fuzz::{fuzz_state, FuzzState};
+pub use faio_core::fuzz::DRY_MIN_VALID_SLICES;
 
 /// 归因表：每路一行，**不是并集**。
 pub fn render_attribution(results: &[CampaignResult]) -> String {
