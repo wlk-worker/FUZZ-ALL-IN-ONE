@@ -10747,23 +10747,34 @@ impl RoundDispatcher {
             // **输入数 ≠ 证据数**（P0-4）：旧实现数 artifact 目录里的**所有文件**，
             // 把账本 JSON 也算成一条崩溃（实测 618 个输入 + 1 本账 = 报出 619）。
             let fuzzer_dir = layout::fuzzer_of(root, id);
-            let (campaign, inputs, unique) = match attribution.iter().find(|r| &r.id == id) {
+            let (campaign, inputs, unique, probed, probe_cov) =
+                match attribution.iter().find(|r| &r.id == id) {
                 Some(r) => {
                     let inputs = count_crash_inputs(&fuzzer_dir.join("crashes"));
                     // **只认重放口径的账本**：上一版账本 `source: "slice_logs"` 是日志下界，
                     // 续跑旧 base 时如果照读，就会把"日志里看见几条"冒充成"重放得到的证据数"
                     // ——正是 P0-4 要消灭的那种冒充。缺 `schema_version` 的一律按 legacy 处理。
-                    let unique = std::fs::read_to_string(fuzzer_dir.join("crash_fingerprints.json"))
+                    let ledger = std::fs::read_to_string(fuzzer_dir.join("crash_fingerprints.json"))
                         .ok()
                         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                         .filter(|v| {
                             v.get("schema_version").and_then(|x| x.as_u64()).is_some()
                                 && v.get("source").and_then(|x| x.as_str()) == Some("replays")
-                        })
+                        });
+                    let unique = ledger
+                        .as_ref()
                         .and_then(|v| v.get("unique_fingerprints").and_then(|x| x.as_u64()));
-                    (format!("{:?}", r.state), inputs, unique)
+                    // 证据强度必须可见：`probed`/`probe_coverage` 决定"唯一指纹数"
+                    // 是探了 256/618 得到的，还是探了 8 个就下结论。
+                    let probed = ledger
+                        .as_ref()
+                        .and_then(|v| v.get("probed").and_then(|x| x.as_u64()));
+                    let probe_cov = ledger
+                        .as_ref()
+                        .and_then(|v| v.get("probe_coverage").and_then(|x| x.as_f64()));
+                    (format!("{:?}", r.state), inputs, unique, probed, probe_cov)
                 }
-                None => ("not_run".to_string(), 0, None),
+                None => ("not_run".to_string(), 0, None, None, None),
             };
             input_total += inputs;
             match unique {
@@ -10809,6 +10820,9 @@ impl RoundDispatcher {
                     } else {
                         "none"
                     },
+                    // 取证重放样本数与覆盖率（null = 没有账本）
+                    "probed": probed,
+                    "probe_coverage": probe_cov,
                     "product": product,
                 }),
             );
