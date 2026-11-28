@@ -442,6 +442,9 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                 "harness": id,
                 "unguarded_total": r.unguarded_total,
                 "unguarded_hit": r.unguarded_hit,
+                // 原文随账本一起落盘：下一轮前递 guidance 时直接追加这段，
+                // 不需要在 driver 里重新算一遍站点清单。
+                "instruction": r.render_gate_instruction(),
             })).collect::<Vec<_>>(),
         });
         let _ = std::fs::write(
@@ -459,12 +462,14 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             }
             let gdir = args.out.join("coverage_guidance");
             let _ = std::fs::create_dir_all(&gdir);
-            let _ = std::fs::write(gdir.join("unsafe_gate.md"), &text);
+            // 下划线前缀：`session::is_guidance_file` 会跳过它 —— 这是**人读记录**，
+            // 真正进下一轮的是追加进 guidance 的那份文本（见 campaign_driver::forward_guidance）。
+            let _ = std::fs::write(gdir.join("_unsafe_gate.md"), &text);
             tracing::warn!(
                 lanes = failures.len(),
                 unguarded_total = merged.unguarded_total,
                 unguarded_hit = merged.unguarded_hit,
-                "unsafe 覆盖门：有 lane 没进危险面 → 已写重写指令到 coverage_guidance/unsafe_gate.md"
+                "unsafe 覆盖门：有 lane 没进危险面 → 重写指令会追加进下一轮 guidance（记录见 coverage_guidance/_unsafe_gate.md）"
             );
         }
     }

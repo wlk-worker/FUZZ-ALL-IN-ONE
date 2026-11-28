@@ -83,6 +83,9 @@ fn forward_guidance(
         ))
     })?;
     let dest_dir = out.join("inputs/prev_guidance");
+    // 自己建目标目录：调用方之前会先建（`write_report` 路径），但单测/复用入口
+    // 没建就会在 copy 处报 "No such file or directory"，看起来像 guidance 丢了。
+    let _ = std::fs::create_dir_all(&dest_dir);
     for e in it.flatten() {
         let p = e.path();
         let is_md = p.extension().map(|x| x == "md").unwrap_or(false);
@@ -107,7 +110,70 @@ fn forward_guidance(
         }
     }
     verify_forwarded_guidance(&prev, &dest_dir)
-        .map_err(|e| FaioError::State(format!("R{n} guidance 前递校验失败：{e}")))
+        .map_err(|e| FaioError::State(format!("R{n} guidance 前递校验失败：{e}")))?;
+    append_unsafe_gate(base, n, &dest_dir);
+    Ok(())
+}
+
+/// 把上一轮的 unsafe 覆盖门红灯**追加进**已前递的 guidance 文件。
+///
+/// 为什么必须追加而不是新写一个 `.md`：`session::is_guidance_file` 只认带
+/// `目标 API 组 / 必需 helper / 期望参数值` 三节的 guidance，且 `load_prev_guidance`
+/// 把"每个文件 → 一个 spec"一一对应 —— 多写一个文件会让 slot 与 guidance 错位。
+/// 追加到同一份文件里，slot 映射不变，红灯能真的到达 harness agent。
+fn append_unsafe_gate(base: &Path, n: u32, dest_dir: &Path) {
+    if n <= 1 {
+        return;
+    }
+    let gate_path = base
+        .join(format!("r{}", n - 1))
+        .join("state/unsafe_gate.json");
+    let Ok(text) = std::fs::read_to_string(&gate_path) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(lanes) = v.get("failed_lanes").and_then(|x| x.as_array()) else {
+        return;
+    };
+    let mut appended = 0usize;
+    for lane in lanes {
+        let Some(id) = lane.get("harness").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let Some(instr) = lane.get("instruction").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if instr.trim().is_empty() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(dest_dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            if !name.starts_with(&format!("harness_{id}_")) || !name.ends_with(".md") {
+                continue;
+            }
+            let Ok(existing) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            if existing.contains("覆盖门：执行没有进入危险面") {
+                continue;
+            }
+            let _ = std::fs::write(&p, format!("{existing}\n\n{instr}"));
+            appended += 1;
+        }
+    }
+    if appended > 0 {
+        tracing::warn!(
+            appended,
+            round = n,
+            "unsafe 覆盖门红灯已追加进下一轮 guidance（重写指令，不是判决）"
+        );
+    }
 }
 
 /// 本轮输入必须与上一轮产物逐字节一致，否则"进化链"是假的。
@@ -4861,6 +4927,47 @@ mod tests {
         let summary = std::fs::read_to_string(base.join("r1/state/crash_fingerprints.json"))
             .expect("summary");
         assert!(summary.contains("\"unique_fingerprints\": 2"), "{summary}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// unsafe 覆盖门红灯必须**真的到达**下一轮 guidance：只写一个 standalone
+    /// `unsafe_gate.md` 是没用的 —— `is_guidance_file` 不认它，`load_prev_guidance`
+    /// 又把"一个文件 → 一个 spec"一一对应，多一个文件会让 slot 错位。
+    #[test]
+    fn unsafe_gate_instruction_is_appended_into_forwarded_guidance() {
+        let base = std::env::temp_dir().join(format!("faio-gate-fwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let r1 = base.join("r1");
+        let gdir = r1.join("coverage_guidance");
+        std::fs::create_dir_all(&gdir).expect("gdir");
+        std::fs::create_dir_all(r1.join("state")).expect("state");
+        let guidance = "## 目标 API 组\n- `a::x`、`a::y`、`a::z`\n## 必需 helper\n- h\n## 期望参数值\n- 1\n";
+        std::fs::write(gdir.join("harness_0001_s1_guidance.md"), guidance).expect("w1");
+        std::fs::write(gdir.join("harness_0002_s1_guidance.md"), guidance).expect("w2");
+        std::fs::write(
+            r1.join("state/unsafe_gate.json"),
+            serde_json::json!({
+                "failed_lanes": [{
+                    "harness": "0001",
+                    "unguarded_total": 3,
+                    "unguarded_hit": 0,
+                    "instruction": "## 覆盖门：执行没有进入危险面（必须重写 body）\n标量：`src/lib.rs:40`"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("gate");
+
+        let r2 = base.join("r2");
+        std::fs::create_dir_all(&r2).expect("r2");
+        forward_guidance(&base, 2, &r2).expect("forward");
+
+        let dst = r2.join("inputs/prev_guidance");
+        let hit = std::fs::read_to_string(dst.join("harness_0001_s1_guidance.md")).expect("md1");
+        assert!(hit.contains("覆盖门：执行没有进入危险面"), "{hit}");
+        assert!(hit.contains("## 目标 API 组"), "原有三节必须保留：{hit}");
+        let other = std::fs::read_to_string(dst.join("harness_0002_s1_guidance.md")).expect("md2");
+        assert!(!other.contains("覆盖门"), "不相关的 lane 不能被追加：{other}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
