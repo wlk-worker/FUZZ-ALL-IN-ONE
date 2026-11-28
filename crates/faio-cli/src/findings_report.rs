@@ -439,9 +439,14 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     // 归因是 `unknown`（`code=harness_model_expected`），不是 library-contract。
     // 报告要明说，否则读者会以为"疑似"里都是库缺陷。
     out.push_str(
-        "\n> 口径说明：oracle 断言失败但失败帧落在 `fuzz_targets/` 的条目按 `unknown` 归因\n\
-         > （期望值可能来自 harness 自建模型），只进第四节疑似，不计入库契约缺陷；\n\
-         > 指纹数与输入数是两个量（见 `crash_fingerprints.json` 的 `unique_fingerprints` 与 `inputs`）。\n",
+        "\n> **口径说明**\n\
+         > - `crash_inputs` 是落盘崩溃证据（crash/leak/timeout/oom/seed）的**输入数**。\n\
+         > - `evidence_fingerprints` 只统计**被重放探测到的**崩溃（`probe_coverage=X/Y`）\n\
+         >   解析出的唯一指纹，是证据的**下界**，**不是独立缺陷数**，不能与 `crash_inputs`\n\
+         >   相加或互换；`evidence_fingerprints=null` 表示至少一路有崩溃输入但无可比账本，\n\
+         >   整轮证据数不可加总。\n\
+         > - oracle 断言失败但失败帧落在 `fuzz_targets/` 的条目按 `unknown` 归因\n\
+         >   （期望值可能来自 harness 自建模型），只进第四节疑似，不计入库契约缺陷。\n",
     );
     out
 }

@@ -29,7 +29,8 @@ OUT="coverage/$T/cov.json"
 # cargo fuzz coverage 自己给 cargo 传 --target-dir（<cwd>/target/<triple>/coverage），
 # 插桩产物位置与 CARGO_TARGET_DIR 无关（cargo-fuzz 0.13 project.rs::target_dir）。
 BIN="target/$TRIPLE/coverage/$TRIPLE/release/$T"
-if [ ! -f "$BIN" ] && [ -f "target/$TRIPLE/release/$T" ]; then BIN="target/$TRIPLE/release/$T"; fi
+# **不许回退到非插桩的 release 二进制**：llvm-cov 对它导出会得到空/残缺 profile，
+# 而命令仍然成功 —— 那是静默零覆盖。找不到插桩产物就明确失败。
 if [ ! -f "$BIN" ]; then echo "coverage: 没有插桩二进制（$T）" >&2; exit 1; fi
 "$CV" export -format=text -instr-profile "$PD" "$BIN" > "$RAW"
 ROOT=$ROOT RAW=$RAW OUT=$OUT python3 - <<'PYEOF'

@@ -265,9 +265,9 @@ fn category_key(kind: &'static str, message: &str) -> String {
 /// **提示口径**：libFuzzer 崩一次打一段报告，日志里有几条就记几条；同一个崩溃的多次
 /// 出现折叠成一条（次数累加）。这是**下界**（实测 618 个输入只留下 9 条 panic 行），
 /// 只能用来提示趋势，不能用来判"没有新证据"——那要用 [`of_replay`]。
-pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
+/// 扫描体：每发现一条**报告**就按日志出现顺序回调一次。
+fn scan_reports(text: &str, mut sink: impl FnMut(CrashFingerprint)) {
     let lines: Vec<&str> = text.lines().collect();
-    let mut counts: BTreeMap<CrashFingerprint, u64> = BTreeMap::new();
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
@@ -318,13 +318,23 @@ pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
 
         if let (Some(site), Some(category)) = (site, category) {
             if !site.is_empty() {
-                *counts
-                    .entry(CrashFingerprint::new(category, site))
-                    .or_insert(0) += 1;
+                sink(CrashFingerprint::new(category, site));
             }
         }
         i += 1;
     }
+}
+
+/// 一段日志里出现的全部指纹，按指纹键排序：`[(指纹, 次数)]`。
+///
+/// **提示口径**：libFuzzer 崩一次打一段报告，日志里有几条就记几条；同一个崩溃的多次
+/// 出现折叠成一条（次数累加）。这是**下界**（实测 618 个输入只留下 9 条 panic 行），
+/// 只能用来提示趋势，不能用来判"没有新证据"——那要用 [`of_replay`]。
+pub fn fingerprints_in(text: &str) -> Vec<(CrashFingerprint, u64)> {
+    let mut counts: BTreeMap<CrashFingerprint, u64> = BTreeMap::new();
+    scan_reports(text, |fp| {
+        *counts.entry(fp).or_insert(0) += 1;
+    });
     counts.into_iter().collect()
 }
 
@@ -338,15 +348,22 @@ pub fn in_text(text: &str) -> BTreeMap<String, u64> {
 
 /// **一次重放**的 stderr → 1 条指纹。报告口径只用这个。
 ///
-/// 优先取 panic / ASan 段：UBSan recover 模式下，崩溃之前会先打一串
-/// `runtime error:`（同一个站点、不同输入），若按"第一段"取，会把手里所有崩溃
-/// 都折叠成同一条 ubsan 指纹 → 指纹种数恒为 1。
+/// 必须按**日志出现顺序**取，不能取 `BTreeMap` 首项：键是 `类别@站点` 的字典序，
+/// UBSan 的绝对路径会排在 `fuzz_targets/...` 之前，于是整个 run 塌成一条 ubsan 指纹。
+///
+/// 优先 panic / ASan 段：UBSan recover 模式下崩溃之前会先打一串 `runtime error:`。
 pub fn of_replay(text: &str) -> Option<CrashFingerprint> {
-    let fps = fingerprints_in(text);
-    fps.iter()
-        .find(|(fp, _)| fp.category != "ubsan")
-        .or_else(|| fps.first())
-        .map(|(fp, _)| fp.clone())
+    let mut first: Option<CrashFingerprint> = None;
+    let mut panic_like: Option<CrashFingerprint> = None;
+    scan_reports(text, |fp| {
+        if first.is_none() {
+            first = Some(fp.clone());
+        }
+        if panic_like.is_none() && fp.category != "ubsan" {
+            panic_like = Some(fp);
+        }
+    });
+    panic_like.or(first)
 }
 
 /// 单条指纹（第一个可解析的报告），旧名保留。

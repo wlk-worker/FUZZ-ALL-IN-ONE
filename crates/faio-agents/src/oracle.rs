@@ -43,6 +43,11 @@ pub struct OracleFailure {
     pub message: String,
     /// `file:line:col`（日志里没有 `panicked at` 时为 None）。
     pub location: Option<String>,
+    /// true = 只从**源码标记** `// ORACLE:<kind>` 推出来的（panic 消息里没有 ORACLE 前缀）。
+    ///
+    /// 它只证明"这个 harness 声明过某类 oracle"，**不证明哪条断言失败**：
+    /// 不能据此给 `oracle` 字段盖章（那会把一条 unknown 升格成"结构化 oracle 证据"）。
+    pub marker_only: bool,
 }
 
 /// oracle 种类的稳定名字（与标记/消息里的一致）。
@@ -167,6 +172,7 @@ pub fn parse_oracle_failures(log: &str) -> Vec<OracleFailure> {
                 kind,
                 message,
                 location: extract_location(line).or_else(|| last_location.clone()),
+                marker_only: false,
             };
             if !out.contains(&failure) {
                 out.push(failure);

@@ -886,6 +886,7 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
     //    `pop_at` 是 drain/shift 语义，harness 拿 `Vec::swap_remove` 当期望值，
     //    却被判成 library-contract（假阳性）。没有库侧帧就只到 suspected。
     if let Some(failure) = detect_oracle_failure(ev) {
+        let marker_only = failure.marker_only;
         // **机械判决优先**（2026-11-28 复评 B5）：ContractPanic / harness 源码行已经被
         // 机械判定成 harness 违约时，oracle 启发式不能把它降级成 unknown —— 那会让
         // "该重写 harness"和"该上报库"两个动作失去判据。
@@ -905,8 +906,14 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
         if !locations.iter().any(|loc| !is_harness_path(loc)) {
             return Attribution {
                 kind: AttributionKind::Unknown,
-                oracle: Some(failure.kind),
-                code: "harness_model_expected".to_string(),
+                // marker-only 不给 oracle 盖章：`findings` 一见 oracle 就晋升成
+                // `oracle-assert` 可信证据种类，用注释盖章是同一类"无证据冒充证据"。
+                oracle: if marker_only { None } else { Some(failure.kind) },
+                code: if marker_only {
+                    "oracle_marker_only".to_string()
+                } else {
+                    "harness_model_expected".to_string()
+                },
                 reason: format!(
                     "oracle 断言失败（{}）但失败帧在 harness（{}）：期望值可能来自 harness 自建模型，缺库侧证据，进 suspected",
                     oracle::kind_name(failure.kind),
@@ -1053,8 +1060,11 @@ fn detect_oracle_failure(ev: &CrashEvidence) -> Option<OracleFailure> {
     let kind = *oracle::markers_in_source(&source).first()?;
     Some(OracleFailure {
         kind,
-        message: oracle::canonical_message(kind).to_string(),
+        // **不合成 canonical 消息**：源码注释不是本次失败的消息，合成出来的字符串
+        // 会让人以为"消息里真出现了 ORACLE 前缀"。
+        message: format!("（仅源码标记 / 无 ORACLE 消息）{}", oracle::kind_name(kind)),
         location: locations.first().cloned(),
+        marker_only: true,
     })
 }
 

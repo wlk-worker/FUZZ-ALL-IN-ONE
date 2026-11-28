@@ -10740,6 +10740,7 @@ impl RoundDispatcher {
         let mut unique_total = 0u64;
         let mut ledgers = 0usize;
         let mut evidence_partial = false;
+        let mut evidence_missing_lanes: Vec<String> = Vec::new();
         for id in &ids {
             let source = crate::lang::find_harness_source(&root.join("harnesses"), id).is_some();
             let binary = self.ctx.toolbox.lang.binary_path(&self.ctx.src, id).is_file();
@@ -10749,9 +10750,16 @@ impl RoundDispatcher {
             let (campaign, inputs, unique) = match attribution.iter().find(|r| &r.id == id) {
                 Some(r) => {
                     let inputs = count_crash_inputs(&fuzzer_dir.join("crashes"));
+                    // **只认重放口径的账本**：上一版账本 `source: "slice_logs"` 是日志下界，
+                    // 续跑旧 base 时如果照读，就会把"日志里看见几条"冒充成"重放得到的证据数"
+                    // ——正是 P0-4 要消灭的那种冒充。缺 `schema_version` 的一律按 legacy 处理。
                     let unique = std::fs::read_to_string(fuzzer_dir.join("crash_fingerprints.json"))
                         .ok()
                         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .filter(|v| {
+                            v.get("schema_version").and_then(|x| x.as_u64()).is_some()
+                                && v.get("source").and_then(|x| x.as_str()) == Some("replays")
+                        })
                         .and_then(|v| v.get("unique_fingerprints").and_then(|x| x.as_u64()));
                     (format!("{:?}", r.state), inputs, unique)
                 }
@@ -10765,7 +10773,12 @@ impl RoundDispatcher {
                 }
                 // 有输入却没账本 = 这一路的证据数不可比；整体口径降级为 partial，
                 // 不拿输入数冒充证据数。
-                None if inputs > 0 => evidence_partial = true,
+                // 有输入却没有（重放口径的）账本：可能是旧口径账本，也可能是从没跑过确认。
+                // 两种都写 null —— 报告不许拿日志口径或输入数冒充证据数。
+                None if inputs > 0 => {
+                    evidence_partial = true;
+                    evidence_missing_lanes.push(id.clone());
+                }
                 None => {}
             }
             let product = if !source {
@@ -10787,7 +10800,15 @@ impl RoundDispatcher {
                     "crash_inputs": inputs,
                     // 证据数：唯一指纹（重放口径）；null = 没有账本，无法去重
                     "evidence_fingerprints": unique,
-                    "evidence_status": if unique.is_some() { "replays" } else { "none" },
+                    // `replays` = 有重放口径账本；`missing` = 有崩溃输入但没有可比账本；
+                    // `none` = 本轮根本没有崩溃输入。三者不能写成同一个字。
+                    "evidence_status": if unique.is_some() {
+                        "replays"
+                    } else if inputs > 0 {
+                        "missing"
+                    } else {
+                        "none"
+                    },
                     "product": product,
                 }),
             );
@@ -10845,6 +10866,8 @@ impl RoundDispatcher {
                 } else {
                     "none"
                 },
+                // 哪几路有崩溃输入却没有可比账本（null 的原因）
+                "evidence_missing_lanes": evidence_missing_lanes,
             },
             "measurement": {"status": measurement, "raw": measurement_raw},
             "progress": {"status": progress},
@@ -11878,6 +11901,7 @@ impl RoundDispatcher {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| state_dir.clone());
             let mut exhausted = 0usize;
+            let mut flood_marked = 0usize;
             for c in &capped {
                 let body = c.get("body").and_then(|b| b.as_str()).unwrap_or("");
                 let id = body
@@ -11886,27 +11910,33 @@ impl RoundDispatcher {
                     .and_then(|r| r.split('"').next())
                     .unwrap_or_default();
                 let ledger = layout::fuzzer_of(&out_root, id).join("crash_fingerprints.json");
-                let novel = std::fs::read_to_string(&ledger)
+                let ledger_reason = std::fs::read_to_string(&ledger)
                     .ok()
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                     .and_then(|v| {
                         v.get("stop_reason")
                             .and_then(|x| x.as_str())
-                            .map(|s| s == "novelty_exhausted")
-                    })
-                    .unwrap_or(false);
+                            .map(|s| s.to_string())
+                    });
+                let novel = ledger_reason.as_deref() == Some("novelty_exhausted");
                 if novel {
                     exhausted += 1;
+                } else if ledger_reason.as_deref() == Some("artifact_cap") {
+                    flood_marked += 1;
                 }
             }
-            let flood = capped.len().saturating_sub(exhausted);
+            // 三桶：枯竭 / 真洪泛 / 证据不足（novelty 判不了，既不是枯竭也不是洪泛）。
+            let unclassified = capped.len().saturating_sub(exhausted + flood_marked);
+            let flood = flood_marked;
             tracing::warn!(
                 lanes = capped.len(),
                 novelty_exhausted = exhausted,
                 flood,
-                "本轮有 lane 因 artifact 上限被截断（新证据枯竭 {} / 真洪泛 {}；详见 state/artifact_caps.json）",
+                unclassified,
+                "本轮有 lane 因 artifact 上限被截断（新证据枯竭 {} / 真洪泛 {} / 证据不足 {}；详见 state/artifact_caps.json）",
                 exhausted,
-                flood
+                flood,
+                unclassified
             );
             let _ = std::fs::write(
                 state_dir.join("artifact_caps.json"),
@@ -11914,6 +11944,7 @@ impl RoundDispatcher {
                     "stopped": capped,
                     "novelty_exhausted": exhausted,
                     "flood": flood,
+                    "unclassified": unclassified,
                 }))
                 .unwrap_or_default(),
             );

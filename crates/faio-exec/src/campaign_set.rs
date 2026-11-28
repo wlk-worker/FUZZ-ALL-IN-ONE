@@ -1750,6 +1750,10 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     let mut reported_crashes_total: u64 = 0;
     // 停片原因：默认"跑满上限"，各停机点覆盖（见 StopReason 注释）。
     let mut stop_reason = StopReason::SliceCeiling;
+    // **是否真的因为 artifact 上限停的**。plateau 分支也写 `ArtifactCap`（片级限流），
+    // 那不是"撞上限"，不能拿 stop_reason 反推——否则 plateau 停的 lane 会被贴成
+    // `novelty_exhausted`。
+    let mut capped_by_artifact_limit = false;
     for slice in 0..slices_effective {
         let execs_before_slice = execs;
         // 上限/片级限流的分子只用 `count_crash_flood`（crash/leak）：
@@ -2179,6 +2183,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     );
                 }
                 stop_reason = StopReason::ArtifactCap;
+                capped_by_artifact_limit = true;
                 break;
             }
         }
@@ -2285,6 +2290,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                             grew_now as i64,
                         );
                         stop_reason = StopReason::ArtifactCap;
+                        capped_by_artifact_limit = true;
                         break;
                     }
                     tracing::warn!(
@@ -2610,7 +2616,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     if let Some(report) = &confirm {
         let probed = report.fingerprints.values().copied().sum::<u64>() + report.unparsed;
         let distinct = report.fingerprints.len() as u64 + u64::from(report.unparsed > 0);
-        if stop_reason == StopReason::ArtifactCap
+        if capped_by_artifact_limit
             && novelty_is_exhausted(probed, distinct, report.unparsed, report.probe_coverage)
         {
             tracing::warn!(
