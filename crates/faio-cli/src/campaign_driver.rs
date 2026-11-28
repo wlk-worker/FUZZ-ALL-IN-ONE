@@ -1927,8 +1927,115 @@ fn aggregate_ub_sightings(base: &std::path::Path) {
     }
 }
 
+/// 把各槽的 `crash_fingerprints.json`（重放口径）汇总成轮级文件，并附到 round_report.md。
+///
+/// 为什么必须有读者：`inputs`（输入数）与 `unique_fingerprints`（证据数）是两个量，
+/// 只在 JSON 里躺着没人读，报告就仍然只会写"618 个 artifact"。
+/// 这里同时把 `probed` / `probe_coverage` 打出来 —— 唯一指纹数是"探了 256/618"得到的
+/// 还是"探了 8 个就下结论"，必须一眼可见。
+fn aggregate_fingerprints(base: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return;
+    };
+    let mut rounds: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix('r'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some()
+        })
+        .collect();
+    rounds.sort();
+    for out in rounds {
+        let Ok(fz) = std::fs::read_dir(out.join("fuzzers")) else {
+            continue;
+        };
+        let mut lanes: Vec<(String, serde_json::Value)> = Vec::new();
+        for e in fz.flatten() {
+            let p = e.path().join("crash_fingerprints.json");
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let id = v
+                .get("harness")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
+            lanes.push((id, v));
+        }
+        if lanes.is_empty() {
+            continue;
+        }
+        lanes.sort_by(|a, b| a.0.cmp(&b.0));
+        let state = out.join("state");
+        let _ = std::fs::create_dir_all(&state);
+        let payload = serde_json::json!({
+            "lanes": lanes
+                .iter()
+                .map(|(id, v)| serde_json::json!({
+                    "harness": id,
+                    "inputs": v.get("inputs"),
+                    "unique_fingerprints": v.get("unique_fingerprints"),
+                    "probed": v.get("probed"),
+                    "unparsed": v.get("unparsed"),
+                    "probe_coverage": v.get("probe_coverage"),
+                    "stop_reason": v.get("stop_reason"),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let _ = faio_store::atomic_write_json(&state.join("crash_fingerprints.json"), &payload);
+
+        let rp = out.join("round_report.md");
+        if let Ok(mut text) = std::fs::read_to_string(&rp) {
+            if !text.contains("## 崩溃证据口径") {
+                text.push_str(
+                    "\n## 崩溃证据口径（重放取证）\n\n\
+                     `crash_inputs` 是落盘崩溃证据的**输入数**；`证据数` 只统计被重放探测到的\n\
+                     崩溃解析出的唯一指纹，是**下界**、**不是独立缺陷数**，不能与输入数相加或互换。\n\
+                     `证据数=null` 表示该槽有崩溃输入但没有可比账本。\n\n\
+                     | harness | crash_inputs | 证据数 | probed | probe_coverage | stop_reason |\n\
+                     |---|---|---|---|---|---|\n",
+                );
+                for (id, v) in &lanes {
+                    let num = |k: &str| {
+                        v.get(k)
+                            .and_then(|x| x.as_u64())
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "null".to_string())
+                    };
+                    let cov = v
+                        .get("probe_coverage")
+                        .and_then(|x| x.as_f64())
+                        .map(|f| format!("{f:.3}"))
+                        .unwrap_or_else(|| "null".to_string());
+                    let reason = v
+                        .get("stop_reason")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("-");
+                    text.push_str(&format!(
+                        "| {id} | {} | {} | {} | {} | {} |\n",
+                        num("inputs"),
+                        num("unique_fingerprints"),
+                        num("probed"),
+                        cov,
+                        reason
+                    ));
+                }
+                let _ = std::fs::write(&rp, text);
+            }
+        }
+    }
+}
+
 fn write_report(args: &CampaignArgs) -> Result<(), FaioError> {
     aggregate_ub_sightings(&args.base);
+    aggregate_fingerprints(&args.base);
     let mut rows = Vec::new();
     let mut total_tokens: u64 = 0;
     let mut total_budget_used: u64 = 0;
@@ -4667,6 +4774,34 @@ mod tests {
     /// 真实形状来自 `/home/wlk/runs/该次运行`：r1/r2 是 degraded+continued=true
     /// （coverage 传感器全挂，`coverage/` 里只有 attempt.json），续跑会跳过它们，
     /// 但它们不是"完成"；`degraded+continued=false` 是链停，续跑必须重做。
+    /// 指纹账本必须有 .md 读者：否则报告里只剩"618 个 artifact"。
+    #[test]
+    fn fingerprint_ledger_is_rendered_into_round_report() {
+        let base = std::env::temp_dir().join(format!("faio-fp-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lane = base.join("r1/fuzzers/fuzzer_0004");
+        std::fs::create_dir_all(&lane).expect("lane");
+        std::fs::create_dir_all(base.join("r1")).expect("round");
+        std::fs::write(base.join("r1/round_report.md"), "# 报告\n").expect("report");
+        std::fs::write(
+            lane.join("crash_fingerprints.json"),
+            r#"{"schema_version":1,"harness":"0004","round":"r1","source":"replays","inputs":618,"unique_fingerprints":2,"probed":256,"unparsed":0,"probe_coverage":0.414,"stop_reason":"novelty_exhausted","fingerprints":[]}"#,
+        )
+        .expect("ledger");
+
+        aggregate_fingerprints(&base);
+
+        let md = std::fs::read_to_string(base.join("r1/round_report.md")).expect("md");
+        assert!(md.contains("## 崩溃证据口径"), "{md}");
+        assert!(md.contains("| 0004 | 618 | 2 | 256 | 0.414 | novelty_exhausted |"), "{md}");
+        // 口径说明必须在 .md 里，不能只躺在注释
+        assert!(md.contains("下界") && md.contains("不是独立缺陷数"), "{md}");
+        let summary = std::fs::read_to_string(base.join("r1/state/crash_fingerprints.json"))
+            .expect("summary");
+        assert!(summary.contains("\"unique_fingerprints\": 2"), "{summary}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn round_outcomes_are_complete_advanced_or_failed() {
         let base = std::env::temp_dir().join(format!("ff_outcome_{}", std::process::id()));
