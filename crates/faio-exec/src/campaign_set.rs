@@ -937,6 +937,38 @@ enum ReplayOutcome {
     Inconclusive,
 }
 
+/// 三次重放的指纹键是否一致（`None` = 解析不出，用 stderr 指纹兜底比较）。
+///
+/// 判据：**三次都崩**且指纹键相同。任何一次 Clean/Inconclusive 或键不同 → 不稳定。
+fn stable_triplet(keys: &[Option<String>]) -> bool {
+    if keys.len() != 3 {
+        return false;
+    }
+    match (&keys[0], &keys[1], &keys[2]) {
+        (Some(a), Some(b), Some(c)) => a == b && b == c,
+        _ => false,
+    }
+}
+
+/// 对同一个 artifact 做 3 次重放，要求指纹一致（防"环境敏感"噪声进账本）。
+fn replay_three_stable(
+    binary: &std::path::Path,
+    artifact: &std::path::Path,
+    first_text: &str,
+    limit: std::time::Duration,
+) -> (bool, u32) {
+    let key = |t: &str| faio_core::fingerprint::of_replay(t).map(|f| f.key().to_string());
+    let first = key(first_text);
+    let mut keys = vec![first.clone()];
+    for _ in 0..2 {
+        match replay_with_timeout(binary, artifact, limit) {
+            ReplayOutcome::Crashed(t) => keys.push(key(&t)),
+            _ => return (false, keys.len() as u32),
+        }
+    }
+    (stable_triplet(&keys), keys.len() as u32)
+}
+
 fn replay_with_timeout(
     binary: &std::path::Path,
     artifact: &std::path::Path,
@@ -1151,6 +1183,11 @@ pub struct ConfirmReport {
     pub fingerprints: std::collections::BTreeMap<String, u64>,
     /// 探测到崩溃但解析不出指纹的次数（保守计为一个"未知类别"）。
     pub unparsed: u64,
+    /// **3/3 重放不稳定**、被判为噪声并移出 crashes/ 的 artifact 数。
+    ///
+    /// 2026-11-28 openssl 实测：7 个 artifact 里 5 个重放 exit 0、2 个只在改
+    /// `ASAN_OPTIONS` 后才崩 —— 这类"环境敏感"的输入不能进账本。
+    pub unstable: u64,
     /// 参与探测分母的 artifact 总数（`probe_coverage` 的分母，写进账本供打折）。
     pub probe_total: u64,
 }
@@ -1352,6 +1389,10 @@ pub(crate) fn confirm_crash_artifacts_with(
     let mut probed_paths: std::collections::BTreeSet<std::path::PathBuf> =
         std::collections::BTreeSet::new();
     let mut costs: Vec<f64> = Vec::new();
+    // **3/3 判定按指纹去重缓存**：同站点洪泛时只付一次 3 次重放的代价，
+    // 否则 100 个同站点样本会从 100 次重放膨胀到 300 次（T3 测试即此约束）。
+    let mut stable_cache: std::collections::BTreeMap<Option<String>, bool> =
+        std::collections::BTreeMap::new();
     for (kind, art) in &probe_list {
         if started.elapsed() >= probe_budget {
             continue;
@@ -1361,6 +1402,44 @@ pub(crate) fn confirm_crash_artifacts_with(
             ReplayOutcome::Crashed(text) => {
                 costs.push(t0.elapsed().as_secs_f64());
                 probed_paths.insert(art.clone());
+                // **3/3 重放门槛**（2026-11-28）：单次崩不代表可复现。
+                // 实测同一输入仅改 `ASAN_OPTIONS` 就能从 139 变 0，所以必须三次同指纹；
+                // 不稳定的移出 `crashes/`（不删，进 `crashes_unreproducible/`）且不计指纹。
+                let fp_key = faio_core::fingerprint::of_replay(&text).map(|f| f.key().to_string());
+                // 预算耗尽时不再追加两次重放（否则慢样本会把整轮确认预算吃光）；
+                // 此时按"可复现"放行，交给确认阶段用 tries 预算判。
+                let stable = match stable_cache.get(&fp_key) {
+                    Some(v) => *v,
+                    None => {
+                        if started.elapsed() >= budget {
+                            true
+                        } else {
+                            let (ok, _tries) =
+                                replay_three_stable(binary, art, &text, replay_timeout);
+                            stable_cache.insert(fp_key.clone(), ok);
+                            ok
+                        }
+                    }
+                };
+                if !stable {
+                    report.unstable += 1;
+                    if let Some(dir) = art.parent().and_then(|p| p.parent()) {
+                        let q = dir.join("crashes_unreproducible");
+                        let _ = std::fs::create_dir_all(&q);
+                        let name = art
+                            .file_name()
+                            .map(|n| n.to_os_string())
+                            .unwrap_or_default();
+                        let _ = std::fs::rename(art, q.join(name));
+                    }
+                    report.suspected.push(SuspectedArtifact {
+                        artifact: art.clone(),
+                        verdict: CrashVerdict::Unverified,
+                        site: None,
+                        reason: "unstable_replay",
+                    });
+                    continue;
+                }
                 // **重放口径的指纹**（P0-4）：日志只是提示，这里才是实测。
                 match faio_core::fingerprint::of_replay(&text) {
                     Some(fp) => *report.fingerprints.entry(fp.key()).or_insert(0) += 1,
@@ -2775,6 +2854,21 @@ pub fn parse_panic(text: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod replay_stability_tests {
+    use super::*;
+
+    /// 2026-11-28 openssl：只有**三次同指纹**才算可复现。
+    #[test]
+    fn stable_triplet_requires_three_identical_keys() {
+        let k = |s: &str| Some(s.to_string());
+        assert!(stable_triplet(&[k("a"), k("a"), k("a")]));
+        assert!(!stable_triplet(&[k("a"), k("a"), k("b")]));
+        assert!(!stable_triplet(&[k("a"), None, k("a")]));
+        assert!(!stable_triplet(&[k("a"), k("a")]), "少于三次不算");
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     /// 回归（2026-11-24）：stderr 限流是**显式开关**，默认不能悄悄改变行为。
@@ -2994,9 +3088,11 @@ mod tests {
         );
         let spawns = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
         assert_eq!(report.confirmed.len(), 1, "同一站点只该确认 1 个代表");
+        // 40（探测配额）+ 3（确认 tries）+ 2（**3/3 稳定性检查**：首放已在探测里，
+        // 只补 2 次；同指纹走缓存，100 个同站点样本也只付这一次）。
         assert!(
-            spawns <= 40 + 3,
-            "同站点去重失败：重放 {spawns} 次（应是探测配额 + tries）"
+            spawns <= 40 + 3 + 2,
+            "同站点去重失败：重放 {spawns} 次（应是探测配额 + tries + 稳定性 2 次）"
         );
         assert!(
             report.suspected.iter().any(|s| s.reason == "same_site"),
