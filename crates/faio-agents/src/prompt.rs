@@ -248,6 +248,54 @@ pub fn harness_prompt_for(
 }
 
 /// Harness Generator。
+/// 扫 `<src_root>/src/**/*.rs`，渲染"危险站点清单"注入 prompt。
+///
+/// 为什么要有（2026-11-28 复核 agent-133/135）：上一版 harness 全是"随机 op 汤"，
+/// 参数永远落在合法域内 —— arrayvec 65.7M execs 零崩溃，证据全在 `fuzz_targets/`，
+/// 一条都没进库源码。把 unchecked 站点与边界取值**显式**写进 prompt，
+/// 是把"入口"从 LLM 的运气变成清单。
+fn unsafe_site_block(src_root: &str) -> String {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<faio_core::unsafe_sites::UnsafeSite>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk(&path, root, out);
+                continue;
+            }
+            if path.extension().and_then(|x| x.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.display().to_string());
+            out.extend(faio_core::unsafe_sites::scan_source(&rel, &text));
+        }
+    }
+    let root = std::path::Path::new(src_root);
+    let mut sites = Vec::new();
+    walk(&root.join("src"), root, &mut sites);
+    if sites.is_empty() {
+        return String::new();
+    }
+    let unguarded = sites
+        .iter()
+        .filter(|s| s.guard.memory_safety_surface())
+        .count();
+    tracing::info!(
+        total = sites.len(),
+        unguarded,
+        "危险站点扫描（unchecked 类调用点）"
+    );
+    faio_core::unsafe_sites::render_checklist(&sites, 24)
+}
+
 pub fn harness_prompt(
     crate_name: &str,
     src_root: &str,
@@ -256,6 +304,7 @@ pub fn harness_prompt(
     campaign_budget_s: u64,
     constraint: &str,
 ) -> String {
+    let site_block = unsafe_site_block(src_root);
     format!(
         "\
 你是 **HarnessGeneratorAgent**（Rust 版）。任务：为 crate `{crate_name}` 写一个能编译、
@@ -368,6 +417,7 @@ assert!(once == twice, \"ORACLE:Idempotent: 重复操作改变了可观察状态
 如果这个 crate 实在找不出可机械验证的不变量（纯编解码、无对称操作），
 就写 `// ORACLE-COMMENT: 无可验证不变量，原因...` 并继续，**不要硬编一个错的**。
 
+{site_block}
 ## 流程（照做，别跳；你只有 12 轮左右）
 0. **读源码最多 4 个动作**（find_file / open / search_file / goto），第 5 个动作必须是
    `write_file`：只写**第 1 版最小 harness（≤120 行、4 种操作）**，先编译通过再扩展。
