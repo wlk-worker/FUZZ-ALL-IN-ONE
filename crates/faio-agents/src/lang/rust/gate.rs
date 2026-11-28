@@ -66,6 +66,45 @@ const FABRICATION: [(&str, &str); 5] = [
 const FIX_FABRICATED: &str = "用目标库自己的构造/解码入口（`new` / `try_from` / `decode` / `from_*`）\
                               造对象；不要用零值内存、未初始化内存或 transmute 绕过库入口";
 
+/// 边界档位的可识别构造（出现 **≥2** 个才放行）。
+///
+/// 为什么要有这条准入（2026-11-28 复核 agent-134 的 B3）：`precondition.rs` 只是把
+/// "守卫 → 输入档位"写进 prompt，agent 仍可以写一个永远落在合法域的解码器；
+/// 那种 harness 跑再多 execs 也碰不到 `len == cap` 这类临界态。
+/// 这条判据把"档位"从建议变成**准入条件**：至少两档边界构造，否则按可修复违规重派。
+pub const BOUNDARY_MARKERS: [&str; 10] = [
+    "saturating_sub",
+    "checked_sub",
+    "checked_add",
+    "len() - 1",
+    "len() + 1",
+    "cap()",
+    "capacity()",
+    "% 8",
+    "% 16",
+    "- 1",
+];
+
+/// 边界档位缺失 → 可修复违规（不是拒绝，是重派并给出明确修法）。
+pub fn boundary_states_violation(body: &str) -> Option<Violation> {
+    if detect_shape(body) != SourceShape::Body {
+        return None;
+    }
+    let stripped = crate::gate::strip_comments_and_strings(body);
+    let hits = BOUNDARY_MARKERS
+        .iter()
+        .filter(|m| stripped.contains(*m))
+        .count();
+    if hits >= 2 {
+        return None;
+    }
+    Some(Violation::new(
+        "no_boundary_states",
+        "harness 没有任何边界档位构造：参数永远落在合法域，碰不到 len==cap 这类临界态",
+        "用 `len()-1` / `len()` / `len()+1` / `cap()` / `saturating_sub(1)` 等至少 **两档**         构造参数；先把容器推到接近满，再做插入/删除/扩容",
+    ))
+}
+
 /// 不带"库类型白名单"的判据（只查与具体库无关的硬写法）。
 pub fn fake_harness_violation(body: &str) -> Option<Violation> {
     fake_harness_violation_with_types(body, &BTreeSet::new())
@@ -280,6 +319,17 @@ mod tests {
 
     fn body(inner: &str) -> String {
         format!("pub fn harness(u: &mut arbitrary::Unstructured<'_>) {{\n{inner}\n}}\n")
+    }
+
+    /// B3 回归：没有边界构造的 harness 必须被判可修复违规；有两档就放行。
+    #[test]
+    fn boundary_states_are_required_by_admission() {
+        let flat = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    let n = u.arbitrary::<u8>().unwrap_or(0) as usize;\n    let _ = parse(&[0u8; 4][..n.min(4)]);\n}\n";
+        let v = boundary_states_violation(flat).expect("无边界档位必须被拒");
+        assert_eq!(v.judge, "no_boundary_states");
+        assert!(v.fix.contains("len()"), "{}", v.fix);
+        let bounded = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    let n = u.arbitrary::<u8>().unwrap_or(0) as usize;\n    let idx = match n % 8 { 0 => 0, 1 => v.len() - 1, 2 => v.len(), 3 => v.capacity(), _ => n % (v.len() + 1) };\n    let _ = v.get(idx);\n}\n";
+        assert!(boundary_states_violation(bounded).is_none(), "两档以上必须放行");
     }
 
     #[test]

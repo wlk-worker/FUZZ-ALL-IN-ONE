@@ -1,6 +1,7 @@
 //! Rust 侧实现。共用层（编排/判定/提示词）不在这里。
 
 pub mod adapter;
+pub mod crash;
 pub mod gate;
 pub mod panic_table;
 pub mod precondition;

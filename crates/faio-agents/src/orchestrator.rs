@@ -8729,6 +8729,11 @@ impl RoundDispatcher {
         let c_dialect = crate::lang::c::crash::CDialect {
             src_marker: Some(src_root_string),
         };
+        // Rust 侧也要方言（2026-11-28 B1）：ASan 的 typed 报告 + 库内帧 = 硬证据，
+        // 没有它，`#0` 落在 harness 帧、库帧在 `#1` 的崩溃永远升不到 confirmed。
+        let rust_dialect = crate::lang::rust::crash::RustDialect {
+            src_marker: Some(src_root_string),
+        };
         let dialect: Option<&dyn faio_core::CrashDialect> = match evidence
             .harness_src
             .as_ref()
@@ -8736,6 +8741,7 @@ impl RoundDispatcher {
             .and_then(|e| e.to_str())
         {
             Some("c") | Some("cc") | Some("cpp") => Some(&c_dialect),
+            Some("rs") => Some(&rust_dialect),
             _ => None,
         };
         let t = crate::triage::triage_with(&evidence, table, dialect)
@@ -10843,6 +10849,22 @@ impl RoundDispatcher {
         } else {
             "partial"
         };
+        // **"跑完零发现"与"判不出来"必须分开**（2026-11-28）：槽被 `GiveUp` 停手时
+        // 它根本没跑出结论，轮产物不能记成 complete，否则报告里两种 0 同形。
+        let giveup_slots = self
+            .slot_status
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|v| v.as_str() == "retry_exhausted")
+                    .count()
+            })
+            .unwrap_or(0);
+        let products = if products == "complete" && giveup_slots > 0 {
+            "complete_with_giveup"
+        } else {
+            products
+        };
         // 轴 2：测量。coverage 能不能用。
         let measurement_raw = self.coverage_status().label();
         let measurement = match measurement_raw {
@@ -10862,6 +10884,9 @@ impl RoundDispatcher {
             ("complete", "ok") => "continue",
             // 产物齐、测量缺：允许 blind 继续（上游有 blind 预算上限）。
             ("complete", _) => "continue_blind",
+            // 有槽放弃但其余正常：整轮仍往前走（槽级失败不等于轮级失败），
+            // 但 products.status 已经把它标出来，报告不会再把它当"零发现"。
+            ("complete_with_giveup", _) => "continue_blind",
             _ => "stop",
         };
         let body = serde_json::json!({
@@ -10869,6 +10894,8 @@ impl RoundDispatcher {
             "products": {
                 "status": products,
                 "measured": measured,
+                // 被 GiveUp 停手的槽数：这些槽**没有得出结论**，不是"测了没发现"
+                "giveup_slots": giveup_slots,
                 // 输入数（精确）
                 "crash_inputs": input_total,
                 // 证据数（唯一指纹，重放口径）；任一路缺账本则整体 null（不混单位求和）
@@ -12209,6 +12236,12 @@ impl RoundDispatcher {
             p.slot = 0;
             return Some(p);
         }
+        // **预算用尽不再补方向**：停止类槽位不该被当成"失败槽"去换方向，
+        // 否则 token 闸反过来变成 token 放大器。
+        if self.round_budget_exhausted() {
+            tracing::warn!("本轮 token 预算已用尽 → 不再补方向（停止槽不算失败槽）");
+            return None;
+        }
         // 扩容：与 fanout 同一套规划器、同一批输入，只是 k 更大（枚举更深）。
         let want = self.planned_k_hint().max(2).saturating_mul(4).max(8);
         // **扩容上限**：方向池最多扩到 `want` 的 2 倍。没有这条，规划器每次都能
@@ -13415,9 +13448,13 @@ impl RoundDispatcher {
                     let Ok(text) = std::fs::read_to_string(&src) else {
                         return true;
                     };
-                    if let Some(bad) =
-                        crate::lang::rust::gate::fake_harness_violation_with_types(&text, &library_types)
-                    {
+                    let violation = crate::lang::rust::gate::fake_harness_violation_with_types(
+                        &text,
+                        &library_types,
+                    )
+                    // 假 harness 优先；没有假写法时再判"边界档位"（B3）。
+                    .or_else(|| crate::lang::rust::gate::boundary_states_violation(&text));
+                    if let Some(bad) = violation {
                         tracing::warn!(
                             step = "gate:fake_harness",
                             id = %id0,
@@ -15671,7 +15708,9 @@ mod tests {
             resp(vec![tc(
                 "write_file",
                 json!({"path": format!("harnesses/harness_{id}.rs"),
-                       "content": format!("use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\n// slot {id}\npub fn harness(_u: &mut Unstructured) {{ let _ = entry_{id}(_u); }}\n")}),
+                       // B3 之后，harness 必须带 **≥2 档边界构造**才能过准入：
+                       // 这里给 `n - 1` 与 `% 8` 两档，既保留"能编译的最小体"，也满足新判据。
+                       "content": format!("use arbitrary::Unstructured;\n// 统一输入协议：Unstructured\n// slot {id}\npub fn harness(_u: &mut Unstructured) {{ let n = _u.len(); let idx = if n == 0 {{ 0 }} else {{ n - 1 }}; let _pick = idx % 8; let _ = entry_{id}(_u); }}\n")}),
             )]),
             resp(vec![tc(
                 "compile_and_check_harness",

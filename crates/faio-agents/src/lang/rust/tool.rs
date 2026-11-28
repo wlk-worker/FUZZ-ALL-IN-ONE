@@ -109,13 +109,64 @@ pub fn overflow_checks_enabled(raw: Option<&str>) -> bool {
 }
 
 /// 幂等地把 `overflow-checks = true` 写进 `[profile.release]`。
+/// 内存面 vs panic 面（2026-11-28 复核 agent-134 的 B2 判定）。
+///
+/// `cargo fuzz init` 的模板写 `debug-assertions = true`，于是 `debug_assert!(i < len)`
+/// 在 fuzz 构建里**仍然生效** —— 越界会先 panic，ASan 永远看不到，
+/// `evidence_kind` 只能落 contract-panic，结构上出不了 confirmed。
+///
+/// 而真实用户的 `--release` 构建里 `debug_assert!` 是编译掉的。所以 fuzz 构建必须
+/// 跟生产语义一致：**把 `debug-assertions` 关掉**，让"无守卫/仅 debug_assert 守卫"
+/// 的站点真正进入内存面，交给 ASan 判。
+///
+/// `overflow-checks` 保留 `true`：算术溢出在 Rust 里是显式 panic 通道（与 C 的 UBSan
+/// 对齐），不属于"被 debug_assert 改写"，关掉反而丢掉一整类证据。
+pub fn ensure_memory_face_profile(manifest: &str) -> String {
+    let mut out = String::new();
+    let mut in_release = false;
+    let mut inserted = false;
+    let mut seen = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if in_release && !inserted {
+                out.push_str("debug-assertions = false\n");
+                inserted = true;
+            }
+            in_release = trimmed == "[profile.release]";
+        }
+        if in_release && trimmed.starts_with("debug-assertions") {
+            // 模板写的是 true：改成 false（内存面）。显式 false 原样保留。
+            out.push_str("debug-assertions = false\n");
+            seen = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    // 只有**没见过该键**时才在段尾补：见过（已改写/已显式）就不要再补一次，
+    // 否则函数不幂等，第二次跑会插出两行。
+    if !inserted && in_release && !seen {
+        out.push_str("debug-assertions = false\n");
+        inserted = true;
+    }
+    if !seen && !inserted {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("\n[profile.release]\ndebug-assertions = false\n");
+    }
+    out
+}
+
 pub fn ensure_overflow_checks(manifest: &str) -> String {
+    let manifest = ensure_memory_face_profile(manifest);
     // 已有显式设置（true 或 false）就尊重它：重复插入同名键会让 TOML 解析失败。
     if manifest
         .lines()
         .any(|l| l.trim().starts_with("overflow-checks"))
     {
-        return manifest.to_string();
+        return manifest;
     }
     let mut out = String::new();
     let mut inserted = false;
@@ -2194,6 +2245,32 @@ mod build_facts_tests {
         // 一致性：gate 用的 expected_compiled 必须等于同一个 wrap
         let expected = expected_compiled(body).expect("body");
         assert_eq!(expected, out);
+    }
+
+    /// B2 回归（2026-11-28）：fuzz 构建必须是**内存面**——`debug-assertions` 关掉，
+    /// 否则 `debug_assert!(i < len)` 会先把越界改写成 panic，ASan 永远看不到。
+    #[test]
+    fn memory_face_profile_turns_debug_assertions_off() {
+        // cargo-fuzz 模板原样：debug-assertions = true，必须被改成 false
+        let tpl = "[profile.release]\ndebug = 1\ndebug-assertions = true\n";
+        let out = ensure_memory_face_profile(tpl);
+        assert!(out.contains("debug-assertions = false"), "{out}");
+        assert!(!out.contains("debug-assertions = true"), "{out}");
+        // 没有该键时插入
+        let out2 = ensure_memory_face_profile("[profile.release]\ndebug = 1\n");
+        assert!(out2.contains("debug-assertions = false"), "{out2}");
+        // 显式 false 原样保留（幂等）
+        let out3 = ensure_memory_face_profile(&out2);
+        assert_eq!(out3.matches("debug-assertions").count(), 1, "{out3}");
+    }
+
+    /// 算术溢出通道保留：overflow-checks 不被内存面改动影响。
+    #[test]
+    fn overflow_checks_survives_memory_face_change() {
+        let m = "[profile.release]\ndebug-assertions = true\n";
+        let out = ensure_overflow_checks(m);
+        assert!(out.contains("debug-assertions = false"), "{out}");
+        assert!(out.contains("overflow-checks = true"), "{out}");
     }
 
     #[test]
