@@ -446,6 +446,12 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
     if let Some(sec) = render_resource_artifacts(base) {
         out.push_str(&sec);
     }
+    // **确认阶段留下的 suspected 必须有读者**（2026-11-28）：orchestrator 写
+    // `state/suspected_summary.json`，此前只写不读 —— 等于把"可复现但没确认"的证据
+    // 静默销毁。这一节就是它的出口：逐条列 artifact / 判据 / site / reason。
+    if let Some(sec) = render_suspected_summary(base) {
+        out.push_str(&sec);
+    }
     // **降档必须写清楚**（2026-11-28）：oracle 断言失败而失败帧落在 `fuzz_targets/` 时
     // 归因是 `unknown`（`code=harness_model_expected`），不是 library-contract。
     // 报告要明说，否则读者会以为"疑似"里都是库缺陷。
@@ -460,6 +466,95 @@ pub fn render(base: &Path, groups: &[Group]) -> String {
          >   （期望值可能来自 harness 自建模型），只进第四节疑似，不计入库契约缺陷。\n",
     );
     out
+}
+
+/// 读一份 `suspected_summary.json` 的文本，抽出 (lane, artifact, verdict, site, reason)。
+///
+/// 纯函数（不读盘），便于单测覆盖 JSON 形状。
+fn parse_suspected_summary(text: &str) -> Vec<(String, String, String, Option<String>, String)> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let Some(lanes) = v.get("lanes").and_then(|x| x.as_array()) else {
+        return out;
+    };
+    for lane in lanes {
+        let id = lane
+            .get("lane")
+            .map(|x| x.to_string().trim_matches('"').to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let Some(items) = lane.get("items").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for it in items {
+            let artifact = it
+                .get("artifact")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let verdict = it
+                .get("verdict")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unverified")
+                .to_string();
+            let site = it.get("site").and_then(|x| x.as_str()).map(str::to_string);
+            let reason = it
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push((id.clone(), artifact, verdict, site, reason));
+        }
+    }
+    out
+}
+
+/// 把各轮 `state/suspected_summary.json` 渲染成一节（无文件/无条目返回 None）。
+fn render_suspected_summary(base: &Path) -> Option<String> {
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return None;
+    };
+    let mut rounds: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix('r'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some()
+        })
+        .collect();
+    rounds.sort();
+    let mut rows: Vec<(String, String, String, Option<String>, String)> = Vec::new();
+    for r in &rounds {
+        let p = r.join("state/suspected_summary.json");
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        for row in parse_suspected_summary(&text) {
+            rows.push(row);
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n## 六、未确认样本（confirm 阶段留下，需人工判断）\n\n共 {} 条。判据：         `not_reproduced` = 重放 0 次崩；`flaky` = 1/3；`unverified` = 凑不满重放。\n         这些**不是**库漏洞，也**不是**没有发现 —— 证据与 site 都在，只是机械判据不敢认。\n\n",
+        rows.len()
+    ));
+    for (lane, artifact, verdict, site, reason) in rows.iter().take(50) {
+        let site = site.as_deref().unwrap_or("（无锚点）");
+        out.push_str(&format!(
+            "- lane `{lane}` `{verdict}` `{site}`\n  - artifact：`{artifact}`\n  - 原因：{reason}\n"
+        ));
+    }
+    if rows.len() > 50 {
+        out.push_str(&format!("\n（其余 {} 条见各轮 `state/suspected_summary.json`）\n", rows.len() - 50));
+    }
+    Some(out)
 }
 
 /// 把 `<base>/resource_artifacts.json` 渲染成一节（没有该文件或为空则返回 None）。
@@ -555,6 +650,30 @@ pub fn run(args: ReportArgs) -> Result<(), FaioError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// 第4项回归：suspected 账本必须能被解析成报告行（原来只写不读）。
+    #[test]
+    fn suspected_summary_parses_into_rows() {
+        let text = r#"{"lanes":[{"lane":"0004","items":[
+            {"artifact":"/r/fuzzers/fuzzer_0004/crash-x","verdict":"flaky","site":"src/lib.rs:60","reason":"1/3 崩"},
+            {"artifact":"/r/fuzzers/fuzzer_0004/crash-y","verdict":"not_reproduced","site":null,"reason":"0 次崩"}
+        ]}]}"#;
+        let rows = parse_suspected_summary(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "0004");
+        assert_eq!(rows[0].1, "/r/fuzzers/fuzzer_0004/crash-x");
+        assert_eq!(rows[0].2, "flaky");
+        assert_eq!(rows[0].3.as_deref(), Some("src/lib.rs:60"));
+        assert_eq!(rows[1].3, None);
+    }
+
+    #[test]
+    fn malformed_suspected_summary_is_empty_not_panic() {
+        assert!(parse_suspected_summary("not json").is_empty());
+        assert!(parse_suspected_summary("{}").is_empty());
+    }
+
     use super::*;
     use serde_json::json;
 

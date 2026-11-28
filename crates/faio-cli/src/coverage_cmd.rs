@@ -112,26 +112,6 @@ fn scan_rust_pub_apis(src_root: &Path) -> Vec<String> {
     names
 }
 
-fn llvm_bin_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("LLVM_BIN") {
-        let p = PathBuf::from(dir);
-        if p.join("llvm-cov").is_file() {
-            return Some(p);
-        }
-    }
-    let base = PathBuf::from(std::env::var("HOME").ok()?).join(".rustup/toolchains");
-    let it = std::fs::read_dir(&base).ok()?;
-    for e in it.flatten() {
-        let cand = e
-            .path()
-            .join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
-        if cand.join("llvm-cov").is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 fn list_corpora(out: &Path, only: Option<&str>) -> Vec<(String, PathBuf)> {
     let mut v = Vec::new();
     let Ok(it) = std::fs::read_dir(out.join("fuzzers")) else {
@@ -174,27 +154,6 @@ fn list_corpora(out: &Path, only: Option<&str>) -> Vec<(String, PathBuf)> {
     v
 }
 
-/// 解析 `rustfilt`：`RUSTFILT` 覆盖 → `$HOME/.cargo/bin/rustfilt` → PATH。
-/// 不能只靠 PATH：WSL/服务/非登录 shell 不加载 `~/.cargo/bin`。
-fn rustfilt_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("RUSTFILT") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let path = PathBuf::from(home).join(".cargo/bin/rustfilt");
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("rustfilt"))
-        .find(|candidate| candidate.is_file())
-}
-
 pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), FaioError> {
     if !args.src.is_dir() {
         return Err(FaioError::config(format!(
@@ -209,7 +168,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
     let llvm = if is_c {
         std::path::PathBuf::new()
     } else {
-        llvm_bin_dir().ok_or_else(|| {
+        crate::lang::rust::coverage::llvm_bin_dir().ok_or_else(|| {
             FaioError::config(
                 "找不到 llvm-cov：需要 rustup 的 llvm-tools 组件（或设置 LLVM_BIN 指向它）"
                     .to_string(),
@@ -333,11 +292,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             continue;
         }
 
-        let cmd = format!(
-            "RUSTFLAGS='-Zcoverage-options=branch' PATH='{}':$PATH cargo +nightly fuzz coverage {target} {}",
-            llvm.display(),
-            corpus.display()
-        );
+        let cmd = crate::lang::rust::coverage::coverage_command(&llvm, &corpus, &target);
         let out = runner
             .run(&ShellSpec {
                 command: cmd,
@@ -368,28 +323,10 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             continue;
         }
 
-        // llvm-cov export 的 name 字段是 v0 mangled；`-Xdemangler` 对 export 不生效，
-        // 所以整段 JSON 过一遍 rustfilt。rustfilt 常装在 ~/.cargo/bin，而 ff 可能从
-        // 非登录 shell（WSL / cron / 服务）启动，PATH 里没有它——显式解析，别靠 shell。
-        let rustfilt = rustfilt_path();
-        let demangle = match &rustfilt {
-            Some(path) => format!(" | '{}'", path.display()),
-            None => {
-                tracing::warn!(
-                    "rustfilt 未找到（cargo install rustfilt）：函数名保持 mangled，API 匹配可能退化"
-                );
-                String::new()
-            }
-        };
+        // 命令构造（含 rustfilt demangle）在 lang/rust/coverage.rs：那是语言知识。
         let export = runner
             .run(&ShellSpec {
-                command: format!(
-                    "'{}' export --instr-profile='{}' '{}' -format=text{}",
-                    llvm.join("llvm-cov").display(),
-                    profdata.display(),
-                    covbin.display(),
-                    demangle
-                ),
+                command: crate::lang::rust::coverage::export_command(&llvm, &profdata, &covbin),
                 cwd: args.src.join("fuzz"),
                 timeout: Duration::from_secs(600),
             })
