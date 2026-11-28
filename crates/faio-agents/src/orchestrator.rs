@@ -8933,7 +8933,7 @@ impl RoundDispatcher {
                     ),
                 }
                 // 所有 harness 共享同一份增长语料：语料只是字节，由各自的 harness 解释。
-                // （不再按 canonical 门控：否则不用 `next_op` 的 harness 会被饿死。）
+                // （种子按 accepted.json 的矩阵逐 harness 灌，不再有 canonical 分支。）
                 {
                     let shared = crate::seed::shared_corpus_dir(root);
                     let n = crate::seed::merge_corpus(&shared, &corpus);
@@ -10456,7 +10456,6 @@ impl RoundDispatcher {
                     t,
                     "cov"
                         | "ft"
-                        | "next_op"
                         | "main"
                         | "catch_unwind"
                         | "AssertUnwindSafe"
@@ -11124,7 +11123,7 @@ impl RoundDispatcher {
             total = acc.total;
             usable = acc.usable;
             matrix = acc.matrix;
-            // 3 字节 ops 种子只对调用 `next_op` 的 harness 有语义；非 canonical 槽不灌，
+            // 历史遗留的 3 字节 ops 种子（`seed_op_*`）对任何 harness 都没有语义：
             // 否则 accepted.json 会假装“有 27 个可用种子”（实测解析器全过、零信息）。
             for list in matrix.values_mut() {
                 list.retain(|n| !crate::seed::is_op_seed(n));
@@ -16308,7 +16307,7 @@ mod tests {
     #[test]
     fn build_plans_shares_canonical_seed_pool_and_corpus() {
         let fx = fixture("sharedcanon", 2);
-        let body = "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { while let Some(op) = next_op(u) { let _ = op.code; } }\n";
+        let body = "use arbitrary::Unstructured;\npub fn harness(u: &mut Unstructured) { let b = take_bytes(u, 4); let _ = b; }\n";
         for id in ["0001", "0002"] {
             let src = fx.cfg.out.join("harnesses");
             std::fs::create_dir_all(&src).expect("harnesses");
@@ -16328,10 +16327,10 @@ mod tests {
         }
         let seeds = fx.cfg.out.join("seeds");
         std::fs::create_dir_all(&seeds).expect("seeds");
-        std::fs::write(seeds.join("seed_ops_mixed"), [0u8, 1, 2, 3, 4, 5]).expect("seed");
+        std::fs::write(seeds.join("seed_len_0008"), [0u8, 1, 2, 3, 4, 5, 6, 7]).expect("seed");
         std::fs::write(
             seeds.join("accepted.json"),
-            br#"{"0001":["seed_ops_mixed"],"0002":["seed_ops_mixed"]}"#,
+            br#"{"0001":["seed_len_0008"],"0002":["seed_len_0008"]}"#,
         )
         .expect("accepted");
         let shared = fx.cfg.out.join("corpus_shared");
@@ -16354,7 +16353,7 @@ mod tests {
         assert_eq!(plans.len(), 2);
         for p in &plans {
             assert!(
-                p.corpus.join("seed_ops_mixed").is_file(),
+                p.corpus.join("seed_len_0008").is_file(),
                 "{} 没吃到共享种子",
                 p.id
             );
@@ -16374,7 +16373,8 @@ mod tests {
                 .expect("lineage"),
             )
             .expect("json");
-            assert_eq!(meta["canonical"], true, "{}", p.id);
+            // canonical 概念已废弃（无 3 字节协议），恒 false
+            assert_eq!(meta["canonical"], false, "{}", p.id);
         }
     }
 

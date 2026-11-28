@@ -263,13 +263,6 @@ pub fn wrap_body(body: &str) -> String {
     format!(
         "#![no_main]\n// 本文件由 ff 工具根据 harnesses/ 下的 body 生成；agent 不写这一层。\n\
          use libfuzzer_sys::fuzz_target;\n\n\
-         /// 统一输入协议 v1：每 3 字节一条记录（op, a, b），不足 3 字节的尾部忽略。\n\
-         #[derive(Clone, Copy)]\n\
-         pub struct Op {{\n    pub code: u8,\n    pub a: u8,\n    pub b: u8,\n}}\n\n\
-         pub fn next_op(u: &mut arbitrary::Unstructured<'_>) -> Option<Op> {{\n    \
-         if u.len() < 3 {{\n        return None;\n    }}\n    \
-         let rec: [u8; 3] = u.arbitrary().ok()?;\n    \
-         Some(Op {{ code: rec[0], a: rec[1], b: rec[2] }})\n}}\n\n\
          /// 读完剩余全部字节（包含已消费的部分之外的所有剩余）。\n\
          ///\n\
          /// 为什么由工具提供：`Unstructured::take_rest(self)` **按值消费**，\n\
@@ -316,12 +309,15 @@ pub fn compiled_source_matches(src_root: &Path, id: &str, source_text: &str) -> 
         .unwrap_or(false)
 }
 
-/// 是否使用了工具提供的 canonical 记录解码器（`next_op`）。
 ///
 /// 只有 canonical body 才允许吃共享种子/共享 corpus；否则跨协议污染。
-pub fn is_canonical_body(source: &str) -> bool {
-    detect_shape(source) == SourceShape::Body
-        && crate::gate::strip_comments_and_strings(source).contains("next_op(")
+/// **恒 `false`**：Rust 侧不再有跨 harness 的记录协议（与 C 一致）。
+///
+/// 2026-11-28 用户裁决：3 字节 op 协议（`next_op`）是 Rust 专属形状，却被写进了共享的
+/// 种子生成器。删掉它之后，种子按 C 的设计走"从 crate 收真实样本 + 通用边界字节"，
+/// 每个 harness 各自验收自己的种子（`seeds/accepted.json` 的矩阵）。
+pub fn is_canonical_body(_source: &str) -> bool {
+    false
 }
 
 /// 形态不合格时回灌给 agent 的契约（带最小示例，避免只报“找不到入口”）。
@@ -335,7 +331,7 @@ pub fn harness(u: &mut arbitrary::Unstructured<'_>) {
 
 不要写 `fuzz_target!`、`#![no_main]`、`fn main` 或 `use libfuzzer_sys`；
 不要用 `data[i]`——入口层由工具生成，body 里没有 `data`。
-工具提供的 `next_op` 只是可选的 3 字节 helper，用不用由你决定。"#
+读字节用下面三个 helper（`rest` / `peek` / `take_bytes`），不要自己判分帧。"#
 }
 
 /// 并发 harness 会话会同时 read-modify-write `fuzz/Cargo.toml`；
@@ -2181,24 +2177,21 @@ op 字节：0x00 push、0x01 insert
         assert!(out.contains("[本轮缺口]"), "必须直接给结论: {out}");
     }
     #[test]
-    fn wrapper_emits_canonical_decoder_and_detects_body() {
-        let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    while let Some(op) = next_op(u) { let _ = op.code; }\n}\n";
+    fn wrapper_has_byte_helpers_and_no_op_protocol() {
+        let body = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) {\n    let b = take_bytes(u, 4);\n    let _ = b;\n}\n";
         let wrapped = wrap_body(body);
-        assert!(wrapped.contains("pub fn next_op"), "{wrapped}");
-        // 方案 1：字节读取 helper 必须由 wrapper 提供（模型写不出正确签名）
+        // 三个字节 helper 必须由 wrapper 提供（模型写不出正确签名）
         assert!(wrapped.contains("pub fn rest("), "{wrapped}");
         assert!(wrapped.contains("pub fn peek<"), "{wrapped}");
         assert!(wrapped.contains("pub fn take_bytes("), "{wrapped}");
         assert!(wrapped.contains("std::mem::replace(u,"), "rest 必须换走对象（Unstructured 没有 Default）");
         assert!(wrapped.contains("unwrap_or(&[])"), "peek 不许返回 Option");
         assert!(!wrapped.contains("u.take_rest().to_vec()"), "不许把按值消费写成方法调用");
-        assert!(wrapped.contains("pub struct Op"), "{wrapped}");
-        assert!(wrapped.contains("let rec: [u8; 3]"), "{wrapped}");
-        assert!(wrapped.contains("u.len() < 3"), "空输入必须终止 next_op: {wrapped}");
         assert!(wrapped.contains("fuzz_target!(|data: &[u8]|"), "{wrapped}");
-        assert!(is_canonical_body(body));
-        let noncanonical = "pub fn harness(u: &mut arbitrary::Unstructured<'_>) { let _ = u.arbitrary::<u8>(); }\n";
-        assert!(!is_canonical_body(noncanonical));
+        // **3 字节 op 协议已删除**（用户裁决：它是 Rust 专属形状，不属于种子/包装层）
+        assert!(!wrapped.contains("next_op"), "wrapper 不许再提供 next_op: {wrapped}");
+        assert!(!wrapped.contains("pub struct Op"), "wrapper 不许再有 Op 记录类型: {wrapped}");
+        assert!(!is_canonical_body(body), "canonical 概念已废弃");
     }
 
 }

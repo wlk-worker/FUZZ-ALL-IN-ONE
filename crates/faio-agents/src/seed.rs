@@ -22,61 +22,20 @@ pub fn ensure(src: &Path, root: &Path) -> (usize, Option<PathBuf>) {
 fn ensure_seeds(src: &Path, root: &Path) -> usize {
     let dir = root.join("seeds");
     let _ = std::fs::create_dir_all(&dir);
-    // canonical 协议 v1：每 3 字节一条记录 (code, a, b)，所有 harness 共用。
-    fn rec(out: &mut Vec<u8>, code: u8, a: u8, b: u8) {
-        out.extend_from_slice(&[code, a, b]);
-    }
-    fn push_n(n: usize, b: u8) -> Vec<u8> {
-        let mut v = Vec::with_capacity(n * 3);
-        for i in 0..n {
-            rec(&mut v, 0, 0, b.wrapping_add(i as u8));
-        }
-        v
-    }
+    // **按 C/C++ 的设计思路**（2026-11-28 用户裁决）：种子里不放跨 harness 的
+    // 记录协议，只放两类**语言无关**的东西：
+    //   ① 通用边界字节（空 / 1 / 小 / 中 / 大 / 全 0x00 / 全 0xFF / 0x00..0xFF）
+    //   ② 从 crate 自己收的真实样本（`harvest_crate_assets`，见函数末尾）
+    // 具体某个 harness 吃不吃，交给 seed × harness 验收矩阵，不在这里猜。
     let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();
-    // 每种 op 单独一条，先保证 code 全覆盖
-    for code in 0u8..16 {
-        let mut v = Vec::new();
-        rec(&mut v, code, 0, 1);
-        seeds.push((format!("seed_op_{code:02}"), v));
-    }
-    seeds.push(("seed_ops_empty".to_string(), Vec::new()));
-    seeds.push(("seed_ops_push8".to_string(), push_n(9, 1)));
-    seeds.push(("seed_ops_push32".to_string(), push_n(33, 7)));
-    let mut v = push_n(3, 1);
-    rec(&mut v, 2, 3, 9);
-    rec(&mut v, 2, 0, 5);
-    seeds.push(("seed_ops_insert".to_string(), v));
-    let mut v = push_n(3, 1);
-    rec(&mut v, 3, 0, 0);
-    rec(&mut v, 3, 2, 0);
-    seeds.push(("seed_ops_remove".to_string(), v));
-    let mut v = push_n(5, 1);
-    rec(&mut v, 10, 1, 4);
-    rec(&mut v, 10, 4, 2);
-    seeds.push(("seed_ops_drain".to_string(), v));
-    let mut v = push_n(4, 1);
-    rec(&mut v, 11, 0, 2);
-    rec(&mut v, 11, 3, 4);
-    seeds.push(("seed_ops_splice".to_string(), v));
-    let mut v = push_n(6, 1);
-    rec(&mut v, 9, 0, 0);
-    rec(&mut v, 9, 0, 7);
-    seeds.push(("seed_ops_retain".to_string(), v));
-    let mut v = push_n(5, 1);
-    rec(&mut v, 4, 1, 0);
-    rec(&mut v, 4, 4, 0);
-    seeds.push(("seed_ops_truncate".to_string(), v));
-    let mut v = push_n(4, 1);
-    rec(&mut v, 8, 0, 0);
-    rec(&mut v, 14, 0, 0);
-    rec(&mut v, 15, 0, 0);
-    seeds.push(("seed_ops_swap_sort_rev".to_string(), v));
-    let mut v = Vec::new();
-    for i in 0..24u8 {
-        rec(&mut v, i % 16, i, i.wrapping_mul(7));
-    }
-    seeds.push(("seed_ops_mixed".to_string(), v));
+    seeds.push(("seed_len_0000".to_string(), Vec::new()));
+    seeds.push(("seed_len_0001".to_string(), vec![0u8]));
+    seeds.push(("seed_len_0008".to_string(), (0u8..8).collect()));
+    seeds.push(("seed_len_0064".to_string(), (0u8..64).collect()));
+    seeds.push(("seed_len_1024".to_string(), (0u8..=255u8).cycle().take(1024).collect()));
+    seeds.push(("seed_all_zero_64".to_string(), vec![0u8; 64]));
+    seeds.push(("seed_all_ff_64".to_string(), vec![0xFFu8; 64]));
+    seeds.push(("seed_ramp_256".to_string(), (0u8..=255u8).collect()));
     let mut n = 0;
     for (name, bytes) in seeds {
         let p = dir.join(name);
@@ -87,7 +46,10 @@ fn ensure_seeds(src: &Path, root: &Path) -> usize {
     n + harvest_crate_assets(src, &dir)
 }
 
-/// 是否是确定性 3 字节 ops 种子（只对调用 `next_op` 的 harness 有语义）。
+/// 历史上生成的 3 字节 ops 种子（**已不再生成**）。
+///
+/// 保留它只为过滤旧 run 目录里残留的 `seed_op_*` 文件：那些文件对现在任何 harness
+/// 都没有语义，不该被灌进 corpus。
 pub fn is_op_seed(name: &str) -> bool {
     name.starts_with("seed_op_") || name.starts_with("seed_ops_")
 }
@@ -1635,22 +1597,26 @@ Default::default()
         assert_eq!(n2, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
+    /// 2026-11-28 裁决后：种子是**语言无关的边界字节**，不再有 3 字节记录协议。
     #[test]
-    fn canonical_seeds_are_three_byte_records_and_merge_is_idempotent() {
+    fn seeds_are_generic_boundary_bytes_and_merge_is_idempotent() {
         let d = std::env::temp_dir().join(format!("ff-seed-canon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("dir");
         ensure(&d, &d);
         let seeds_dir = d.join("seeds");
         let names = seed_names(&seeds_dir);
-        assert!(names.len() >= 16, "canonical 种子不足: {names:?}");
-        for n in &names {
-            let bytes = std::fs::read(seeds_dir.join(n)).expect("read seed");
-            assert_eq!(bytes.len() % 3, 0, "种子必须是 3 字节记录的整数倍: {n}");
+        assert!(names.len() >= 8, "边界种子不足: {names:?}");
+        for want in ["seed_len_0000", "seed_len_0001", "seed_len_0064", "seed_ramp_256"] {
+            assert!(names.iter().any(|n| n == want), "缺 {want}: {names:?}");
         }
-        for code in 0..16 {
-            assert!(names.iter().any(|n| n == &format!("seed_op_{code:02}")));
-        }
+        // 不再生成 3 字节 op 种子（旧的只用于过滤历史目录）
+        assert!(
+            !names.iter().any(|n| n.starts_with("seed_op")),
+            "不许再生成 3 字节 op 种子: {names:?}"
+        );
+        let empty = std::fs::read(seeds_dir.join("seed_len_0000")).expect("read empty seed");
+        assert!(empty.is_empty(), "空种子必须是 0 字节");
         let src = &seeds_dir;
         let dst = d.join("corpus_shared");
         assert_eq!(merge_corpus(&src, &dst), names.len() as u64);

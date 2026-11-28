@@ -36,10 +36,9 @@ pub fn harness_prompt(
   （`u.peek_bytes(u.len())` 或 `u.take_rest()`）。解析失败是正常的 fuzz 结果，不是错误，
   不要因此提前 return。
 - 目标要状态机式的操作：你自己定义「字节 → 方法调用」的映射，宽度随意（1/2/3/4 字节都行），
-  3 字节没有任何特殊地位。工具提供的 `next_op` 只是可选 helper，用不用由你决定。
-- **读输入只许用工具提供的四个 helper**：`rest(u) -> Vec<u8>`（剩余全部）、
-  `peek(u, n) -> &[u8]`（看 n 个，不够给空切片）、`take_bytes(u, n) -> Vec<u8>`（消费 n 个）、
-  `next_op(u) -> Option<Op>`。**不要直接调 `u.take_rest()` / `u.peek_bytes()`**：
+- **读输入只许用工具提供的三个 helper**：`rest(u) -> Vec<u8>`（剩余全部）、
+  `peek(u, n) -> &[u8]`（看 n 个，不够给空切片）、`take_bytes(u, n) -> Vec<u8>`（消费 n 个）。
+  **不要直接调 `u.take_rest()` / `u.peek_bytes()`**：
   前者按值消费会报 `E0507`，后者返回 `Option` 会报 `E0599`——这两个错实测让 4/4 路全废。
 - **参数必须走边界族，不要用 `u64` 全域再取模**（2026-11-28 复核 agent-134：C 侧 4 条
   confirmed 全在解析路径的**边界态**，而 Rust 侧随机字节几乎不可能落到 `len==cap`）：

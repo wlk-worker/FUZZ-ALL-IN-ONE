@@ -144,7 +144,7 @@ fn c_contract(constraint: &str) -> &str {
 /// 与 Rust 版的差别只有三处，但每一处都会让 agent 空转：
 /// 1. harness 扩展名（`.rs` → `.c`）
 /// 2. 二进制路径（`fuzzers/fuzzer_<id>/harness_<id>` → `build/fuzz_<id>`）
-/// 3. 没有 `arbitrary`/`next_op` 这类统一记录协议——C 的 harness 吃原始字节，
+/// 3. 没有统一记录协议——C 的 harness 吃原始字节（Rust 侧也已删除该协议），
 ///    种子就是**真实格式样本**，必须从源码的格式说明或 examples 里推。
 pub fn seed_prompt_c(crate_name: &str, src_root: &str, out_root: &str) -> String {
     format!(

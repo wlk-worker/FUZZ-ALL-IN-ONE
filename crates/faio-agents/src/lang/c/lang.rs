@@ -14,12 +14,11 @@
 //!
 //! # 为什么 `is_canonical_body` 恒为 false
 //!
-//! Rust 的「规范 body」指用了工具提供的 `next_op` 3 字节记录解码器，因此各 harness
-//! 共享同一套输入协议、可以共用语料。C 目前**没有**这样的记录协议——harness 直接
-//! 消费原始字节，一个期望 PNG、一个期望 TOML，语料互相污染。
+//! Rust 侧原来的「规范 body」指用了工具提供的 `next_op` 3 字节记录解码器，各 harness
+//! 共享同一套输入协议、可以共用语料。**2026-11-28 用户裁决删除该协议**：它是 Rust 专属
+//! 形状，却被写进了共享的种子生成器；现在两边都按"原始字节 + 逐 harness 种子验收"来。
 //!
-//! 所以这里明确返回 false：不参与跨 harness 的共享池。
-//! 要支持它，得先设计 C 侧记录编码器并写进 prompt，属于后续工作，不能靠默认 true 蒙混。
+//! 因此 `is_canonical_body` 恒 false 是**两语言的一致行为**，不是 C 的缺口。
 
 use faio_core::{Dialect, HarnessShape, SourceShape};
 use std::path::{Path, PathBuf};
