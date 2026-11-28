@@ -101,11 +101,121 @@ pub fn try_facts_from_dir(
     Ok(f)
 }
 
+/// C++ 翻译单元的默认标准（build.sh 没声明 `c_std` 时用）。
+pub const DEFAULT_CXX_STD: &str = "c++17";
+
+/// C++ 驱动：`clang` 不会自动链 libstdc++，`std::string` 会缺符号。
+///
+/// 只做同目录改名（`clang` → `clang++`），**改名后的文件存在才用**；否则退回原编译器
+/// —— 宁可给出一条读得懂的链接错误，也不要在事实层直接失败。
+pub fn cxx_compiler(compiler: &Path) -> PathBuf {
+    let name = compiler
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if name.contains("++") {
+        return compiler.to_path_buf();
+    }
+    let alt = match name.as_str() {
+        "clang" => "clang++",
+        "gcc" => "g++",
+        "cc" | "c89" | "c99" => "c++",
+        _ => return compiler.to_path_buf(),
+    };
+    let p = compiler.with_file_name(alt);
+    if p.exists() {
+        p
+    } else {
+        compiler.to_path_buf()
+    }
+}
+
+/// `c_std` 是不是 C++ 标准（`c++17` / `gnu++20` …）。
+pub fn is_cxx_std(std: &str) -> bool {
+    std.starts_with("c++") || std.starts_with("gnu++")
+}
+
+/// 目标是不是 C++。判据全部可机械判定，只看构建产物与源树，不看模型自述：
+///
+/// 1. `facts.cxx`（build.sh 显式声明）；
+/// 2. `facts.c_std` 是 C++ 标准；
+/// 3. 源树里有 `.cpp`/`.cc`/`.cxx` 源文件（排除 `build/`）——header-only 的 C++
+///    库（cpp-httplib / Crow）几乎没有 `.c`，靠这条兜底。
+pub fn target_is_cxx(src: &Path, facts: &BuildFacts) -> bool {
+    if let Some(v) = facts.cxx {
+        return v;
+    }
+    if let Some(std) = facts.c_std.as_deref() {
+        if is_cxx_std(std) {
+            return true;
+        }
+    }
+    has_cxx_sources(src, 400)
+}
+
+/// 源树里有没有 C++ 源文件。`build/` 是产物目录，跳过；`budget` 防止在大仓库里扫穿。
+fn has_cxx_sources(dir: &Path, mut budget: usize) -> bool {
+    let Ok(it) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for e in it.flatten() {
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "build" || name.starts_with('.') {
+            continue;
+        }
+        let Ok(md) = e.metadata() else {
+            continue;
+        };
+        if md.is_dir() {
+            if has_cxx_sources(&e.path(), budget) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(ext) = e.path().extension().and_then(|x| x.to_str()) {
+            if matches!(ext, "cpp" | "cc" | "cxx" | "c++") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// harness 翻译单元的扩展名（`c` / `cpp`），由目标语言决定。
+///
+/// 编译工具、gate 的 `compiled_path`、覆盖率脚本三处**必须**用同一个函数取扩展名，
+/// 否则"编的是 .cpp、查的是 .c"会退化成 `compiled_matches` 恒假。
+pub fn tu_ext_for(src: &Path) -> &'static str {
+    let facts = facts_from_dir(src, None);
+    if target_is_cxx(src, &facts) {
+        "cpp"
+    } else {
+        "c"
+    }
+}
+
 /// 组装一条 clang 编译命令。
 ///
 /// 顺序：编译期参数 → `-o 输出` → 源文件 → **静态库** → `-lXXX` 与 rpath。
 /// （静态库必须在 `-lXXX` 之前，否则库里引用外部库的符号解不开。）
 pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &Path) -> String {
+    // **TU 语言由扩展名决定**（clang 驱动按扩展名选语言：`clang++ foo.c` 仍把 foo.c 当 C 编）。
+    // 2026-11-29 cpp-httplib R1 实测：C++ 库的 harness 落成 `.c` → `static_assert` 语法错、
+    // `csignal` 找不到 → 4 路 `k_admitted=0`。
+    let is_cxx = matches!(
+        source.extension().and_then(|e| e.to_str()),
+        Some("cpp") | Some("cc") | Some("cxx") | Some("c++")
+    );
+    let compiler = if is_cxx {
+        cxx_compiler(compiler)
+    } else {
+        compiler.to_path_buf()
+    };
     // **harness TU 永远是 C**：body 由 `c_lang::wrap_body` 包成 C，
     // 公开头（某 C/C++ 媒体库/heif*.h）也是 C API。
     // 但 `facts.c_std` 描述的是**库**的编译标准（某 C/C++ 媒体库 的 build.sh 写 "c++20"），
@@ -117,8 +227,16 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
     // 只丢 C++ 标准：`c11` 之类照旧透传（zlib/expat 行为不变）；
     // `c_std == None` 时保持 clang 默认（gnu17），实测可编可链。
     let mut facts = facts.clone();
-    if let Some(std) = facts.c_std.as_deref() {
-        if std.starts_with("c++") || std.starts_with("gnu++") {
+    if is_cxx {
+        // C++ TU：C 标准会直接报 `invalid argument '-std=c11' not allowed with 'C++'`，
+        // C++ 标准照用；都没声明时给 `c++17`（Crow 要求 C++11+，httplib 要求 C++11+）。
+        let ok = facts.c_std.as_deref().map(is_cxx_std).unwrap_or(false);
+        if !ok {
+            facts.c_std = Some(DEFAULT_CXX_STD.to_string());
+        }
+    } else if let Some(std) = facts.c_std.as_deref() {
+        // C TU：`c_std` 描述的是**库**的编译标准，C++ 标准不能进 C 驱动
+        if is_cxx_std(std) {
             facts.c_std = None;
         }
     }
@@ -274,14 +392,24 @@ impl CompileCHarnessTool {
         // （environment.rs 的 allowed_dir），prompt 也让它写 `harnesses/`。
         // 之前读 `<src>/harnesses` 导致"文件放哪一边另一边都看不见"，
         // 模型只能靠 bash cp 绕过（2026-11-13 审查 P0-1）。
-        self.sb.out_root().join("harnesses").join(format!("harness_{id}.c"))
+        //
+        // 两种扩展名都收：C++ 目标写 `.cpp` 更自然，而 prompt 仍教 `.c`。
+        let dir = self.sb.out_root().join("harnesses");
+        for ext in ["c", "cpp"] {
+            let p = dir.join(format!("harness_{id}.{ext}"));
+            if p.is_file() {
+                return p;
+            }
+        }
+        dir.join(format!("harness_{id}.c"))
     }
 
     fn compiled_path(&self, id: &str) -> PathBuf {
+        let ext = tu_ext_for(self.sb.src_root());
         self.sb
             .src_root()
             .join(BUILD_DIR)
-            .join(format!("harness_{id}.c"))
+            .join(format!("harness_{id}.{ext}"))
     }
 
     fn binary_path(&self, id: &str) -> PathBuf {
@@ -1420,6 +1548,75 @@ mod tests {
             Path::new("/b/fuzz_0001"),
         );
         assert!(cmd.contains("-std=c11"), "C 标准不能被误丢：{cmd}");
+    }
+
+    /// C++ TU：驱动必须是 `clang++`，标准必须是 C++，C 标准不能混进去。
+    ///
+    /// 回归 2026-11-29 cpp-httplib R1：harness 落成 `.c`、用 clang 编 → `static_assert`
+    /// 语法错、`csignal` 找不到，4 路 `k_admitted=0`。
+    #[test]
+    fn cpp_tu_gets_cxx_driver_and_std() {
+        let facts = BuildFacts {
+            c_std: Some("c11".into()),
+            ..Default::default()
+        };
+        let cmd = clang_command(
+            Path::new("/usr/bin/clang"),
+            &facts,
+            Path::new("/b/harness_0001.cpp"),
+            Path::new("/b/fuzz_0001"),
+        );
+        assert!(cmd.starts_with("/usr/bin/clang++"), "必须是 C++ 驱动：{cmd}");
+        assert!(cmd.contains("-std=c++17"), "必须给 C++ 标准：{cmd}");
+        assert!(!cmd.contains("-std=c11"), "C 标准不能进 C++ TU：{cmd}");
+    }
+
+    /// 显式声明的 C++ 标准要用上，不被 `c++17` 覆盖。
+    #[test]
+    fn cpp_tu_honours_declared_cxx_std() {
+        let facts = BuildFacts {
+            c_std: Some("c++20".into()),
+            ..Default::default()
+        };
+        let cmd = clang_command(
+            Path::new("/usr/bin/clang"),
+            &facts,
+            Path::new("/b/harness_0001.cpp"),
+            Path::new("/b/fuzz_0001"),
+        );
+        assert!(cmd.contains("-std=c++20"), "{cmd}");
+        assert!(!cmd.contains("-std=c++17"), "{cmd}");
+    }
+
+    /// 判定顺序：facts.cxx → c_std 是 C++ 标准 → 源树里有 C++ 源文件。
+    #[test]
+    fn detects_cxx_target_from_facts_and_source_tree() {
+        let dir = std::env::temp_dir().join(format!("ff_cxx_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.c"), "int x;").unwrap();
+        let plain = BuildFacts::default();
+        assert!(!target_is_cxx(&dir, &plain), "纯 C 源树不该判 C++");
+        assert_eq!(tu_ext_for(&dir), "c");
+
+        // facts 显式声明
+        let explicit = BuildFacts {
+            cxx: Some(true),
+            ..Default::default()
+        };
+        assert!(target_is_cxx(&dir, &explicit));
+
+        // c_std 是 C++ 标准
+        let by_std = BuildFacts {
+            c_std: Some("gnu++20".into()),
+            ..Default::default()
+        };
+        assert!(target_is_cxx(&dir, &by_std));
+
+        // 源树里有 .cpp（header-only 的 C++ 库靠这条兜底）
+        std::fs::write(dir.join("src/b.cpp"), "int y;").unwrap();
+        assert!(target_is_cxx(&dir, &plain), "有 .cpp 就必须判 C++");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;

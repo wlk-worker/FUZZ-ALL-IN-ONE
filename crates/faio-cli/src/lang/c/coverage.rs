@@ -1086,6 +1086,18 @@ fn render_cov_script(
     if compile_lines.is_empty() {
         return None;
     }
+    // **C++ 目标**：TU 是 `.cpp`、驱动必须是 C++、`-x c` 要换成 `-x c++`。
+    // 写死 `-x c` 时 clang++ 会把 C++ 的 harness 当 C 编（2026-11-29 cpp-httplib R1 实测），
+    // 覆盖率这一步会连带失败，整轮 coverage 记 null。运行时源（mirror/guard）是 `.c`，
+    // 继续用 `-x c`，不受影响。
+    let tu_ext = faio_agents::lang::c::tool::tu_ext_for(src);
+    let xlang = if tu_ext == "cpp" { "c++" } else { "c" };
+    let cxx_cc = faio_agents::lang::c::tool::cxx_compiler(compiler);
+    let compiler: &Path = if tu_ext == "cpp" {
+        cxx_cc.as_path()
+    } else {
+        compiler
+    };
     let p = paths(src, &src.join("build"), id);
     let cov_dir = src.join("build").join("cov");
     let marker = cov_dir.join("lib_done_marker");
@@ -1259,7 +1271,7 @@ fn render_cov_script(
         ""
     };
     s.push_str(&format!(
-        "'{}' {flags} {san_compile} {inc} {oracle_arg} {body_define} -c -x c '{}/harness_{id}.c' -x none -o '{}'\n",
+        "'{}' {flags} {san_compile} {inc} {oracle_arg} {body_define} -c -x {xlang} '{}/harness_{id}.{tu_ext}' -x none -o '{}'\n",
         compiler.display(),
         src.join("build").display(),
         harness_obj.display(),
@@ -1893,6 +1905,52 @@ mod tests {
 
     /// 单 TU 的覆盖率脚本。编译器用 `/bin/true`：编译"成功"但**不产 .o**，
     /// 于是后面的 `ar` 必然失败——正好用来给脚本收尾，且不依赖真实工具链。
+    /// C++ 目标的覆盖率脚本必须编 `.cpp`、用 `-x c++`、走 C++ 驱动。
+    ///
+    /// 写死 `-x c` 时 clang++ 会把 C++ harness 当 C 编 → 覆盖率整轮记 null。
+    #[test]
+    fn cov_script_uses_cxx_for_cpp_target() {
+        let dir = std::env::temp_dir().join(format!("ff_cov_cxx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        // facts.json 声明 C++ 目标
+        std::fs::write(
+            dir.join("build/facts.json"),
+            r#"{"libs":[],"include_dirs":[],"defines":[],"c_std":null,"cxx":true,"link_flags":[],"compiler":"/usr/bin/clang","manifest_sha256":"t"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.cpp"), "int f(){return 0;}").unwrap();
+        let script = build_script_from_plan(
+            &dir,
+            "0001",
+            Path::new("/usr/bin/clang"),
+            &[],
+            &[CovUnit {
+                stem: "a".into(),
+                workdir: dir.clone(),
+                source: dir.join("a.cpp"),
+                argv: vec!["-c".into(), "a.cpp".into()],
+            }],
+            &[],
+        )
+        .expect("应生成脚本");
+        assert!(
+            script.contains("harness_0001.cpp"),
+            "C++ 目标的 TU 必须是 .cpp：{script}"
+        );
+        // 只看 harness 那一行：运行时源（mirror/guard）是 .c，本来就应该继续 `-x c`。
+        let harness_line = script
+            .lines()
+            .find(|l| l.contains("harness_0001.cpp"))
+            .unwrap_or_else(|| panic!("脚本里没有 harness 编译行：{script}"));
+        assert!(harness_line.contains("-x c++"), "harness 行必须 -x c++：{harness_line}");
+        assert!(
+            !harness_line.contains("-x c "),
+            "harness 行不能残留 -x c：{harness_line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn one_tu_cov_script(dir: &Path) -> String {
         std::fs::write(dir.join("a.c"), "int f(void){return 0;}").unwrap();
         build_script_from_plan(

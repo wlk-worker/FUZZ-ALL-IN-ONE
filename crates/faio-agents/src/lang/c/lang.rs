@@ -197,7 +197,9 @@ impl HarnessShape for CxxLanguage {
     }
 
     fn compiled_path(&self, src_root: &Path, id: &str) -> PathBuf {
-        src_root.join("build").join(format!("harness_{id}.c"))
+        // 扩展名必须和编译工具实际写出的那个一致（见 `tool::tu_ext_for`）。
+        let ext = crate::lang::c::tool::tu_ext_for(src_root);
+        src_root.join("build").join(format!("harness_{id}.{ext}"))
     }
 
     fn binary_path(&self, src_root: &Path, id: &str) -> PathBuf {

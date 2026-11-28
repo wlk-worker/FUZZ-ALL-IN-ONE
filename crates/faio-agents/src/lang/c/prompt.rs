@@ -386,6 +386,7 @@ CMakeCache.txt:
   "include_dirs": ["@SRC@", "@SRC@/include"],
   "defines": [["HAVE_CONFIG_H", ""], ["FOO", "1"]],
   "c_std": null,
+  "cxx": false,
   "link_flags": ["-lz", "-lm"],
   "compiler": "/usr/bin/clang",
   "manifest_sha256": "@CRATE@"
@@ -395,7 +396,10 @@ CMakeCache.txt:
 - `libs`：插桩后的静态库，**按链接顺序**（被依赖的放后面）。
 - `include_dirs`：harness 编译时要用的 `-I`，要包含所有 public header 所在目录。
 - `defines`：`[["名字","值"]]`；值为空串表示裸 `-DNAME`。
-- `c_std`：需要 `-std=` 时填，例如 `"c11"`；不需要填 `null`。
+- `c_std`：需要 `-std=` 时填，例如 `"c11"` / `"c++17"`；不需要填 `null`。
+- `cxx`：目标是不是 **C++**。**C++ 目标必须填 `true`**——harness 翻译单元会落成
+  `.cpp` 并用 `clang++` 编译；填错会导致 harness 被当 C 编（`static_assert` 语法错、
+  `<csignal>` 找不到），四路全部编不出来。header-only 的 C++ 库尤其容易漏。
 - `link_flags`：`-lz -lm -lpthread` 这类；顺序先于静态库。
 - `compiler`：`command -v clang` 的**绝对路径**（防 PATH 漂移）。
 

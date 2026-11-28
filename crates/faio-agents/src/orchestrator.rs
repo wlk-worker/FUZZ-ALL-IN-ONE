@@ -14592,11 +14592,15 @@ fn mem_available_mb() -> u64 {
 /// 跨轮分配只认身份相同的历史样本：lane 名（"0001"）每轮都指向新写的代码，
 /// 拿旧二进制的成绩给新 harness 报价会误杀（安全线 S7 / 架构线 P8）。
 fn harness_identity(root: &std::path::Path, id: &str) -> String {
-    let p = root.join("harnesses").join(format!("harness_{id}.c"));
-    match std::fs::read(&p) {
-        Ok(bytes) => sha256(&bytes).chars().take(16).collect(),
-        Err(_) => String::new(),
+    // 两种扩展名都试：C++ 目标的 harness 是 `.cpp`，写死 `.c` 会让身份恒为空串，
+    // 于是跨轮"同一 harness"永远判不出，历史样本全被过滤掉。
+    for ext in ["c", "cpp"] {
+        let p = root.join("harnesses").join(format!("harness_{id}.{ext}"));
+        if let Ok(bytes) = std::fs::read(&p) {
+            return sha256(&bytes).chars().take(16).collect();
+        }
     }
+    String::new()
 }
 
 fn sha256(bytes: &[u8]) -> String {

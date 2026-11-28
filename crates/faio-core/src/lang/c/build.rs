@@ -22,8 +22,17 @@ pub struct BuildFacts {
     pub include_dirs: Vec<PathBuf>,
     /// `-D` 宏定义（名, 值）；值为空表示裸 `-DNAME`
     pub defines: Vec<(String, String)>,
-    /// `-std=`，例如 `c11`
+    /// `-std=`，例如 `c11` / `c++17`
     pub c_std: Option<String>,
+    /// 目标是不是 **C++**：决定 harness 翻译单元的扩展名（`.cpp` vs `.c`）、
+    /// 驱动（`clang++` vs `clang`）与 `-std=` 的取值。
+    ///
+    /// `None` = build.sh 没声明，由调用方按 `c_std` 与源树推断
+    /// （见 `faio_agents::lang::c::tool::target_is_cxx`）。
+    /// **2026-11-29 cpp-httplib R1**：四种 harness 全被当 C 编译
+    /// （`static_assert` 语法错、`csignal` 缺失），`k_admitted=0`，440 万 token 零产出。
+    #[serde(default)]
+    pub cxx: Option<bool>,
     /// 额外的链接参数（`-lz`、`-lm`、`-pthread` …）
     pub link_flags: Vec<String>,
     /// 实际使用的编译器（`clang` 的绝对路径最好，防 PATH 漂移）
@@ -341,6 +350,7 @@ mod tests {
                 ("BAR".into(), String::new()),
             ],
             c_std: Some("c11".into()),
+            cxx: None,
             link_flags: vec!["-lz".into(), "-lm".into()],
             compiler: Some(PathBuf::from("/usr/bin/clang")),
             manifest_sha256: "abc".into(),
