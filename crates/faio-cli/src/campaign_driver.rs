@@ -3012,6 +3012,11 @@ pub fn write_elite_from_pool(
     e: &PoolEntry,
 ) -> Result<(), FaioError> {
     let hits: Vec<&String> = e.hit_set.iter().collect();
+    // 水位只增不减：换血脉换到更低的个体时，历史最高水位必须保留，
+    // 否则下一次否决的锚会跟着降低（5% 逐相位单调侵蚀）。
+    let prev_hwm = read_elite_json(base)
+        .and_then(|v| v.get("covered_hwm").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
     let elite = serde_json::json!({
         "round": round,
         "harness_id": e.harness_id,
@@ -3030,6 +3035,18 @@ pub fn write_elite_from_pool(
         "novelty_kind": "lineage_switch",
         "execs": e.execs,
         "hit_set": hits,
+        "schema_version": 2,
+        "covered_hwm": e.covered.max(prev_hwm),
+        "cycle_phase": "lineage_switch",
+        "reign": 1,
+        "decision": serde_json::json!({
+            "round": round,
+            "primary": "lineage_switch",
+            "winner": e.harness_id,
+            "reason": "lineage_switch",
+            "margin": 0,
+            "band_hit": false,
+        }),
         "switched_from_pool": true,
     });
     let path = base.join("elite.json");
@@ -3088,6 +3105,133 @@ pub fn unique_against(
                 .count() as u64
         })
         .collect()
+}
+
+/// 本轵每 lane 的执行观测（来自 `state/lane_samples.jsonl`）。
+///
+/// 只干两件事：判断各 lane 的**实际** fork 是否相等（编排层下发的是上限，
+/// 执行层会按实测 RSS 重算，重的 lane 可能被降到 min 以下），以及把冠军的
+/// 资源账写进 `elite.json` v2。
+#[derive(Debug, Clone, Default)]
+struct LaneStat {
+    fork_max: u32,
+    execs: u64,
+    wall_secs: u64,
+    covered: u64,
+}
+
+fn lane_stats(out: &Path, round: u32) -> std::collections::BTreeMap<String, LaneStat> {
+    let mut map: std::collections::BTreeMap<String, LaneStat> = std::collections::BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(out.join("state/lane_samples.jsonl")) else {
+        return map;
+    };
+    for line in text.lines() {
+        let Ok(sample) = serde_json::from_str::<faio_core::policy::LaneSample>(line) else {
+            continue;
+        };
+        if sample.round != round {
+            continue;
+        }
+        // 只认 SP 层；`Global` 是已删除的旧快照，没有 harness 身份。
+        let faio_core::policy::LaneId::Sp { harness } = sample.lane else {
+            continue;
+        };
+        let e = map.entry(harness).or_default();
+        // 同一轮被重跑时账本是 append-only：fork 取最大（历史片的最大实际值），
+        // covered 取最大（末值），wall 累加（总墙钟）。
+        e.fork_max = e.fork_max.max(sample.fork);
+        e.execs = e.execs.max(sample.execs);
+        e.wall_secs += sample.elapsed_real_secs;
+        e.covered = e.covered.max(sample.covered);
+    }
+    map
+}
+
+/// 本轮是否 Election 相位（`orchestrator` 写进 `budget_decision.json`）。
+///
+/// 返回 `None` = 旧 run 没有该字段 → 选举闸门不过 → 退回存量覆盖判据。
+fn election_phase_of(out: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(out.join("state/budget_decision.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("election_phase").and_then(|x| x.as_bool())
+}
+
+/// 冻结分母的站点总数（band 的 headroom 夹子用；0 = 未知）。
+fn denominator_total(out: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(out.join("coverage/denominator.json")) else {
+        return 0;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return 0;
+    };
+    v.get("branches")
+        .and_then(|b| b.as_array())
+        .map(|a| a.len() as u64)
+        .unwrap_or(0)
+}
+
+/// 血脉标识：该 harness 自己的 `fuzzers/fuzzer_{id}/lineage.json` 的 `lineage` 字段。
+///
+/// 空串 = 取不到（新槽未写 lineage 时）。调用方按"从未当选"处理。
+fn candidate_lineage(out: &Path, id: &str) -> String {
+    std::fs::read_to_string(layout::fuzzer_of(out, id).join("lineage.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("lineage")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// 轮转欠账：每个血脉距上次当选过了几轮（从未当选 = 当前轮号）。
+///
+/// 只读 `lineage.jsonl`；旧条目没有 `lineage` 字段就跳过（不给凭空欠账）。
+fn lineage_debt(base: &Path, round: u32) -> std::collections::BTreeMap<String, u32> {
+    let mut last: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(base.join("lineage.jsonl")) else {
+        return last;
+    };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let (Some(l), Some(r)) = (
+            v.get("lineage").and_then(|x| x.as_str()),
+            v.get("round").and_then(|x| x.as_u64()),
+        ) else {
+            continue;
+        };
+        last.insert(l.to_string(), r as u32);
+    }
+    last.into_iter()
+        .map(|(k, r)| (k, round.saturating_sub(r)))
+        .collect()
+}
+
+/// 保留现任时刷新决策账本。
+///
+/// 只改 `reign`/`decision`/`schema_version`，**不动** `round`/`hit_set`/
+/// `covered_branches`/`source_path`/`corpus_path` —— 那些是下一轮继续用的基线。
+fn refresh_elite_decision(base: &Path, decision: serde_json::Value) -> Result<(), FaioError> {
+    let path = base.join("elite.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return Ok(());
+    };
+    let reign = obj.get("reign").and_then(|x| x.as_u64()).unwrap_or(0);
+    obj.insert("reign".to_string(), serde_json::json!(reign + 1));
+    obj.insert("schema_version".to_string(), serde_json::json!(2));
+    obj.insert("decision".to_string(), decision);
+    faio_store::atomic_write_json(&path, &v)
+        .map_err(|e| FaioError::state(format!("刷新 elite.json 决策失败: {e}")))?;
+    Ok(())
 }
 
 fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
@@ -3413,6 +3557,140 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
         }))
         .unwrap_or_default(),
     );
+    // ── 精英选举：Δcov 主判据（2026-11-28 裁决） ──────────────────────────
+    //
+    // 主判据从"存量覆盖（absolute）"换成边际增量 `Δ = |H_i ∩ 𝒟 \ B|`，
+    // 其中 B = 现任精英 `elite.json` 冻结的 `hit_set`。闸门/带宽/轮转规则全在
+    // `faio_core::elite_elect`（纯函数、有单测）。任一闸门不过 → `best` 保持
+    // 旧判据的结果，**不静默降级**，并把原因写进 decision。
+    let lane_stat = lane_stats(&out, round);
+    let phase = election_phase_of(&out);
+    let forks: Vec<u32> = lane_stat.values().map(|s| s.fork_max).collect();
+    let forks_uniform = forks.len() >= 2 && forks.windows(2).all(|w| w[0] == w[1]);
+    let covered_base = if old_hits.is_empty() {
+        old_covered
+    } else {
+        old_hits.len() as u64
+    };
+    let covered_hwm = old
+        .as_ref()
+        .and_then(|v| v.get("covered_hwm").and_then(|x| x.as_u64()))
+        .unwrap_or(covered_base);
+    let reign = old
+        .as_ref()
+        .and_then(|v| v.get("reign").and_then(|x| x.as_u64()))
+        .unwrap_or(0) as u32;
+    let debt = lineage_debt(&args.base, round);
+    // 现任的源码身份：v1 的 elite.json 没有 `source_sha`，用它的 source_path 现算。
+    let prev_sha = old
+        .as_ref()
+        .and_then(|v| v.get("source_sha").and_then(|x| x.as_str()))
+        .map(|s| s.to_string())
+        .or_else(|| {
+            old.as_ref()
+                .and_then(|v| v.get("source_path").and_then(|x| x.as_str()))
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| sha256_hex(&b))
+        });
+    let ballots: Vec<faio_core::elite_elect::Ballot> = all_cands
+        .iter()
+        .map(|c| {
+            let lin = candidate_lineage(&out, &c.id);
+            let cand_sha = faio_agents::lang::find_harness_source(&out.join("harnesses"), &c.id)
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| sha256_hex(&b));
+            let is_incumbent = match (&prev_sha, &cand_sha) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            faio_core::elite_elect::Ballot {
+                harness: c.id.clone(),
+                cov_delta: c.novelty,
+                covered: c.covered,
+                lines: c.lines,
+                debt: *debt.get(&lin).unwrap_or(&round),
+                is_incumbent,
+                unit_is_branches: !c.covered_is_edges,
+            }
+        })
+        .collect();
+    let elect_ctx = faio_core::elite_elect::Context {
+        round,
+        election_phase: phase.unwrap_or(false),
+        forks_uniform,
+        covered_base,
+        covered_hwm,
+        denominator_total: denominator_total(&out),
+        reign,
+    };
+    let mut decision = serde_json::json!({
+        "round": round,
+        "primary": "covered_legacy",
+        "reason": "not_evaluated",
+    });
+    let mut election_keep: Option<&'static str> = None;
+    match faio_core::elite_elect::elect(&ballots, &elect_ctx) {
+        faio_core::elite_elect::Verdict::Fallback(why) => {
+            decision = serde_json::json!({
+                "round": round,
+                "primary": "covered_legacy",
+                "reason": why,
+                "election_phase": phase,
+                "forks": forks,
+            });
+            tracing::info!(round, reason = why, "选举闸门未通过：退回存量覆盖判据");
+        }
+        faio_core::elite_elect::Verdict::Keep(why) => {
+            election_keep = Some(why);
+            decision = serde_json::json!({
+                "round": round,
+                "primary": "delta",
+                "reason": why,
+                "band": faio_core::elite_elect::band(
+                    covered_base,
+                    covered_hwm,
+                    denominator_total(&out),
+                ),
+                "covered_base": covered_base,
+                "covered_hwm": covered_hwm,
+                "election_phase": phase,
+                "forks": forks,
+            });
+        }
+        faio_core::elite_elect::Verdict::Elect {
+            winner,
+            reason,
+            margin,
+            band,
+            band_hit,
+        } => {
+            if let Some(c) = all_cands.get(winner) {
+                best = Some(c.clone());
+            }
+            decision = serde_json::json!({
+                "round": round,
+                "primary": "delta",
+                "winner": ballots[winner].harness,
+                "reason": reason,
+                "margin": margin,
+                "band": band,
+                "band_hit": band_hit,
+                "covered_base": covered_base,
+                "covered_hwm": covered_hwm,
+                "reign_before": reign,
+                "election_phase": phase,
+                "forks": forks,
+            });
+            tracing::info!(
+                round,
+                harness = %ballots[winner].harness,
+                reason,
+                margin,
+                band,
+                "选举：Δcov 判据"
+            );
+        }
+    }
     // ── 池化：候选 ∪ 旧池 → 保留 m → 由池选母体 ──
     // 淘汰与选择都按**独特贡献**（相对整个种群），不是总覆盖。
     let mut lineage_switch = false;
@@ -3639,7 +3917,9 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
                             "本轮 best 强于池母体：放弃换血脉，走主棘轮用 best"
                         );
                     }
-                    if !blocked_switch && !best_stronger {
+                    // 选举已判定"保留现任"时不再换血脉：两条机制不能各说各话，
+                    // 否则"全员跌破否决线"的结论会被池切换悄悄覆盖掉。
+                    if !blocked_switch && !best_stronger && election_keep.is_none() {
                         write_elite_from_pool(&args.base, round, p)?;
                     append_lineage(
                         &args.base,
@@ -3719,12 +3999,17 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
             );
         }
         let flat = cand.novelty == 0 && cand.covered <= old_covered;
-        if (regressed || flat) && (!lineage_switch || lineage_regressed) {
+        let election_block = election_keep.is_some();
+        if (regressed || flat || election_block)
+            && (!lineage_switch || lineage_regressed || election_block)
+        {
             let old_id = old
                 .get("harness_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("?");
-            let reason = if regressed {
+            let reason = if election_block {
+                election_keep.unwrap_or("all_regressed")
+            } else if regressed {
                 "coverage_regression"
             } else {
                 "no_novelty"
@@ -3747,6 +4032,16 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
                     "novelty": cand.novelty,
                     "best_candidate": cand.id,
                     "best_covered": cand.covered,
+                }),
+            )?;
+            refresh_elite_decision(
+                &args.base,
+                serde_json::json!({
+                    "round": round,
+                    "primary": "delta",
+                    "reason": reason,
+                    "margin": 0,
+                    "band_hit": false,
                 }),
             )?;
             // 即便没换人也要推进饱和计数，否则剪枝通道永远打不开（死锁 1）
@@ -3775,6 +4070,26 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
     })
     .unwrap_or_else(|| format!("r{round}#{id}"));
     let hit_vec: Vec<&String> = cand.hits.iter().collect();
+    // ── v2 账本 ──
+    let winner_stat = lane_stat.get(id).cloned().unwrap_or_default();
+    let this_sha = sha256_hex(&std::fs::read(&src).unwrap_or_default());
+    let prev_reign = old
+        .as_ref()
+        .and_then(|v| v.get("reign").and_then(|x| x.as_u64()))
+        .unwrap_or(0) as u32;
+    // 卫冕计数只认**源码逐字节相同**的连任；换血脉即重置为 1。
+    let new_reign = if prev_sha.as_deref() == Some(this_sha.as_str()) {
+        prev_reign + 1
+    } else {
+        1
+    };
+    let hwm_now = covered_hwm.max(cand.covered);
+    let mexec = (cand.execs as f64) / 1_000_000.0;
+    let cycle_phase = match phase {
+        Some(true) => "election",
+        Some(false) => "exploit",
+        None => "unknown",
+    };
     // 密度 = 边/行。实测（2026-11-16）行数与覆盖反向相关：
     // webp 354 行→1412 边(3.99)，json-c 1016 行→380 边(0.37)。
     // 记下来供下一轮 harness 任务做"密度反馈"。
@@ -3813,6 +4128,19 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
         "novelty": cand.novelty,
         "novelty_kind": if old_hits.is_empty() { "absolute" } else { "delta" },
         "execs": cand.execs,
+        // ── schema v2（2026-11-28）：资源账 + 选举决策，供事后核对
+        // "覆盖差是不是资源差"。旧字段全部保留，既有读者零改动。
+        "schema_version": 2,
+        "source_sha": this_sha,
+        "covered_hwm": hwm_now,
+        "cov_start": covered_base,
+        "cov_delta": cand.novelty,
+        "forks": winner_stat.fork_max,
+        "wall": winner_stat.wall_secs,
+        "mexec": mexec,
+        "cycle_phase": cycle_phase,
+        "reign": new_reign,
+        "decision": decision.clone(),
         "hit_set": hit_vec,
     });
     let elite_file = args.base.join("elite.json");
@@ -3834,6 +4162,9 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
             "banked_branches": cand.banked,
             "novelty": cand.novelty,
             "execs": cand.execs,
+            "lineage": lineage,
+            "source_sha": this_sha,
+            "decision": decision,
         }),
     )?;
     // ④ 饱和自动触发：连续两轮边际增益都很小 → 下轮进入剪枝模式。
@@ -4731,6 +5062,284 @@ mod coverage_timeout_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+/// 精英选举端到端用例（2026-11-28 Δcov 改造）。
+///
+/// 造一个"R1 已收口、进入 R2 选举"的 base：40 个分支站点作冻结分母，
+/// 三个候选的命中集合分别覆盖前 20 / 25 / 35 个站点，v1 精英命中前 20 个。
+#[cfg(test)]
+mod election_tests {
+    use super::*;
+
+    fn site(i: u64) -> serde_json::Value {
+        serde_json::json!({ "file": "src/a.c", "line": i, "col": 0 })
+    }
+
+    fn args_of(base: &std::path::Path) -> CampaignArgs {
+        CampaignArgs {
+            crate_name: "demo".into(),
+            lang: "c".into(),
+            src: base.join("src"),
+            base: base.to_path_buf(),
+            k: 3,
+            fuzz_secs: 60,
+            slices: 1,
+            agent_epochs: 1,
+            manager_epochs: 1,
+            max_round_tokens: 0,
+            crate_version: None,
+            commit: None,
+            total_budget: None,
+            total_secs: None,
+        }
+    }
+
+    fn write_round(base: &std::path::Path, round: u32, hits: &[(&str, Vec<u64>)]) {
+        let r = base.join(format!("r{round}"));
+        std::fs::create_dir_all(r.join("harnesses")).unwrap();
+        std::fs::create_dir_all(r.join("coverage")).unwrap();
+        std::fs::create_dir_all(r.join("state")).unwrap();
+        let denom: Vec<serde_json::Value> = (1..=40u64).map(site).collect();
+        std::fs::write(
+            r.join("coverage/denominator.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "key_kind": "json_v1",
+                "branches": denom,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rows = String::from("| harness | 状态 | execs | edges | ft | corpus |\n|---|---|---|---|---|---|\n");
+        for (id, sites) in hits {
+            std::fs::write(
+                r.join(format!("harnesses/harness_{id}.c")),
+                format!("void harness_{id}(void){{}}\n"),
+            )
+            .unwrap();
+            let dir = r.join(format!("fuzzers/fuzzer_{id}/coverage"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let br: Vec<serde_json::Value> = sites
+                .iter()
+                .map(|i| {
+                    let mut v = site(*i);
+                    v["count"] = serde_json::json!(1);
+                    v
+                })
+                .collect();
+            std::fs::write(
+                dir.join("profile.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key_kind": "json_v1",
+                    "branches": br,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            rows.push_str(&format!("| {id} | Measured | 1,000,000 | 900 | 10 | 5 |\n"));
+        }
+        std::fs::write(r.join("attribution.md"), rows).unwrap();
+    }
+
+    fn write_elite(base: &std::path::Path, sites: &[u64], covered: u64) {
+        let r1h = base.join("r1/harnesses");
+        std::fs::create_dir_all(&r1h).unwrap();
+        std::fs::write(r1h.join("harness_0001.c"), "void r1_harness(void){}\n").unwrap();
+        let hits: Vec<String> = sites
+            .iter()
+            .map(|i| format!("src/a.c:{i}:0"))
+            .collect();
+        // v1 形态：没有 schema_version/reign/source_sha（故意不升级，验 fail-open）
+        std::fs::write(
+            base.join("elite.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "round": 1,
+                "harness_id": "0001",
+                "source_path": r1h.join("harness_0001.c").display().to_string(),
+                "corpus_path": base.join("r1/corpus_0001").display().to_string(),
+                "covered_branches": covered,
+                "covered_unit": "branches",
+                "edges": 900,
+                "banked_branches": 0,
+                "hit_set": hits,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// lane 账本：四路等 fork（选举相位成立），没有它闸门不过。
+    fn write_ledger(base: &std::path::Path, round: u32, ids: &[&str], fork: u32) {
+        let mut text = String::new();
+        for id in ids {
+            for slice in 0..2u32 {
+                text.push_str(
+                    &serde_json::json!({
+                        "round": round,
+                        "lane": { "Sp": { "harness": id } },
+                        "slice": slice,
+                        "planned_secs": 100,
+                        "elapsed_secs": 100,
+                        "execs": 1_000_000,
+                        "edges_new": 10,
+                        "features_new": 10,
+                        "corpus_files": 10,
+                        "counters_total": 0,
+                        "covered": 20,
+                        "replay_secs": 0,
+                        "entered_fuzz_loop": true,
+                        "elapsed_real_secs": 100,
+                        "fork": fork,
+                    })
+                    .to_string(),
+                );
+                text.push('\n');
+            }
+        }
+        let dir = base.join(format!("r{round}/state"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lane_samples.jsonl"), text).unwrap();
+        std::fs::write(
+            dir.join("budget_decision.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "mode": "single_layer_equal_wall",
+                "election_phase": true,
+                "fork_plan": [fork, fork, fork],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn elects_by_marginal_delta_not_by_stored_coverage() {
+        let base = std::env::temp_dir().join(format!("ff_elect_delta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let all: Vec<u64> = (1..=40).collect();
+        write_round(
+            &base,
+            2,
+            &[
+                ("0001", all[..20].to_vec()),
+                ("0002", all[..25].to_vec()),
+                ("0003", all[..35].to_vec()),
+            ],
+        );
+        write_elite(&base, &all[..20], 20);
+        write_ledger(&base, 2, &["0001", "0002", "0003"], 4);
+
+        select_elite(&args_of(&base), 2).expect("select_elite 应成功");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("elite.json")).unwrap()).unwrap();
+        // Δ = {0, 5, 15}，band = 5 → 只有 0003 独立领先（超出 band）。
+        assert_eq!(v.get("harness_id").and_then(|x| x.as_str()), Some("0003"));
+        assert_eq!(v.get("schema_version").and_then(|x| x.as_u64()), Some(2));
+        assert_eq!(v.get("cov_delta").and_then(|x| x.as_u64()), Some(15));
+        assert_eq!(v.get("cov_start").and_then(|x| x.as_u64()), Some(20));
+        assert_eq!(v.get("forks").and_then(|x| x.as_u64()), Some(4));
+        assert_eq!(v.get("reign").and_then(|x| x.as_u64()), Some(1));
+        assert_eq!(
+            v.pointer("/decision/reason").and_then(|x| x.as_str()),
+            Some("unique_best")
+        );
+        assert_eq!(
+            v.pointer("/decision/primary").and_then(|x| x.as_str()),
+            Some("delta")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keeps_incumbent_when_every_candidate_regresses() {
+        let base = std::env::temp_dir().join(format!("ff_elect_keep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let all: Vec<u64> = (1..=40).collect();
+        // 三个候选都只覆盖前 10 个站点，远低于高水位 20 - band(5)。
+        write_round(
+            &base,
+            2,
+            &[
+                ("0001", all[..10].to_vec()),
+                ("0002", all[..10].to_vec()),
+                ("0003", all[..10].to_vec()),
+            ],
+        );
+        write_elite(&base, &all[..20], 20);
+        write_ledger(&base, 2, &["0001", "0002", "0003"], 4);
+
+        select_elite(&args_of(&base), 2).expect("select_elite 应成功");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("elite.json")).unwrap()).unwrap();
+        // 现任保留：harness/覆盖不动，只推进 reign 与决策账本。
+        assert_eq!(v.get("harness_id").and_then(|x| x.as_str()), Some("0001"));
+        assert_eq!(v.get("round").and_then(|x| x.as_u64()), Some(1));
+        assert_eq!(v.get("covered_branches").and_then(|x| x.as_u64()), Some(20));
+        assert_eq!(v.get("reign").and_then(|x| x.as_u64()), Some(1));
+        assert_eq!(
+            v.pointer("/decision/reason").and_then(|x| x.as_str()),
+            Some("all_regressed")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_rank_without_phase_ledger() {
+        let base = std::env::temp_dir().join(format!("ff_elect_fallback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let all: Vec<u64> = (1..=40).collect();
+        write_round(
+            &base,
+            2,
+            &[
+                ("0001", all[..20].to_vec()),
+                ("0002", all[..30].to_vec()),
+            ],
+        );
+        write_elite(&base, &all[..20], 20);
+        // 故意不写 budget_decision.json → 相位未知 → 闸门不过 → 退回存量覆盖。
+        let dir = base.join("r2/state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lane_samples.jsonl"),
+            serde_json::json!({
+                "round": 2,
+                "lane": { "Sp": { "harness": "0001" } },
+                "slice": 0,
+                "planned_secs": 100,
+                "elapsed_secs": 100,
+                "execs": 1_000_000,
+                "edges_new": 10,
+                "features_new": 10,
+                "corpus_files": 10,
+                "counters_total": 0,
+                "covered": 30,
+                "replay_secs": 0,
+                "entered_fuzz_loop": true,
+                "fork": 4,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        select_elite(&args_of(&base), 2).expect("select_elite 应成功");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("elite.json")).unwrap()).unwrap();
+        // 旧判据按存量覆盖选 0002（30 > 20）；决策账本必须写明这是回退路径。
+        assert_eq!(v.get("harness_id").and_then(|x| x.as_str()), Some("0002"));
+        assert_eq!(v.get("schema_version").and_then(|x| x.as_u64()), Some(2));
+        assert_eq!(
+            v.pointer("/decision/primary").and_then(|x| x.as_str()),
+            Some("covered_legacy")
+        );
+        assert_eq!(
+            v.pointer("/decision/reason").and_then(|x| x.as_str()),
+            Some("exploit_phase_unequal_forks")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 #[cfg(test)]
 mod pool_tests {
     use super::*;

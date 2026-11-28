@@ -9000,7 +9000,14 @@ impl RoundDispatcher {
                 self.ctx.env.root(),
                 &id,
             );
-            let elite_parent = elite.is_some() && !is_explore_here;
+            // **探索槽也要继承精英语料**（2026-11-28 裁决）。
+            //
+            // 原来的豁免理由是"从零写、去够一个新模块"，但精英选举改用边际
+            // `Δcov` 之后，起点为 0 的探索槽 Δ 天然最大 → 它会变成每轮必然当选，
+            // 只是把"资源多者恒胜"反转成"探索槽恒胜"。起点可比是判据的前提。
+            // 换模块的契约由 `target_module` 与准入检查承担，不再由"不给语料"承担；
+            // 身份仍写进日志与 `lineage.json` 的 `explore` 字段供审计。
+            let elite_parent = elite.is_some();
             let mut inherited_from: Option<String> = None;
             let mut copied = 0u64;
             let mut shared_copied = 0u64;
@@ -9016,6 +9023,7 @@ impl RoundDispatcher {
                                     harness = %id,
                                     files = n,
                                     from = %cp.display(),
+                                    explore = is_explore_here,
                                     "按 lineage 继承上一轮精英 corpus"
                                 );
                             }
@@ -9065,6 +9073,15 @@ impl RoundDispatcher {
                     }
                 }
             }
+            if corpus_existed && elite.is_some() {
+                // 同一轮被重跑时语料目录已存在 → 整段继承被跳过，原来一个字都不打，
+                // 事后看日志无法区分"没有精英"和"这轮是重跑"。
+                tracing::info!(
+                    harness = %id,
+                    elite = elite.as_ref().map(|e| e.harness_id.clone()).unwrap_or_default(),
+                    "语料目录已存在（续跑/重跑）：跳过精英 corpus 继承"
+                );
+            }
             // C 分区协议需要长度 > ELITE_SPAN 的起始输入，否则追加段永远拿不到字节。
             // 这是确定性 seed，不产生任何 LLM 调用；fuzzer 仍可自由变异/缩短它。
             if self.ctx.toolbox.lang.source_ext() == "c" {
@@ -9098,6 +9115,8 @@ impl RoundDispatcher {
                 "copied_files": copied,
                 "shared_copied": shared_copied,
                 "corpus_existed": corpus_existed,
+                // 探索槽身份（继承语义变化后必须可审计：谁是被指定去换模块的那一路）。
+                "explore": is_explore_here,
             });
             let _ = std::fs::create_dir_all(&work);
             let _ = std::fs::write(
@@ -11937,7 +11956,20 @@ impl RoundDispatcher {
             .enumerate()
             .map(|(i, _)| has_elite && i == 0)
             .collect();
-        let forks = faio_core::fork_plan::plan_lane_forks(&measured, mem_avail, 600, 8, &elite_bonus);
+        // 相位：偶数轮 = Election（资源对等，覆盖差才可比），奇数轮 = Exploit（给精英加成）。
+        let phase = if self.round_number() % 2 == 0 {
+            faio_core::fork_plan::ElectionPhase::Election
+        } else {
+            faio_core::fork_plan::ElectionPhase::Exploit
+        };
+        let forks = faio_core::fork_plan::plan_lane_forks_phased(
+            &measured,
+            mem_avail,
+            600,
+            8,
+            &elite_bonus,
+            phase,
+        );
         tracing::info!(
             k = plans.len(),
             live,
@@ -12006,7 +12038,8 @@ impl RoundDispatcher {
             "sample_count": samples.len(),
             "mem_available_mb": mem_avail,
             "per_lane_budget_mb": per_lane_budget,
-            "elite_bonus_applied": has_elite,
+            "elite_bonus_applied": has_elite && phase == faio_core::fork_plan::ElectionPhase::Exploit,
+            "election_phase": matches!(phase, faio_core::fork_plan::ElectionPhase::Election),
             "fork_plan": forks,
             "denied": alloc
                 .denied

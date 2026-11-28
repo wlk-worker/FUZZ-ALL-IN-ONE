@@ -16,12 +16,42 @@
 /// * `measured_rss_mb`：每 lane 上一轮实测峰值 RSS（MB）；`None` = 无历史，用 `default_rss_mb`。
 /// * `elite_bonus`：该 lane 是否为上轮精英（fork 数 ×1.5，仍受总预算约束）。
 /// 返回与输入等长的 fork 数（≥1）。
+/// 相位：只有 **Election** 相位产生的覆盖差才允许换精英。
+///
+/// 2026-11-28 专家裁决：资源差（fork ×1.5）不得影响精英选择，否则
+/// "fork 更多 → execs 更多 → 覆盖更高 → 继续当选" 是自我强化环。
+/// 选举相位一律均等；加成只在 Exploit 相位、且**只吃内存 slack**，绝不从别人身上扣。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElectionPhase {
+    Election,
+    Exploit,
+}
+
 pub fn plan_lane_forks(
     measured_rss_mb: &[Option<u64>],
     mem_available_mb: u64,
     default_rss_mb: u64,
     fork_cap: u32,
     elite_bonus: &[bool],
+) -> Vec<u32> {
+    plan_lane_forks_phased(
+        measured_rss_mb,
+        mem_available_mb,
+        default_rss_mb,
+        fork_cap,
+        elite_bonus,
+        ElectionPhase::Exploit,
+    )
+}
+
+/// 带相位的版本：`Election` 相位强制全体等 fork 且忽略加成。
+pub fn plan_lane_forks_phased(
+    measured_rss_mb: &[Option<u64>],
+    mem_available_mb: u64,
+    default_rss_mb: u64,
+    fork_cap: u32,
+    elite_bonus: &[bool],
+    phase: ElectionPhase,
 ) -> Vec<u32> {
     let k = measured_rss_mb.len();
     if k == 0 || mem_available_mb == 0 {
@@ -41,11 +71,30 @@ pub fn plan_lane_forks(
             base
         })
         .collect();
-    // 精英加成：×1.5（上限 cap），随后统一按预算收缩。
-    for (i, bonus) in elite_bonus.iter().enumerate().take(k) {
-        if *bonus {
-            n[i] = ((n[i] * 3) / 2).clamp(1, cap);
+    if phase == ElectionPhase::Election {
+        // 选举相位：全体取最小值 → 资源完全对等，加成一律 0。
+        let min_n = n.iter().copied().min().unwrap_or(1).max(1);
+        for v in n.iter_mut() {
+            *v = min_n;
         }
+        return n;
+    }
+    // Exploit 相位：加成 ×1.5，但**只吃 slack**（不缩减别人，超预算就跳过）。
+    for (i, bonus) in elite_bonus.iter().enumerate().take(k) {
+        if !*bonus {
+            continue;
+        }
+        let want = ((n[i] * 3) / 2).clamp(1, cap);
+        if want == n[i] {
+            continue;
+        }
+        let used: u64 = n.iter().zip(rss.iter()).map(|(ni, r)| *ni as u64 * r).sum();
+        let extra = (want - n[i]) as u64 * rss[i];
+        if used + extra <= budget {
+            n[i] = want;
+        }
+        // 无 slack 就**跳过**（不缩减别人）。本 crate 是零 I/O 纯函数层，不打日志；
+        // 调用方对比 budget_decision.json 的 fork 计划即可看出是否吃到了加成。
     }
     // 收缩：超预算就从 worker 最多的 lane 降一档，直到装得下（每路至少 1）。
     loop {
@@ -102,6 +151,36 @@ mod tests {
         assert!(bonus[0] * 2 <= plain[0] * 3, "加成超过 1.5×: {bonus:?} vs {plain:?}");
         let used: u64 = bonus.iter().map(|x| *x as u64 * 400).sum();
         assert!(used <= 10_240 / 4 * 3);
+    }
+
+    /// 选举相位：**精英身份不得改变 fork**，且全体等 fork。
+    ///
+    /// 这是"覆盖差 = 资源差"这条自我强化环的唯一结构性解药：如果选举相位
+    /// 还让上轮精英拿加成，那么 Δcov 判据再干净也白算。
+    #[test]
+    fn election_phase_forces_equal_forks_and_ignores_bonus() {
+        let rss = [Some(200), Some(400), Some(400), Some(600)];
+        let plain = plan_lane_forks_phased(&rss, 10_240, 600, 8, &[false; 4], ElectionPhase::Election);
+        let bonus =
+            plan_lane_forks_phased(&rss, 10_240, 600, 8, &[true, false, false, false], ElectionPhase::Election);
+        assert_eq!(plain, bonus, "选举相位不得因精英身份改变 fork");
+        assert!(
+            plain.windows(2).all(|w| w[0] == w[1]),
+            "选举相位 fork 必须全等: {plain:?}"
+        );
+    }
+
+    /// 开发相位：加成**只吃 slack**，绝不从其它 lane 身上扣。
+    #[test]
+    fn exploit_bonus_never_shrinks_other_lanes() {
+        let rss = [Some(200); 4];
+        let plain = plan_lane_forks_phased(&rss, 3_000, 600, 8, &[false; 4], ElectionPhase::Exploit);
+        let bonus =
+            plan_lane_forks_phased(&rss, 3_000, 600, 8, &[true, false, false, false], ElectionPhase::Exploit);
+        assert_eq!(bonus[1..], plain[1..], "精英加成不得缩减其它 lane: {bonus:?} vs {plain:?}");
+        assert!(bonus[0] >= plain[0], "有 slack 时精英应当拿到加成: {bonus:?}");
+        let used: u64 = bonus.iter().map(|n| *n as u64 * 200).sum();
+        assert!(used <= 3_000 / 4 * 3, "加成后仍须在预算内: {used}");
     }
 
     #[test]

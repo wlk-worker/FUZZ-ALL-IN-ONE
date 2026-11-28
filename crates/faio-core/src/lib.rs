@@ -12,6 +12,7 @@ pub mod exitcode;
 pub mod config;
 pub mod coverage;
 pub mod crash;
+pub mod elite_elect;
 pub mod error;
 pub mod evidence;
 pub mod fingerprint;
