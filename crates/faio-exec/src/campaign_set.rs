@@ -1824,6 +1824,21 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
             if site.is_some() {
                 last_site = site;
             }
+            // **按证据种类分流**（2026-11-28 rig 实测）：harness 自己的断言 panic
+            // 每次都会 `deadly signal`，重启必然秒撞同一行 —— 续跑只是把预算烧在同一处。
+            // 库侧 panic / sanitizer / oom / timeout 仍按"归还剩余时间"续跑（那是探索成果）。
+            let harness_panic = faio_core::fuzzlog::panic_in_harness(
+                &read_tail(&stderr_log, 64 * 1024).unwrap_or_default(),
+            );
+            if let Some(site) = &harness_panic {
+                tracing::warn!(
+                    slice,
+                    site = %site,
+                    restarts,
+                    "harness 自 panic（不是库缺陷）→ 不续跑本片；artifact 保留供复核"
+                );
+                break;
+            }
             if !crashed_early
                 || restarts >= restart_cap
                 || same_site_streak >= same_anchor_cap

@@ -4639,6 +4639,35 @@ fn rejected_note(root: &std::path::Path, id: &str) -> String {
 }
 
 /// 记录被 gate 否决的槽位（`state/rejected.json`），供下一轮任务文本回显。
+/// 把"因缺出处被拒"的 oracle 断言追加到 `state/rejected_oracles.json`（保留最近 200 条）。
+///
+/// 这道门拒的是**还没跑**的 harness，不删任何证据；但"拒了什么"必须可查，
+/// 否则某天有人写对了隐含不变量却因出处写法被抓，就无从追溯。
+fn record_rejected_oracle(root: &std::path::Path, id: &str, body: &str, judge: &str) {
+    let path = root.join("state/rejected_oracles.json");
+    let mut rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).ok())
+        .unwrap_or_default();
+    let excerpt: Vec<&str> = body
+        .lines()
+        .filter(|l| l.contains("ORACLE:") && !l.contains("ORACLE-SOURCE:"))
+        .take(3)
+        .collect();
+    rows.push(serde_json::json!({
+        "harness": id,
+        "judge": judge,
+        "oracle_lines": excerpt,
+        "note": "缺合法 ORACLE-SOURCE 出处而被拒；不删改任何文件，仅留档供复核",
+    }));
+    if rows.len() > 200 {
+        let keep = rows.len() - 200;
+        rows.drain(0..keep);
+    }
+    let _ = std::fs::create_dir_all(root.join("state"));
+    let _ = std::fs::write(&path, serde_json::to_vec_pretty(&rows).unwrap_or_default());
+}
+
 fn record_rejected(root: &std::path::Path, id: &str, status: &str) {
     let path = root.join("state/rejected.json");
     if let Some(dir) = path.parent() {
@@ -13480,8 +13509,21 @@ impl RoundDispatcher {
                             &text,
                         )
                     })
+                    // **ORACLE 出处门**（2026-11-28 rig 实测：无出处的自建断言撞一次就
+                    // `deadly signal` 早退，一片内 restarts=6，而证据只会降档成 suspected）。
+                    // 在 boundary 之前：边界写得再好、期望值没出处仍然是假阳性制造机。
+                    .or_else(|| {
+                        crate::lang::rust::oracle_source::oracle_source_violation(
+                            &text,
+                            &self.cfg.src,
+                        )
+                    })
                     .or_else(|| crate::lang::rust::gate::boundary_states_violation(&text));
                     if let Some(bad) = violation {
+                        // **补偿**：因"没出处"被拒的 oracle 断言必须留档（用户裁决 2026-11-28）。
+                        if bad.judge.starts_with("oracle_unsourced") {
+                            record_rejected_oracle(self.ctx.env.root(), id0, &text, &bad.judge);
+                        }
                         tracing::warn!(
                             step = "gate:fake_harness",
                             id = %id0,

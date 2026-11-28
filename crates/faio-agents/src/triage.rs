@@ -895,7 +895,9 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
             .harness_src
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| t.contains("ORACLE-SOURCE:"))
+            // 判据只有一份：`lang/rust/oracle_source::has_wellformed_source`
+            // （自由文本 `docs: …` 不算出处；形态合法的 `path:line` 才算）。
+            .map(|t| crate::lang::rust::oracle_source::has_wellformed_source(&t))
             .unwrap_or(false);
         if !marker_only && !has_source {
             return Attribution {
@@ -2051,7 +2053,7 @@ mod tests {
         let hsrc = d.join("harness_0004.rs");
         std::fs::write(
             &hsrc,
-            "// ORACLE:Invariant: len <= capacity\n// ORACLE-SOURCE: arrayvec docs, `len <= capacity`\n",
+            "// ORACLE:Invariant: len <= capacity\n// ORACLE-SOURCE: type:ArrayVec::len<=capacity\n",
         )
         .expect("write");
         let e = CrashEvidence {
@@ -2523,7 +2525,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ff-oracle-src2-{}", std::process::id()));
         std::fs::create_dir_all(&d).expect("dir");
         let hsrc = d.join("harness_0001.rs");
-        std::fs::write(&hsrc, "// ORACLE-SOURCE: docs: len <= capacity\n").expect("write");
+        std::fs::write(&hsrc, "// ORACLE-SOURCE: type:Vec::len<=capacity\n").expect("write");
         let mut e = attribution_evidence(
             Some("/w/src/lib.rs:10:5"),
             crate::oracle::canonical_message(faio_core::OracleKind::Invariant),

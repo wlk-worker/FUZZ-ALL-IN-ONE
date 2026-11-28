@@ -363,6 +363,29 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// panic 的落点是否在 **harness 自己**（`fuzz_targets/`）里。
+///
+/// 用途（2026-11-28 rig 实测）：harness 自建断言撞一次就 `deadly signal`，
+/// 重启必然秒撞同一行 —— 这类崩溃不该"把剩余时间还给同一片"，应直接结束本片。
+/// 只有库侧（`src/**`）的 panic 才是探索成果。
+pub fn panic_in_harness(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let clean = strip_ansi(line);
+        let Some(pos) = clean.find("panicked at ") else {
+            continue;
+        };
+        let rest = clean[pos + "panicked at ".len()..].trim();
+        if !(rest.contains("fuzz_targets/") || rest.contains("harness_")) {
+            continue;
+        }
+        if let Some(site) = first_site(&clean) {
+            return Some(site);
+        }
+        return Some(rest.trim_end_matches(':').to_string());
+    }
+    None
+}
+
 pub fn first_site(text: &str) -> Option<String> {
     // 抽 token 里的第一个 `路径:数字` 片段（`file:line`），
     // 支持 `file:line:col:` 与 `#0 ... in fn file:line:col` 两种形态。
@@ -390,8 +413,13 @@ pub fn first_site(text: &str) -> Option<String> {
     for line in text.lines() {
         // 先剥颜色码再判定与抽取：否则站点键里会粘 `\u001b[0m`（见 strip_ansi 注释）。
         let clean = strip_ansi(line);
+        // **Rust 的 panic 也要认**（2026-11-28 rig 实测）：`panicked at
+        // fuzz_targets/harness_0003.rs:78:29:` 一条都不匹配旧的三个 marker，
+        // 于是 `site` 恒 None → `same_site_streak` 永不递增 → cap=3 的同点位刹车
+        // 完全失效，只剩 `restart_cap=8` 兜底（现场 restarts=6）。
         let marker = clean.contains("runtime error:")
             || clean.contains("ERROR: AddressSanitizer")
+            || clean.contains("panicked at ")
             || clean.trim_start().starts_with("#0 ");
         if !marker {
             continue;
@@ -445,5 +473,34 @@ mod first_site_tests {
         // 同一段里取第一个点位
         let two = "a.c:1:1: runtime error: x\nb.c:2:2: runtime error: y";
         assert_eq!(first_site(two).as_deref(), Some("a.c:1"));
+    }
+}
+
+    /// 回归（2026-11-28 rig）：`panicked at fuzz_targets/x.rs:78:29:` 必须抽出站点点位，
+    /// 否则同点位刹车（cap=3）对断言型崩溃失效。
+    #[test]
+    fn first_site_recognizes_rust_panic() {
+        let line = "thread '<unnamed>' (9434) panicked at fuzz_targets/harness_0003.rs:78:29:";
+        assert_eq!(
+            first_site(line).as_deref(),
+            Some("fuzz_targets/harness_0003.rs:78")
+        );
+    }
+
+
+#[cfg(test)]
+mod panic_site_tests {
+    use super::*;
+
+    #[test]
+    fn detects_harness_side_panic_only() {
+        let harness = "thread '<unnamed>' (9434) panicked at fuzz_targets/harness_0003.rs:78:29:\nORACLE:RoundTrip: x\n";
+        assert_eq!(
+            panic_in_harness(harness).as_deref(),
+            Some("fuzz_targets/harness_0003.rs:78")
+        );
+        // 库侧的 panic 不是 harness 自撞
+        let lib = "thread 'x' panicked at src/routing/state.rs:42:9:\nindex out of bounds\n";
+        assert!(panic_in_harness(lib).is_none());
     }
 }
