@@ -8,3 +8,4 @@ pub mod link_gate;
 pub mod link_resolve;
 pub mod tool;
 pub mod prompt;
+pub mod tail;

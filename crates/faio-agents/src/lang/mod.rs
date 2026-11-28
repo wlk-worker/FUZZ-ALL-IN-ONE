@@ -372,3 +372,8 @@ mod tests {
 
 pub mod c;
 pub mod rust;
+
+/// 源码扩展名是否属于 C/C++ 家族。语言判定只在这一层，别散落到业务模块。
+pub fn c_like(ext: &str) -> bool {
+    matches!(ext, "c" | "cc" | "cpp" | "cxx" | "m" | "mm")
+}

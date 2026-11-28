@@ -8946,8 +8946,8 @@ impl RoundDispatcher {
             // 这是确定性 seed，不产生任何 LLM 调用；fuzzer 仍可自由变异/缩短它。
             if self.ctx.toolbox.lang.source_ext() == "c" {
                 let span = crate::evolve::c_tail_span(&source_text)
-                    .unwrap_or(crate::evolve::C_TAIL_SPAN_MIN)
-                    .max(crate::evolve::C_TAIL_SPAN_MIN);
+                    .unwrap_or(crate::lang::c::tail::C_TAIL_SPAN_MIN)
+                    .max(crate::lang::c::tail::C_TAIL_SPAN_MIN);
                 match write_tail_bootstrap(&corpus, span) {
                     Ok(n) => tracing::info!(
                         harness = %id,

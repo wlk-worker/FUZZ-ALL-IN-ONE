@@ -43,9 +43,7 @@ impl RejectEvidence {
     }
 }
 
-fn c_like(ext: &str) -> bool {
-    matches!(ext, "c" | "cc" | "cpp")
-}
+use crate::lang::c_like;
 
 /// 构建一次重试任务（三阶段之一）。
 ///
