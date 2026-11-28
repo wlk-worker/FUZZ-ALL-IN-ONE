@@ -608,13 +608,26 @@ impl Tool for CompileHarnessTool {
         // Rust 没有 archive 形态，等价判据是**二进制里必须出现目标 crate 的符号**
         // （或它的调试源码引用）。实测（2026-11-27，arrayvec）：真实 harness 有 8 个
         // `arrayvec::` 符号 + 至少 1 条 `<src>/src` 调试路径；no-op harness 两者都是 0。
-        let crate_name = target_crate_name(&manifest_text).unwrap_or_else(|| "<unknown>".to_string());
+        // **目标 crate 身份以 `--crate` 为准**（2026-11-28：原来取"第一个 path 依赖"，
+        // 在 salvo 那种多成员 fuzz 工程里会取到 `salvo-jwt-auth`，于是 facts 记
+        // `crate=salvo_jwt_auth` 且 `linked=true` —— 闸门把**错的 crate** 认证成"目标已链接"）。
+        // 权威来源是 campaign 写在 `<base>/manifest.json` 的 `crate` 字段（= args.crate_name）；
+        // 拿不到（单测 / M1 路径）才退回 manifest 启发式，并在 facts 里标明来源。
+        let (crate_name, crate_source) = match crate_name_from_round(self.sb.out_root()) {
+            Some(name) => (name, "round_manifest"),
+            None => (
+                target_crate_name(&manifest_text).unwrap_or_else(|| "<unknown>".to_string()),
+                "fuzz_manifest_heuristic",
+            ),
+        };
         let proof = self.symbol_proof(&bin, &crate_name).await;
         let facts = json!({
             "schema_version": 1,
             "lang": "rust",
             "harness_id": id,
             "crate": proof.crate_name,
+            // 身份来源：round_manifest = 来自 --crate；heuristic = 从 fuzz/Cargo.toml 猜的
+            "crate_source": crate_source,
             "binary": bin.display().to_string(),
             "binary_sha256": sha,
             "binary_bytes": std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0),
@@ -753,6 +766,19 @@ pub fn classify_cargo_failure(output: &str) -> BuildFailure {
         kind: "unknown",
         hint: "按 stderr 尾部定位；如果是环境问题（nightly/系统库）先修环境",
     }
+}
+
+/// 从 `<out>/../manifest.json` 读本轮目标 crate（= `--crate` 的持久化）。
+///
+/// `out_root` 是轮目录（`<base>/rN`），manifest 在 `<base>/`。
+fn crate_name_from_round(out_root: &Path) -> Option<String> {
+    let base = out_root.parent()?;
+    let text = std::fs::read_to_string(base.join("manifest.json")).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    v.get("crate")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
 }
 
 /// 从 `fuzz/Cargo.toml` 找出目标 crate 的标识符（`path` 依赖指向 `..`）。

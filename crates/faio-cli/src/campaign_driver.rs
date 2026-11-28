@@ -735,6 +735,90 @@ fn workspace_member(root: &std::path::Path, crate_name: &str) -> Option<std::pat
     scan(root, 0, crate_name)
 }
 
+/// `fuzz/Cargo.toml` 的依赖里有没有 `--crate` 对应的 **package**。
+///
+/// 判据是 Cargo 语义（2026-11-28 实测缺陷）：salvo 仓库自带 `fuzz/Cargo.toml`，同时依赖
+/// `salvo-jwt-auth`/`salvo-oapi`/`salvo-tus`/`salvo_extra`；bootstrap 见文件已存在就跳过，
+/// 于是 `--crate` 对依赖图**没有任何约束力**，harness 可以 `use salvo_jwt_auth::…`
+/// 也能编译 —— 声称 fuzz `salvo_core`，实际打的是另一个成员。
+///
+/// 匹配规则：`[dependencies]`（与 `[dev-dependencies]`）里的**键名**或
+/// `x = { package = "…" }` 的 package 值，`-`/`_` 归一后等于目标名。
+pub fn fuzz_manifest_depends_on(manifest: &str, crate_name: &str) -> bool {
+    let want = crate_name.trim().replace('-', "_");
+    if want.is_empty() {
+        return false;
+    }
+    let mut in_deps = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]" || line == "[dev-dependencies]";
+            continue;
+        }
+        if !in_deps || line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue };
+        let key = line[..eq].trim().replace('-', "_");
+        let value = &line[eq + 1..];
+        if key == want {
+            return true;
+        }
+        // `x = { package = "目标名" }`
+        if let Some(pkg) = value
+            .split("package")
+            .nth(1)
+            .and_then(|r| r.split('"').nth(1))
+        {
+            if pkg.trim().replace('-', "_") == want {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 已有 fuzz 工程时的预检：记 `state/preflight_scope.json`，不依赖目标 package 就报错。
+///
+/// **strict（默认）**：一分开 LLM 钱都不花就失败，并在错误里给出修法；
+/// 不做静默降级 —— 静默降级的后果就是"目标身份被别的成员冒名"。
+fn preflight_existing_fuzz(
+    work_src: &std::path::Path,
+    base: &std::path::Path,
+    crate_name: &str,
+) -> Result<(), FaioError> {
+    let manifest_path = work_src.join("fuzz/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| FaioError::io(&manifest_path, e))?;
+    let depends = fuzz_manifest_depends_on(&text, crate_name);
+    let body = serde_json::json!({
+        "schema_version": 1,
+        "target": crate_name,
+        "fuzz_manifest": manifest_path.display().to_string(),
+        "depends_on_target": depends,
+        "note": "已有 fuzz 工程时，依赖集由它决定；不依赖目标 package 就无法保证打的是目标",
+    });
+    let state = base.join("state");
+    let _ = std::fs::create_dir_all(&state);
+    let _ = std::fs::write(
+        state.join("preflight_scope.json"),
+        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+    );
+    if !depends {
+        return Err(FaioError::State(format!(
+            "已有 `{}` 但没有依赖 `{}`：它自己的依赖集决定了 harness 能调用谁，\
+             继续跑会把别的 crate 的崩溃记到目标名下。\
+             修法：把 `{} = {{ path = \"<成员目录>\" }}` 加进该 manifest，\
+             或删掉 `fuzz/` 让流水线 bootstrap，或用 `--src <成员目录>` 单 crate 模式。",
+            manifest_path.display(),
+            crate_name,
+            crate_name
+        )));
+    }
+    Ok(())
+}
+
 /// 手工 bootstrap fuzz 工程（virtual workspace 下 `cargo fuzz init` 不可用）。
 ///
 /// 只写 `fuzz/Cargo.toml` 与 `fuzz/fuzz_targets/`：`[[bin]]` 由写 harness 的工具
@@ -1527,6 +1611,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FaioError> {
             "[campaign] workspace 模式：已手工 bootstrap fuzz 工程（member={}）",
             member.display()
         );
+    } else if work_src.join("fuzz/Cargo.toml").is_file() {
+        // **已有 fuzz 工程**：依赖集是别人定的，先校验目标身份再花钱。
+        preflight_existing_fuzz(&work_src, &args.base, &args.crate_name)?;
     } else if !work_src.join("fuzz/Cargo.toml").is_file() {
         let out = tokio::process::Command::new("cargo")
             .arg("+nightly")
@@ -4838,6 +4925,52 @@ mod unique_tests {
         let pool = vec![s(&["1", "2", "3"])];
         let cands = vec![s(&["1", "2", "3"])];
         assert_eq!(unique_against(&cands, &pool), vec![0]);
+    }
+}
+
+#[cfg(test)]
+mod preflight_scope_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_dep_detects_target_package() {
+        let with = "[dependencies]\nsalvo-jwt-auth = { path = \"../crates/jwt-auth\" }\nsalvo_core = { path = \"../crates/core\", default-features = false }\n";
+        assert!(fuzz_manifest_depends_on(with, "salvo_core"));
+        // `-`/`_` 归一
+        assert!(fuzz_manifest_depends_on(with, "salvo-jwt-auth"));
+        // alias: package = "…"
+        let alias = "[dependencies]\ncore = { package = \"salvo_core\", path = \"../crates/core\" }\n";
+        assert!(fuzz_manifest_depends_on(alias, "salvo_core"));
+        // 只有兄弟成员 → 不算
+        assert!(!fuzz_manifest_depends_on(with, "salvo_tus"));
+        // 注释里的名字不算
+        assert!(!fuzz_manifest_depends_on("# salvo_core = ...\n[dependencies]\nbase64 = \"0.22\"\n", "salvo_core"));
+    }
+
+    #[test]
+    fn preflight_fails_fast_when_manifest_lacks_target() {
+        let base = std::env::temp_dir().join(format!("faio-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src/fuzz")).unwrap();
+        std::fs::write(
+            base.join("src/fuzz/Cargo.toml"),
+            "[package]\nname = \"upstream-fuzz\"\n[dependencies]\nsalvo-jwt-auth = { path = \"../crates/jwt-auth\" }\n",
+        )
+        .unwrap();
+        let err = preflight_existing_fuzz(&base.join("src"), &base, "salvo_core").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("没有依赖 `salvo_core`"), "{msg}");
+        // 证据落盘
+        let ev = std::fs::read_to_string(base.join("state/preflight_scope.json")).expect("证据");
+        assert!(ev.contains("\"depends_on_target\": false"), "{ev}");
+        // 依赖存在时放行
+        std::fs::write(
+            base.join("src/fuzz/Cargo.toml"),
+            "[package]\nname = \"upstream-fuzz\"\n[dependencies]\nsalvo_core = { path = \"../crates/core\" }\n",
+        )
+        .unwrap();
+        assert!(preflight_existing_fuzz(&base.join("src"), &base, "salvo_core").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

@@ -36,7 +36,7 @@ pub struct Violation {
 }
 
 impl Violation {
-    fn new(judge: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub fn new(judge: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             judge: judge.into(),
             detail: detail.into(),

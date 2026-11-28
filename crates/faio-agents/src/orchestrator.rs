@@ -13470,7 +13470,16 @@ impl RoundDispatcher {
                         &text,
                         &library_types,
                     )
-                    // 假 harness 优先；没有假写法时再判"边界档位"（B3）。
+                    // 顺序：假 harness → **目标作用域** → 边界档位。
+                    // 作用域在边界之前：越界 body 的边界写得再好也没用；
+                    // 而"不消费输入"更根本，所以 fake 仍最前。
+                    .or_else(|| {
+                        crate::lang::rust::scope::harness_scope_violation_for(
+                            &self.cfg.src,
+                            &self.cfg.crate_name,
+                            &text,
+                        )
+                    })
                     .or_else(|| crate::lang::rust::gate::boundary_states_violation(&text));
                     if let Some(bad) = violation {
                         tracing::warn!(
