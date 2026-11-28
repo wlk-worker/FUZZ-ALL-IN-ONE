@@ -2671,7 +2671,7 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                     .collect::<Vec<_>>()
                     .join(",");
                 let body = format!(
-                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"sampled\": \"sha1-order\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"probed\": {},\n  \"probe_total\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
+                    "{{\n  \"schema_version\": 1,\n  \"harness\": \"{}\",\n  \"round\": \"{}\",\n  \"source\": \"replays\",\n  \"sampled\": \"stride-over-sha1-order\",\n  \"inputs\": {},\n  \"unique_fingerprints\": {},\n  \"probed\": {},\n  \"probe_total\": {},\n  \"unparsed\": {},\n  \"probe_coverage\": {:.3},\n  \"stop_reason\": \"{}\",\n  \"fingerprints\": [{}]\n}}\n",
                     spec.id,
                     round,
                     inputs,
@@ -3471,6 +3471,38 @@ exit 1
 
     }
 
+    /// 只产出 `oom-`/`timeout-` 的轮次**不得**判 Aborted。
+    ///
+    /// 这条分支（`ProcessKind::Exited(code)` → `evidence > 0` → Measured/continue）
+    /// 被"把 flood 当证据"的改动破过两次：`flood` 只数 crash/leak，用它判
+    /// "抓到东西了吗"，只产出资源型产物的轮次会直接进 `Aborted; break`。
+    /// 字符串级测试守不住分支结构，所以这里造一个真的只产 `oom-` 的靶跑端到端。
+    #[tokio::test]
+    async fn oom_only_exit_is_measured_not_aborted() {
+        let dir = base("oom-only");
+        let body = r##"#!/bin/bash
+prefix=""
+for a in "$@"; do case "$a" in -artifact_prefix=*) prefix="${a#-artifact_prefix=}";; esac; done
+[ -n "$prefix" ] && mkdir -p "$prefix" && touch "$prefix/oom-$$"
+echo "stat::number_of_executed_units: 10"
+echo "stat::average_exec_per_sec: 5"
+echo "SUMMARY: libFuzzer: out-of-memory"
+exit 71
+"##;
+        let path = script(&dir, "oom.sh", body);
+        let mut s = spec(path, &dir, "0008", 1);
+        s.duration = Duration::from_secs(1);
+        s.slices = 1;
+        let out = run_campaign_set(vec![s]).await.expect("set");
+        let o = &out[0];
+        assert_ne!(
+            o.status,
+            CampaignStatus::Aborted,
+            "只产 oom- 的轮次不能判 Aborted（资源类证据被丢了）: {o:?}"
+        );
+        assert!(o.execs > 0, "统计行必须被读到: {o:?}");
+    }
+
     #[tokio::test]
     async fn corpus_stops_growing_triggers_plateau() {
         let dir = base("plateau");
@@ -3975,7 +4007,9 @@ fn count_crash_flood(dir: &std::path::Path) -> u64 {
 ///    SIGSEGV 无 ASan 文本、abort 无消息、单输入超时都算这一类。
 /// 2. `1 <= distinct <= 3`：几十种独立崩溃还判枯竭是最强的假阴性。
 /// 3. `probed >= 8`：样本太少时"重复"没有统计意义。
-/// 4. `probed / probe_total >= 0.4`：只探了 20% 就断言"没有新证据"站不住
+/// 4. `probed / probe_total >= 0.4`：只探了 20% 就断言"没有新证据"站不住。
+///    分子只含**重放崩溃成功**的样本（resource/not_probed/flaky 进分母不进分子），
+///    所以这个比值是覆盖率的下界 —— 方向保守，不会伪造枯竭。
 ///    （618 个 artifact 的确认上限是 256 → 0.414，刚好够）。
 ///    抽样按 artifact 名（输入 sha1）排序取前 `hard_cap` 个，等价于对全体输入做随机抽样：
 ///    一个占比 >=5% 的指纹在 256 个随机样本里被漏掉的概率约 `0.95^256 ≈ 2e-6`。
