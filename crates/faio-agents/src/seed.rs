@@ -347,10 +347,18 @@ pub fn shared_corpus_dir(root: &Path) -> PathBuf {
 fn ensure_dictionary(src: &Path, root: &Path) -> Option<PathBuf> {
     let dir = root.join("dictionary");
     let path = dir.join("tokens.dict");
-    if path.is_file() {
-        return Some(path);
-    }
+    // **幂等合并**（2026-11-28 审计）：原来"文件已存在就返回"会让后续轮永远补不进
+    // 新字面量/新前置条件；而 rig-core 那轮干脆拿到 `dictionary=None`。
+    // 现在把已有 token 读回来一起并，再整体重写。
     let mut toks = BTreeSet::new();
+    if let Ok(old) = std::fs::read_to_string(&path) {
+        for line in old.lines() {
+            let t = line.trim().trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\");
+            if !t.is_empty() {
+                toks.insert(t);
+            }
+        }
+    }
     let base = if src.join("src").is_dir() {
         src.join("src")
     } else {
@@ -360,8 +368,9 @@ fn ensure_dictionary(src: &Path, root: &Path) -> Option<PathBuf> {
     if toks.is_empty() {
         return None;
     }
+    let before = toks.len();
     let mut body = String::new();
-    for t in toks.iter().take(256) {
+    for t in toks.iter().take(512) {
         body.push('"');
         for c in t.chars() {
             match c {
@@ -373,6 +382,7 @@ fn ensure_dictionary(src: &Path, root: &Path) -> Option<PathBuf> {
         body.push_str("\"\n");
     }
     let _ = std::fs::create_dir_all(&dir);
+    let _ = before;
     std::fs::write(&path, body).ok()?;
     Some(path)
 }

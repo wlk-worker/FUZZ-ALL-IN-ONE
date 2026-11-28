@@ -477,7 +477,18 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             "unreached": unreached,
         }));
     }
-    if !reach_rows.is_empty() {
+    // **fail-loud**（2026-11-28 审计）：原来只有在拿到行时才写，
+    // 于是 `state/reachability.json` 在所有 run 里从未落盘，读端
+    // `append_reachability_gate` 的入参恒空 —— 我们以为在测，其实一条证据都没有。
+    // 现在：有采集到的 lane 就必须给出结论（哪怕结论是"0 命中"）。
+    if reach_rows.is_empty() && !collected.is_empty() {
+        return Err(FaioError::State(
+            "覆盖率阶段拿到了 lane 但没产出任何可达性结论：\
+             state/reachability.json 缺失（不许静默跳过）"
+                .to_string(),
+        ));
+    }
+    {
         let reached_any = reach_rows
             .iter()
             .filter(|r| r.get("reached").and_then(|x| x.as_u64()).unwrap_or(0) > 0)
@@ -498,6 +509,30 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             lanes = reach_rows.len(),
             reached_any,
             "可达性证明（目标 API 行是否被执行）"
+        );
+    }
+
+    // 站点清单落盘（含守卫强度与原表达式），供人工抽检守卫误判率。
+    {
+        let rows: Vec<serde_json::Value> = per_lane_unsafe
+            .iter()
+            .flat_map(|(id, r)| {
+                r.sites.iter().map(move |s| {
+                    serde_json::json!({
+                        "harness": id,
+                        "file": s.file,
+                        "line": s.line,
+                        "callee": s.callee,
+                        "guard": s.guard.label(),
+                        "memory_safety_surface": s.guard.memory_safety_surface(),
+                    })
+                })
+            })
+            .collect();
+        let _ = std::fs::create_dir_all(args.out.join("state"));
+        let _ = std::fs::write(
+            args.out.join("state/unsafe_sites.json"),
+            serde_json::to_vec_pretty(&rows).unwrap_or_default(),
         );
     }
 

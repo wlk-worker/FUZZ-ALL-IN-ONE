@@ -5049,6 +5049,11 @@ fn harness_epoch_budget(agent_epochs: u32, lang_id: &str) -> u32 {
         // 每个可用 harness 的代价几乎没变，所以砍预算是错的：
         // 该解决的是"有产出后能及时退出"，不是拦腰砍掉探索预算。
         agent_epochs.max(20)
+    } else if lang_id == "rust" || lang_id == "rs" {
+        // 2026-11-28 审计：Rust harness 比 C 更长更难（rig-core 单路 Harness 约 40 万 token），
+        // 却拿 18 个 epoch、比 C 少 2 个。C 侧的实测（降到 12 → 6 个会话耗尽、
+        // 可用 harness 从 2 个掉到 1 个）说明"砍探索预算"是错的解法。
+        agent_epochs.max(20)
     } else {
         agent_epochs
     }
@@ -13518,6 +13523,7 @@ impl RoundDispatcher {
                             &self.cfg.src,
                         )
                     })
+                    .or_else(|| crate::lang::rust::oracle_source::oracle_budget_violation(&text))
                     .or_else(|| crate::lang::rust::gate::boundary_states_violation(&text));
                     if let Some(bad) = violation {
                         // **补偿**：因"没出处"被拒的 oracle 断言必须留档（用户裁决 2026-11-28）。
@@ -18299,9 +18305,13 @@ mod harness_epoch_tests {
         assert_eq!(harness_epoch_budget(24, "c"), 24);
     }
 
+    /// 2026-11-28 审计：Rust 与 C 同一下限 20（Rust harness 更长更难写，
+    /// 却原来比 C 少 2 个 epoch；C 侧实测砍预算会掉可用路数）。
     #[test]
-    fn rust_keeps_its_budget() {
-        assert_eq!(harness_epoch_budget(14, "rust"), 14);
+    fn rust_gets_same_floor_as_c() {
+        assert_eq!(harness_epoch_budget(14, "rust"), 20);
+        assert_eq!(harness_epoch_budget(14, "rs"), 20);
+        assert_eq!(harness_epoch_budget(24, "rust"), 24);
     }
 }
 

@@ -148,6 +148,37 @@ pub fn oracle_source_violation(body: &str, src_root: &Path) -> Option<Violation>
     None
 }
 
+/// oracle **预算配额**：每路 harness 最多 1 条 `ORACLE:` 断言。
+///
+/// 为什么（2026-11-28 rig 实测）：模型会把全部预算押在 oracle 上——单轮 51 个 artifact
+/// 全是 `ORACLE:RoundTrip`、0 个 ASan 报告，unsafe 站点一个没碰。oracle 是"没有
+/// unsafe 也能出 confirmed"的捷径，允许多条就等于奖励它绕开危险面。
+pub fn oracle_budget_violation(body: &str) -> Option<Violation> {
+    let mut n = 0usize;
+    for line in body.lines() {
+        if line.contains(COMMENT_MARK) {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(pos) = rest.find(ORACLE_MSG) {
+            let after = &rest[pos..];
+            if !after.starts_with(SOURCE_MARK) && !after.starts_with(COMMENT_MARK) {
+                n += 1;
+            }
+            rest = &rest[pos + ORACLE_MSG.len()..];
+        }
+    }
+    if n > 1 {
+        return Some(Violation::new(
+            "oracle_budget",
+            format!("harness 里有 {n} 条 `ORACLE:` 断言：oracle 是捷径，不是主目标"),
+            "最多保留 1 条 oracle 断言；其余预算用来驱动 unsafe 站点（索引/长度/容量由输入决定）"
+                .to_string(),
+        ));
+    }
+    None
+}
+
 /// `triage` 侧复用：harness 文本里是否有**至少一条**形态合法的出处。
 pub fn has_wellformed_source(body: &str) -> bool {
     source_payloads(body).iter().any(|p| source_is_wellformed(p))

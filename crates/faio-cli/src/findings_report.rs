@@ -62,10 +62,39 @@ struct Group {
     hits: Vec<Hit>,
 }
 
+/// `ub_kind` 里哪些属于**内存安全类**（越界/空指针/未对齐/别名/UAF/未初始化）。
+///
+/// 判定用子串：UBSan 的类别名稳定（`out of bounds`、`null pointer`、`misaligned`、
+/// `aliasing`、`use-after-free`、`uninitialized`），其余（如 `enum-load`、
+/// `invalid value`、`signed overflow`）仍归 UB 档。
+fn ub_kind_is_memory_safety(kind: &str) -> bool {
+    let k = kind.to_ascii_lowercase();
+    [
+        "out of bounds",
+        "out-of-bounds",
+        "null pointer",
+        "misaligned",
+        "aliasing",
+        "use-after-free",
+        "uninitialized",
+        "precondition",
+        "index",
+    ]
+    .iter()
+    .any(|m| k.contains(m))
+}
+
 fn group_key(h: &Hit) -> (Bucket, bool, String) {
     let bucket = match h.triage.as_str() {
-        // **UBSan 类确定性缺陷单独分档**：有 ub_kind 说明是"非内存安全 UB"
-        "confirmed" | "confirmed-injected" if !h.ub_kind.is_empty() => Bucket::Ub,
+        // **UBSan 类确定性缺陷单独分档**：但"内存安全类 UB"要留在内存安全档
+        // （2026-11-28 审计：`get_unchecked` 越界同时是 ub-precondition 与 ub_kind，
+        // 一刀切归 UB 档会让 Rust 唯一能稳定产 confirmed 的通路被分到隔壁，
+        // "0 条内存安全 confirmed" 有相当一部分是这个口径造成的）。
+        "confirmed" | "confirmed-injected"
+            if !h.ub_kind.is_empty() && !ub_kind_is_memory_safety(&h.ub_kind) =>
+        {
+            Bucket::Ub
+        }
         "confirmed" | "confirmed-injected" => Bucket::Confirmed,
         "confirmed-dos" => Bucket::Dos,
         "harness-contract" => Bucket::HarnessContract,

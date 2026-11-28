@@ -38,7 +38,11 @@ pub enum Guard {
     None,
     /// 只有 `debug_assert!`：fuzz 构建里 debug-assertions 开着 → 会先 panic。
     DebugAssert,
-    /// `assert!` 等 release 仍生效的检查 → 契约。
+    /// `assert!` 等 release 仍生效的检查：**不是内存破坏面，但是可达 panic（DoS）面**。
+    ///
+    /// 2026-11-28 修正：原来标签写成"契约，不是缺陷面"，并在清单里告诉模型"不改" ——
+    /// 机制一边承认有 `confirmed-dos` 栏，一边禁止模型去打可达 panic，等于自己关掉一条
+    /// 证据通道（rig-core 那轮 51 个 artifact 全是 harness 自建断言，库自己的 assert 从未被当目标）。
     Assert,
 }
 
@@ -47,7 +51,7 @@ impl Guard {
         match self {
             Guard::None => "无守卫",
             Guard::DebugAssert => "debug_assert（fuzz 构建里会先 panic → DoS 面）",
-            Guard::Assert => "assert（release 仍生效 → 契约，不是缺陷面）",
+            Guard::Assert => "assert（release 仍生效 → 可达 panic / DoS 面，不是内存破坏）",
         }
     }
 
@@ -58,7 +62,7 @@ impl Guard {
 }
 
 /// 会被扫描的调用名。只收"绕过边界/有效性检查"这一类。
-const CALLEES: [&str; 12] = [
+const CALLEES: [&str; 11] = [
     "get_unchecked",
     "get_unchecked_mut",
     "set_len",
@@ -66,7 +70,6 @@ const CALLEES: [&str; 12] = [
     "transmute",
     "from_raw_parts",
     "copy_nonoverlapping",
-    "copy_nonoverlapping(",
     "unreachable_unchecked",
     "from_utf8_unchecked",
     "new_unchecked",
@@ -81,6 +84,54 @@ fn guard_before(lines: &[&str], idx: usize) -> Guard {
 }
 
 /// 同时给出守卫强度与守卫原文（`precondition` 要用原文反推状态档位）。
+/// 从一行代码里抽标识符（去掉数字字面量与常见关键字）。
+fn identifiers(line: &str) -> Vec<String> {
+    const STOP: [&str; 12] = [
+        "let", "mut", "fn", "self", "Self", "unsafe", "return", "as", "if", "else", "for", "in",
+    ];
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in line.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c);
+        } else {
+            if !cur.is_empty() && !cur.chars().all(|c| c.is_ascii_digit()) && !STOP.contains(&cur.as_str()) {
+                out.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() && !cur.chars().all(|c| c.is_ascii_digit()) && !STOP.contains(&cur.as_str()) {
+        out.push(cur);
+    }
+    out
+}
+
+/// 断言与该调用行是否**有关联**（断言文本里出现调用行用到的标识符）。
+///
+/// 2026-11-28 收紧：原来"回溯 6 行里出现任意 assert 就算有守卫"，于是
+/// `get_unchecked` 旁边只要有一句无关的 `assert!(x > 0)`，这个站点就从危险面消失
+/// → 清单里不出现 → 永远不打。现在要求断言里出现调用行的索引/长度标识符。
+fn assert_relates(call_line: &str, assert_text: &str) -> bool {
+    let idents = identifiers(call_line);
+    let word = |hay: &str, id: &str| -> bool {
+        let b = hay.as_bytes();
+        let mut i = 0;
+        while let Some(pos) = hay[i..].find(id) {
+            let s = i + pos;
+            let e = s + id.len();
+            let before = s == 0 || !(b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_');
+            let after = e >= b.len() || !(b[e].is_ascii_alphanumeric() || b[e] == b'_');
+            if before && after {
+                return true;
+            }
+            i = e;
+        }
+        false
+    };
+    idents.iter().any(|id| word(assert_text, id))
+}
+
 fn guard_and_expr(lines: &[&str], idx: usize) -> (Guard, Option<String>) {
     let start = idx.saturating_sub(GUARD_LOOKBACK);
     let mut saw_assert: Option<String> = None;
@@ -94,11 +145,12 @@ fn guard_and_expr(lines: &[&str], idx: usize) -> (Guard, Option<String>) {
         if l.contains("fn ") {
             break;
         }
-        if l.contains("debug_assert") {
+        if l.contains("debug_assert") && assert_relates(lines[idx], l) {
             return (Guard::DebugAssert, Some(l.to_string()));
         }
         if l.contains("assert!(") || l.contains("assert_eq!(") || l.contains("assert_ne!(") {
-            if saw_assert.is_none() {
+            // 只认**与调用行相关**的断言（见 `assert_relates` 的注释：无关断言不算守卫）。
+            if assert_relates(lines[idx], l) && saw_assert.is_none() {
                 saw_assert = Some(l.to_string());
             }
         }
@@ -164,7 +216,7 @@ pub fn render_checklist(sites: &[UnsafeSite], max: usize) -> String {
             } else if s.guard == Guard::DebugAssert {
                 "越界参数（会先 panic，记 DoS 不记内存破坏）"
             } else {
-                "不改：契约已由库自己检查"
+                "可以打：命中记 DoS / panic（不是内存破坏）；构造让断言为假的输入"
             }
         ));
     }

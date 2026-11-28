@@ -1106,6 +1106,10 @@ impl RunFuzzTargetTool {
 ///
 /// 为什么是 dict 而不是"写几个种子文件"：种子必须满足 harness 自己的输入协议，
 /// 而我们不知道协议细节；dict 只影响变异时的插入 token，协议无关，风险最低。
+/// 把前置条件 token 并进**同一本** `dictionary/tokens.dict`。
+///
+/// 审计（2026-11-28）：原来写 `dictionary/preconditions.dict`，而 campaign 只读
+/// `tokens.dict` —— 于是「harness 自检时有 -dict、campaign 时没有」，两个生产点互不知道。
 fn ensure_precondition_dict(sb: &FileSandbox, path: &Path) -> bool {
     let items = crate::lang::rust::precondition::collect(&sb.src_root());
     let tokens = crate::lang::rust::precondition::dict_entries(&items);
@@ -1115,13 +1119,23 @@ fn ensure_precondition_dict(sb: &FileSandbox, path: &Path) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut body = String::new();
+    // 与 `seed::ensure_dictionary` 共用一本：先读回已有 token，再并集重写。
+    let mut all: std::collections::BTreeSet<String> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().trim_matches('"').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let before = all.len();
     for t in &tokens {
-        // libFuzzer dict 语法：一行一个带引号的 token
+        all.insert(t.clone());
+    }
+    let mut body = String::new();
+    for t in &all {
         let escaped = t.replace('\\', "\\\\").replace('"', "\\\"");
         body.push_str(&format!("\"{escaped}\"\n"));
     }
-    std::fs::write(path, body).is_ok()
+    std::fs::write(path, body).is_ok() && all.len() >= before
 }
 
 /// 构建失败是否属于"换构建策略可能救回来"的那类。
