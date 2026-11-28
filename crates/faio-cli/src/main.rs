@@ -527,11 +527,10 @@ async fn main() -> ExitCode {
 fn resolve_preset(name: Option<&str>) -> Result<(u32, u64, u32, u32, u64), FaioError> {
     match name {
         Some(n) => campaign_driver::preset(n)
-            .ok_or_else(|| FaioError::config(format!("未知 preset: {n}（可选 smoke / campaign）"))),
+            .ok_or_else(|| FaioError::config(format!("未知 preset: {n}（只有 campaign）"))),
         None => Err(FaioError::config(
-            "必须显式指定 --preset：smoke（验管道：60s/轮、1 片，挖不到洞）\
-             或 campaign（真跑：默认 k=4、fuzz 墙钟约 2 小时、token 不设上限；\
-             已默认 4 片，可提前收敛）。不再隐式按 smoke 跑，因为它结构性无法收敛。",
+            "必须显式指定 --preset campaign（k=4、每路 fuzz 墙钟约 2 小时、token 不设上限；\
+             默认 4 片、可提前收敛）。没有快速验证档位：验证用 --fuzz-secs 直接压预算。",
         )),
     }
 }
@@ -1715,14 +1714,11 @@ mod tests {
         let err = super::resolve_preset(None).expect_err("不写 --preset 必须报错");
         let msg = format!("{err}");
         assert!(msg.contains("--preset"), "{msg}");
-        assert!(msg.contains("smoke") && msg.contains("campaign"), "{msg}");
+        assert!(msg.contains("campaign"), "{msg}");
         // 写错 → 未知 preset
         let err = super::resolve_preset(Some("nope")).expect_err("未知 preset 必须报错");
         assert!(format!("{err}").contains("未知 preset"), "{err}");
-        // 两个合法值都要能解析出预设
-        // 2026-11-24 新默认：k=4、token 无上限(0)、campaign 的 fuzz 预算按"墙钟 2 小时"反推
-        let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("smoke")).expect("smoke");
-        assert_eq!((k, fuzz, tokens), (4, 60, 0), "smoke: 四路、60s、不限 token");
+        // 唯一的合法值：campaign（k=4、每路 fuzz 墙钟约 2 小时、token 不设上限）
         let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("campaign")).expect("campaign");
         assert_eq!((k, fuzz, tokens), (4, 28_260, 0), "campaign: 四路、2 小时墙钟、不限 token");
     }

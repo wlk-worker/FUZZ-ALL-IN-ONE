@@ -113,7 +113,7 @@ crates/
 ## 7. 命令
 
 ```
-faio campaign    多轮驱动（产品入口）：--crate --src --base --lang --preset {smoke|campaign}
+faio campaign    多轮驱动（产品入口）：--crate --src --base --lang --preset campaign
 faio agent-round 单轮（campaign 内部也会调）：--crate --src --out --k --slices --fuzz-secs …
 faio findings    由 crash_reports 重建 findings 账本
 faio report      由账本生成 findings-report.md
@@ -130,7 +130,6 @@ faio run / resume / status  M1：单目标、单轮、可无 LLM 的确定性端
 
 | preset | k | fuzz_secs/轮 | agent_epochs | manager_epochs | max_round_tokens |
 |---|---|---|---|---|---|
-| smoke | 4 | 60 | 16 | 14 | 0（不设上限） |
 | campaign | 4 | 28260 | 18 | 16 | 0（不设上限） |
 
 轮数由 `--total-secs / (fuzz_secs + 240)` 推导。

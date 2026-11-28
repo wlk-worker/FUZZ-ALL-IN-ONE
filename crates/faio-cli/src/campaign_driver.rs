@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! faio campaign --crate arrayvec --src ~/targets/arrayvec --base ~/runs/campaign1 \
-//!             --rounds 3 --preset smoke
+//!             --rounds 3 --preset campaign
 //! ```
 //!
 //! 行为：
@@ -4250,7 +4250,6 @@ fn source_tree_sha(src: &Path) -> String {
 pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
     match name {
         // (k, fuzz_secs, agent_epochs, manager_epochs, max_round_tokens)
-        "smoke" => Some((4, 60, 16, 14, 0)),
         "campaign" => Some((4, 28_260, 18, 16, 0)),
         _ => None,
     }
