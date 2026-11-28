@@ -140,6 +140,18 @@ pub fn line_hits_from_export(text: &str, marker: &str) -> BTreeMap<(String, u32)
         let Some(regions) = func.get("regions").and_then(|r| r.as_array()) else {
             continue;
         };
+        // **区域的 file_id 索引的是 function 自己的 `filenames`，不是全局 `files`**。
+        // 实测（2026-11-28）：`ArrayVec::len` 的 regions 里 file_id=0，而全局 files[0]
+        // 是 `arbitrary` 的 error.rs；用全局表会把命中全部过滤掉（hits 恒为 0）。
+        let func_files: Vec<String> = func
+            .get("filenames")
+            .and_then(|f| f.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         for region in regions {
             let Some(arr) = region.as_array() else {
                 continue;
@@ -154,9 +166,18 @@ pub fn line_hits_from_export(text: &str, marker: &str) -> BTreeMap<(String, u32)
             if count == 0 {
                 continue;
             }
-            let Some(file) = arr[5].as_u64().and_then(|i| files.get(i as usize)) else {
+            let Some(idx) = arr[5].as_u64().map(|i| i as usize) else {
                 continue;
             };
+            // 优先 function 自己的 filenames；没有才退回全局 files。
+            let file = func_files
+                .get(idx)
+                .cloned()
+                .or_else(|| files.get(idx).cloned());
+            let Some(file) = file else {
+                continue;
+            };
+            let file = &file;
             if !marker.is_empty() && !file.contains(marker) {
                 continue;
             }
