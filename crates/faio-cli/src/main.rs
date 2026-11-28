@@ -165,6 +165,14 @@ struct AgentRoundArgs {
     /// 一轮的 token 硬上限（到线显式停止，不静默降 K）
     #[arg(long = "max-round-tokens", value_name = "N", default_value_t = 1_500_000)]
     max_round_tokens: u64,
+    /// 父进程 PID：父进程消失时本进程自杀。
+    ///
+    /// `faio campaign` 会把自己复制到 `<base>/.run/faio` 再起 `agent-round`，
+    /// 于是**外部 kill 掉 campaign 的 PID 杀不到这个孩子**（实测 2026-11-28：
+    /// 只杀了 wrapper，agent-round 又跑了 76 分钟、783 个 epoch）。
+    /// 子进程自己盯父 PID，父没了就退出，不依赖调用方按进程组清理。
+    #[arg(long = "parent-pid", value_name = "PID")]
+    parent_pid: Option<u32>,
 }
 
 /// `faio repair` 的参数。
@@ -860,7 +868,43 @@ async fn guidances_command(args: GuidancesCliArgs) -> Result<(), FaioError> {
 }
 
 /// `faio agent-round`：Manager + Harness/Executor/Coverage 三个 agent 跑一轮。
+/// 父进程还活着吗（Linux：看 `/proc/<pid>`）。
+///
+/// 不看 PID 是否被复用：campaign 的父进程是短命 wrapper，被 kill 后进程表里
+/// 几乎不会在同一时刻分配给同号新进程，误判窗口可以忽略。
+#[cfg(target_os = "linux")]
+fn parent_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_alive(_pid: u32) -> bool {
+    true
+}
+
+/// 父进程消失就退出（`--parent-pid` 给了才启用）。
+///
+/// 为什么不用 `kill_on_drop` / 进程组：`kill_on_drop` 只在**父进程正常返回**时生效，
+/// 被 `SIGKILL` 时 Drop 不会跑；进程组是父进程主动 `kill(-pgid)` 才有用。父进程被外部
+/// 杀掉时，只有子进程自己盯才有救。
+fn watch_parent(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if !parent_alive(pid) {
+            eprintln!(
+                "[agent-round] 父进程 {pid} 已不存在，子进程自杀（避免父进程被 kill 后继续烧 token）"
+            );
+            std::process::exit(130);
+        }
+    });
+}
+
 async fn agent_round_command(args: AgentRoundArgs) -> Result<(), FaioError> {
+    watch_parent(args.parent_pid);
     if !args.src.is_dir() {
         return Err(FaioError::config(format!(
             "源码树不存在：{}",
@@ -1696,6 +1740,14 @@ mod tests {
 
     use super::*;
     use faio_core::{CrateId, RoundId, TargetId};
+
+    /// 父进程探活：自己活着、一个不存在的 pid 死了。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parent_alive_detects_missing_pid() {
+        assert!(parent_alive(std::process::id()), "自己的 pid 必须被认为活着");
+        assert!(!parent_alive(4_000_000), "不存在的 pid 必须被判死");
+    }
 
     fn temp_dir(tag: &str) -> Result<PathBuf, String> {
         let nanos = std::time::SystemTime::now()

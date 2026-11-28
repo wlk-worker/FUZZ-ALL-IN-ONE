@@ -1555,6 +1555,9 @@ pub async fn run(args: CampaignArgs) -> Result<(), FaioError> {
                 args.manager_epochs.to_string(),
                 "--max-round-tokens".to_string(),
                 args.max_round_tokens.to_string(),
+                // 父进程被外部 kill 时，孩子自己也退（见 main.rs::watch_parent）。
+                "--parent-pid".to_string(),
+                std::process::id().to_string(),
             ],
             &[frozen_env.clone(), elite_env.clone(), rustdoc_env.clone()].concat(),
             round_deadline,
