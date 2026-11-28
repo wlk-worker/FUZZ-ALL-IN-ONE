@@ -453,6 +453,8 @@ pub struct SlotRetry {
     pub stopped: bool,
     /// 最近一次被拒的判据（重试任务里要写清"为什么"）。
     pub last_judge: String,
+    /// 同一判据连续出现的次数（判据变了就归 1）。
+    pub same_judge_streak: u32,
     /// 上一波会话的 token / 墙钟：写进"被拒的那一次提交"的账本行。
     pub last_tokens: u64,
     pub last_elapsed_ms: u64,
@@ -473,6 +475,7 @@ impl SlotRetry {
             total: 0,
             stopped: false,
             last_judge: String::new(),
+            same_judge_streak: 0,
             last_tokens: 0,
             last_elapsed_ms: 0,
         }
@@ -486,7 +489,19 @@ pub enum NextAction {
     Retry(Step),
     /// 本方向 5 步用尽：换方向（调用方负责从方向池取新方向）。
     Switch,
+    /// **同一判据连续拒绝太多次**：放弃该槽，不再换方向。
+    ///
+    /// 2026-11-28 事故（`runs/faio-canary-2.log`）：`judge=gate:dropped_repair_failures`
+    /// 连续 39 次被拒，每次换方向后重新计 5 步 —— 因为判据本身没变，
+    /// 换方向只是把同一个失败重放一遍，87 分钟 / 约 1 亿 token / 0 产出。
+    GiveUp,
 }
+
+/// 同一 (槽, 方向) 上**同一条判据**最多容忍的连续拒绝次数。
+///
+/// 判据不变 = 重试没有新信息。C 侧对构建失败用的是同一条思路
+/// （`campaign_driver.rs` 的 `last_build_sig` 去重 + `BUILD_RETRIES` 计数）。
+pub const MAX_SAME_JUDGE: u32 = 3;
 
 /// 重试账本（`state/retry_state.json`）。
 #[derive(Debug, Default)]
@@ -529,6 +544,10 @@ impl RetryBook {
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("")
                                     .to_string(),
+                                same_judge_streak: v
+                                    .get("same_judge_streak")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(0) as u32,
                                 total: v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                                 stopped: v.get("stopped").and_then(|x| x.as_bool()).unwrap_or(false),
                                 last_judge: v
@@ -606,7 +625,17 @@ impl RetryBook {
     pub fn note_rejected(&mut self, id: &str, judge: &str) -> NextAction {
         let e = self.slots.entry(id.to_string()).or_default();
         e.total += 1;
+        // **判据不变 = 重试没有新信息**：连续同一判据达上限就直接放弃，
+        // 不再走 5 步、更不换方向（换方向只会把同一失败重放一遍）。
+        if e.last_judge == judge {
+            e.same_judge_streak = e.same_judge_streak.saturating_add(1);
+        } else {
+            e.same_judge_streak = 1;
+        }
         e.last_judge = judge.to_string();
+        if e.same_judge_streak >= MAX_SAME_JUDGE {
+            return NextAction::GiveUp;
+        }
         match e.step.next() {
             Some(n) => {
                 e.step = n;
@@ -623,6 +652,8 @@ impl RetryBook {
         e.fingerprint = fingerprint.to_string();
         e.step = Step::first();
         e.stopped = false;
+        // 换了方向，判据是否仍相同由下一次 `note_rejected` 重新判定。
+        e.same_judge_streak = 0;
     }
 
     /// 停手（5 步用尽且方向池里没有可用新方向）。
@@ -924,15 +955,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut b = RetryBook::load(&dir);
         b.entry("0001", "dir-a", "fp_a");
+        // 判据**每次不同**：5 步状态机照常走完，第 5 次才换方向。
         let mut got = Vec::new();
-        for _ in 0..4 {
-            match b.note_rejected("0001", "op_dropped") {
+        for i in 0..4 {
+            match b.note_rejected("0001", &format!("judge{i}")) {
                 NextAction::Retry(s) => got.push(s.label()),
-                NextAction::Switch => panic!("第 5 次之前不该换方向"),
+                NextAction::Switch | NextAction::GiveUp => panic!("第 5 次之前不该结束"),
             }
         }
         assert_eq!(got, vec!["edit2", "rewrite", "edit_after_rewrite1", "edit_after_rewrite2"]);
-        assert_eq!(b.note_rejected("0001", "op_dropped"), NextAction::Switch);
+        assert_eq!(b.note_rejected("0001", "judge4"), NextAction::Switch);
         assert_eq!(b.slots["0001"].total, 5);
         // 换方向：步数重置，累计次数继续数
         b.switch_to("0001", "dir-b", "fp_b");
@@ -949,6 +981,34 @@ mod tests {
         b2.stop("0001");
         b2.save().unwrap();
         assert!(RetryBook::load(&dir).is_stopped("0001"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 事故回归（2026-11-28）：判据不变时不许无限重试/换方向 —— 连续 3 次同一判据即放弃。
+    #[test]
+    fn same_judge_three_times_gives_up_instead_of_switching() {
+        let dir = std::env::temp_dir().join(format!("ffretry_same_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = RetryBook::load(&dir);
+        b.entry("0001", "dir-a", "fp_a");
+        assert!(matches!(
+            b.note_rejected("0001", "gate:dropped_repair_failures"),
+            NextAction::Retry(_)
+        ));
+        assert!(matches!(
+            b.note_rejected("0001", "gate:dropped_repair_failures"),
+            NextAction::Retry(_)
+        ));
+        assert_eq!(
+            b.note_rejected("0001", "gate:dropped_repair_failures"),
+            NextAction::GiveUp,
+            "同一判据第 3 次必须放弃，不许再走 5 步或换方向"
+        );
+        // 判据变了 → 重新计
+        b.switch_to("0001", "dir-b", "fp_b");
+        assert!(matches!(b.note_rejected("0001", "judge-x"), NextAction::Retry(_)));
+        assert_eq!(b.slots["0001"].same_judge_streak, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

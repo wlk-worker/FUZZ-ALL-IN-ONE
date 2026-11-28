@@ -24,6 +24,11 @@ pub struct UnsafeSite {
     pub callee: String,
     /// 该站点附近的守卫强度。
     pub guard: Guard,
+    /// 最近的守卫原文（没有守卫时为 `None`）。
+    ///
+    /// 用途：从 `if pos + 2 <= len` / `assert!(n <= remaining)` 这类表达式反推
+    /// "要进入这个站点必须先构造什么状态"（见 `faio_agents::lang::rust::precondition`）。
+    pub guard_expr: Option<String>,
 }
 
 /// 站点守卫强度。
@@ -72,8 +77,13 @@ const CALLEES: [&str; 12] = [
 const GUARD_LOOKBACK: usize = 6;
 
 fn guard_before(lines: &[&str], idx: usize) -> Guard {
+    guard_and_expr(lines, idx).0
+}
+
+/// 同时给出守卫强度与守卫原文（`precondition` 要用原文反推状态档位）。
+fn guard_and_expr(lines: &[&str], idx: usize) -> (Guard, Option<String>) {
     let start = idx.saturating_sub(GUARD_LOOKBACK);
-    let mut saw_assert = false;
+    let mut saw_assert: Option<String> = None;
     for line in lines[start..idx].iter().rev() {
         let l = line.trim();
         if l.starts_with("//") {
@@ -85,16 +95,17 @@ fn guard_before(lines: &[&str], idx: usize) -> Guard {
             break;
         }
         if l.contains("debug_assert") {
-            return Guard::DebugAssert;
+            return (Guard::DebugAssert, Some(l.to_string()));
         }
         if l.contains("assert!(") || l.contains("assert_eq!(") || l.contains("assert_ne!(") {
-            saw_assert = true;
+            if saw_assert.is_none() {
+                saw_assert = Some(l.to_string());
+            }
         }
     }
-    if saw_assert {
-        Guard::Assert
-    } else {
-        Guard::None
+    match saw_assert {
+        Some(expr) => (Guard::Assert, Some(expr)),
+        None => (Guard::None, None),
     }
 }
 
@@ -111,11 +122,13 @@ pub fn scan_source(rel: &str, text: &str) -> Vec<UnsafeSite> {
         if trimmed.starts_with("//") {
             continue;
         }
+        let (guard, guard_expr) = guard_and_expr(&lines, i);
         out.push(UnsafeSite {
             file: rel.to_string(),
             line: u32::try_from(i + 1).unwrap_or(0),
             callee: callee.trim_end_matches('(').to_string(),
-            guard: guard_before(&lines, i),
+            guard,
+            guard_expr,
         });
     }
     out
@@ -219,12 +232,14 @@ pub fn d(p: *const u8, n: usize) -> &'static [u8] {
                 line: 10,
                 callee: "set_len".into(),
                 guard: Guard::Assert,
+                guard_expr: None,
             },
             UnsafeSite {
                 file: "src/lib.rs".into(),
                 line: 20,
                 callee: "get_unchecked".into(),
                 guard: Guard::None,
+                guard_expr: None,
             },
         ];
         let text = render_checklist(&sites, 10);

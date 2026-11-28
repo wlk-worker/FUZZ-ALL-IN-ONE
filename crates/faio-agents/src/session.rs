@@ -896,6 +896,16 @@ impl AgentSession {
             }
             epoch += 1;
             self.stats.epochs = epoch;
+            // **轮内 token 硬上限**（2026-11-28 事故）：预算用尽就停这次会话，
+            // 不再靠"下一次派活时拦"——派活间隙可以烧掉整轮预算。
+            if let Some(runner) = &self.runner {
+                if runner.round_budget_exhausted() {
+                    return Ok(SessionOutcome::Stopped {
+                        reason: "本轮 token 预算用尽（epoch 级硬停）".to_string(),
+                        epochs: self.stats.epochs,
+                    });
+                }
+            }
 
             repair_tool_pairing(&mut self.history);
             let req = ToolRequest {

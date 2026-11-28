@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod gate;
 pub mod panic_table;
+pub mod precondition;
 pub mod render;
 pub mod render_profile;
 pub mod tool;

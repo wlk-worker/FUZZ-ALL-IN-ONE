@@ -12211,6 +12211,16 @@ impl RoundDispatcher {
         }
         // 扩容：与 fanout 同一套规划器、同一批输入，只是 k 更大（枚举更深）。
         let want = self.planned_k_hint().max(2).saturating_mul(4).max(8);
+        // **扩容上限**：方向池最多扩到 `want` 的 2 倍。没有这条，规划器每次都能
+        // 生成新的 `fallback-N`，换方向就永远有方向可用（canary 事故：fallback-5..8 连补）。
+        if entries.len() as u64 >= (want as u64).saturating_mul(2) {
+            tracing::warn!(
+                entries = entries.len(),
+                want,
+                "方向池已达扩容上限 → 不再补方向（防无限换方向）"
+            );
+            return None;
+        }
         let guidances = self.load_prev_guidance();
         let uncovered = self.load_uncovered_apis();
         let blockers = self.round_blockers(&uncovered);
@@ -12365,6 +12375,22 @@ impl RoundDispatcher {
                 NextAction::Retry(s) => {
                     switched = false;
                     s
+                }
+                NextAction::GiveUp => {
+                    // 同一判据连续被拒达上限：判据本身没变，换方向只是把同一失败重放。
+                    // 停手并留证据（槽状态 + 日志），不再消耗方向池。
+                    book.stop(id);
+                    ledger.mark_gate_rejected(&pick.fingerprint);
+                    if let Ok(mut m) = self.slot_status.lock() {
+                        m.insert(id.clone(), "retry_exhausted".to_string());
+                    }
+                    tracing::warn!(
+                        harness = %id,
+                        judge = %ev.judge,
+                        streak = crate::revision::MAX_SAME_JUDGE,
+                        "同一判据连续被拒达上限 → 该槽停手（不再换方向）"
+                    );
+                    continue;
                 }
                 NextAction::Switch => {
                     // 本方向 5 次都没过验收 = 一次也没跑起来 = 零覆盖 → 消耗（冷却）。

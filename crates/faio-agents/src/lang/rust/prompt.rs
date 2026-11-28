@@ -12,6 +12,9 @@ pub fn harness_prompt(
     constraint: &str,
 ) -> String {
     let site_block = unsafe_site_block(src_root);
+    // 前置状态清单：把守卫表达式翻译成"输入该长成什么形状"。
+    // 没有它，prompt 只能告诉 agent"打哪里"，不能告诉"打成什么形状"。
+    let precondition_block = crate::lang::rust::precondition::render(std::path::Path::new(src_root), 16);
     format!(
         "\
 你是 **HarnessGeneratorAgent**（Rust 版）。任务：为 crate `{crate_name}` 写一个能编译、
@@ -25,6 +28,7 @@ pub fn harness_prompt(
 注意区分两个概念：「**panic 契约**」是**不许踩**的边界（踩到就是 harness 的错），
 「**覆盖目标**」才是要打到的 API 分支；不要为了「覆盖 panic 边」去构造必然 panic 的调用。
 
+{precondition_block}
 ## 输入
 `u` 是调用者给的**任意字节**：可能为空、可能不是 UTF-8、可能不是任何已知格式。
 字节没有预定义含义，也没有预置解码器——**你的 harness 就是解码器**。

@@ -429,7 +429,8 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         let merged = faio_cov::unsafe_cov::merge(
             &per_lane_unsafe.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(),
         );
-        let failures = faio_cov::unsafe_cov::gate_failures(&per_lane_unsafe);
+        // **部分命中也出红灯**：只要还有未命中的无守卫站点，就写重写指令。
+        let failures = faio_cov::unsafe_cov::guidance_lanes(&per_lane_unsafe);
         let state_dir = args.out.join("state");
         let _ = std::fs::create_dir_all(&state_dir);
         let gate = serde_json::json!({

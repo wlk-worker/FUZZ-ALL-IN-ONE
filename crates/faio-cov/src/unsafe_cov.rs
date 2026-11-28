@@ -43,6 +43,18 @@ impl UnsafeCovReport {
         }
     }
 
+    /// 还没被任何一次执行碰到的无守卫站点个数。
+    ///
+    /// 与 [`Self::danger_zone_entered`] 的区别：那个只回答"有没有进过危险面"（0/1），
+    /// 这个回答"还有多少没碰到" —— **部分命中也要出红灯**：39 个站点命中 1 个，
+    /// 剩下 38 个仍然是"没进过的危险面"，不能因为 >=1 就不提示。
+    pub fn unhit_unguarded(&self) -> usize {
+        self.sites
+            .iter()
+            .filter(|s| s.guard.memory_safety_surface() && s.hits == 0)
+            .count()
+    }
+
     /// 给下一轮 harness 生成用的**重写指令**（红灯，不是判决书）。
     pub fn render_gate_instruction(&self) -> String {
         let mut out = String::new();
@@ -294,6 +306,18 @@ pub fn gate_failures(per_lane: &[(String, UnsafeCovReport)]) -> Vec<(String, Uns
         .collect()
 }
 
+/// 需要出红灯的 harness：**只要还有未命中的无守卫站点就算**（部分命中也算）。
+///
+/// 为什么不用 [`gate_failures`]：那只在"一个都没命中"时亮灯。实测 arrayvec
+/// 39 个无守卫站点命中 1 个 —— 按旧口径不亮灯，剩下 38 个危险面从此无人追。
+pub fn guidance_lanes(per_lane: &[(String, UnsafeCovReport)]) -> Vec<(String, UnsafeCovReport)> {
+    per_lane
+        .iter()
+        .filter(|(_, r)| r.unhit_unguarded() > 0)
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,18 +362,21 @@ mod tests {
                 line: 10,
                 callee: "get_unchecked".into(),
                 guard: Guard::None,
+                guard_expr: None,
             },
             UnsafeSite {
                 file: "src/lib.rs".into(),
                 line: 40,
                 callee: "set_len".into(),
                 guard: Guard::None,
+                guard_expr: None,
             },
             UnsafeSite {
                 file: "src/lib.rs".into(),
                 line: 11,
                 callee: "get_unchecked".into(),
                 guard: Guard::DebugAssert,
+                guard_expr: None,
             },
         ];
         let hits = line_hits_from_export(&export_json(), "/w/crate");
@@ -370,6 +397,7 @@ mod tests {
             line: 40,
             callee: "set_len".into(),
             guard: Guard::None,
+            guard_expr: None,
         }];
         let rep = join(&sites, &BTreeMap::new());
         assert_eq!(rep.danger_zone_entered(), Some(false));
