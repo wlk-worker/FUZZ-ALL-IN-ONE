@@ -1064,7 +1064,12 @@ async fn probe_depth(
         match crate::contract::validate_contract_block(harness_body) {
             Ok(c) => (c.drive.map(|(name, _)| name), None, false),
             Err(e) => {
-                let salvaged = crate::contract::salvage_drive(harness_body);
+                // 抠出来的名字还必须能被 `normalize_drive` 接受：`DRIVE: 9x(4)` 这种
+                // 数字开头的"名字"会在 `assess_with_drive` 里早退成基线判定（reason 不是
+                // `drive_anchor_*`），于是既不阻断也不降证据资格 —— 又是一条免检路径。
+                let salvaged = crate::contract::salvage_drive(harness_body).filter(|n| {
+                    crate::lang::c::depth::normalize_drive(n.as_str()).is_some()
+                });
                 let note = match &salvaged {
                     Some(n) => format!(
                         "contract_invalid: {e}；已从原文抠出 DRIVE 名 `{n}` 作为**参考**锚点（不阻断）"
@@ -2615,6 +2620,31 @@ COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::parse_status_line(char const*,
                 assert!(
                     note.starts_with("contract_invalid_no_drive"),
                     "参考锚点没命中任何函数必须降证据资格：{note}"
+                );
+            }
+            ProbeOutcome::Failed(code) => panic!("不该失败：exit {code}"),
+        }
+
+        // ③ 数字开头的"名字"（`9x`）连合法标识符都不是：必须归入同一类降证据资格，
+        //    否则它会早退成基线判定（reason 不是 `drive_anchor_*`）→ 两边都不罚 = 免检。
+        let body = format!("/* CONTRACT v1\n DRIVE: 9x(4)\n*/\n{BODY}");
+        let stdout = "\
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::parse_status_line(char const*, unsigned long, std::string&, unsigned long&) /b/build/gen/httplib.cc:4041
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&, Headers&) /b/build/gen/httplib.cc:3982
+";
+        let reply = ShellOutput {
+            status: 0,
+            stdout: stdout.to_string(),
+            ..Default::default()
+        };
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![reply]));
+        match probe_depth(&f.sb, &runner, Path::new("/b/build/fuzz_0001"), &body).await {
+            ProbeOutcome::Judged(r, _, note) => {
+                assert!(!r.blocking(), "{r:?}");
+                let note = note.unwrap_or_default();
+                assert!(
+                    note.starts_with("contract_invalid_no_drive"),
+                    "非法 DRIVE 名必须降证据资格：{note}"
                 );
             }
             ProbeOutcome::Failed(code) => panic!("不该失败：exit {code}"),
