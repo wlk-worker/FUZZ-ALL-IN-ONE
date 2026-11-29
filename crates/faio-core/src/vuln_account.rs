@@ -151,6 +151,17 @@ pub fn score(items: &[VulnItem], cfg: &VulnCfg) -> VulnScore {
     }
 }
 
+/// 类别 → 影响等级初值（2026-11-30 评审 R4：`impact` 之前硬编码 High，
+/// 导致“hardening=Low”无法表达）。
+pub fn impact_for(c: Category) -> Impact {
+    match c {
+        Category::MemorySafety | Category::Oracle => Impact::High,
+        Category::Ub => Impact::Medium,
+        Category::Leak | Category::Resource | Category::Dos | Category::Race
+        | Category::Hardening => Impact::Low,
+    }
+}
+
 /// 从 finding 的机械字段映射到可计分类别。
 ///
 /// 返回 `None` = 不计分（归因不明 / 类别不可靠 / 不在清单里）。
