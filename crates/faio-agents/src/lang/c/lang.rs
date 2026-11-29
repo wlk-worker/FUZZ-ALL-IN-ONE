@@ -174,9 +174,12 @@ void harness(const uint8_t *data, size_t size) {
 
 ### 硬性契约（G 规则，机械可判；违反的 harness 会被判浅、不计入有效 K）
 
-G1 **禁止预置成型样本**：代码里不许出现含 `\r\n` 的字符串字面量；决定解析路径的常量
-   （method、路径、Content-Type、boundary、长度、chunk 大小）必须由 `data[i]` 派生。
-   唯一允许的字面量是 ≤16 字节的协议关键字（如 `"GET"`、`"bytes="`）。
+G1 **禁止预置成型样本**：决定解析路径的常量（method、路径、Content-Type、boundary、
+    长度、chunk 大小、状态码）必须由 `data[i]` 派生；不许把一段完整报文写死。
+    唯一允许的字面量是 ≤16 字节的协议关键字（如 `"GET"`、`"bytes="`）。
+    **信封豁免**：允许 ≤64 字节的**报文头信封**字面量（如
+    `"HTTP/1.1 200 OK\r\nContent-Length: "`），用来给 fuzz 字节当容器——但信封里
+    不许出现 body、不许出现具体长度值，长度/分块/编码必须由 `data` 决定。
 G2 **尺寸边界**：`size==0` 必须至少完成一次目标调用；不许 `if (size < N) return;`。
 G3 **禁止对无状态函数重复调用凑增量**：`parse_*`/`encode_*`/`decode_*`/`is_valid_*`/
    `remove_*`/`extract_*` 这类纯函数，一个输入内最多调用 1 次。只有有状态对象
@@ -191,12 +194,20 @@ G7 **数据必须真进库**：`data/size` 必须是拼接进请求/响应/流�
    选分支或算长度。
 G8 **一个输入一条真实路径**：模式差异由字节选，不许用固定 `kSteps = 12/20` 无条件枚举。
 G9 **oracle**：至少写一条真不变量（长度守恒 / 往返等价 / 截断拒绝），用工具注入的
-   `FAIO_ORACLE_*` 宏断言，不要自己打印再 grep。
+    `FAIO_ORACLE_*` 宏断言，不要自己打印再 grep。**oracle 必须能在违反时真的中止**
+    （宏内部会 `abort`/`_Exit`）：写成 `if (ok) { (void)x; }` 这种"永假条件 + 空分支"
+    等于没写，会被判契约不合格。
 G10 **单入口**：只写 `void harness(const uint8_t*, size_t)`；不许写 `main` /
    `LLVMFuzzerTestOneInput` / 信号处理。
 G11 **时间盒**：前 3 个 epoch 内必须写出**可编译骨架**并调用 `compile_and_check_harness`；
-   编译通过后再逐块加深。连续 8 个 epoch 没有写文件会被强制收尾（空转止损），
-   20 个 epoch 里一次编译都没调用的会话按"未开工"处理。
+    编译通过后再逐块加深。连续 8 个 epoch 没有写文件会被强制收尾（空转止损），
+    20 个 epoch 里一次编译都没调用的会话按"未开工"处理。
+G12 **不许重写目标已有的函数**：状态行/头解析、帧与分块解码、长度冲突判定必须
+    **调用库自己的实现**；在 harness 里自己拼一份（自写 `read_response_head`、
+    自写 chunk 解析）会把最危险的那几条路径整段跳过（实测：一路 harness 因此漏掉
+    `has_conflicting_content_length` / `has_faulty_transfer_encoding` / `read_response_line`）。
+    `CONTRACT` 的 `DRIVE`/`INIT` 必须指向**库函数**的调用行；`INIT` 写调用
+    （`dec.read_payload(...)`）或构造（`ChunkedDecoder dec(strm);`），不要只写类型名。
 本 TU 与目标库用**同一组宏**编译（工具自动对齐，保证二进制语义一致）：
 若某个宏把函数变成 #error（例如目标禁用某些不安全函数），按编译器给出的提示
 改用替代函数；**不要 #undef 那个宏**——那会让 harness 与库编出两份不同代码。"#

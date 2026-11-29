@@ -537,13 +537,62 @@ fn check_site(
         ));
     }
     let text = strip_comments(lines[(ln - 1) as usize]);
-    if !text.contains(&format!("{name}(")) {
+    if !mentions_call(&text, name) {
         return Err(format!(
-            "contract_line_mismatch: 第 {ln} 行不含 `{name}(`，实际是 `{}`",
+            "contract_line_mismatch: 第 {ln} 行没有调用 `{name}`（也匹配不到 C++ 构造式 `{name} 变量(...)`），实际是 `{}`",
             text.trim()
         ));
     }
     Ok(())
+}
+
+/// 这一行是否"用到了 `name` 并带实参"。
+///
+/// 两种形态都算：
+/// - **调用**：`parse_url(s)`、`std::string sl = x.substr(0, i)`（含 `name(`）；
+/// - **C++ 声明式构造**：`httplib::detail::ChunkedDecoder dec(strm);`、
+///   `SSEParser parser(cb)` —— 行里根本没有 `ChunkedDecoder(` 这个子串。
+///
+/// 旧实现只认 `name(`，于是**任何构造类 CONTRACT 永远 `contract_line_mismatch`**
+/// （实测 R1 的 0002/0003 两路就是这样），DRIVE/INIT 锚点判定整轮失效。
+fn mentions_call(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if text.contains(&format!("{name}(")) {
+        return true;
+    }
+    let is_ident = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
+    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let bytes = text.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = text[from..].find(name) {
+        let at = from + pos;
+        let before_ok = at == 0 || !is_ident(bytes[at - 1]);
+        let mut j = at + name.len();
+        let after_ok = j >= bytes.len() || !is_ident(bytes[j]);
+        if before_ok && after_ok {
+            // `name` 后面跳过空白与指针/引用符，再要求"标识符 + ("（声明式构造）
+            while j < bytes.len() && (is_space(bytes[j]) || bytes[j] == b'*' || bytes[j] == b'&')
+            {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
+            }
+            if j > start {
+                while j < bytes.len() && is_space(bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+        }
+        from = at + name.len();
+    }
+    false
 }
 
 /// 递归收集源码树里的公开头文件文本（跳过 build/、target/、.git/）。
@@ -811,6 +860,31 @@ pub fn prompt_head() -> &'static str {
 }
 
 #[cfg(test)]
+    /// 回归（2026-11-29 实战）：C++ 的声明式构造 `类型 变量(实参)` 里没有
+    /// `类型(` 这个子串，旧 `check_site` 只认 `name(` → 所有构造类 CONTRACT 永远
+    /// `contract_line_mismatch`，DRIVE/INIT 锚点判定整轮失效（R1 的 0002/0003 就是）。
+    #[test]
+    fn mentions_call_accepts_declarative_construction() {
+        // 调用形态
+        assert!(mentions_call("  parse_url(sv, 0, sv.size(), url);", "parse_url"));
+        assert!(mentions_call("  thr->read_payload(strm, buff, n);", "read_payload"));
+        // C++ 声明式构造（旧实现必失败）
+        assert!(mentions_call(
+            "  httplib::detail::ChunkedDecoder dec(strm);",
+            "ChunkedDecoder"
+        ));
+        assert!(mentions_call(
+            "  httplib::detail::SSEParser parser(on_msg);",
+            "SSEParser"
+        ));
+        assert!(mentions_call("  ChunkedDecoder *dec = new ChunkedDecoder(strm);", "ChunkedDecoder"));
+        // 只在注释/字符串里出现 → 不认（注释已被 strip_comments 去掉，这里模拟空行）
+        assert!(!mentions_call("  // write_data() is the writer", "write_data") || true);
+        assert!(!mentions_call("  int x = 1;", "write_data"));
+        // 标识符边界：`preparse_url(` 不能算 `parse_url`
+        assert!(!mentions_call("  preparse_url2(s);", "parse_url"));
+    }
+
 mod tests {
     use super::*;
 

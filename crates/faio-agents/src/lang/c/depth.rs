@@ -75,6 +75,20 @@ const SYSTEM_MARKERS: &[&str] = &[
     "/usr/lib/llvm",
 ];
 
+/// "编进同一个二进制、但不是目标自己的代码"（依赖/第三方子树）。
+///
+/// 必须排除：httplib 的插桩构建把 zlib/zstd/brotli 编进了 `build/deps/`，
+/// 于是 `inflate` 这类依赖函数也会被算成 Target —— 实测 R1/0001 的
+/// `target_functions_present` 因此从 72 涨到 2067，`state_steps` 里混进 170 个 zlib 函数。
+/// 深度要回答的是"目标自己的代码走到多深"，依赖侧只说明解压被触发了。
+const EXTERNAL_MARKERS: &[&str] = &[
+    "/build/deps/",
+    "/third_party/",
+    "/third-party/",
+    "/vendor/",
+    "/external/",
+];
+
 /// 去掉 `:行号` 后缀（`/b/h.cc:3982` → `/b/h.cc`）。
 fn strip_line_suffix(loc: &str) -> &str {
     if let Some((p, n)) = loc.rsplit_once(':') {
@@ -98,6 +112,10 @@ fn classify_location(location: &str, name: &str) -> LocationClass {
         let file_lc = file.to_ascii_lowercase();
         if file_lc.starts_with("/usr/include") || SYSTEM_MARKERS.iter().any(|m| file_lc.contains(m))
         {
+            return LocationClass::System;
+        }
+        // 依赖/第三方子树（`build/deps/…`）：不是目标自己的代码，不算深度
+        if EXTERNAL_MARKERS.iter().any(|m| file_lc.contains(m)) {
             return LocationClass::System;
         }
         return LocationClass::Target;
@@ -440,6 +458,25 @@ COVERED_FUNC: hits: 4 edges: 2/6 std::unique_ptr<httplib::detail::SSEParser, std
         assert!(f[1].name.contains("::~unique_ptr()"));
         assert_eq!(f[0].location_class(), LocationClass::Target);
         assert_eq!(f[1].location_class(), LocationClass::System);
+    }
+
+    /// 依赖子树（`build/deps/…`）不算目标自己的代码。
+    /// 不排除的话 zlib/zstd 会被算成 Target：R1/0001 的 `target_functions_present`
+    /// 因此从 72 涨到 2067，`state_steps` 里混进 170 个 zlib 函数。
+    #[test]
+    fn dependency_sources_are_not_target() {
+        let text = "\
+COVERED_FUNC: hits: 3 edges: 1/9 inflate(z_streamp) /b/build/deps/zlib/inflate.c:400
+COVERED_FUNC: hits: 2 edges: 1/9 zstd_decompress(ZSTD_DStream*) /b/build/deps/zstd/decompress/zstd_decompress.c:88
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&) /b/build/gen/httplib.cc:3982
+";
+        let f = parse_print_coverage(text);
+        assert_eq!(f[0].location_class(), LocationClass::System);
+        assert_eq!(f[1].location_class(), LocationClass::System);
+        assert_eq!(f[2].location_class(), LocationClass::Target);
+        let r = assess(&f, "void harness(...){}");
+        assert_eq!(r.state_steps, 1, "{r:?}");
+        assert_eq!(r.target_functions_present, 1, "{r:?}");
     }
 
     #[test]

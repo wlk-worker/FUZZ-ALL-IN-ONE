@@ -799,7 +799,7 @@ impl Tool for CompileCHarnessTool {
         // 上一版 body 的结论套在新二进制上（2026-11-29 专家复核 notes #7）。
         let bin_sha = crate::gate::sha256_hex(&std::fs::read(&binary_path).unwrap_or_default());
         let depth_line = match &depth {
-            ProbeOutcome::Judged(d, corpus) => {
+            ProbeOutcome::Judged(d, corpus, anchor_note) => {
                 let _ = std::fs::write(
                     state.join(format!("depth_{stem}.json")),
                     serde_json::to_vec_pretty(&serde_json::json!({
@@ -816,6 +816,9 @@ impl Tool for CompileCHarnessTool {
                         // gate 只对 blocking 结论下手（连函数都没进 / 锚点存在但没执行）
                         "blocking": d.blocking(),
                         "reason": d.reason,
+                        // CONTRACT 解析失败时这里写 `contract_invalid: …`：
+                        // 没有锚点判定这件事必须进台账，不许只活在日志里。
+                        "anchor": anchor_note,
                     }))
                     .unwrap_or_default(),
                 );
@@ -841,8 +844,12 @@ impl Tool for CompileCHarnessTool {
                 } else {
                     "\n深度探针"
                 };
+                let anchor_line = match anchor_note {
+                    Some(n) => format!("\n注意：{n}（本轮没有 DRIVE 锚点判定，只跑基线）"),
+                    None => String::new(),
+                };
                 format!(
-                    "{head}：进入函数 {} 个，其中目标代码 {} 个（STL 与 harness 自身辅助不计）；入口 {}；{}",
+                    "{head}：进入函数 {} 个，其中目标代码 {} 个（STL/harness 自身/编译进来的依赖不计）；入口 {}；{}{anchor_line}",
                     d.lib_functions_hit,
                     d.state_steps,
                     if d.entry.is_empty() { "-" } else { &d.entry },
@@ -957,8 +964,9 @@ fn stage_corpus(tag: &str, files: &[std::path::PathBuf]) -> Option<std::path::Pa
 pub(crate) enum ProbeOutcome {
     /// 有结论。第二项是语料来源：`"seeds"`（本轮真实语料）或 `"synthetic"`（兜底合成输入）。
     /// 合成语料下的"浅"不能当判据（G1 合规的 harness 在合成输入上本来就浅），强制不阻断。
-    Judged(crate::lang::c::depth::DepthReport, &'static str),
-    /// 探针本身失败（重试用尽仍无覆盖输出）：没有结论，但要留痕。
+    /// 第三项是锚点说明：CONTRACT 解析失败时带 `contract_invalid: …`，不许静默降级。
+    Judged(crate::lang::c::depth::DepthReport, &'static str, Option<String>),
+    /// 探针本身失败（重试用尽仍无覆盖输出 / 输出被 runner 截断）：没有结论，但要留痕。
     Failed(i32),
 }
 
@@ -1013,7 +1021,20 @@ async fn probe_depth(
             continue;
         };
         last_status = o.status;
-        funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
+        // **解析必须用未截断的原始输出**：`render()` 只给模型看前 225 行，而真实覆盖输出
+        // 有 4000~8000 行。按 `render()` 算出来的 `state_steps` 少报 3~80 倍
+        // （实测 R1/0001：台账 3 个目标函数，真实 104~242 个），深度台账因此没有度量能力。
+        // 本仓库的规矩写在 `ShellOutput::stdout_raw` 的文档里（H1 的 nm 解析早就遵守）。
+        if o.is_truncated() {
+            tracing::warn!(
+                binary = %binary.display(),
+                status = o.status,
+                "深度探针输出被 runner 截断：不能用半份覆盖算深度，本轮判失败"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return ProbeOutcome::Failed(o.status);
+        }
+        funcs = crate::lang::c::depth::parse_print_coverage(o.stdout_raw());
         if !funcs.is_empty() {
             break;
         }
@@ -1029,15 +1050,28 @@ async fn probe_depth(
         return ProbeOutcome::Failed(last_status);
     }
     // CONTRACT 里点名的 DRIVE 就是"锚点"：它必须真的被执行到。
-    let drive = crate::contract::validate_contract_block(harness_body)
-        .ok()
-        .and_then(|c| c.drive.map(|(name, _)| name));
-    let mut report = crate::lang::c::depth::assess_with_drive(&funcs, harness_body, drive.as_deref());
+    //
+    // **解析失败不能静默降级**：旧写法 `.ok()` 把错误吞掉，于是 DRIVE 全轮不参与、
+    // 台账只跑基线判定，而 agent 以为自己的锚点被用了。实测 R1 四份 CONTRACT 全部
+    // 校验失败（行号偏一行 + C++ 构造式写法），锚点判定一次都没生效。
+    let (drive, anchor_note) = match crate::contract::validate_contract_block(harness_body) {
+        Ok(c) => (c.drive.map(|(name, _)| name), None),
+        Err(e) => {
+            tracing::warn!(
+                binary = %binary.display(),
+                error = %e,
+                "CONTRACT 校验失败：本轮没有 DRIVE 锚点判定（只跑基线）"
+            );
+            (None, Some(format!("contract_invalid: {e}")))
+        }
+    };
+    let mut report =
+        crate::lang::c::depth::assess_with_drive(&funcs, harness_body, drive.as_deref());
     if corpus_kind == "synthetic" {
         // 合成输入上的"浅"是判据自带的，不是 harness 的问题
         report.blocking = false;
     }
-    ProbeOutcome::Judged(report, corpus_kind)
+    ProbeOutcome::Judged(report, corpus_kind, anchor_note)
 }
 
 /// harness 源码路径（`<out>/harnesses/harness_<id>.{c,cpp}`，两种扩展名都收）。
