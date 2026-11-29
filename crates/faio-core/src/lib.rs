@@ -15,6 +15,7 @@ pub mod crash;
 pub mod elite_elect;
 pub mod error;
 pub mod evidence;
+pub mod vuln_account;
 pub mod fingerprint;
 pub mod exec;
 pub mod fuzz;
