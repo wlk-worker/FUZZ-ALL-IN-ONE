@@ -194,6 +194,9 @@ G9 **oracle**：至少写一条真不变量（长度守恒 / 往返等价 / 截�
    `FAIO_ORACLE_*` 宏断言，不要自己打印再 grep。
 G10 **单入口**：只写 `void harness(const uint8_t*, size_t)`；不许写 `main` /
    `LLVMFuzzerTestOneInput` / 信号处理。
+G11 **时间盒**：前 3 个 epoch 内必须写出**可编译骨架**并调用 `compile_and_check_harness`；
+   编译通过后再逐块加深。连续 8 个 epoch 没有写文件会被强制收尾（空转止损），
+   20 个 epoch 里一次编译都没调用的会话按"未开工"处理。
 本 TU 与目标库用**同一组宏**编译（工具自动对齐，保证二进制语义一致）：
 若某个宏把函数变成 #error（例如目标禁用某些不安全函数），按编译器给出的提示
 改用替代函数；**不要 #undef 那个宏**——那会让 harness 与库编出两份不同代码。"#

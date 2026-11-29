@@ -306,6 +306,13 @@ fn snapshot_dir(
     let mut map = std::collections::BTreeMap::new();
     if let Ok(it) = std::fs::read_dir(dir) {
         for e in it.flatten() {
+            // **账本目录不算进展**（2026-11-29 实测）：`transcripts/` / `state/` / `logs/`
+            // 每个 epoch 都会写，把它们算进快照会让"空转判据"永远认为有进展 ——
+            // 4 路 harness 里 3 路读满 20 个 epoch，A4（8 轮无进展止损）一次都没触发。
+            let name = e.file_name().to_string_lossy().to_string();
+            if matches!(name.as_str(), "transcripts" | "state" | "logs") {
+                continue;
+            }
             if let Ok(m) = e.metadata() {
                 map.insert(
                     e.path(),
