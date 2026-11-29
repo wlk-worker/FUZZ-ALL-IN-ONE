@@ -536,11 +536,27 @@ fn check_site(
             "contract_line_mismatch: {kind} {name}({ln}) 落在 CONTRACT 块内（块占 1..{block_end_line} 行）；括号里要写**代码里**调用它的那一行"
         ));
     }
-    let text = strip_comments(lines[(ln - 1) as usize]);
+    let raw = lines[(ln - 1) as usize];
+    // **注释与字符串字面量都要剥**：`std::string s = "parse_url(";` 这行含 `parse_url(`
+    // 但根本没调用它。
+    let text = crate::gate::strip_comments_and_strings(raw);
     if !mentions_call(&text, name) {
+        // 自动纠错：往后找一个**看起来是**调用/构造的行，直接把行号告诉模型。
+        // 实测 R1/0001 的 `DRIVE: read_response_head(118)` 真实调用在 126 行，
+        // 这种偏一行如果只报"第 118 行不对"，模型要靠猜。
+        let hint = lines
+            .iter()
+            .enumerate()
+            .skip(block_end_line as usize)
+            .find(|(_, l)| {
+                let stripped = crate::gate::strip_comments_and_strings(l);
+                mentions_call(&stripped, name)
+            })
+            .map(|(i, _)| format!("；第 {} 行看起来才是对的", i + 1))
+            .unwrap_or_default();
         return Err(format!(
-            "contract_line_mismatch: 第 {ln} 行没有调用 `{name}`（也匹配不到 C++ 构造式 `{name} 变量(...)`），实际是 `{}`",
-            text.trim()
+            "contract_line_mismatch: 第 {ln} 行没有调用 `{name}`（也匹配不到 C++ 构造式 `{name} 变量(...)`），实际是 `{}`{hint}",
+            raw.trim()
         ));
     }
     Ok(())
@@ -559,38 +575,70 @@ fn mentions_call(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if text.contains(&format!("{name}(")) {
-        return true;
-    }
     let is_ident = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
     let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
     let bytes = text.as_bytes();
+    let n = bytes.len();
     let mut from = 0usize;
     while let Some(pos) = text[from..].find(name) {
         let at = from + pos;
+        from = at + name.len();
+        // **标识符边界先判**：`preparse_url(` 里含 `parse_url(`，`my_read_payload(` 同理。
+        // 旧实现有一条无边界快路径 `text.contains("{name}(")`，会把它们全部假接受，
+        // 下游于是去找一个不存在的函数 → `drive_anchor_not_hit` **误杀合法 harness**。
         let before_ok = at == 0 || !is_ident(bytes[at - 1]);
+        if !before_ok {
+            continue;
+        }
         let mut j = at + name.len();
-        let after_ok = j >= bytes.len() || !is_ident(bytes[j]);
-        if before_ok && after_ok {
-            // `name` 后面跳过空白与指针/引用符，再要求"标识符 + ("（声明式构造）
-            while j < bytes.len() && (is_space(bytes[j]) || bytes[j] == b'*' || bytes[j] == b'&')
-            {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len() && is_ident(bytes[j]) {
-                j += 1;
-            }
-            if j > start {
-                while j < bytes.len() && is_space(bytes[j]) {
-                    j += 1;
+        if j < n && is_ident(bytes[j]) {
+            continue;
+        }
+        // ① 调用形态：`name(` / `name (x)`；`name<int>(` 先跳过模板实参
+        let mut k = j;
+        while k < n && is_space(bytes[k]) {
+            k += 1;
+        }
+        if k < n && bytes[k] == b'<' {
+            let mut depth = 0i32;
+            while k < n {
+                match bytes[k] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    return true;
-                }
+                k += 1;
+            }
+            while k < n && is_space(bytes[k]) {
+                k += 1;
             }
         }
-        from = at + name.len();
+        if k < n && bytes[k] == b'(' {
+            return true;
+        }
+        // ② 声明式构造：`Type var(...)` / `Type *var(...)` / `Type &var(...)`
+        let mut k = j;
+        while k < n && (is_space(bytes[k]) || bytes[k] == b'*' || bytes[k] == b'&') {
+            k += 1;
+        }
+        let start = k;
+        while k < n && is_ident(bytes[k]) {
+            k += 1;
+        }
+        if k > start {
+            while k < n && is_space(bytes[k]) {
+                k += 1;
+            }
+            if k < n && bytes[k] == b'(' {
+                return true;
+            }
+        }
     }
     false
 }
@@ -879,10 +927,23 @@ pub fn prompt_head() -> &'static str {
         ));
         assert!(mentions_call("  ChunkedDecoder *dec = new ChunkedDecoder(strm);", "ChunkedDecoder"));
         // 只在注释/字符串里出现 → 不认（注释已被 strip_comments 去掉，这里模拟空行）
-        assert!(!mentions_call("  // write_data() is the writer", "write_data") || true);
         assert!(!mentions_call("  int x = 1;", "write_data"));
-        // 标识符边界：`preparse_url(` 不能算 `parse_url`
+        // 注释与字符串字面量由调用方先剥；这里验证剥完之后的文本
+        let stripped = crate::gate::strip_comments_and_strings("  // write_data() is the writer");
+        assert!(!mentions_call(&stripped, "write_data"));
+        let in_str = crate::gate::strip_comments_and_strings("  std::string s = \"parse_url(\";");
+        assert!(!mentions_call(&in_str, "parse_url"));
+        // 标识符边界：前缀含同名子串不能假接受（旧的无边界快路径会误判成 true）
+        assert!(!mentions_call("  preparse_url(sv);", "parse_url"));
         assert!(!mentions_call("  preparse_url2(s);", "parse_url"));
+        assert!(!mentions_call("  my_read_payload(x);", "read_payload"));
+        assert!(!mentions_call("  my_write_data(p, n);", "write_data"));
+        // 空格与模板实参形态不能假拒绝
+        assert!(mentions_call("  parse_url (sv);", "parse_url"));
+        assert!(mentions_call(
+            "  httplib::detail::from_chars<int>(p, e, x);",
+            "from_chars"
+        ));
     }
 
 mod tests {

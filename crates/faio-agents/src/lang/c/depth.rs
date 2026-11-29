@@ -81,12 +81,14 @@ const SYSTEM_MARKERS: &[&str] = &[
 /// 于是 `inflate` 这类依赖函数也会被算成 Target —— 实测 R1/0001 的
 /// `target_functions_present` 因此从 72 涨到 2067，`state_steps` 里混进 170 个 zlib 函数。
 /// 深度要回答的是"目标自己的代码走到多深"，依赖侧只说明解压被触发了。
+/// `/vendor/`、`/external/` 只在 `build/` 之下算依赖：目标自身源码常见
+/// `src/vendor/mylib/` 这种 vendored 布局，裸匹配会让整个库被判 System、深度永久失明。
 const EXTERNAL_MARKERS: &[&str] = &[
     "/build/deps/",
+    "/build/vendor/",
+    "/build/external/",
     "/third_party/",
     "/third-party/",
-    "/vendor/",
-    "/external/",
 ];
 
 /// 去掉 `:行号` 后缀（`/b/h.cc:3982` → `/b/h.cc`）。

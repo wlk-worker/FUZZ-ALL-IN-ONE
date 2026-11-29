@@ -240,28 +240,48 @@ impl Gate {
             return DepthVerdict::None;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return DepthVerdict::Note("台账损坏，无法核对深度".to_string());
+            return DepthVerdict::Note {
+                note: "台账损坏，无法核对深度".to_string(),
+                penalize: false,
+            };
         };
         if v.get("status").and_then(|s| s.as_str()) == Some("probe_failed") {
-            return DepthVerdict::Note(
-                "探针 3 次无输出（probe_failed），本轮不判深度".to_string(),
-            );
+            return DepthVerdict::Note {
+                note: "探针 3 次无输出（probe_failed），本轮不判深度".to_string(),
+                // 探针失败 = 这一路的深度完全没被验证，证据资格要降（fail-closed）。
+                penalize: true,
+            };
         }
         let ledger_sha = v
             .get("binary_sha256")
             .and_then(|s| s.as_str())
             .unwrap_or("");
         if ledger_sha.is_empty() {
-            return DepthVerdict::Note("台账没有绑定二进制哈希（旧版），不采信".to_string());
+            return DepthVerdict::Note {
+                note: "台账没有绑定二进制哈希（旧版），不采信".to_string(),
+                penalize: false,
+            };
         }
         if ledger_sha != binary_sha256 {
-            return DepthVerdict::Note("台账属于另一个二进制（sha 不符），不采信".to_string());
+            return DepthVerdict::Note {
+                note: "台账属于另一个二进制（sha 不符），不采信".to_string(),
+                penalize: false,
+            };
         }
         let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
         let blocking = v
             .get("blocking")
             .and_then(|b| b.as_bool())
             .unwrap_or_else(|| crate::lang::c::depth::is_blocking(reason));
+        // CONTRACT 无效 → 这一轮没有锚点判定，`drive_anchor_not_hit` 根本不可能触发。
+        // 不阻断（R1/0001 只是行号写错一行），但证据资格降级：修一行的成本远低于丢证据。
+        let anchor = v.get("anchor").and_then(|a| a.as_str()).unwrap_or("");
+        if anchor.starts_with("contract_invalid") {
+            return DepthVerdict::Note {
+                note: format!("{anchor}（本轮没有 DRIVE 锚点判定）"),
+                penalize: true,
+            };
+        }
         if !blocking {
             return DepthVerdict::None;
         }
@@ -375,6 +395,11 @@ impl Gate {
         // 只对**阻断级**结论下手；台账必须绑定当前二进制（sha 一致），否则不采信。
         // 放在缓存之前：老缓存里没有深度结论。
         let mut depth_note: Option<String> = None;
+        // 台账说"这路的深度结论不可采信/契约无效"时，**证据资格**要跟着降：
+        // 否则 `drive_anchor_not_hit` 这条阻断规则可以被"把 CONTRACT 写坏"一跳跳过
+        // （R1/0001、0004 就是这样），而台账看起来一切正常。
+        // 只降证据资格、不阻断准入：0001 是唯一真正打到传输层的一路，扔掉它更贵。
+        let mut evidence_penalized: Option<String> = None;
         match self.depth_verdict(id, &key.binary_sha256) {
             DepthVerdict::Block(detail) => {
                 return Ok(quarantined_detail(
@@ -385,7 +410,12 @@ impl Gate {
                     protocol,
                 ))
             }
-            DepthVerdict::Note(note) => depth_note = Some(note),
+            DepthVerdict::Note { note, penalize } => {
+                if penalize {
+                    evidence_penalized = Some(note.clone());
+                }
+                depth_note = Some(note);
+            }
             DepthVerdict::None => {}
         }
         let cached = self.check_cache(&key);
@@ -407,6 +437,14 @@ impl Gate {
         if let Some(note) = depth_note {
             soft_fails.push(format!("depth: {note}"));
         }
+        let evidence = if let Some(note) = &evidence_penalized {
+            soft_fails.push(format!(
+                "evidence: {note}；本 harness 的 finding 不计入证据（修好 CONTRACT/探针后重新编译即恢复）"
+            ));
+            false
+        } else {
+            evidence
+        };
         let report = GateReport {
             schema_version: GATE_SCHEMA_VERSION,
             tool_version: format!("{}", env!("CARGO_PKG_VERSION")),
@@ -545,8 +583,8 @@ fn quarantined(gate: &Gate, id: &str, reason: &str, protocol: ProtocolVersion) -
 enum DepthVerdict {
     /// 台账与当前二进制一致，且是阻断级结论。
     Block(String),
-    /// 台账在但不可采信：只记 soft_fail，不阻断。
-    Note(String),
+    /// 台账在但不可采信：记 soft_fail，不阻断；`penalize=true` 时连证据资格一起降。
+    Note { note: String, penalize: bool },
     /// 没有台账。
     None,
 }

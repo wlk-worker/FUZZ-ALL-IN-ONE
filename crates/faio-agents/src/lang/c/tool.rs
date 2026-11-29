@@ -2439,8 +2439,16 @@ mod tests {
         std::fs::write(f.sb.out_root().join("seeds/s000"), b"x").unwrap();
 
         let mut stdout = String::new();
-        for i in 0..240usize {
+        // 第 200 行（225 之内）先放一个目标函数：这样即使有人把截断行数从 225 改成
+        // 240，断言 4 与"只看得到 1"仍然对不上，测试继续有判别力。
+        for i in 0..199usize {
             stdout.push_str(&format!("  UNCOVERED_PC: /b/build/gen/httplib.cc:{i}\n"));
+        }
+        stdout.push_str(
+            "COVERED_FUNC: hits: 5 edges: 6/9 httplib::detail::is_token(char const*, unsigned long) /b/build/gen/httplib.cc:6081\n",
+        );
+        for i in 0..40usize {
+            stdout.push_str(&format!("  UNCOVERED_PC: /b/build/gen/httplib.h:{i}\n"));
         }
         for name in [
             "httplib::detail::read_headers(Stream&)",
@@ -2460,8 +2468,11 @@ mod tests {
         match probe_depth(&f.sb, &runner, Path::new("/b/build/fuzz_0001"), BODY).await {
             ProbeOutcome::Judged(r, corpus, anchor_note) => {
                 assert_eq!(corpus, "seeds");
-                assert_eq!(r.state_steps, 3, "第 225 行之后的目标函数必须被算进去：{r:?}");
-                assert_eq!(r.target_functions_present, 3, "{r:?}");
+                assert_eq!(
+                    r.state_steps, 4,
+                    "第 200 行与第 225 行之后的目标函数都必须被算进去：{r:?}"
+                );
+                assert_eq!(r.target_functions_present, 4, "{r:?}");
                 assert!(!r.blocking(), "{r:?}");
                 // 测试用 BODY 没有 CONTRACT 块 → 必须显式带出"没有锚点判定"，不许静默
                 assert!(
