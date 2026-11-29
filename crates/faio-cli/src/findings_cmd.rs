@@ -1479,7 +1479,12 @@ fn run_gdb(bin: &Path, artifact: &Path) -> Option<String> {
         .arg("--args")
         .arg(bin)
         .arg(artifact);
-    cmd.env("ASAN_OPTIONS", "detect_leaks=1:fast_unwind_on_malloc=0:abort_on_error=1")
+    // **口径统一**（2026-11-30 评审）：主重放一律 `detect_leaks=0`。
+    // 泄漏检测会把 atexit 期的 LSan 报告混进崩溃文本（实测同一输入仅改
+    // ASAN_OPTIONS 就能从 139 变 0），若主重放开泄漏检测，同一 artifact 在
+    // gdb 路径与 text 路径会得出不同的 evidence_kind。泄漏只由**显式的
+    // 泄漏重放**（`ASAN_LEAK_OPTS`）确认，且必须记在 finding 里。
+    cmd.env("ASAN_OPTIONS", ASAN_PRIMARY_OPTS)
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
         .env("RUST_BACKTRACE", "0");
     let out = cmd.output().ok()?;
@@ -1578,6 +1583,12 @@ fn gdb_frame(text: &str, src: &Path) -> Option<String> {
 
 /// 单次重放。`leaks=true` 时开泄漏检测并关掉 malloc 快速展开
 /// （否则栈会在无帧指针的系统库处截断，拿不到被测库的帧）。
+/// 主重放的 ASAN_OPTIONS：**不开泄漏检测**（口径统一，见调用点注释）。
+pub(crate) const ASAN_PRIMARY_OPTS: &str =
+    "detect_leaks=0:fast_unwind_on_malloc=0:abort_on_error=1";
+/// 泄漏重放的 ASAN_OPTIONS：只在主重放拿不到锚点时使用。
+pub(crate) const ASAN_LEAK_OPTS: &str = "detect_leaks=1:fast_unwind_on_malloc=0";
+
 fn replay_once(bin: &Path, artifact: &Path, leaks: bool) -> Option<(i32, String)> {
     let timeout = Path::new("/usr/bin/timeout");
     if !timeout.is_file() {
@@ -1597,10 +1608,10 @@ fn replay_once(bin: &Path, artifact: &Path, leaks: bool) -> Option<(i32, String)
     // 但如果拿到的是"崩了却没有可解析锚点"，很可能是泄漏（进程由 LSan 在 atexit
     // 报出），此时必须打开检测才可能拿到源码帧。
     if leaks {
-        cmd.env("ASAN_OPTIONS", "detect_leaks=1:fast_unwind_on_malloc=0")
+        cmd.env("ASAN_OPTIONS", ASAN_LEAK_OPTS)
             .env("LSAN_OPTIONS", "report_objects=1");
     } else {
-        cmd.env("ASAN_OPTIONS", "detect_leaks=0");
+        cmd.env("ASAN_OPTIONS", ASAN_PRIMARY_OPTS);
     }
     cmd.env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
     let out = cmd.output().ok()?;
@@ -1627,7 +1638,7 @@ fn run_replay(bin: &Path, artifact: &Path) -> Option<(i32, String)> {
         cmd.arg("setarch").arg("-R");
     }
     cmd.arg(bin).arg(artifact);
-    cmd.env("ASAN_OPTIONS", "detect_leaks=0")
+    cmd.env("ASAN_OPTIONS", ASAN_PRIMARY_OPTS)
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
     let _ = &cmd;
     let first = replay_once(bin, artifact, false)?;
