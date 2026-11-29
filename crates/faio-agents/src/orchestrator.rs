@@ -2446,6 +2446,25 @@ pub fn pick_primary(
 /// 改 `build.sh` 再"重编"会是 no-op —— vim r1 实测只花了 0.7 秒，`__ubsan` 仍是 0。
 /// 这里不判"参数在哪"，只判"产物变没变"：没变就不该再拿同一份库继续跑。
 /// **路径要先按 build/ 解析**（facts 可能写相对路径，否则 mock None 永不判 no-op）。
+/// "本轮真的产出过二进制"的判据：`src/build/` 跨 attempt 共享且从不清理，
+/// 所以 `Path::is_file()` 对上一轮遗留的二进制恒真，熔断永远不触发。
+/// 改为要求 mtime 不早于扇出起点；部分文件系统时间戳粒度 1s，留 2s 容差。
+fn binary_fresh(path: &std::path::Path, since: std::time::SystemTime) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    mtime
+        .checked_add(std::time::Duration::from_secs(2))
+        .map(|m| m >= since)
+        .unwrap_or(false)
+}
+
 fn ubsan_stamp(src: &std::path::Path) -> Option<(u64, u64)> {
     let build = src.join("build");
     let text = std::fs::read_to_string(build.join("facts.json")).ok()?;
@@ -6747,10 +6766,11 @@ impl RoundDispatcher {
 它列的 API 优先级只是建议，只作用于你这一路，不构成限制。
 
 ## 硬约束（本段与 system「硬性要求」**并列**；冲突时以本段为准，编号不互相引用）
-1. **编译通过 + 三条自检运行**：收尾前必须让 `compile_and_check_harness(\"{id}\")` 成功，
-   **并且**用 `bash` 跑出三条运行记录，每条都要贴出 `#N ... execs=` 行（证明真的跑起来了）：
-   ①空输入（`-runs=1` 无参）②全字节区间输入（自己生成 0x00–0xff 的一段）③≥128 字节随机输入。
-   只编过没跑过 → 本路记 `unverified`（不计入 K）。
+1. **编译通过 + 自检运行**：收尾前必须让 `compile_and_check_harness(\"{id}\")` 成功，
+   **并且**调 `run_harness(\"{id}\", runs=3)` 真的跑一次——它自己会拒绝「二进制比源码旧」和
+   `runs=0`，所以必须先编译、后运行，改完源码要重新编译。
+   另外用 `bash` 补三条形状覆盖并贴 `#N ... execs=` 行：①空输入 ②0x00–0xff 全字节
+   ③≥128 字节随机输入。只编过没跑过 → 本路记 `unverified`（不计入 K）。
    **崩了不算失败**（2026-11-28 成本复核）：`exit!=0` 说明这次输入触发了缺陷或越界，
    把那三次的 `exit` 码与崩溃原文（`panicked at ...` / `ERROR: AddressSanitizer: <类型>`）
    **原样**写进 reason 即可，**不要**为了凑 `exit=0` 去改 harness 把崩溃绕开 ——
@@ -6854,6 +6874,8 @@ impl RoundDispatcher {
             *g = (self.cfg.k, k, reason);
         }
         let fanout_t0 = std::time::Instant::now();
+        // 熔断要判断"这一路在本轮真的编出过东西"，而 mtime 比较需要一个墙钟下界。
+        let fanout_t0_wall = std::time::SystemTime::now();
         spawn_stall_watchdog(self.ctx.env.root().to_path_buf());
         trace_step(self.ctx.env.root(), "fanout:start", "");
         // harness 源码扩展名按语言给：C/C++ 是 .c/.cc/.cpp，Rust 是 .rs。
@@ -8103,12 +8125,13 @@ impl RoundDispatcher {
                 // 第一版把"agent 提前收尾（超时/模型自停）"也算失败，于是 4 路一收尾就把
                 // 还在写 harness 的两路 abort 掉，k 从 4 掉到 1。真正要拦的是
                 // "共享工具链坏了，一路都没编出东西"。
-                let produced = matches!(&joined, Ok((id, _)) if self
-                    .ctx
-                    .src
-                    .join("build")
-                    .join(format!("fuzz_{id}"))
-                    .is_file());
+                // `is_file()` 恒真：`src/build/` 跨 attempt 共享且从不清理，上一轮遗留的
+                // 二进制会被当成这一路的产物，熔断因此永远不触发（专家复核 P0-3）。
+                // 判据改成"二进制 mtime 不早于本轮扇出起点"。
+                let produced = matches!(&joined, Ok((id, _)) if binary_fresh(
+                    &self.ctx.src.join("build").join(format!("fuzz_{id}")),
+                    fanout_t0_wall,
+                ));
                 if this_ok || produced {
                     consecutive_fail = 0;
                 } else {
@@ -14902,6 +14925,33 @@ mod tests {
         assert_eq!(super::parse_nm_undefined(text, "__ubsan"), 1);
         assert_eq!(super::parse_nm_undefined(text, "__asan"), 1);
         assert_eq!(super::parse_nm_undefined(text, "__sanitizer_cov"), 0);
+    }
+
+    /// 回归（2026-11-29 专家复核 P0-3）：熔断的"有产物"判据不能再是 `is_file()`。
+    /// `src/build/` 跨 attempt 共享、从不清理，上一轮的 `fuzz_<id>` 会让四路全部
+    /// 被算成"产出过"，熔断因此**永远不触发**（它恰好是为那轮写的）。
+    #[test]
+    fn binary_fresh_rejects_stale_artifact() {
+        let now = std::time::SystemTime::now();
+        let dir = std::env::temp_dir().join(format!("ffbf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fuzz_0001");
+
+        // ① 文件不存在 → 没有产出
+        assert!(!super::binary_fresh(&bin, now - std::time::Duration::from_secs(60)));
+        // ② 目录不是二进制
+        assert!(!super::binary_fresh(&dir, now - std::time::Duration::from_secs(60)));
+
+        std::fs::write(&bin, b"ELF").unwrap();
+        // ③ 本轮写的（扇出起点在过去）→ 有产出
+        assert!(super::binary_fresh(&bin, now - std::time::Duration::from_secs(60)));
+        // ④ 上一轮遗留的（扇出起点在未来）→ 不算产出，这正是 `is_file()` 漏掉的情形
+        assert!(!super::binary_fresh(&bin, now + std::time::Duration::from_secs(60)));
+        // ⑤ 文件系统时间戳粒度 1s：容差内仍算本轮产出
+        assert!(super::binary_fresh(&bin, now + std::time::Duration::from_secs(1)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

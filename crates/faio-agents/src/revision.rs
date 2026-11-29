@@ -425,13 +425,14 @@ PY
     let steps_head = if is_c {
         "## 提交前必须贴的 GATE-SELFCHECK（四项缺一不算提交）\n\
          ① `compile_and_check_harness(\"{id}\")` → 成功\n\
-         ② 空输入 / 全字节 / ≥128B 三条 bash 自检 exit=0，贴 `execs=` 行\n\
+         ② `run_harness(\"{id}\", runs=3)` → 成功（工具会拒绝旧二进制与 `runs=0`），\
+         再用空输入 / 全字节 / ≥128B 三条 bash 自检补形状，贴 `execs=` 行\n\
          ③ 契约自检末行 `CONTRACT-OK`\n\
          ④ 与 gate 同源的三项预检：\n"
     } else {
         "## 提交前必须贴的 GATE-SELFCHECK（三项缺一不算提交）\n\
          ① `compile_and_check_harness(\"{id}\")` → 成功\n\
-         ② 空输入 / 全字节 / ≥128B 三条 bash 自检 exit=0，贴 `execs=` 行\n\
+         ② `run_harness(\"{id}\", runs=3)` → 成功（可用时），再补形状自检，贴 `execs=` 行\n\
          ③ 与只读基线对比（本语言不要求契约自检）：\n"
     };
     let mut out = steps_head.replace("{id}", id);

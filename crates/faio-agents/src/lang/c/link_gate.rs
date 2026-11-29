@@ -119,6 +119,10 @@ pub fn referenced_symbols(body: &str, target: &BTreeSet<String>) -> Vec<String> 
 /// 只收长度 ≥4 的纯标识符：`get`/`add`/`run` 这类短名做裸名会误命中（`targetget`）。
 pub fn bare_symbol_name(demangled: &str) -> Option<String> {
     let head = strip_param_list(demangled.trim());
+    // 模板实参里可能还有 `::`（`prepare_content_receiver<httplib::Response>`）：
+    // 先剥掉所有 `<…>` 组，否则 `rsplit("::")` 会停在模板实参里，裸名取成 `Response>`，
+    // 这类目标符号（目标自己的模板实例）就永远进不了裸名索引。
+    let head = strip_template_args(head);
     let last = head.rsplit("::").next()?.trim();
     let last = last.trim_start_matches('~');
     let last = last.split('<').next()?.trim();
@@ -132,6 +136,24 @@ pub fn bare_symbol_name(demangled: &str) -> Option<String> {
         return None;
     }
     Some(last.to_string())
+}
+
+/// 去掉模板实参组（`a<b::c<d>>::e` → `a::e`）。
+///
+/// 只为取"裸标识符"，不追求还原成合法类型名：`->` 里的 `>` 不在 `<` 深度内，
+/// 直接按深度计数即可。
+fn strip_template_args(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// 去掉 demangle 名末尾的参数表。
@@ -167,6 +189,28 @@ fn strip_param_list(s: &str) -> &str {
 /// （`(anonymous namespace)::piece`、`char const*`），所以不能再取"最后一个空白段"，
 /// 而是取"地址 + 类型字符 + 其余全部"。同时把**裸名**也登记成键，
 /// 供 `referenced_symbols` 用源码里的标识符直接命中。
+/// demangle 名属于**标准库/编译器运行时**吗（只看最外层命名空间）。
+///
+/// 裸名索引必须排掉它们：目标归档里几乎必然含 STL 模板实例（`std::string::size()` 这类
+/// 弱符号被内联进来），裸名 `size`/`find`/`clear`/`empty` 一旦登记，
+/// 任何 C++ harness 只要写 `resp.size()` 就能过 H1（2026-11-29 专家复核 P1-5）。
+/// 目标自己的模板（`httplib::detail::prepare_content_receiver<…>`）照旧登记。
+pub fn is_runtime_symbol(demangled: &str) -> bool {
+    /// 运行时/标准库的最外层命名空间。**不含 `boost` 之类可能真是目标的库**。
+    const RUNTIME_ROOTS: &[&str] = &["std", "__gnu_cxx", "__cxx11", "__gnu_debug", "__debug"];
+    let head = strip_param_list(demangled.trim());
+    let head = head.trim_start_matches('(');
+    let root = head
+        .split("::")
+        .next()
+        .unwrap_or(head)
+        .split('<')
+        .next()
+        .unwrap_or(head)
+        .trim();
+    RUNTIME_ROOTS.contains(&root)
+}
+
 pub fn parse_archive_symbols(listing: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in listing.lines() {
@@ -192,6 +236,11 @@ pub fn parse_archive_symbols(listing: &str) -> BTreeMap<String, String> {
             continue;
         }
         out.insert(name.to_string(), member.to_string());
+        // 裸名只给**目标自己的**符号：STL 实例（`std::…::size`）登记成裸名等于
+        // 给任何 C++ harness 一条 `resp.size()` 就能过 H1 的后门。
+        if is_runtime_symbol(name) {
+            continue;
+        }
         if let Some(bare) = bare_symbol_name(name) {
             out.entry(bare).or_insert_with(|| member.to_string());
         }
@@ -305,6 +354,17 @@ mod acceptance_fixes_2026_11_24 {
         assert_eq!(bare_symbol_name("httplib::operator==(a const&, a const&)"), None);
         // 纯 C 符号：没有 `::`、没有括号 → 原样
         assert_eq!(bare_symbol_name("parse_url"), Some("parse_url".to_string()));
+        // 模板实参里的 `::` 不能把裸名截断在实参里（目标自己的模板实例也要能索引）
+        assert_eq!(
+            bare_symbol_name(
+                "httplib::detail::prepare_content_receiver<httplib::Response>(httplib::Response&)"
+            ),
+            Some("prepare_content_receiver".to_string())
+        );
+        assert_eq!(
+            bare_symbol_name("httplib::detail::from_chars<int>(char const*, char const*, int&)"),
+            Some("from_chars".to_string())
+        );
     }
 
     /// 归档清单必须同时登记**全名与裸名**，否则源码里的裸标识符永远对不上。
@@ -323,6 +383,48 @@ lib.a:h.o:0000000000000000 T remove_dot_segments(std::string const&)
         // 全名也在（含空格、括号）
         assert!(m.contains_key("httplib::detail::parse_query_text(char const*, unsigned long, ...)"));
         assert_eq!(m.len(), 6, "3 个全名 + 3 个裸名");
+    }
+
+    /// 回归（2026-11-29 专家复核 P1-5）：STL 实例不能登记裸名。
+    ///
+    /// 目标归档里带 STL 模板实例（弱符号）时，`size`/`find`/`clear`/`empty` 若进了
+    /// 裸名索引，harness 写 `resp.size()` 就能骗过 H1 —— 实测四路全过。
+    #[test]
+    fn archive_symbols_do_not_index_stl_bare_names() {
+        let listing = "\
+lib.a:httplib.cc.o:0000000000000000 T httplib::detail::parse_query_text(char const*)
+lib.a:httplib.cc.o:0000000000000000 W std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::size() const
+lib.a:httplib.cc.o:0000000000000000 W std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::empty() const
+lib.a:httplib.cc.o:0000000000000000 W __gnu_cxx::__normal_iterator<char const*, std::string>::operator++()
+lib.a:httplib.cc.o:0000000000000000 W httplib::detail::prepare_content_receiver<httplib::Response>(httplib::Response&)
+";
+        let m = parse_archive_symbols(listing);
+        // 目标符号照旧可查（含目标自己的模板实例）
+        assert_eq!(m.get("parse_query_text").map(|s| s.as_str()), Some("httplib.cc.o"));
+        assert_eq!(
+            m.get("prepare_content_receiver").map(|s| s.as_str()),
+            Some("httplib.cc.o")
+        );
+        // STL 裸名一个都不许有
+        for bad in ["size", "empty", "operator++"] {
+            assert!(!m.contains_key(bad), "`{bad}` 不该进裸名索引：{m:?}");
+        }
+        // 全名仍然在（它们不会和源码标识符撞上）
+        assert!(m.keys().any(|k| k.contains("basic_string")), "{}", m.len());
+        // 于是"只调 STL"的 harness 拿不到任何目标引用
+        let body = "void h(const std::string& s) { (void)s.size(); (void)s.empty(); }";
+        let target_set: std::collections::BTreeSet<String> = m.keys().cloned().collect();
+        assert!(referenced_symbols(body, &target_set).is_empty());
+    }
+
+    #[test]
+    fn is_runtime_symbol_only_matches_runtime_roots() {
+        assert!(is_runtime_symbol("std::string::size() const"));
+        assert!(is_runtime_symbol("__gnu_cxx::__normal_iterator<T*>::operator++()"));
+        // 目标自己的模板与同名的 STL 名字必须分开判
+        assert!(!is_runtime_symbol("httplib::detail::is_numeric(std::string const&)"));
+        assert!(!is_runtime_symbol("(anonymous namespace)::piece(unsigned char const*, unsigned long)"));
+        assert!(!is_runtime_symbol("parse_url"));
     }
 
     /// 单成员归档（header-only / 单 TU 库）在符号层判不了，必须放行而不是整轮全拒。

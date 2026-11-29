@@ -286,6 +286,8 @@ pub fn whitelist(kind: AgentKind) -> &'static [&'static str] {
             "scroll_up",
             "scroll_down",
             "compile_and_check_harness",
+            // 专用自检工具：回执来自工具名 + 二进制新鲜度，不看 bash 输出文本
+            "run_harness",
             "bash",
             "exit",
         ],

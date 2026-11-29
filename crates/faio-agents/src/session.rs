@@ -1667,13 +1667,21 @@ impl AgentSession {
                 }
             }
         }
-        // fixed-input 自检回执：libFuzzer `-runs=N` 的固定输出（不是模型自述）。
-        if ok
-            && call.name == "bash"
-            && (text.contains("executed the target code on a fixed set of inputs")
-                || text.contains("stat::number_of_executed_units"))
-        {
-            self.last_selfcheck_epoch = Some(epoch);
+        // fixed-input 自检回执。**可信来源是专用工具 `run_harness`**：它自己校验
+        // 二进制比源码新、拒绝 `-runs=0`、并要求 libFuzzer 的执行统计出现。
+        // 旧实现只匹配 bash 输出里的字样（2026-11-29 专家复核 P1-6）：
+        // `echo "stat::number_of_executed_units"` 就能伪造回执，`-runs=0` 也算。
+        // 兼容：该语言没有 `run_harness` 工具时（Rust 走 `cargo fuzz`）保留旧判据。
+        if ok {
+            let has_run_tool = self.registry.get("run_harness").is_some();
+            let by_tool = call.name == "run_harness";
+            let by_bash = !has_run_tool
+                && call.name == "bash"
+                && (text.contains("executed the target code on a fixed set of inputs")
+                    || text.contains("stat::number_of_executed_units"));
+            if by_tool || by_bash {
+                self.last_selfcheck_epoch = Some(epoch);
+            }
         }
         // NoProgress：验证类工具成功就是一次"验证状态变化"，复用同一字段。
         if (self.cfg.no_progress_epochs.is_some()
@@ -1843,6 +1851,8 @@ fn is_verification_tool(name: &str) -> bool {
     name.starts_with("compile_and_check")
         || name.starts_with("run_and_check")
         || name == "run_fuzz_target"
+        // `run_harness` 会自己校验二进制新鲜度并拒绝 `-runs=0`，是真正的"跑过"
+        || name == "run_harness"
 }
 
 /// NoProgress 的产物快照：与 `ExitGate` 同一判据（新增文件 / mtime 变 / 长度变）。

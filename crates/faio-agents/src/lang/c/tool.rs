@@ -806,27 +806,41 @@ impl Tool for CompileCHarnessTool {
                         "entry": d.entry,
                         "uncovered": d.uncovered,
                         "shallow": d.shallow,
+                        // gate 只对 blocking 结论下手（没有目标函数命中 / 锚点没执行）
+                        "blocking": d.blocking(),
                         "reason": d.reason,
                     }))
                     .unwrap_or_default(),
                 );
-                if d.shallow {
+                if d.blocking() {
+                    tracing::warn!(
+                        harness = %stem,
+                        state_steps = d.state_steps,
+                        reason = %d.reason,
+                        "深度阻断：这一路没有把数据交给目标代码"
+                    );
+                } else if d.shallow {
                     tracing::warn!(
                         harness = %stem,
                         lib_functions_hit = d.lib_functions_hit,
                         state_steps = d.state_steps,
-                        "深度不足（浅）：只打到少量库函数，cov 增量不能当深度"
+                        "深度不足（浅）：只打到少量目标函数，cov 增量不能当深度"
                     );
                 }
+                let head = if d.blocking() {
+                    "\n深度阻断（该 harness 没有驱动目标代码）"
+                } else {
+                    "\n深度探针"
+                };
                 format!(
-                    "\n深度探针：库函数 {} 个（hits>0），其中非 harness 自身 {} 个；入口 {}；{}",
+                    "{head}：进入函数 {} 个，其中目标代码 {} 个（STL 与 harness 自身辅助不计）；入口 {}；{}",
                     d.lib_functions_hit,
                     d.state_steps,
                     if d.entry.is_empty() { "-" } else { &d.entry },
                     d.reason
                 )
             }
-            None => String::new(),
+            None => "\n深度探针：本轮没有给出结论（seeds/ 无语料或探针无输出，见日志）".to_string(),
         };
         Ok(format!(
             "编译成功：{}\n{}{}",
@@ -842,27 +856,99 @@ impl Tool for CompileCHarnessTool {
 /// 为什么不用 campaign 的边数：边数高 ≠ 打到危险代码。实测四路 harness 里三路是
 /// "字符串拼装 → 调一个叶子纯函数"，边数 209/331/431，但传输/报文层 0 命中。
 /// 这里不给"通过/拒绝"，只把"浅"显性化，避免用 cov 增量冒充深度。
+/// 探针/自检用的语料：本轮 `seeds/` 里真实、非空、不过大的输入。
+///
+/// 旧探针只喂两个自造输入（`empty` + 0..=255 的 ramp）。遵守 G1 的 harness
+/// （一切从 fuzzer 输入解析）在空输入上只能直接 return、在 ramp 上只能拼出畸形报文，
+/// 于是**合规的判浅、硬编码字面量的反判深**——判据与契约正对冲
+/// （2026-11-29 专家复核 P1-1）。现在用真实语料（campaign 用的同一批 seeds），
+/// 语料为空就**不给结论**。
+fn probe_corpus(sb: &FileSandbox) -> Vec<std::path::PathBuf> {
+    /// 最多取多少个文件：探针是同步等待，宁可少而真。
+    const MAX_FILES: usize = 32;
+    /// 单个文件上限。1MB 的 corpus 会把 libFuzzer 的 `lim` 抬到 1MB，
+    /// 吞吐从 10211 exec/s 掉到 215 exec/s（实测）。
+    const MAX_FILE_BYTES: u64 = 64 * 1024;
+    /// 语料总量上限。
+    const MAX_TOTAL_BYTES: u64 = 1_500_000;
+    let dir = sb.out_root().join("seeds");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // `accepted.json` 之类的账本不是语料
+        if name.ends_with(".json") || name.ends_with(".md") {
+            continue;
+        }
+        files.push((name, p, meta.len()));
+    }
+    files.sort();
+    let mut total = 0u64;
+    let mut out = Vec::new();
+    for (_, p, len) in files {
+        if out.len() >= MAX_FILES || total + len > MAX_TOTAL_BYTES {
+            break;
+        }
+        total += len;
+        out.push(p);
+    }
+    out
+}
+
+/// 把语料摊进一个**本次调用专属**的临时目录（libFuzzer 只接受目录）。
+fn stage_corpus(tag: &str, files: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ff-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    for (i, f) in files.iter().enumerate() {
+        let bytes = std::fs::read(f).ok()?;
+        std::fs::write(dir.join(format!("s{i:03}")), bytes).ok()?;
+    }
+    Some(dir)
+}
+
 async fn probe_depth(
     sb: &FileSandbox,
     runner: &Arc<dyn CommandRunner>,
     binary: &std::path::Path,
     harness_body: &str,
 ) -> Option<crate::lang::c::depth::DepthReport> {
-    let dir = std::env::temp_dir().join(format!("ff-depth-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::write(dir.join("empty"), b"").ok()?;
-    let ramp: Vec<u8> = (0..=255u8).collect();
-    std::fs::write(dir.join("ramp"), &ramp).ok()?;
+    let files = probe_corpus(sb);
+    if files.is_empty() {
+        tracing::info!(
+            binary = %binary.display(),
+            "深度探针：本轮没有可用语料（seeds/ 为空），不判深度"
+        );
+        return None;
+    }
+    let dir = stage_corpus("depth", &files)?;
+    // `-runs=0` = 把语料**原样回放一遍**、不做变异（实测 398 个 corpus 文件 300s 内跑完）。
     let spec = crate::tool::ShellSpec {
         command: format!(
-            "{} -runs=1 -print_coverage=1 {} 2>&1",
+            "{} -runs=0 -print_coverage=1 {} 2>&1",
             crate::lang::c::build_heal::sh_quote(&binary.display().to_string()),
             crate::lang::c::build_heal::sh_quote(&dir.display().to_string())
         ),
         cwd: sb.src_root().to_path_buf(),
-        timeout: std::time::Duration::from_secs(120),
+        timeout: std::time::Duration::from_secs(300),
     };
     let o = runner.run(&spec).await.ok()?;
+    let _ = std::fs::remove_dir_all(&dir);
     let funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
     // **探针本身失败 ≠ harness 浅**（2026-11-29 实测）：fuzz_0003 在极小输入上直接
     // 段错误，`-print_coverage=1` 一行都没输出，于是被误判成 "no_function_hit: 浅"。
@@ -884,6 +970,157 @@ async fn probe_depth(
         harness_body,
         drive.as_deref(),
     ))
+}
+
+/// harness 源码路径（`<out>/harnesses/harness_<id>.{c,cpp}`，两种扩展名都收）。
+fn harness_body_path(sb: &FileSandbox, id: &str) -> std::path::PathBuf {
+    let dir = sb.out_root().join("harnesses");
+    for ext in ["c", "cpp"] {
+        let p = dir.join(format!("harness_{id}.{ext}"));
+        if p.is_file() {
+            return p;
+        }
+    }
+    dir.join(format!("harness_{id}.c"))
+}
+
+/// 二进制是否**不早于** harness 源码（改了源码没重编 = 假自检）。
+fn binary_newer_than(binary: &std::path::Path, source: &std::path::Path) -> bool {
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+    match (mtime(binary), mtime(source)) {
+        (Some(b), Some(s)) => b >= s,
+        _ => false,
+    }
+}
+
+/// `run_harness`：跑**已经编出来的**二进制，把 libFuzzer 的真实输出还给模型。
+///
+/// 为什么需要专用工具（2026-11-29 专家复核 P1-6）：固定输入自检原来是"bash 的输出里
+/// 出现某行字样"就算数 —— 可以被 `echo` 伪造、`-runs=0` 也满足、二进制比源码旧也算。
+/// 这里把三件事一次做掉：
+///
+/// 1. 二进制必须存在，且 **mtime 不早于 harness 源码**（否则就是拿旧二进制冒充验证）；
+/// 2. `runs` 必须 ≥ 1（`-runs=0` 只是回放语料，不是"跑过"）；
+/// 3. 自检回执由 session 按**工具名**打点，不看输出文本。
+pub struct RunCHarnessTool {
+    sb: FileSandbox,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl RunCHarnessTool {
+    pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { sb, runner }
+    }
+
+    fn binary_path(&self, id: &str) -> PathBuf {
+        self.sb.src_root().join(BUILD_DIR).join(format!("fuzz_{id}"))
+    }
+}
+
+#[async_trait]
+impl Tool for RunCHarnessTool {
+    fn name(&self) -> &'static str {
+        "run_harness"
+    }
+
+    fn description(&self) -> &str {
+        "跑已经编译好的 libFuzzer 二进制（真实执行，不是回放语料），返回运行统计与崩溃输出。\
+         二进制比 harness 源码旧会被拒绝，要求先重新 compile_and_check_harness。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "harness_id": {
+                    "type": "string",
+                    "description": "harness 编号，例如 0001"
+                },
+                "runs": {
+                    "type": "integer",
+                    "description": "执行多少个输入（≥1，默认 3）",
+                    "minimum": 1
+                }
+            },
+            "required": ["harness_id"]
+        })
+    }
+
+    async fn invoke(&self, args: &Value) -> Result<String, ToolError> {
+        let id = args
+            .get("harness_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::new("缺少 harness_id"))?;
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(ToolError::new("harness_id 只能是字母数字"));
+        }
+        let runs = match args.get("runs") {
+            None | Some(Value::Null) => 3u64,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| ToolError::new("runs 必须是整数"))?,
+        };
+        if runs == 0 {
+            return Err(ToolError::new(
+                "runs 必须 ≥1：`-runs=0` 只回放语料，不算「跑过 harness」",
+            ));
+        }
+        let runs = runs.min(1000);
+        let body = harness_body_path(&self.sb, id);
+        let binary = self.binary_path(id);
+        if !binary.is_file() {
+            return Err(ToolError::new(format!(
+                "找不到 {}：先调 compile_and_check_harness(\"{id}\")",
+                binary.display()
+            )));
+        }
+        if !binary_newer_than(&binary, &body) {
+            return Err(ToolError::new(format!(
+                "{} 比 {} 旧：改了 harness 却没重编，这次运行不能当作验证。\
+                 先调 compile_and_check_harness(\"{id}\") 再跑。",
+                binary.display(),
+                body.display()
+            )));
+        }
+        // 有真实语料就用真实语料；没有就退一个 1 字节输入，保证**真的执行**而不是空跑。
+        let files = probe_corpus(&self.sb);
+        let corpus = if files.is_empty() {
+            let tmp = stage_corpus("selfcheck", &[])
+                .ok_or_else(|| ToolError::new("自检输入目录创建失败"))?;
+            std::fs::write(tmp.join("s000"), b"x")
+                .map_err(|e| ToolError::new(format!("写自检输入失败：{e}")))?;
+            tmp
+        } else {
+            stage_corpus("selfcheck", &files)
+                .ok_or_else(|| ToolError::new("自检语料目录创建失败"))?
+        };
+        let spec = crate::tool::ShellSpec {
+            command: format!(
+                "{} -runs={} {} 2>&1",
+                crate::lang::c::build_heal::sh_quote(&binary.display().to_string()),
+                runs,
+                crate::lang::c::build_heal::sh_quote(&corpus.display().to_string())
+            ),
+            cwd: self.sb.src_root().to_path_buf(),
+            timeout: std::time::Duration::from_secs(300),
+        };
+        let o = self.runner.run(&spec).await.map_err(|e| ToolError::new(e))?;
+        let _ = std::fs::remove_dir_all(&corpus);
+        let text = o.render();
+        let executed = text.contains("stat::number_of_executed_units") || text.contains("Done ");
+        if o.status != 0 && !executed {
+            return Err(ToolError::new(format!(
+                "运行失败（exit {}）：\n{}",
+                o.status, text
+            )));
+        }
+        let head = if text.contains("Done ") {
+            "自检通过：二进制真实执行完成"
+        } else {
+            "自检未完成：没看到 libFuzzer 的执行统计，这次不算验证"
+        };
+        Ok(format!("{head}（runs={runs}）\n{text}"))
+    }
 }
 
 /// H1 门禁开关：默认开；`FAIO_TARGET_LINK_FLOOR=0`（或 off/false/no）关闭。
@@ -1633,6 +1870,10 @@ impl crate::lang::LangToolFactory for CToolFactory {
                     compiler,
                 )))
             }
+            "run_harness" => Some(Arc::new(RunCHarnessTool::new(
+                sb.clone(),
+                Arc::clone(runner),
+            ))),
             "run_and_check_build_script" => Some(Arc::new(BuildScriptTool::new(
                 sb.clone(),
                 Arc::clone(runner),
@@ -1959,6 +2200,74 @@ mod tests {
                 Ok(q.remove(0))
             }
         }
+    }
+
+    /// 回归（2026-11-29 专家复核 P1-6）：自检回执必须来自专用工具，且不能造假——
+    /// 二进制比源码旧、`-runs=0`、`echo` 都不算"跑过"。
+    #[tokio::test]
+    async fn run_harness_rejects_stale_binary() {
+        let f = Fixture::new("runh");
+        f.write_body("0001", BODY);
+        let bin = f.sb.src_root().join("build/fuzz_0001");
+        std::fs::write(&bin, b"ELF").unwrap();
+        // 源码比二进制"新" = 改了 harness 没重编
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(f.sb.out_root().join("harnesses/harness_0001.c"))
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let runner = Arc::new(ScriptedRunner::new(vec![]));
+        let tool = RunCHarnessTool::new(f.sb.clone(), runner.clone());
+        let err = tool
+            .invoke(&json!({"harness_id": "0001"}))
+            .await
+            .expect_err("旧二进制必须被拒");
+        assert!(err.0.contains("旧"), "{}", err.0);
+        assert!(err.0.contains("compile_and_check_harness"), "{}", err.0);
+        // 一次都没跑：不能有任何"验证过"的假象
+        assert!(runner.seen().is_empty(), "{:?}", runner.seen());
+    }
+
+    #[tokio::test]
+    async fn run_harness_rejects_zero_runs() {
+        let f = Fixture::new("runh0");
+        f.write_body("0001", BODY);
+        std::fs::write(f.sb.src_root().join("build/fuzz_0001"), b"ELF").unwrap();
+        let runner = Arc::new(ScriptedRunner::new(vec![]));
+        let tool = RunCHarnessTool::new(f.sb.clone(), runner.clone());
+        let err = tool
+            .invoke(&json!({"harness_id": "0001", "runs": 0}))
+            .await
+            .expect_err("-runs=0 不能算执行验证");
+        assert!(err.0.contains("runs"), "{}", err.0);
+        assert!(runner.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_harness_runs_fresh_binary_and_reports_stats() {
+        let f = Fixture::new("runh1");
+        f.write_body("0001", BODY);
+        // 先有源码、后有二进制 → 新鲜
+        std::fs::write(f.sb.src_root().join("build/fuzz_0001"), b"ELF").unwrap();
+        let reply = ShellOutput {
+            status: 0,
+            stdout: "Done 4 runs in 7 ms\nstat::number_of_executed_units: 4\n".into(),
+            ..Default::default()
+        };
+        let runner = Arc::new(ScriptedRunner::new(vec![reply]));
+        let tool = RunCHarnessTool::new(f.sb.clone(), runner.clone());
+        let out = tool
+            .invoke(&json!({"harness_id": "0001", "runs": 2}))
+            .await
+            .expect("新鲜二进制必须能跑");
+        assert!(out.contains("自检通过"), "{out}");
+        let seen = runner.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("-runs=2"), "{}", seen[0]);
+        // 必须喂一个真实的输入目录（不是空跑）
+        assert!(seen[0].contains("/ff-selfcheck-"), "{}", seen[0]);
     }
 
     fn ok() -> ShellOutput {
