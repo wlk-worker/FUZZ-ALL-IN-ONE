@@ -1361,10 +1361,20 @@ fn build_env_fields(base: &std::path::Path) -> serde_json::Value {
             .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
     };
     let cmake = cmake_path.as_deref().and_then(version_of).or_else(|| version_of("cmake"));
+    // **构建输入指纹**：cache 与 compile db 决定 facts 的三项，投毒必须事后可见
+    // （2026-11-29 第二轮复审：证据链在这一环不能断）。
+    let sha = |p: &std::path::Path| -> Option<String> {
+        std::fs::read(p)
+            .ok()
+            .map(|b| faio_agents::gate::sha256_hex(&b))
+    };
+    let compile_db = base.join("src/build/compile_commands.json");
     serde_json::json!({
         "cmake": cmake,
         "cmake_path": cmake_path,
         "cmake_cache_present": cache.is_file(),
+        "cmake_cache_sha256": sha(&cache),
+        "compile_commands_sha256": sha(&compile_db),
         "openssl_ssl_library": pick("OPENSSL_SSL_LIBRARY:FILEPATH"),
         "openssl_crypto_library": pick("OPENSSL_CRYPTO_LIBRARY:FILEPATH"),
     })

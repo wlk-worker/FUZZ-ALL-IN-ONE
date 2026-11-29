@@ -133,22 +133,20 @@ pub fn find_cmake_cache(build_dir: &Path) -> Option<PathBuf> {
 /// 而本机没有 `libssl-dev`（只有 `libssl.so.3` 运行时）；CMake 实际用的是 conda 的
 /// OpenSSL（`OPENSSL_SSL_LIBRARY:FILEPATH=/home/wlk/miniconda3/lib/libssl.so`）。
 /// 没有这个目录，`-lssl` 永远解析不了 —— 4 路 harness 各烧 20 epoch 才发现。
-pub fn cmake_cache_lib_dirs(build_dir: &Path) -> Vec<String> {
+pub fn cmake_cache_lib_sources(build_dir: &Path) -> Vec<faio_core::lang::c::build::LinkPrefixSource> {
+    use faio_core::lang::c::build::LinkPrefixSource;
     let Some(cache) = find_cmake_cache(build_dir) else {
         return Vec::new();
     };
     let Ok(text) = std::fs::read_to_string(&cache) else {
         return Vec::new();
     };
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<LinkPrefixSource> = Vec::new();
     for line in text.lines() {
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
-        // 只认库/包含目录这两类，且必须是绝对路径
-        let is_lib = key.contains("_LIBRARY:FILEPATH") || key.contains("_LIBRARIES:STRING");
-        let is_inc = key.contains("_INCLUDE_DIR:PATH");
-        if !is_lib && !is_inc {
+        if !key.contains("_LIBRARY:FILEPATH") {
             continue;
         }
         for tok in val.split(';') {
@@ -157,31 +155,70 @@ pub fn cmake_cache_lib_dirs(build_dir: &Path) -> Vec<String> {
                 continue;
             }
             let p = std::path::Path::new(t);
-            let dir = if is_inc {
-                // `*_INCLUDE_DIR:PATH` 必须是**存在的目录**
-                if !p.is_dir() {
-                    continue;
-                }
-                t.to_string()
-            } else if p.is_dir() {
-                // 少见形态：变量直接给目录
-                t.to_string()
-            } else {
-                // `*_LIBRARY:FILEPATH` 必须是**存在的文件**，且是库文件。
-                // 只判"绝对路径"会把 CMakeCache 里写错/过期的路径也当成可信来源
-                // （2026-11-29 第二轮复审：那是信任链的第一环）。
-                let ext_ok = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| matches!(e, "a" | "so" | "dylib" | "lib") || e.starts_with("so."))
-                    .unwrap_or(false);
-                if !p.is_file() || !ext_ok {
-                    continue;
-                }
-                p.parent().map(|x| x.display().to_string()).unwrap_or_default()
+            let ext_ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e, "a" | "so" | "dylib" | "lib") || e.starts_with("so."))
+                .unwrap_or(false);
+            // **必须真实存在**：只判"绝对路径"会把写错/过期路径也当可信来源
+            // （2026-11-29 第二轮复审：那是信任链第一环）。
+            if !p.is_file() || !ext_ok {
+                continue;
+            }
+            let Some(dir) = p.parent().map(|x| x.display().to_string()) else {
+                continue;
             };
-            if !dir.is_empty() && !out.contains(&dir) {
-                out.push(dir);
+            let file_sha256 = std::fs::read(p)
+                .map(|b| crate::gate::sha256_hex(&b))
+                .unwrap_or_default();
+            if out.iter().any(|x| x.dir == dir && x.key == key) {
+                continue;
+            }
+            out.push(LinkPrefixSource {
+                dir,
+                // 变量名去掉 CMake 的类型后缀（`OPENSSL_SSL_LIBRARY:FILEPATH` → 变量名）
+                key: key.split(':').next().unwrap_or(key).to_string(),
+                file: t.to_string(),
+                file_sha256,
+            });
+        }
+    }
+    out
+}
+
+/// `CMakeCache.txt` 里构建系统**自己选中**的库目录（`*_LIBRARY:FILEPATH=/x/libfoo.so`）。
+///
+/// 为什么必须读它（2026-11-29 POCO 首轮）：LLM 写的 `facts.link_flags` 是 `-lssl`，
+/// 而本机没有 `libssl-dev`（只有 `libssl.so.3` 运行时）；CMake 实际用的是 conda 的
+/// OpenSSL（`OPENSSL_SSL_LIBRARY:FILEPATH=/home/wlk/miniconda3/lib/libssl.so`）。
+/// 没有这个目录，`-lssl` 永远解析不了 —— 4 路 harness 各烧 20 epoch 才发现。
+pub fn cmake_cache_lib_dirs(build_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for src in cmake_cache_lib_sources(build_dir) {
+        if !out.contains(&src.dir) {
+            out.push(src.dir);
+        }
+    }
+    let Some(cache) = find_cmake_cache(build_dir) else {
+        return out;
+    };
+    let Ok(text) = std::fs::read_to_string(&cache) else {
+        return out;
+    };
+    // include 目录同样算"构建系统的选择"（只用于 env_guard 的已声明前缀，
+    // 不进 `-L`：它不是库搜索目录）
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if !k.contains("_INCLUDE_DIR:PATH") {
+            continue;
+        }
+        let t = v.trim();
+        if t.starts_with('/') && !t.contains("NOTFOUND") && std::path::Path::new(t).is_dir() {
+            let s = t.to_string();
+            if !out.contains(&s) {
+                out.push(s);
             }
         }
     }
@@ -243,12 +280,16 @@ pub fn derive_facts_from_build_system(src: &Path, f: &mut BuildFacts) {
             f.c_std = Some(std);
         }
     }
-    // ③ 链接目录
+    // ③ 链接目录 + **来源记录**（可信来源必须可审计）
+    let sources = cmake_cache_lib_sources(&build_dir);
     let mut extra: Vec<String> = Vec::new();
-    for d in cmake_cache_lib_dirs(&build_dir) {
-        let flag = format!("-L{d}");
+    for src in &sources {
+        let flag = format!("-L{}", src.dir);
         if !f.link_flags.iter().any(|x| x == &flag) {
             extra.push(flag);
+        }
+        if !f.link_prefix_sources.iter().any(|x| x.dir == src.dir) {
+            f.link_prefix_sources.push(src.clone());
         }
     }
     if !extra.is_empty() {
@@ -2252,6 +2293,60 @@ mod tests {
             "{:?}",
             f.link_flags
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（2026-11-29 第三轮复审）：`cxx` 缺省时靠源树判 C++，必须仍能填出标准；
+    /// 否则没有 `cxx` 字段的目标会静默回落 `DEFAULT_CXX_STD="c++17"`，POCO 那类
+    /// `#error "requires C++20"` 故障原样复发。
+    #[test]
+    fn derive_fills_std_when_cxx_unknown_but_tree_has_cpp() {
+        let dir = std::env::temp_dir().join(format!("ff-derive-unk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("a.cpp"), "int f(){return 0;}\n").unwrap();
+        std::fs::write(
+            dir.join("build/compile_commands.json"),
+            r#"[{"directory":"/x","file":"a.cpp","arguments":["clang++","-std=gnu++20","-c","a.cpp"]}]"#,
+        )
+        .unwrap();
+        let mut f = BuildFacts {
+            libs: vec![dir.join("libx.a")],
+            ..Default::default() // cxx=None, c_std=None
+        };
+        super::derive_facts_from_build_system(&dir, &mut f);
+        assert_eq!(f.c_std.as_deref(), Some("gnu++20"), "源树有 .cpp 时也要能填出标准");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `-L` 的来源要落账本（可信来源必须可审计）。
+    #[test]
+    fn derive_records_link_prefix_provenance() {
+        let dir = std::env::temp_dir().join(format!("ff-derive-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build/cmake-build")).unwrap();
+        let prefix = dir.join("prefix/lib");
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(prefix.join("libssl.so"), b"x").unwrap();
+        std::fs::write(
+            dir.join("build/cmake-build/CMakeCache.txt"),
+            format!(
+                "OPENSSL_SSL_LIBRARY:FILEPATH={}/libssl.so\n",
+                prefix.display()
+            ),
+        )
+        .unwrap();
+        let mut f = BuildFacts {
+            libs: vec![dir.join("libx.a")],
+            cxx: Some(true),
+            ..Default::default()
+        };
+        super::derive_facts_from_build_system(&dir, &mut f);
+        assert_eq!(f.link_prefix_sources.len(), 1, "{:?}", f.link_prefix_sources);
+        let src = &f.link_prefix_sources[0];
+        assert_eq!(src.key, "OPENSSL_SSL_LIBRARY");
+        assert!(src.file.ends_with("libssl.so"));
+        assert!(!src.file_sha256.is_empty(), "来源文件要带 sha256");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

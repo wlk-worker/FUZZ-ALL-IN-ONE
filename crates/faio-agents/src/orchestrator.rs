@@ -2499,8 +2499,7 @@ type SmokeAnchor = (std::path::PathBuf, String);
 ///
 /// 只收**强文本符号**（`T`/`t`），并排除 libstdc++/运行时会自带解析的弱模板与 thunk。
 /// 为什么排除（2026-11-29 第二轮复审）：`_ZNSt*` 这类弱模板实例由 C++ 驱动自带的
-/// libstdc++ 解析，**即使归档是空/过期的，链接也能过**——烟测会变成假阳。数据符号
-/// （`D`/`R`/`B`）链接期不查类型也能"过"，但证明不了代码成员可达，同样不要。
+/// libstdc++ 解析，**即使归档是空/过期的，链接也能过**——烟测会变成假阳。
 fn is_smoke_anchor_sym(ty: &str, name: &str) -> bool {
     if !(ty == "T" || ty == "t") || name.is_empty() {
         return false;
@@ -2523,18 +2522,30 @@ fn parse_nm_line(line: &str) -> Option<(String, String)> {
     Some((ty.to_string(), name.to_string()))
 }
 
-/// 烟测 TU：**C++ TU**（这样 `-std` 与目标公开头都能被真编译），对每个锚点强制引用。
-fn smoke_tu_source(anchors: &[SmokeAnchor], header: Option<&str>) -> String {
-    let mut s = String::from("#include <cstddef>\n");
+/// 烟测 TU：语言由目标决定（C++ 目标 `.cpp` + `extern "C"`；C 目标 `.c` + 纯 `extern`）。
+///
+/// **不能无条件用 C++ TU**（2026-11-29 第三轮复审 P0）：纯 C 目标 `facts.c_std="c11"`
+/// 时 `clang++ -std=c11 smoke.cpp` 直接 `invalid argument '-std=c11' not allowed with
+/// 'C++'` → 判 build_defect → 白拉一次 Builder。
+fn smoke_tu_source(anchors: &[SmokeAnchor], header: Option<&str>, is_cxx: bool) -> String {
+    let mut s = if is_cxx {
+        String::from("#include <cstddef>\n")
+    } else {
+        String::from("#include <stddef.h>\n")
+    };
     if let Some(h) = header {
         s.push_str(&format!("#include \"{h}\"\n"));
     }
     for (i, (_, sym)) in anchors.iter().enumerate() {
-        s.push_str(&format!(
-            "extern \"C\" void ff_smoke_{i}(void) __asm__(\"{sym}\");\n"
-        ));
+        if is_cxx {
+            s.push_str(&format!(
+                "extern \"C\" void ff_smoke_{i}(void) __asm__(\"{sym}\");\n"
+            ));
+        } else {
+            s.push_str(&format!("extern void ff_smoke_{i}(void) __asm__(\"{sym}\");\n"));
+        }
     }
-    s.push_str("int main() {\n");
+    s.push_str("int main(void) {\n");
     for i in 0..anchors.len() {
         s.push_str(&format!("  ff_smoke_{i}();\n"));
     }
@@ -2554,7 +2565,7 @@ fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
             .map(|ext| matches!(ext, "h" | "hpp" | "hh" | "hxx"))
             .unwrap_or(false)
     };
-    let mut one = |dir: &std::path::Path, prefix: &str| -> Option<String> {
+    let one = |dir: &std::path::Path, prefix: &str| -> Option<String> {
         let rd = std::fs::read_dir(dir).ok()?;
         let mut names: Vec<String> = rd
             .flatten()
@@ -2563,8 +2574,7 @@ fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
                 if !p.is_file() || !is_hdr(&p) {
                     return None;
                 }
-                p.file_name()
-                    .map(|n| format!("{prefix}{}", n.to_string_lossy()))
+                p.file_name().map(|n| format!("{prefix}{}", n.to_string_lossy()))
             })
             .collect();
         names.sort();
@@ -2574,15 +2584,10 @@ fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
         if let Some(h) = one(inc, "") {
             return Some(h);
         }
-        // 一层子目录（`include/Poco/*.h`、`include/foo/*.h`）
         let Ok(rd) = std::fs::read_dir(inc) else {
             continue;
         };
-        let mut subs: Vec<std::path::PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut subs: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         subs.sort();
         for sub in subs.into_iter().take(8) {
             let Some(name) = sub.file_name().and_then(|n| n.to_str()) else {
@@ -2596,29 +2601,27 @@ fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
     None
 }
 
-/// 烟测的链接命令：**必须与真实 harness 同源**（`facts.link_args()`），否则会假报缺陷。
+/// 烟测的编译+链接命令：与真实 harness **同一渲染路径**（`compile_args()` + `link_args()`）。
 ///
-/// 2026-11-29 第二轮复审：旧实现手拼 `libs + link_flags`，漏掉 `complete_link_flags()`
-/// 自动补的 `-lz -ldl -lpthread -lm -lstdc++` 与 rpath，于是"真实 harness 能过、
-/// 烟测报 undefined reference to deflate"，白拉一次 Builder。
+/// 2026-11-29 复审两轮都指出过"手拼参数"的坑：漏 `complete_link_flags()` 会报
+/// `undefined reference to deflate`；手写 `-Dk=v` 在 value 为空时会变成 `-Dk=`，
+/// 而真实渲染是裸 `-Dk`（`#if X` 语义完全不同）→ 两者都会把烟测变成假阳。
 fn smoke_link_command(
     facts: &faio_core::BuildFacts,
     compiler: &std::path::Path,
     tu: &std::path::Path,
     bin: &std::path::Path,
+    is_cxx: bool,
 ) -> String {
     let q = |p: &std::path::Path| crate::lang::c::build_heal::sh_quote(&p.display().to_string());
     let mut cmd = format!("{} -fsanitize=address -O1", q(compiler));
-    if let Some(std) = facts.c_std.as_deref() {
-        cmd.push_str(&format!(" -std={std}"));
-    }
-    // `defines` 是 `(name, value)` 对，与 `clang_command` 同一渲染方式
-    for (k, v) in &facts.defines {
-        cmd.push_str(&format!(" -D{k}={v}"));
-    }
-    for inc in &facts.include_dirs {
-        cmd.push_str(" -I");
-        cmd.push_str(&q(inc));
+    for a in facts.compile_args() {
+        // C TU 不能带 C++ 标准（`-std=c++20` 会直接报 invalid argument）
+        if !is_cxx && a.starts_with("-std=") && a.contains("++") {
+            continue;
+        }
+        cmd.push(' ');
+        cmd.push_str(&a);
     }
     cmd.push(' ');
     cmd.push_str(&q(tu));
@@ -2674,11 +2677,12 @@ async fn smoke_run(
     bin: &std::path::Path,
     anchors: &[SmokeAnchor],
     header: Option<&str>,
+    is_cxx: bool,
 ) -> Result<(), String> {
-    std::fs::write(tu, smoke_tu_source(anchors, header))
+    std::fs::write(tu, smoke_tu_source(anchors, header, is_cxx))
         .map_err(|e| format!("烟测：写 TU 失败：{e}"))?;
     let _ = std::fs::remove_file(bin);
-    let cmd = smoke_link_command(facts, compiler, tu, bin);
+    let cmd = smoke_link_command(facts, compiler, tu, bin, is_cxx);
     let out = runner
         .run(&crate::tool::ShellSpec {
             command: cmd,
@@ -2693,17 +2697,16 @@ async fn smoke_run(
     Err(out.stderr_raw().to_string())
 }
 
-/// facts 可用性烟测：用 facts 的 `include_dirs` / `c_std` / `defines` / `link_args()`
-/// **真编译 + 真链接**一个引用真实归档符号的 C++ TU。
+/// facts 可用性烟测：用 facts 的 `compile_args()` + `link_args()` **真编译 + 真链接**
+/// 一个引用真实归档符号的 TU。
 ///
 /// 为什么必须真链接（2026-11-29 POCO 首轮实测）：`/usr/bin/ld: cannot find -lssl`
 /// 只在**链接阶段**报；空 TU / `-fsyntax-only` 一条都拦不住。那次 4 路 harness
-/// 各调 15–19 次 `compile_and_check_harness`、合计 183 万 tokens 才发现
-/// "`facts.link_flags` 写的 `-lssl` 在本机没有 dev 包可解析"。
+/// 各调 15–19 次 `compile_and_check_harness`、合计 183 万 tokens 才发现。
 ///
-/// 三项事实各有失败面：`link_flags` → `cannot find -lNAME` / `undefined reference`
-/// （走 `link_args()`，与真实 harness 同源）；`c_std` → `invalid -std=` 或库里
-/// `#error "requires C++NN"`；`include_dirs` → `fatal error: 'xxx.h' file not found`。
+/// 三项事实各有失败面：`link_flags` → `cannot find -lNAME` / `undefined reference`；
+/// `c_std` → `invalid -std=` 或库里 `#error "requires C++NN"`；
+/// `include_dirs` → `fatal error: 'xxx.h' file not found`（**不 fallback**）。
 ///
 /// 只链接、不执行：验证"参数可用"，不验证"库能跑"。
 async fn smoke_facts_link(
@@ -2718,58 +2721,75 @@ async fn smoke_facts_link(
     if anchors.is_empty() {
         return Ok(()); // 没有可用锚点：不制造假阳
     }
-    let compiler = facts
-        .compiler
-        .as_ref()
-        .map(|p| crate::lang::c::tool::cxx_compiler(p))
-        .unwrap_or_else(|| std::path::PathBuf::from("clang++"));
+    // **语言跟着目标走**：纯 C 目标用 `.c` + C 驱动 + `-std=c11`；C++ 目标用 `.cpp`
+    let is_cxx = crate::lang::c::tool::target_is_cxx(src, &facts);
+    let compiler = if is_cxx {
+        facts
+            .compiler
+            .as_ref()
+            .map(|p| crate::lang::c::tool::cxx_compiler(p))
+            .unwrap_or_else(|| std::path::PathBuf::from("clang++"))
+    } else {
+        facts
+            .compiler
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("clang"))
+    };
     let dir = std::env::temp_dir().join(format!("ff-facts-smoke-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    let tu = dir.join("smoke.cpp");
+    let tu = dir.join(if is_cxx { "smoke.cpp" } else { "smoke.c" });
     let bin = dir.join("smoke.bin");
 
-    // ① 带目标公开头：这样 `c_std` / `include_dirs` 也进验证范围
+    // ① 带目标公开头：`c_std` / `include_dirs` 也进验证范围
     if let Some(h) = first_public_header(&facts) {
-        match smoke_run(
-            runner,
-            src,
-            &facts,
-            &compiler,
-            &tu,
-            &bin,
-            &anchors,
-            Some(&h),
-        )
-        .await
+        match smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, Some(&h), is_cxx).await
         {
             Ok(()) => {
+                let _ = std::fs::remove_file(src.join("state/smoke_header_skipped.json"));
                 let _ = std::fs::remove_dir_all(&dir);
                 return Ok(());
             }
             Err(raw) => {
-                // 头单独编不过有两种：库自己的 `#error`（真缺陷）vs 缺上下文（假阳）。
-                if raw.contains("#error") || raw.contains("requires C++") {
+                // 库自己的 `#error`（标准不符）与"头根本找不到"（include_dirs 不全）
+                // 都是**真缺陷**，不许 fallback —— 否则这两面永远不被验证。
+                let hard = raw.contains("#error")
+                    || raw.contains("requires C++")
+                    || raw.contains("file not found")
+                    || raw.contains("No such file");
+                if hard {
                     let _ = std::fs::remove_dir_all(&dir);
                     return Err(format!(
-                        "facts 可用性烟测失败：用 facts 的 include_dirs/c_std 编译目标公开头 `{h}` 时触发库自己的 `#error`。\
-                         说明 `facts.c_std` 与库要求的标准不一致（不是 harness 写法问题）。\n{}",
+                        "facts 可用性烟测失败：用 facts 的 include_dirs/c_std 编译目标公开头 `{h}` 失败\
+                         （`#error` = 标准不符；`file not found` = include_dirs 不全）。这不是 harness 写法问题。\n{}",
                         crate::lang::c::archive_gate::capped(&raw, 30, 10)
                     ));
                 }
+                // 其余（缺上下文宏/顺序）只降级，但要**留痕**，不能静默
+                let state = src.join("state");
+                let _ = std::fs::create_dir_all(&state);
+                let _ = std::fs::write(
+                    state.join("smoke_header_skipped.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "header": h,
+                        "reason": "头单独编译失败但不是 #error/file-not-found（缺上下文），已退回无头 TU",
+                        "stderr_head": crate::lang::c::archive_gate::capped(&raw, 8, 2),
+                    }))
+                    .unwrap_or_default(),
+                );
                 tracing::warn!(
                     header = %h,
-                    "烟测：目标公开头不能单独编译（缺上下文），退回无头 TU 只验 link_flags/c_std"
+                    "烟测：目标公开头不能单独编译（缺上下文），退回无头 TU 只验 link_flags/c_std（已记 state/smoke_header_skipped.json）"
                 );
             }
         }
     }
     // ② 无头版本：至少验证 `-std`、`link_args()` 与归档符号可解析
-    let res = smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, None)
+    let res = smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, None, is_cxx)
         .await
         .map_err(|raw| {
             let cls = crate::lang::c::archive_gate::classify_link_failure(&raw);
             format!(
-                "facts 可用性烟测失败：用 facts 的 include_dirs/c_std/link_args() 真编译+真链接一个引用归档符号的 TU 不通过。\
+                "facts 可用性烟测失败：用 facts 的 compile_args()/link_args() 真编译+真链接一个引用归档符号的 TU 不通过。\
                  说明 `facts.json` 的三项与本机构建系统不一致（不是 harness 写法问题）。\n{}\n\n--- 输出（已裁，完整见 build 日志） ---\n{}",
                 cls.headline(),
                 crate::lang::c::archive_gate::capped(&raw, 30, 10)
@@ -6369,7 +6389,8 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                             .map(|b| crate::gate::sha256_hex(&b))
                             .unwrap_or_default()
                     };
-                    format!("{} {}", sha(&script), sha(&facts))
+                    let defects_sha = crate::gate::sha256_hex(defects.join("\n").as_bytes());
+                    format!("{} {} {}", sha(&script), sha(&facts), defects_sha)
                 };
                 if marker.is_file() {
                     let prev = std::fs::read_to_string(&marker).unwrap_or_default();
@@ -15351,10 +15372,73 @@ mod tests {
             std::path::PathBuf::from("/x/liba.a"),
             "_ZN4Poco3URI3URIEPKc".to_string(),
         )];
-        let tu = super::smoke_tu_source(&anchors, Some("URI.h"));
+        let tu = super::smoke_tu_source(&anchors, Some("URI.h"), true);
         assert!(tu.contains("#include \"URI.h\""), "{tu}");
         assert!(tu.contains("__asm__(\"_ZN4Poco3URI3URIEPKc\")"), "{tu}");
         assert!(tu.contains("ff_smoke_0();"), "{tu}");
+    }
+
+    /// 回归（2026-11-29 第三轮复审 P0）：**纯 C 目标**的烟测必须是 C TU + C 驱动，
+    /// 且不许带 C++ 标准（否则 `clang++ -std=c11 smoke.cpp` → `invalid argument` →
+    /// 所有纯 C 目标下一轮直接 `build_defect`）。
+    #[test]
+    fn smoke_command_for_pure_c_target_has_no_cxx_std() {
+        let anchors = vec![(
+            std::path::PathBuf::from("/x/liba.a"),
+            "some_c_fn".to_string(),
+        )];
+        let tu = super::smoke_tu_source(&anchors, None, false);
+        assert!(tu.contains("#include <stddef.h>"), "{tu}");
+        assert!(!tu.contains("extern \"C\""), "{tu}");
+
+        let facts = faio_core::BuildFacts {
+            libs: vec![std::path::PathBuf::from("/x/liba.a")],
+            c_std: Some("c++20".to_string()), // 故意给个 C++ 标准
+            cxx: Some(false),
+            ..Default::default()
+        };
+        let cmd = super::smoke_link_command(
+            &facts,
+            std::path::Path::new("/usr/bin/clang"),
+            std::path::Path::new("/t/smoke.c"),
+            std::path::Path::new("/t/a.out"),
+            false,
+        );
+        assert!(!cmd.contains("-std=c++20"), "C TU 不许带 C++ 标准：{cmd}");
+
+        // C 标准要原样带上
+        let mut f2 = facts.clone();
+        f2.c_std = Some("c11".to_string());
+        let cmd2 = super::smoke_link_command(
+            &f2,
+            std::path::Path::new("/usr/bin/clang"),
+            std::path::Path::new("/t/smoke.c"),
+            std::path::Path::new("/t/a.out"),
+            false,
+        );
+        assert!(cmd2.contains("-std=c11"), "{cmd2}");
+    }
+
+    /// 空 value 的 define 必须渲染成裸 `-DNAME`（与 `compile_args()` 一致），
+    /// 否则 `#if X` 语义会从"真"变成语法错，烟测假报缺陷。
+    #[test]
+    fn smoke_command_renders_empty_define_like_compile_args() {
+        let facts = faio_core::BuildFacts {
+            libs: vec![std::path::PathBuf::from("/x/liba.a")],
+            defines: vec![("ZLIB_SUPPORT".to_string(), String::new())],
+            c_std: Some("c++20".to_string()),
+            cxx: Some(true),
+            ..Default::default()
+        };
+        let cmd = super::smoke_link_command(
+            &facts,
+            std::path::Path::new("/usr/bin/clang++"),
+            std::path::Path::new("/t/smoke.cpp"),
+            std::path::Path::new("/t/a.out"),
+            true,
+        );
+        assert!(cmd.contains("-DZLIB_SUPPORT"), "{cmd}");
+        assert!(!cmd.contains("-DZLIB_SUPPORT="), "{cmd}");
     }
 
     /// 烟测命令必须走 `facts.link_args()`（与真实 harness 同源），否则会假报缺陷。
@@ -15371,6 +15455,7 @@ mod tests {
             std::path::Path::new("/usr/bin/clang++"),
             std::path::Path::new("/t/smoke.cpp"),
             std::path::Path::new("/t/a.out"),
+            true,
         );
         assert!(cmd.contains("/x/liba.a"), "{cmd}");
         assert!(cmd.contains("-lz"), "{cmd}");

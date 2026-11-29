@@ -39,6 +39,27 @@ pub struct BuildFacts {
     pub compiler: Option<PathBuf>,
     /// 构建输入的指纹：源码树 + 构建脚本。用来判「这份事实是否还新鲜」。
     pub manifest_sha256: String,
+    /// `-L` 前缀的**来源**（2026-11-29 第二轮复审：可信来源必须可审计）。
+    ///
+    /// 由 `derive_facts_from_build_system` 从 `CMakeCache.txt` 填入：
+    /// 哪个变量（`OPENSSL_SSL_LIBRARY`）、哪个文件（含 sha256）导出了这个目录。
+    /// 投毒（Builder 改 cache 指向自己的目录）事后必须可见，否则证据链在这一环是断的。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_prefix_sources: Vec<LinkPrefixSource>,
+}
+
+/// `-L` 目录的来源记录（见 `BuildFacts::link_prefix_sources`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkPrefixSource {
+    /// 被加到 `-L` 的目录。
+    pub dir: String,
+    /// 触发它的 CMakeCache 变量名（如 `OPENSSL_SSL_LIBRARY`）。
+    pub key: String,
+    /// 该变量指向的文件（通常是 `libfoo.so`）。
+    pub file: String,
+    /// 该文件的 sha256（空串 = 读不到）。
+    #[serde(default)]
+    pub file_sha256: String,
 }
 
 impl BuildFacts {
@@ -354,6 +375,7 @@ mod tests {
             link_flags: vec!["-lz".into(), "-lm".into()],
             compiler: Some(PathBuf::from("/usr/bin/clang")),
             manifest_sha256: "abc".into(),
+            ..Default::default()
         }
     }
 
