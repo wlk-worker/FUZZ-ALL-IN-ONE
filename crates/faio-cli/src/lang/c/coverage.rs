@@ -1270,8 +1270,30 @@ fn render_cov_script(
     } else {
         ""
     };
+    // **harness TU 也必须带语言标准**（2026-11-30 POCO 实测）：库的 TU 从
+    // `compile_commands.json` 拿到 `-std=gnu++20`，但 harness 这条命令是这里手拼的，
+    // 之前**没带 `-std`** → POCO 的 `Config.h` 直接 `#error "requires C++20"`
+    // → 每个槽位的插桩构建都失败 → 整轮 coverage 记 null（degraded）→ 无 guidance
+    // → 下一轮只能按占位方向派活。与 `clang_command` 同口径：C++ 目标用 facts 里的
+    // C++ 标准，缺失或不是 C++ 标准时回落 `DEFAULT_CXX_STD`；C 目标透传 C 标准。
+    let std_facts = faio_agents::lang::c::tool::facts_from_dir(src, None);
+    let std_arg = if tu_ext == "cpp" {
+        let std = std_facts
+            .c_std
+            .as_deref()
+            .filter(|s| s.contains("++"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| faio_agents::lang::c::tool::DEFAULT_CXX_STD.to_string());
+        format!("-std={std}")
+    } else {
+        std_facts
+            .c_std
+            .as_deref()
+            .map(|s| format!("-std={s}"))
+            .unwrap_or_default()
+    };
     s.push_str(&format!(
-        "'{}' {flags} {san_compile} {inc} {oracle_arg} {body_define} -c -x {xlang} '{}/harness_{id}.{tu_ext}' -x none -o '{}'\n",
+        "'{}' {flags} {san_compile} {inc} {oracle_arg} {body_define} {std_arg} -c -x {xlang} '{}/harness_{id}.{tu_ext}' -x none -o '{}'\n",
         compiler.display(),
         src.join("build").display(),
         harness_obj.display(),
