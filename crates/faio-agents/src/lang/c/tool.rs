@@ -864,7 +864,15 @@ async fn probe_depth(
     };
     let o = runner.run(&spec).await.ok()?;
     let funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
-    Some(crate::lang::c::depth::assess(&funcs, harness_body))
+    // CONTRACT 里点名的 DRIVE 就是"锚点"：它必须真的被执行到。
+    let drive = crate::contract::validate_contract_block(harness_body)
+        .ok()
+        .and_then(|c| c.drive.map(|(name, _)| name));
+    Some(crate::lang::c::depth::assess_with_drive(
+        &funcs,
+        harness_body,
+        drive.as_deref(),
+    ))
 }
 
 /// H1 门禁开关：默认开；`FAIO_TARGET_LINK_FLOOR=0`（或 off/false/no）关闭。

@@ -116,11 +116,51 @@ fn split_first_token(s: &str) -> (&str, &str) {
     }
 }
 
+/// 由覆盖记录推出深度结论（含 **DRIVE 锚点** 判定）。
+///
+/// `drive` = CONTRACT 里点名的那一个"第一处把 data/size 交给库"的函数名。
+/// 它必须**真的被执行到**，否则说明 harness 写的调用根本没进库 —— 这是"锚点覆盖"
+/// 的通用形式：不依赖任何具体库名，也不用人手维护符号表。
+pub fn assess(functions: &[FuncCov], harness_text: &str) -> DepthReport {
+    assess_with_drive(functions, harness_text, None)
+}
+
+/// 带 DRIVE 锚点的版本。
+pub fn assess_with_drive(
+    functions: &[FuncCov],
+    harness_text: &str,
+    drive: Option<&str>,
+) -> DepthReport {
+    let mut base = assess_baseline(functions, harness_text);
+    let Some(drive) = drive.filter(|d| !d.is_empty()) else {
+        return base;
+    };
+    let Some(f) = functions.iter().find(|f| f.bare_name() == drive) else {
+        base.shallow = true;
+        base.reason = format!("drive_anchor_missing: 覆盖数据里没有 `{drive}` 这个函数");
+        return base;
+    };
+    if f.hits == 0 {
+        base.shallow = true;
+        base.reason = format!("drive_anchor_not_hit: `{drive}` 一次都没执行到");
+        return base;
+    }
+    if f.total > 0 && f.covered * 10 < f.total * 3 {
+        base.shallow = true;
+        base.reason = format!(
+            "drive_coverage_low: `{drive}` 只覆盖 {}/{} 条边（<30%），说明映射打在入口表层",
+            f.covered, f.total
+        );
+        return base;
+    }
+    base
+}
+
 /// 由覆盖记录推出深度结论。
 ///
 /// `harness_text` 用来区分"库函数"与"harness 自己写的辅助函数"：harness 里出现过的
 /// 裸名不计入 `state_steps`（否则一个 `piece()` 辅助函数就能把深度刷上去）。
-pub fn assess(functions: &[FuncCov], harness_text: &str) -> DepthReport {
+fn assess_baseline(functions: &[FuncCov], harness_text: &str) -> DepthReport {
     let hit: Vec<&FuncCov> = functions.iter().filter(|f| f.hits > 0).collect();
     let lib_hit = hit
         .iter()
@@ -206,6 +246,38 @@ COVERED_FUNC: hits: 5 edges: 2/9 httplib::detail::BodyReader::read()  /b/h.cc:2
         assert_eq!(r.state_steps, 2);
         assert!(!r.shallow, "{r:?}");
         assert_eq!(r.entry, "read_headers");
+    }
+
+    #[test]
+    fn drive_anchor_must_be_hit() {
+        let text = "\
+COVERED_FUNC: hits: 9 edges: 2/10 httplib::detail::read_headers(Stream&)  /b/h.cc:1
+";
+        let f = parse_print_coverage(text);
+        // DRIVE 指向的函数根本不在覆盖数据里 → 浅
+        let r = assess_with_drive(&f, "void harness(...){}", Some("parse_url"));
+        assert!(r.shallow);
+        assert!(r.reason.contains("drive_anchor_missing"), "{}", r.reason);
+        // DRIVE 命中但边覆盖 <30% → 浅
+        let r = assess_with_drive(&f, "void harness(...){}", Some("read_headers"));
+        assert!(r.shallow);
+        assert!(r.reason.contains("drive_coverage_low"), "{}", r.reason);
+        // 没有 DRIVE 声明时退回基线判定（只有 1 个库函数 → 仍判浅，但原因不同）
+        let r = assess_with_drive(&f, "void harness(...){}", None);
+        assert!(r.shallow);
+        assert!(r.reason.contains("only_1_lib_function"), "{}", r.reason);
+    }
+
+    #[test]
+    fn drive_anchor_passes_when_well_covered() {
+        let text = "\
+COVERED_FUNC: hits: 50 edges: 8/10 httplib::detail::parse_url(char const*)  /b/h.cc:1
+COVERED_FUNC: hits: 7 edges: 4/9 httplib::detail::read_headers(Stream&)  /b/h.cc:2
+";
+        let f = parse_print_coverage(text);
+        let r = assess_with_drive(&f, "void harness(...){}", Some("parse_url"));
+        assert!(!r.shallow, "{r:?}");
+        assert_eq!(r.state_steps, 2);
     }
 
     #[test]
