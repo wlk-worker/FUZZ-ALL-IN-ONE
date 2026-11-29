@@ -789,24 +789,31 @@ impl Tool for CompileCHarnessTool {
 
         // **深度探针**：编译通过 ≠ 打到东西。这里把"浅"变成可验收的数字。
         let depth = probe_depth(&self.sb, &self.runner, &binary_path, &body).await;
+        let stem = binary_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let state = self.sb.out_root().join("state");
+        let _ = std::fs::create_dir_all(&state);
+        // 台账必须绑定**这一个二进制**：gate 只按 harness id 读文件，不校验就会把
+        // 上一版 body 的结论套在新二进制上（2026-11-29 专家复核 notes #7）。
+        let bin_sha = crate::gate::sha256_hex(&std::fs::read(&binary_path).unwrap_or_default());
         let depth_line = match &depth {
-            Some(d) => {
-                let stem = binary_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let state = self.sb.out_root().join("state");
-                let _ = std::fs::create_dir_all(&state);
+            ProbeOutcome::Judged(d, corpus) => {
                 let _ = std::fs::write(
                     state.join(format!("depth_{stem}.json")),
                     serde_json::to_vec_pretty(&serde_json::json!({
-                        "harness": stem,
+                        "harness": stem.clone(),
+                        "status": "ok",
+                        "binary_sha256": bin_sha,
+                        "corpus": corpus,
                         "lib_functions_hit": d.lib_functions_hit,
                         "state_steps": d.state_steps,
+                        "target_functions_present": d.target_functions_present,
                         "entry": d.entry,
                         "uncovered": d.uncovered,
                         "shallow": d.shallow,
-                        // gate 只对 blocking 结论下手（没有目标函数命中 / 锚点没执行）
+                        // gate 只对 blocking 结论下手（连函数都没进 / 锚点存在但没执行）
                         "blocking": d.blocking(),
                         "reason": d.reason,
                     }))
@@ -829,6 +836,8 @@ impl Tool for CompileCHarnessTool {
                 }
                 let head = if d.blocking() {
                     "\n深度阻断（该 harness 没有驱动目标代码）"
+                } else if *corpus == "synthetic" {
+                    "\n深度探针（合成语料，仅参考、不作为准入判据）"
                 } else {
                     "\n深度探针"
                 };
@@ -840,7 +849,26 @@ impl Tool for CompileCHarnessTool {
                     d.reason
                 )
             }
-            None => "\n深度探针：本轮没有给出结论（seeds/ 无语料或探针无输出，见日志）".to_string(),
+            ProbeOutcome::Failed(status) => {
+                // **失败必须留痕**：不写台账 = gate 读不到 = 静默放行，
+                // 而"探针失败"恰恰最容易发生在跑不起来的二进制上（2026-11-29 专家复核 F2）。
+                let _ = std::fs::write(
+                    state.join(format!("depth_{stem}.json")),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "harness": stem.clone(),
+                        "status": "probe_failed",
+                        "binary_sha256": bin_sha,
+                        "exit": status,
+                        "blocking": false,
+                        "reason": format!(
+                            "probe_failed: 探针 3 次都没有覆盖输出（exit {status}），本轮不判深度"
+                        ),
+                    }))
+                    .unwrap_or_default(),
+                );
+                "\n深度探针：探针无输出（启动期崩溃或不支持 -print_coverage），本轮不判深度（已记 probe_failed 台账）"
+                    .to_string()
+            }
         };
         Ok(format!(
             "编译成功：{}\n{}{}",
@@ -866,11 +894,13 @@ impl Tool for CompileCHarnessTool {
 fn probe_corpus(sb: &FileSandbox) -> Vec<std::path::PathBuf> {
     /// 最多取多少个文件：探针是同步等待，宁可少而真。
     const MAX_FILES: usize = 32;
-    /// 单个文件上限。1MB 的 corpus 会把 libFuzzer 的 `lim` 抬到 1MB，
-    /// 吞吐从 10211 exec/s 掉到 215 exec/s（实测）。
-    const MAX_FILE_BYTES: u64 = 64 * 1024;
+    /// 单个文件上限必须与 campaign 真正喂的语料同口径（`orchestrator.rs` 的
+    /// `SEED_MAX_BYTES = 4096`）。用 64KB 有两个坏处：①测的不是 campaign 的语料；
+    /// ②把大种子全带进来——实测 `fuzz_0003` 带 58160B/33653B 那批时启动期段错误
+    /// 1/8，只带 ≤4096B 的 0/5（2026-11-29 专家复核 notes #1）。
+    const MAX_FILE_BYTES: u64 = 4096;
     /// 语料总量上限。
-    const MAX_TOTAL_BYTES: u64 = 1_500_000;
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024;
     let dir = sb.out_root().join("seeds");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -881,7 +911,8 @@ fn probe_corpus(sb: &FileSandbox) -> Vec<std::path::PathBuf> {
         let Ok(meta) = std::fs::metadata(&p) else {
             continue;
         };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        // 0 字节**是**合法语料（campaign 里就有空输入，契约 G2 的 size==0 路径要靠它）。
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
             continue;
         }
         let name = p
@@ -922,54 +953,91 @@ fn stage_corpus(tag: &str, files: &[std::path::PathBuf]) -> Option<std::path::Pa
     Some(dir)
 }
 
+/// 探针结论。
+pub(crate) enum ProbeOutcome {
+    /// 有结论。第二项是语料来源：`"seeds"`（本轮真实语料）或 `"synthetic"`（兜底合成输入）。
+    /// 合成语料下的"浅"不能当判据（G1 合规的 harness 在合成输入上本来就浅），强制不阻断。
+    Judged(crate::lang::c::depth::DepthReport, &'static str),
+    /// 探针本身失败（重试用尽仍无覆盖输出）：没有结论，但要留痕。
+    Failed(i32),
+}
+
+/// 合成兜底语料（空输入 + 0..=255）。
+///
+/// 为什么不直接 `None`：`seeds/` 是 agent 可写的，删掉它就等于"免检"
+/// （2026-11-29 专家复核 F1）。兜底判出来的结论只作 advisory。
+fn synthetic_corpus(tag: &str) -> Option<std::path::PathBuf> {
+    let dir = stage_corpus(tag, &[])?;
+    std::fs::write(dir.join("s000"), b"").ok()?;
+    let ramp: Vec<u8> = (0..=255u8).collect();
+    std::fs::write(dir.join("s001"), &ramp).ok()?;
+    Some(dir)
+}
+
 async fn probe_depth(
     sb: &FileSandbox,
     runner: &Arc<dyn CommandRunner>,
     binary: &std::path::Path,
     harness_body: &str,
-) -> Option<crate::lang::c::depth::DepthReport> {
+) -> ProbeOutcome {
     let files = probe_corpus(sb);
-    if files.is_empty() {
-        tracing::info!(
-            binary = %binary.display(),
-            "深度探针：本轮没有可用语料（seeds/ 为空），不判深度"
-        );
-        return None;
-    }
-    let dir = stage_corpus("depth", &files)?;
-    // `-runs=0` = 把语料**原样回放一遍**、不做变异（实测 398 个 corpus 文件 300s 内跑完）。
-    let spec = crate::tool::ShellSpec {
-        command: format!(
-            "{} -runs=0 -print_coverage=1 {} 2>&1",
-            crate::lang::c::build_heal::sh_quote(&binary.display().to_string()),
-            crate::lang::c::build_heal::sh_quote(&dir.display().to_string())
-        ),
-        cwd: sb.src_root().to_path_buf(),
-        timeout: std::time::Duration::from_secs(300),
+    let (dir, corpus_kind) = if files.is_empty() {
+        tracing::info!(binary = %binary.display(), "深度探针：seeds/ 为空，改用合成语料（只作 advisory）");
+        match synthetic_corpus("depth") {
+            Some(d) => (d, "synthetic"),
+            None => return ProbeOutcome::Failed(-1),
+        }
+    } else {
+        match stage_corpus("depth", &files) {
+            Some(d) => (d, "seeds"),
+            None => return ProbeOutcome::Failed(-1),
+        }
     };
-    let o = runner.run(&spec).await.ok()?;
-    let _ = std::fs::remove_dir_all(&dir);
-    let funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
-    // **探针本身失败 ≠ harness 浅**（2026-11-29 实测）：fuzz_0003 在极小输入上直接
-    // 段错误，`-print_coverage=1` 一行都没输出，于是被误判成 "no_function_hit: 浅"。
-    // 覆盖数据一条都没解析出来时返回 None —— 宁可不给结论，也不给错结论。
-    if funcs.is_empty() {
+    // ASan 影子内存与高熵 ASLR 冲突会让 fuzz 二进制**随机**启动即 SIGSEGV（零输出）。
+    // 关 ASLR 与 smoke 同源；再重试两次兜住偶发。三次都空 = 探针不可用 → 留痕，不静默。
+    let mut last_status = -1;
+    let mut funcs = Vec::new();
+    for attempt in 0..3u32 {
+        let spec = crate::tool::ShellSpec {
+            // `-runs=0` = 把语料**原样回放一遍**、不做变异。
+            command: format!(
+                "{}{} -runs=0 -print_coverage=1 {} 2>&1",
+                crate::gate::aslr_off_prefix(),
+                crate::lang::c::build_heal::sh_quote(&binary.display().to_string()),
+                crate::lang::c::build_heal::sh_quote(&dir.display().to_string())
+            ),
+            cwd: sb.src_root().to_path_buf(),
+            timeout: std::time::Duration::from_secs(60),
+        };
+        let Ok(o) = runner.run(&spec).await else {
+            continue;
+        };
+        last_status = o.status;
+        funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
+        if !funcs.is_empty() {
+            break;
+        }
         tracing::warn!(
             binary = %binary.display(),
+            attempt,
             status = o.status,
-            "深度探针无输出（进程可能崩溃或该二进制不支持 -print_coverage），本次不判深度"
+            "深度探针无覆盖输出，重试"
         );
-        return None;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if funcs.is_empty() {
+        return ProbeOutcome::Failed(last_status);
     }
     // CONTRACT 里点名的 DRIVE 就是"锚点"：它必须真的被执行到。
     let drive = crate::contract::validate_contract_block(harness_body)
         .ok()
         .and_then(|c| c.drive.map(|(name, _)| name));
-    Some(crate::lang::c::depth::assess_with_drive(
-        &funcs,
-        harness_body,
-        drive.as_deref(),
-    ))
+    let mut report = crate::lang::c::depth::assess_with_drive(&funcs, harness_body, drive.as_deref());
+    if corpus_kind == "synthetic" {
+        // 合成输入上的"浅"是判据自带的，不是 harness 的问题
+        report.blocking = false;
+    }
+    ProbeOutcome::Judged(report, corpus_kind)
 }
 
 /// harness 源码路径（`<out>/harnesses/harness_<id>.{c,cpp}`，两种扩展名都收）。
@@ -1107,17 +1175,28 @@ impl Tool for RunCHarnessTool {
         let o = self.runner.run(&spec).await.map_err(|e| ToolError::new(e))?;
         let _ = std::fs::remove_dir_all(&corpus);
         let text = o.render();
-        let executed = text.contains("stat::number_of_executed_units") || text.contains("Done ");
-        if o.status != 0 && !executed {
+        let stats = text.contains("stat::number_of_executed_units") || text.contains("Done ");
+        // **崩溃是发现，不是失败**：任务书硬约束 1 明写"崩了不算失败、不要为凑 exit=0
+        // 去改 harness"（实测把一轮烧成 26 次编译 0 产出）。这里必须把崩溃认成成功执行，
+        // 否则模型为了拿到自检回执会去消崩（2026-11-29 专家复核 notes #3）。
+        let crashed = text.contains("ERROR: AddressSanitizer")
+            || text.contains("==ERROR: libFuzzer")
+            || text.contains("deadly signal")
+            || text.contains("SUMMARY: ")
+            || text.contains("ERROR: libFuzzer");
+        if !stats && !crashed {
+            // 既没执行统计、也没有崩溃证据：工具没真的跑起来（`cp /bin/true` 那种）。
             return Err(ToolError::new(format!(
-                "运行失败（exit {}）：\n{}",
-                o.status, text
+                "自检未完成：既没有 libFuzzer 执行统计、也没有崩溃证据（exit {}）。这次不算验证。\n{text}",
+                o.status
             )));
         }
-        let head = if text.contains("Done ") {
+        let head = if crashed {
+            "自检完成：触发了崩溃（这属于发现——按硬约束 1，把 exit 码与崩溃原文原样写进 reason，不要为凑 exit=0 去改 harness）"
+        } else if o.status == 0 {
             "自检通过：二进制真实执行完成"
         } else {
-            "自检未完成：没看到 libFuzzer 的执行统计，这次不算验证"
+            "自检完成：进程非 0 退出，但没有可识别的崩溃证据（按原样写进 reason）"
         };
         Ok(format!("{head}（runs={runs}）\n{text}"))
     }
@@ -2268,6 +2347,48 @@ mod tests {
         assert!(seen[0].contains("-runs=2"), "{}", seen[0]);
         // 必须喂一个真实的输入目录（不是空跑）
         assert!(seen[0].contains("/ff-selfcheck-"), "{}", seen[0]);
+    }
+
+    /// 回归（2026-11-29 专家复核 notes #3）：崩溃是**发现**，不能因为 exit!=0 就判
+    /// "没跑过"——否则模型为了拿回执会去消崩，正是任务书禁止的那条路。
+    #[tokio::test]
+    async fn run_harness_treats_crash_as_success() {
+        let f = Fixture::new("runhc");
+        f.write_body("0001", BODY);
+        std::fs::write(f.sb.src_root().join("build/fuzz_0001"), b"ELF").unwrap();
+        let reply = ShellOutput {
+            status: 1,
+            stdout: "==12345==ERROR: AddressSanitizer: heap-buffer-overflow\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n== ERROR: libFuzzer: deadly signal\n".into(),
+            ..Default::default()
+        };
+        let runner = Arc::new(ScriptedRunner::new(vec![reply]));
+        let tool = RunCHarnessTool::new(f.sb.clone(), runner);
+        let out = tool
+            .invoke(&json!({"harness_id": "0001"}))
+            .await
+            .expect("崩溃必须当成功执行");
+        assert!(out.contains("触发了崩溃"), "{out}");
+    }
+
+    /// 既没有执行统计、也没有崩溃证据（`cp /bin/true build/fuzz_0001` 那种）→ 必须报错，
+    /// 否则"跑过"的回执可以被一个什么都不干的替身骗到。
+    #[tokio::test]
+    async fn run_harness_rejects_silent_noop_binary() {
+        let f = Fixture::new("runhn");
+        f.write_body("0001", BODY);
+        std::fs::write(f.sb.src_root().join("build/fuzz_0001"), b"ELF").unwrap();
+        let reply = ShellOutput {
+            status: 0,
+            stdout: String::new(),
+            ..Default::default()
+        };
+        let runner = Arc::new(ScriptedRunner::new(vec![reply]));
+        let tool = RunCHarnessTool::new(f.sb.clone(), runner);
+        let err = tool
+            .invoke(&json!({"harness_id": "0001"}))
+            .await
+            .expect_err("无统计无崩溃必须算失败");
+        assert!(err.0.contains("自检未完成"), "{}", err.0);
     }
 
     fn ok() -> ShellOutput {

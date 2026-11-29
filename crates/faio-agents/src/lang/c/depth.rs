@@ -4,7 +4,7 @@
 //! 而 gate 只报 smoke 的**边数**。边数高不代表打到危险代码——实测四路 harness 里有三路
 //! 是"字符串拼装 → 调一个叶子纯函数"，边数 209/331/431，但整个传输/报文层 0 命中。
 //!
-//! 本模块不猜：它驱动**已编出来的二进制**跑一次 fixed-input，读 libFuzzer 自带的
+//! 本模块不猜：它驱动**已编出来的二进制**跑一遍语料，读 libFuzzer 自带的
 //! `-print_coverage=1` 输出（每个函数的 `hits` / `edges: 已覆盖/总数` / 未覆盖行），
 //! 由此得到三件可验收的事实：
 //!
@@ -16,8 +16,13 @@
 //! 3. `uncovered`：主入口函数里**没被执行到的行**，直接告诉下一轮该往哪挖。
 //!
 //! 判据阈值是"是否浅"（shallow），不是"是否通过"：深度不足不该拦 campaign，
-//! 但必须在台账里显性化，不许用 cov 增量冒充深度。**只有一类结论可以阻断**：
-//! harness 根本没把数据交给目标代码（[`is_blocking`]）。
+//! 但必须在台账里显性化，不许用 cov 增量冒充深度。
+//!
+//! **只有两类结论可以阻断**（[`DepthReport::blocking`]）：连 harness 自己都没进去
+//! （`no_function_hit`），和目标锚点函数**存在**但一次没执行（`drive_anchor_not_hit`）。
+//! `no_target_function_hit` / `drive_anchor_missing` 只在"覆盖表里确实有目标函数"时
+//! 才阻断——否则那是**内联**的特征（真 header-only 目标会把目标函数内联进 harness），
+//! 阻断它就等于误杀一个合法 harness（2026-11-29 专家复核 notes #4）。
 
 /// 单个函数的覆盖记录（一行 `COVERED_FUNC` / `UNCOVERED_FUNC`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +46,7 @@ pub enum LocationClass {
     Target,
     /// harness 自己的辅助函数（`harness_0001.cpp`）。
     Harness,
-    /// 系统/标准库头文件（`/usr/include`、`libstdc++` 的 `bits/`）。
+    /// 系统/标准库头文件（`/usr/include`、libstdc++ 的 `bits/`）。
     System,
 }
 
@@ -113,27 +118,30 @@ pub struct DepthReport {
     pub lib_functions_hit: usize,
     /// 其中目标自己的函数个数（库侧深度）。
     pub state_steps: usize,
+    /// 覆盖表里**出现过**的目标函数个数（含 `UNCOVERED_FUNC`，即一次没执行的）。
+    ///
+    /// 为 0 说明目标函数在表里根本不存在——典型原因是目标函数被**内联**进 harness。
+    /// 这时"没命中目标函数"不能当硬事实（内联不是 harness 的错），只能 advisory。
+    pub target_functions_present: usize,
     /// 主入口函数里未覆盖的行（已去重）。
     pub uncovered: Vec<String>,
     /// 主入口函数名：有 DRIVE 锚点就是锚点，否则取覆盖边数最多的目标函数。
     pub entry: String,
     /// 是否判"浅"。
     pub shallow: bool,
+    /// 是否**阻断**（见模块文档：只允许两类硬事实，另两类要"目标函数确实存在"作前提）。
+    pub blocking: bool,
     pub reason: String,
 }
 
 impl DepthReport {
-    /// 是否可以**阻断**：只有"数据压根没进目标代码"这一类结论才够格。
-    ///
-    /// 判"浅"不阻断 campaign（深度不足是过程指标），但"没有目标函数命中"和
-    /// "CONTRACT 点名的 DRIVE 锚点没执行"是硬事实：那一轮的 cov 增量全部来自 STL
-    /// 或 harness 自己的辅助函数。
+    /// 是否可以**阻断**准入。
     pub fn blocking(&self) -> bool {
-        is_blocking(&self.reason)
+        self.blocking
     }
 }
 
-/// 阻断级原因（与 [`DepthReport::blocking`] 同口径，供 gate 复用）。
+/// 阻断级原因前缀（与 [`DepthReport::blocking`] 同口径，供 gate 读旧台账时兜底）。
 pub fn is_blocking(reason: &str) -> bool {
     reason.starts_with("no_function_hit")
         || reason.starts_with("no_target_function_hit")
@@ -246,9 +254,12 @@ pub fn assess_with_drive(
     _harness_text: &str,
     drive: Option<&str>,
 ) -> DepthReport {
-    let drive = drive.filter(|d| !d.is_empty());
-    let mut base = assess_baseline(functions, drive);
-    let Some(drive) = drive else {
+    // CONTRACT 的 DRIVE 可能写成调用形态（`svr.process_request(...)`）。
+    // 不归一化就会拿整串去比裸名 → 恒不等 → `drive_anchor_missing` → 误隔离
+    // （2026-11-29 专家复核 notes F3）。
+    let drive_name = drive.and_then(normalize_drive);
+    let mut base = assess_baseline(functions, drive_name.as_deref());
+    let Some(drive) = drive_name else {
         return base;
     };
     // 锚点必须是**目标**函数：同名的 STL 函数（`size`/`clear`）不算命中。
@@ -259,15 +270,20 @@ pub fn assess_with_drive(
     let Some(f) = found else {
         base.shallow = true;
         base.reason = format!("drive_anchor_missing: 覆盖数据里没有 `{drive}` 这个目标函数");
+        // "缺失"可能是内联造成的（目标函数不再作为独立函数出现）：只有覆盖表里
+        // 确实存在别的目标函数时，才说明是 DRIVE 写错了 → 可以阻断。
+        base.blocking = base.target_functions_present > 0;
         return base;
     };
     if f.hits == 0 {
         base.shallow = true;
+        base.blocking = true;
         base.reason = format!("drive_anchor_not_hit: `{drive}` 一次都没执行到");
         return base;
     }
     if f.total > 0 && f.covered * 10 < f.total * 3 {
         base.shallow = true;
+        base.blocking = false;
         base.reason = format!(
             "drive_coverage_low: `{drive}` 只覆盖 {}/{} 条边（<30%），说明映射打在入口表层",
             f.covered, f.total
@@ -275,6 +291,30 @@ pub fn assess_with_drive(
         return base;
     }
     base
+}
+
+/// CONTRACT 里的 DRIVE → 裸函数名。
+///
+/// `svr.process_request(strm, req)` → `process_request`；
+/// `httplib::detail::parse` → `parse`；`&self->read(x)` → `read`。
+pub fn normalize_drive(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let head = s.split('(').next().unwrap_or(s);
+    let head = head.rsplit("->").next().unwrap_or(head);
+    let last = head.rsplit([':', '.']).next().unwrap_or(head).trim();
+    let last = last
+        .trim_start_matches(['&', '*', ' '])
+        .trim_end_matches(['&', '*', ' ']);
+    if last.is_empty()
+        || !last.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+        || last.as_bytes()[0].is_ascii_digit()
+    {
+        return None;
+    }
+    Some(last.to_string())
 }
 
 /// 由覆盖记录推出深度结论。
@@ -289,23 +329,39 @@ fn assess_baseline(functions: &[FuncCov], drive: Option<&str>) -> DepthReport {
         .copied()
         .filter(|f| f.location_class() == LocationClass::Target)
         .collect();
+    let target_present = functions
+        .iter()
+        .filter(|f| f.location_class() == LocationClass::Target)
+        .count();
     let state_steps = target.len();
     // 入口：DRIVE 锚点优先，否则取**覆盖边数最多**的目标函数。
-    // 旧实现取 `hits` 最大 → 实测 79 路并列，选中 `std::pair`，`uncovered` 永远是 STL 行（P1-4）。
+    // 旧实现取 `hits` 最大 → 实测 337 路并列，选中 `std::pair`，`uncovered` 永远是 STL 行（P1-4）。
     let entry_func = drive
         .and_then(|d| target.iter().copied().find(|f| f.bare_name() == d))
         .or_else(|| target.iter().copied().max_by(by_depth))
         .or_else(|| hit.iter().copied().max_by(by_depth));
     let entry = entry_func.map(|f| f.bare_name()).unwrap_or_default();
-    let mut uncovered: Vec<String> = entry_func.map(|f| f.uncovered.clone()).unwrap_or_default();
-    uncovered.dedup();
+    let mut uncovered: Vec<String> = Vec::new();
+    if let Some(f) = entry_func {
+        for line in &f.uncovered {
+            if !uncovered.iter().any(|x| x == line) {
+                uncovered.push(line.clone());
+            }
+        }
+    }
     let shallow = state_steps < 2;
+    let mut blocking = false;
     let reason = if hit.is_empty() {
+        blocking = true;
         "no_function_hit: 连一个函数都没进入（harness 可能直接 return）".to_string()
     } else if state_steps == 0 {
+        // 覆盖表里有目标函数才说明"目标代码是独立函数、本该被调用"；
+        // 一个都没有时多半是被内联了，阻断就是误杀（真 header-only 目标很常见）。
+        blocking = target_present > 0;
         format!(
-            "no_target_function_hit: 进入 {} 个函数，但没有一个是目标自己的代码（全是 STL/自身辅助）",
-            hit.len()
+            "no_target_function_hit: 进入 {} 个函数，但没有一个是目标自己的代码（全是 STL/自身辅助；覆盖表里目标函数 {} 个）",
+            hit.len(),
+            target_present
         )
     } else if shallow {
         format!("only_{state_steps}_target_function(s)_hit: 目标代码只进了 {state_steps} 个函数，属于叶子函数巡礼")
@@ -315,9 +371,11 @@ fn assess_baseline(functions: &[FuncCov], drive: Option<&str>) -> DepthReport {
     DepthReport {
         lib_functions_hit: hit.len(),
         state_steps,
+        target_functions_present: target_present,
         uncovered,
         entry,
         shallow,
+        blocking,
         reason,
     }
 }
@@ -368,7 +426,10 @@ COVERED_FUNC: hits: 4 edges: 2/6 std::unique_ptr<httplib::detail::SSEParser, std
 ";
         let f = parse_print_coverage(text);
         assert_eq!(f.len(), 2);
-        assert_eq!(f[0].name, "httplib::detail::SSEParser::parse(char const*, unsigned long)");
+        assert_eq!(
+            f[0].name,
+            "httplib::detail::SSEParser::parse(char const*, unsigned long)"
+        );
         assert_eq!(f[0].location, "/w/httplib.cc:98");
         // 名字里的 `> >` 有两个连续空格的变体：位置仍然必须切出来
         assert!(
@@ -406,19 +467,35 @@ COVERED_FUNC: hits: 2 edges: 1/4 piece(unsigned char const*, unsigned long) /b/o
         assert!(r.reason.contains("2_target_functions_hit"), "{}", r.reason);
     }
 
-    /// 只打到 STL 与自身辅助 → `no_target_function_hit`，这是阻断级结论。
+    /// 目标函数全被内联（覆盖表里一个目标函数都没有）→ 只能 advisory，**不能阻断**。
+    /// 否则真 header-only 目标（stb/nanosvg 那种）会被误杀。
     #[test]
-    fn only_stl_means_no_target_function() {
+    fn all_inlined_target_is_advisory_not_blocking() {
         let text = "\
 COVERED_FUNC: hits: 9 edges: 3/10 std::__cxx11::basic_string<...>::size() /usr/include/c++/11/bits/basic_string.h:900
-COVERED_FUNC: hits: 2 edges: 1/4 harness(unsigned char const*, unsigned long) /b/out/harness_0003.cpp:48
+COVERED_FUNC: hits: 2 edges: 40/64 harness(unsigned char const*, unsigned long) /b/out/harness_0003.cpp:48
 ";
         let f = parse_print_coverage(text);
         let r = assess(&f, "void harness(...){}");
         assert_eq!(r.state_steps, 0);
+        assert_eq!(r.target_functions_present, 0);
         assert!(r.shallow);
         assert!(r.reason.starts_with("no_target_function_hit"), "{}", r.reason);
-        assert!(r.blocking());
+        assert!(!r.blocking(), "内联不能当硬事实：{r:?}");
+    }
+
+    /// 目标函数**存在**（哪怕是 UNCOVERED_FUNC）却一个都没被执行 → 这是硬事实，阻断。
+    #[test]
+    fn target_present_but_none_hit_is_blocking() {
+        let text = "\
+COVERED_FUNC: hits: 2 edges: 1/4 harness(unsigned char const*, unsigned long) /b/out/harness_0003.cpp:48
+UNCOVERED_FUNC: hits: 0 edges: 0/20 httplib::detail::parse_request(Stream&) /b/out/httplib.cc:100
+";
+        let f = parse_print_coverage(text);
+        let r = assess(&f, "void harness(...){}");
+        assert_eq!(r.state_steps, 0);
+        assert_eq!(r.target_functions_present, 1);
+        assert!(r.blocking(), "{r:?}");
     }
 
     /// P1-4：入口不能再按 `hits` 取（实测 337 路并列），要取覆盖边数最多的目标函数。
@@ -428,12 +505,20 @@ COVERED_FUNC: hits: 2 edges: 1/4 harness(unsigned char const*, unsigned long) /b
 COVERED_FUNC: hits: 337 edges: 16/20 httplib::detail::SSEParser::parse(char const*, unsigned long) /b/out/httplib.cc:98
 COVERED_FUNC: hits: 337 edges: 40/51 httplib::detail::is_numeric(std::string const&) /b/out/httplib.h:3693
   UNCOVERED_PC: /b/out/httplib.h:3701
+  UNCOVERED_PC: /b/out/httplib.h:3702
   UNCOVERED_PC: /b/out/httplib.h:3701
 ";
         let f = parse_print_coverage(text);
         let r = assess(&f, "void harness(...){}");
         assert_eq!(r.entry, "is_numeric", "{r:?}");
-        assert_eq!(r.uncovered, vec!["/b/out/httplib.h:3701".to_string()]);
+        // 非连续重复也必须去掉
+        assert_eq!(
+            r.uncovered,
+            vec![
+                "/b/out/httplib.h:3701".to_string(),
+                "/b/out/httplib.h:3702".to_string()
+            ]
+        );
     }
 
     /// 有 DRIVE 锚点时入口就是锚点（它才是"该往哪挖"的问题函数）。
@@ -449,21 +534,64 @@ COVERED_FUNC: hits: 9 edges: 40/51 httplib::detail::is_numeric(std::string const
         assert!(!r.shallow, "{r:?}");
     }
 
+    /// notes F3：DRIVE 写成调用形态（`svr.process_request(...)`）必须能对上裸名，
+    /// 否则合法 harness 会被判 `drive_anchor_missing` 直接隔离。
+    #[test]
+    fn drive_anchor_normalizes_method_call_form() {
+        let text = "\
+COVERED_FUNC: hits: 50 edges: 8/10 httplib::ClientImpl::process_request(Stream&, Request&) /b/out/httplib.cc:13070
+COVERED_FUNC: hits: 7 edges: 4/9 httplib::detail::read_headers(Stream&) /b/out/httplib.cc:3982
+";
+        let f = parse_print_coverage(text);
+        for raw in [
+            "svr.process_request",
+            "svr.process_request(strm, req)",
+            "httplib::ClientImpl::process_request",
+            "&impl->process_request(x)",
+            "process_request",
+        ] {
+            let r = assess_with_drive(&f, "void harness(...){}", Some(raw));
+            assert_eq!(r.entry, "process_request", "raw={raw} {r:?}");
+            assert!(!r.blocking(), "raw={raw} {r:?}");
+        }
+        assert_eq!(
+            normalize_drive("svr.process_request(strm, req)"),
+            Some("process_request".to_string())
+        );
+        assert_eq!(normalize_drive(""), None);
+    }
+
     #[test]
     fn drive_anchor_must_be_hit() {
         let text = "\
 COVERED_FUNC: hits: 9 edges: 2/10 httplib::detail::read_headers(Stream&) /b/h.cc:1
+UNCOVERED_FUNC: hits: 0 edges: 0/20 httplib::detail::parse_url(char const*) /b/h.cc:2
 ";
         let f = parse_print_coverage(text);
-        // DRIVE 指向的函数根本不在覆盖数据里 → 浅
-        let r = assess_with_drive(&f, "void harness(...){}", Some("parse_url"));
+        // DRIVE 指向的函数不存在，但表里**有**目标函数（parse_url 是 UNCOVERED_FUNC）
+        // → 说明目标代码是独立函数，是 DRIVE 写错了 → 硬事实，阻断
+        let r = assess_with_drive(&f, "void harness(...){}", Some("parse_query_text"));
         assert!(r.shallow);
         assert!(r.reason.contains("drive_anchor_missing"), "{}", r.reason);
-        // DRIVE 命中但边覆盖 <30% → 浅
+        assert!(r.blocking(), "{r:?}");
+        // 表里一个目标函数都没有（全内联）→ 无法排除内联，只能 advisory
+        let only_stl = parse_print_coverage(
+            "COVERED_FUNC: hits: 5 edges: 2/6 std::string::size() /usr/include/c++/11/bits/basic_string.h:900\n",
+        );
+        let r = assess_with_drive(&only_stl, "void harness(...){}", Some("parse_query_text"));
+        assert!(r.reason.contains("drive_anchor_missing"), "{}", r.reason);
+        assert!(!r.blocking(), "内联不可排除时不许阻断：{r:?}");
+        // DRIVE 命中但 `hits == 0`（函数存在、一次没跑）→ 硬事实，阻断
+        let r = assess_with_drive(&f, "void harness(...){}", Some("parse_url"));
+        assert!(r.shallow);
+        assert!(r.reason.contains("drive_anchor_not_hit"), "{}", r.reason);
+        assert!(r.blocking(), "{r:?}");
+        // DRIVE 命中但边覆盖 <30% → 浅，不阻断
         let r = assess_with_drive(&f, "void harness(...){}", Some("read_headers"));
         assert!(r.shallow);
         assert!(r.reason.contains("drive_coverage_low"), "{}", r.reason);
-        // 没有 DRIVE 声明时退回基线判定（只有 1 个目标函数 → 仍判浅，但原因不同）
+        assert!(!r.blocking());
+        // 没有 DRIVE 声明时退回基线判定
         let r = assess_with_drive(&f, "void harness(...){}", None);
         assert!(r.shallow);
         assert!(r.reason.contains("only_1_target_function"), "{}", r.reason);
@@ -479,7 +607,8 @@ COVERED_FUNC: hits: 99 edges: 9/10 std::__cxx11::basic_string<...>::clear() /usr
         let r = assess_with_drive(&f, "void harness(...){}", Some("clear"));
         assert!(r.shallow);
         assert!(r.reason.contains("drive_anchor_missing"), "{}", r.reason);
-        assert!(r.blocking());
+        // 表里没有目标函数 → 不能肯定是 DRIVE 写错，advisory
+        assert!(!r.blocking(), "{r:?}");
     }
 
     #[test]

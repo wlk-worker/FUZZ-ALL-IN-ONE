@@ -135,6 +135,12 @@ pub fn bare_symbol_name(demangled: &str) -> Option<String> {
     if last.as_bytes()[0].is_ascii_digit() {
         return None;
     }
+    // `operator<` / `operator<<` 的 `<` 会被模板剥离吃掉且永不闭合，剥完只剩
+    // `operator` → 任何 `operator(`（`std::function`、仿函数、lambda）都会命中它，
+    // 这是 H1 的一个后门（2026-11-29 专家复核 notes #5）。运算符本来也不是可用标识符。
+    if last.starts_with("operator") {
+        return None;
+    }
     Some(last.to_string())
 }
 

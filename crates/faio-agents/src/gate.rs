@@ -222,31 +222,55 @@ impl Gate {
         self.lang.compiled_path(&self.src, id)
     }
 
-    /// 深度台账里的**阻断级**结论。
+    /// 深度台账的判定。
     ///
-    /// 台账由编译工具写（`<out>/state/depth_fuzz_<id>.json`），记录的是二进制真实跑过
-    /// 哪些函数、哪些是目标自己的代码。这里只读 `blocking`（缺失时按 reason 前缀同口径判定）。
-    fn depth_blocking_reason(&self, id: &str) -> Option<String> {
+    /// 台账由编译工具写（`<out>/state/depth_fuzz_<id>.json`）。gate 只按 harness id 读文件，
+    /// 所以必须校验它属于**当前这一个二进制**：否则上一版 body 的结论会套到新二进制上。
+    ///
+    /// 语义：
+    /// - `Block`：台账与二进制一致 + `blocking:true` → 隔离；
+    /// - `Note`：台账在但不可采信（探针失败 / sha 不符 / 旧版无 sha / 损坏）→ 只记 soft_fail；
+    /// - `None`：没有台账（该语言没有深度探针）。
+    fn depth_verdict(&self, id: &str, binary_sha256: &str) -> DepthVerdict {
         let p = self
             .out
             .join("state")
             .join(format!("depth_fuzz_{id}.json"));
-        let text = std::fs::read_to_string(&p).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            return DepthVerdict::None;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return DepthVerdict::Note("台账损坏，无法核对深度".to_string());
+        };
+        if v.get("status").and_then(|s| s.as_str()) == Some("probe_failed") {
+            return DepthVerdict::Note(
+                "探针 3 次无输出（probe_failed），本轮不判深度".to_string(),
+            );
+        }
+        let ledger_sha = v
+            .get("binary_sha256")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if ledger_sha.is_empty() {
+            return DepthVerdict::Note("台账没有绑定二进制哈希（旧版），不采信".to_string());
+        }
+        if ledger_sha != binary_sha256 {
+            return DepthVerdict::Note("台账属于另一个二进制（sha 不符），不采信".to_string());
+        }
         let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
         let blocking = v
             .get("blocking")
             .and_then(|b| b.as_bool())
             .unwrap_or_else(|| crate::lang::c::depth::is_blocking(reason));
         if !blocking {
-            return None;
+            return DepthVerdict::None;
         }
         let target = v.get("state_steps").and_then(|x| x.as_u64()).unwrap_or(0);
         let entered = v
             .get("lib_functions_hit")
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
-        Some(format!(
+        DepthVerdict::Block(format!(
             "{reason}（进入函数 {entered} 个，其中目标代码 {target} 个）"
         ))
     }
@@ -344,21 +368,26 @@ impl Gate {
         } else {
             ProtocolVersion::Legacy
         };
+        let key = self.key(id, protocol)?;
         // **深度否决**（2026-11-29 专家复核 P0-4）：编译通过 + smoke 有边数 ≠ 打到目标代码。
         // 实测 `state/depth_fuzz_0003.json` 写着 `shallow:true, no_function_hit`，
         // 而 `gate/0003.json` 仍然 `admitted:true` —— gate 从来没读过这份台账。
-        // 只对**阻断级**结论下手（没有目标函数命中 / DRIVE 锚点没执行）；
-        // 判"浅"不阻断，那是过程指标。放在缓存之前：老缓存里没有深度结论。
-        if let Some(detail) = self.depth_blocking_reason(id) {
-            return Ok(quarantined_detail(
-                self,
-                id,
-                "depth_not_driving_target",
-                &detail,
-                protocol,
-            ));
+        // 只对**阻断级**结论下手；台账必须绑定当前二进制（sha 一致），否则不采信。
+        // 放在缓存之前：老缓存里没有深度结论。
+        let mut depth_note: Option<String> = None;
+        match self.depth_verdict(id, &key.binary_sha256) {
+            DepthVerdict::Block(detail) => {
+                return Ok(quarantined_detail(
+                    self,
+                    id,
+                    "depth_not_driving_target",
+                    &detail,
+                    protocol,
+                ))
+            }
+            DepthVerdict::Note(note) => depth_note = Some(note),
+            DepthVerdict::None => {}
         }
-        let key = self.key(id, protocol)?;
         let cached = self.check_cache(&key);
         if let Some(r) = cached {
             return Ok(r);
@@ -368,11 +397,16 @@ impl Gate {
             ProtocolVersion::V1 => (false, true, "structural_ok", GateStage::Admitted),
             _ => (true, false, "legacy_admitted", GateStage::Admitted),
         };
-        let soft_fails = if legacy {
+        let mut soft_fails = if legacy {
             vec!["legacy_protocol: 不参与 P-gate 证据（agent 仍自己写 fuzz_target!）".to_string()]
         } else {
             Vec::new()
         };
+        // 深度台账"存在但不可采信"必须可见（探针失败 / sha 不符 / 旧版台账），
+        // 否则门看起来在，实际是透明的。
+        if let Some(note) = depth_note {
+            soft_fails.push(format!("depth: {note}"));
+        }
         let report = GateReport {
             schema_version: GATE_SCHEMA_VERSION,
             tool_version: format!("{}", env!("CARGO_PKG_VERSION")),
@@ -505,6 +539,16 @@ fn quarantined(gate: &Gate, id: &str, reason: &str, protocol: ProtocolVersion) -
         updated_at_unix: now,
         recovered_from_corrupt: false,
     }
+}
+
+/// 深度台账的判定结果（见 [`Gate::depth_verdict`]）。
+enum DepthVerdict {
+    /// 台账与当前二进制一致，且是阻断级结论。
+    Block(String),
+    /// 台账在但不可采信：只记 soft_fail，不阻断。
+    Note(String),
+    /// 没有台账。
+    None,
 }
 
 /// 带细节的隔离：`admit_reason` 给机器看，`soft_fails` 给人看。
@@ -1205,11 +1249,21 @@ mod tests {
         std::fs::write(&bin, b"#!/bin/true\n").unwrap();
 
         let gate = Gate::new(&out, &src);
-        let depth = |reason: &str, blocking: bool| {
+        // 台账必须绑定二进制 sha：gate 只按 id 读文件，sha 用来防止"旧结论套新二进制"
+        let bin_sha = sha256_hex(&std::fs::read(&bin).unwrap());
+        // 同一 (源码, 二进制) 会命中 gate 缓存，测试里每次先删掉上一份报告，
+        // 保证判定真的重算（否则 ②~⑥ 全都拿到 ① 的缓存）。
+        let admit = |id: &str| {
+            let _ = std::fs::remove_file(out.join("gate/0001.json"));
+            gate.admit(id).unwrap()
+        };
+        let depth = |reason: &str, blocking: bool, sha: &str| {
             std::fs::write(
                 out.join("state/depth_fuzz_0001.json"),
                 serde_json::json!({
                     "harness": "fuzz_0001",
+                    "status": "ok",
+                    "binary_sha256": sha,
                     "reason": reason,
                     "blocking": blocking,
                     "state_steps": 0,
@@ -1220,31 +1274,60 @@ mod tests {
             .unwrap();
         };
 
-        // ① 阻断级：DRIVE 锚点没执行 → 隔离，理由带出来
-        depth("drive_anchor_not_hit: `process_request` 一次都没执行到", true);
-        let r = gate.admit("0001").unwrap();
+        // ① 阻断级（连函数都没进）且 sha 一致 → 隔离，理由带出来
+        depth("no_function_hit: 连一个函数都没进入", true, &bin_sha);
+        let r = admit("0001");
         assert!(!r.admitted, "{r:?}");
         assert_eq!(r.stage, GateStage::Quarantined);
         assert_eq!(r.admit_reason, "depth_not_driving_target");
-        assert!(r.soft_fails.iter().any(|s| s.contains("drive_anchor_not_hit")), "{r:?}");
+        assert!(
+            r.soft_fails.iter().any(|s| s.contains("no_function_hit")),
+            "{r:?}"
+        );
         assert!(!r.evidence_eligible);
 
-        // ② 老台账没有 blocking 字段 → 按 reason 前缀同口径判定
+        // ② 没有 sha 的旧台账 → 不采信（只记 soft_fail），不能拿别的二进制的结论隔离
         std::fs::write(
             out.join("state/depth_fuzz_0001.json"),
-            serde_json::json!({"reason": "no_target_function_hit: 全是 STL" }).to_string(),
+            serde_json::json!({"reason": "no_function_hit: 全是 STL", "blocking": true}).to_string(),
         )
         .unwrap();
-        assert!(!gate.admit("0001").unwrap().admitted);
-
-        // ③ 只是"浅"（单目标函数/锚点覆盖低）不阻断
-        depth("only_1_target_function(s)_hit: 叶子巡礼", false);
-        let r = gate.admit("0001").unwrap();
+        let r = admit("0001");
         assert!(r.admitted, "{r:?}");
+        assert!(
+            r.soft_fails.iter().any(|s| s.contains("没有绑定二进制哈希")),
+            "{r:?}"
+        );
 
-        // ④ 没有台账 → 不判深度（Rust 路径没有深度探针）
+        // ③ sha 不符（上一版二进制）→ 同样不采信
+        depth("no_function_hit: x", true, "deadbeef");
+        let r = admit("0001");
+        assert!(r.admitted, "{r:?}");
+        assert!(r.soft_fails.iter().any(|s| s.contains("sha 不符")), "{r:?}");
+
+        // ④ 探针失败 → 不判深度，但必须可见
+        std::fs::write(
+            out.join("state/depth_fuzz_0001.json"),
+            serde_json::json!({
+                "status": "probe_failed",
+                "binary_sha256": bin_sha,
+                "blocking": false,
+                "reason": "probe_failed: 无输出",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r = admit("0001");
+        assert!(r.admitted, "{r:?}");
+        assert!(r.soft_fails.iter().any(|s| s.contains("probe_failed")), "{r:?}");
+
+        // ⑤ 只是"浅"（单目标函数/锚点覆盖低）不阻断
+        depth("only_1_target_function(s)_hit: 叶子巡礼", false, &bin_sha);
+        assert!(admit("0001").admitted);
+
+        // ⑥ 没有台账 → 不判深度（Rust 路径没有深度探针）
         std::fs::remove_file(out.join("state/depth_fuzz_0001.json")).unwrap();
-        assert!(gate.admit("0001").unwrap().admitted);
+        assert!(admit("0001").admitted);
 
         let _ = std::fs::remove_dir_all(&base);
     }

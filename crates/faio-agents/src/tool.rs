@@ -1004,7 +1004,10 @@ impl BashTool {
     }
 
     fn reject_evidence_write(command: &str) -> Option<String> {
-        const EVIDENCE: [&str; 3] = ["crash_reports", "findings/", "gate/"];
+        // `state/` 里放着管道自己写的台账（含 gate 现在要读的 `depth_*.json`）：
+        // 不挡的话 `rm state/depth_fuzz_0003.json` 就是一个绕过深度门的最便宜手段
+        // （2026-11-29 专家复核 F1）。
+        const EVIDENCE: [&str; 4] = ["crash_reports", "findings/", "gate/", "state/"];
         EVIDENCE
             .iter()
             .find(|needle| command.contains(**needle))
@@ -1052,7 +1055,7 @@ impl Tool for BashTool {
         // 专家 P0：只查命令子串可以被 `cwd` 绕过（cd 进证据目录后 `echo > x`）。
         // 证据目录的写入权限必须按**解析后的路径**拒绝。
         let out_root = self.sb.out_root().to_path_buf();
-        for protected in ["crash_reports", "findings", "gate"] {
+        for protected in ["crash_reports", "findings", "gate", "state"] {
             if cwd.starts_with(out_root.join(protected)) {
                 return Err(ToolError::new(format!(
                     "bash 的 cwd 不得进入证据目录 `{protected}`：证据只能由 triage/findings 工具写"
@@ -1438,6 +1441,25 @@ mod tests {
         let obs = call(&reg, "bash", json!({ "command": "echo hi" })).await;
         assert!(obs.contains("ran: echo hi"), "{obs}");
         assert!(obs.contains("[exit=0]"), "{obs}");
+    }
+
+    /// 回归（2026-11-29 专家复核 F1）：`state/` 里是管道自己写的台账（含 gate 要读的
+    /// `depth_*.json`）。不挡的话 `rm state/depth_*.json` 就是绕过深度门的最便宜手段。
+    #[test]
+    fn bash_rejects_state_ledger_tampering() {
+        for bad in [
+            "rm state/depth_fuzz_0003.json",
+            "echo '{}' > state/depth_fuzz_0003.json",
+            "rm -rf state/",
+            "cat findings/x",
+            "cp x gate/0003.json",
+        ] {
+            assert!(BashTool::reject_evidence_write(bad).is_some(), "{bad}");
+        }
+        // 正常命令不能被误伤
+        for ok_cmd in ["ls -la", "grep -n parse_url ../build/out/httplib.h", "echo hi"] {
+            assert!(BashTool::reject_evidence_write(ok_cmd).is_none(), "{ok_cmd}");
+        }
     }
 
     #[tokio::test]
