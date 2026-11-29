@@ -2492,84 +2492,193 @@ fn ubsan_stamp(src: &std::path::Path) -> Option<(u64, u64)> {
 /// 为什么不是 `extern void f(void);`：静态库里 C++ 符号是修饰名
 /// （`_ZN4Poco3URI...`），C 声明对不上；asm 标签能让 C TU 引用同名符号，
 /// 从而强制链接器解析该归档成员 + `link_flags` 里的每个 `-l`。
-fn smoke_tu_source(sym: &str) -> String {
-    format!(
-        "extern void ff_smoke_anchor(void) __asm__(\"{sym}\");\nint main(void) {{ ff_smoke_anchor(); return 0; }}\n"
-    )
+/// 一个烟测锚点：`(归档路径, 符号名)`。
+type SmokeAnchor = (std::path::PathBuf, String);
+
+/// 能不能拿这个 `nm` 条目当锚点。
+///
+/// 只收**强文本符号**（`T`/`t`），并排除 libstdc++/运行时会自带解析的弱模板与 thunk。
+/// 为什么排除（2026-11-29 第二轮复审）：`_ZNSt*` 这类弱模板实例由 C++ 驱动自带的
+/// libstdc++ 解析，**即使归档是空/过期的，链接也能过**——烟测会变成假阳。数据符号
+/// （`D`/`R`/`B`）链接期不查类型也能"过"，但证明不了代码成员可达，同样不要。
+fn is_smoke_anchor_sym(ty: &str, name: &str) -> bool {
+    if !(ty == "T" || ty == "t") || name.is_empty() {
+        return false;
+    }
+    const BANNED: [&str; 8] = [
+        "_ZSt", "_ZNSt", "__cxa_", "_ZTV", "_ZTI", "_ZTS", "_ZThn", "_ZTv",
+    ];
+    !BANNED.iter().any(|p| name.starts_with(p))
 }
 
-/// facts 可用性烟测：用 `facts` 的 `libs` + `link_flags` **真链接**一个引用
-/// 真实归档符号的小 TU。
-///
-/// 为什么必须真链接（2026-11-29 POCO 首轮实测）：`/usr/bin/ld: cannot find -lssl`
-/// 只在**链接阶段**报；空 TU / `-fsyntax-only` 一条都拦不住。那次 4 路 harness
-/// 各调 15–19 次 `compile_and_check_harness`、合计 183 万 tokens 才发现
-/// "`facts.link_flags` 写的 `-lssl` 在本机没有 dev 包可解析"。
-///
-/// 为什么用 `__asm__` 标签引用符号：静态库里 C++ 符号是修饰名，C TU 直接
-/// `extern void foo(void)` 对不上；asm 标签能强制引用**同名**符号，从而逼链接器
-/// 把该归档成员拉进来、顺带解析 `link_flags` 里的每一个 `-l`。
-///
-/// 只链接、不执行：目的是验证"参数可用"，不是验证"库能跑"。
-async fn smoke_facts_link(
-    runner: &std::sync::Arc<dyn crate::tool::CommandRunner>,
-    src: &Path,
-) -> Result<(), String> {
-    let facts = crate::lang::c::tool::facts_from_dir(src, None);
-    if facts.libs.is_empty() {
-        // 动态库 / 尚未产出归档：交给编译期处理，不制造假阳
-        return Ok(());
+/// 解析一行 `nm` 输出 → `(type, name)`（兼容 `addr T name` 与 `U name` 两种形态）。
+fn parse_nm_line(line: &str) -> Option<(String, String)> {
+    let mut it = line.split_whitespace();
+    let a = it.next()?;
+    if a.len() == 1 && a.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some((a.to_string(), it.next()?.to_string()));
     }
-    let lib = &facts.libs[0];
-    let spec = crate::tool::ShellSpec {
-        command: format!(
-            "nm --defined-only -g {} 2>/dev/null | awk '$2 ~ /^[TtDdRrBbWw]$/ && $3 !~ /^(main|_start|_init|_fini)$/ {{print $3; exit}}'",
-            crate::lang::c::build_heal::sh_quote(&lib.display().to_string())
-        ),
-        cwd: src.to_path_buf(),
-        timeout: std::time::Duration::from_secs(120),
+    let ty = it.next()?;
+    let name = it.next()?;
+    Some((ty.to_string(), name.to_string()))
+}
+
+/// 烟测 TU：**C++ TU**（这样 `-std` 与目标公开头都能被真编译），对每个锚点强制引用。
+fn smoke_tu_source(anchors: &[SmokeAnchor], header: Option<&str>) -> String {
+    let mut s = String::from("#include <cstddef>\n");
+    if let Some(h) = header {
+        s.push_str(&format!("#include \"{h}\"\n"));
+    }
+    for (i, (_, sym)) in anchors.iter().enumerate() {
+        s.push_str(&format!(
+            "extern \"C\" void ff_smoke_{i}(void) __asm__(\"{sym}\");\n"
+        ));
+    }
+    s.push_str("int main() {\n");
+    for i in 0..anchors.len() {
+        s.push_str(&format!("  ff_smoke_{i}();\n"));
+    }
+    s.push_str("  return 0;\n}\n");
+    s
+}
+
+/// 从 `include_dirs` 里挑一个**能直接 include 的公开头**（扫两层，按名字排序取第一个）。
+///
+/// 为什么要扫一层子目录（2026-11-29 POCO 实测）：`include_dirs` 通常指向
+/// `<lib>/include`，真正的头在 `<lib>/include/Poco/*.h`；只扫一层会永远拿不到头，
+/// 于是"库自己 `#error` 要求 C++20"这一路（`Config.h`）就永远测不到。
+fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
+    let is_hdr = |p: &std::path::Path| {
+        p.extension()
+            .and_then(|x| x.to_str())
+            .map(|ext| matches!(ext, "h" | "hpp" | "hh" | "hxx"))
+            .unwrap_or(false)
     };
-    let nm = runner
-        .run(&spec)
-        .await
-        .map_err(|e| format!("facts 烟测：取归档符号失败：{e}"))?;
-    let sym = nm.stdout_raw().lines().next().unwrap_or("").trim().to_string();
-    if sym.is_empty() {
-        // 归档里没有可引用的全局符号：跳过（不制造假阳）
-        return Ok(());
+    let mut one = |dir: &std::path::Path, prefix: &str| -> Option<String> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() || !is_hdr(&p) {
+                    return None;
+                }
+                p.file_name()
+                    .map(|n| format!("{prefix}{}", n.to_string_lossy()))
+            })
+            .collect();
+        names.sort();
+        names.into_iter().next()
+    };
+    for inc in &facts.include_dirs {
+        if let Some(h) = one(inc, "") {
+            return Some(h);
+        }
+        // 一层子目录（`include/Poco/*.h`、`include/foo/*.h`）
+        let Ok(rd) = std::fs::read_dir(inc) else {
+            continue;
+        };
+        let mut subs: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subs.sort();
+        for sub in subs.into_iter().take(8) {
+            let Some(name) = sub.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(h) = one(&sub, &format!("{name}/")) {
+                return Some(h);
+            }
+        }
     }
-    let dir = std::env::temp_dir().join(format!("ff-facts-smoke-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let tu = dir.join("smoke.c");
-    let bin = dir.join("smoke.bin");
-    let src_text = smoke_tu_source(&sym);
-    std::fs::write(&tu, src_text).map_err(|e| format!("facts 烟测：写 TU 失败：{e}"))?;
-    let compiler = facts
-        .compiler
-        .as_ref()
-        .map(|p| crate::lang::c::tool::cxx_compiler(p))
-        .unwrap_or_else(|| std::path::PathBuf::from("clang++"));
-    // **`-x none` 必须紧跟 TU**：`-x c` 对后续所有文件生效，会把 `.a` 也当成 C 源
-    // （2026-11-29 实测：`libPocoAIMCPHTTP.a:1:1: error: expected identifier or '('`）。
-    let mut cmd = format!(
-        "{} -fsanitize=address -O0 -x c {} -x none -o {}",
-        crate::lang::c::build_heal::sh_quote(&compiler.display().to_string()),
-        crate::lang::c::build_heal::sh_quote(&tu.display().to_string()),
-        crate::lang::c::build_heal::sh_quote(&bin.display().to_string()),
-    );
+    None
+}
+
+/// 烟测的链接命令：**必须与真实 harness 同源**（`facts.link_args()`），否则会假报缺陷。
+///
+/// 2026-11-29 第二轮复审：旧实现手拼 `libs + link_flags`，漏掉 `complete_link_flags()`
+/// 自动补的 `-lz -ldl -lpthread -lm -lstdc++` 与 rpath，于是"真实 harness 能过、
+/// 烟测报 undefined reference to deflate"，白拉一次 Builder。
+fn smoke_link_command(
+    facts: &faio_core::BuildFacts,
+    compiler: &std::path::Path,
+    tu: &std::path::Path,
+    bin: &std::path::Path,
+) -> String {
+    let q = |p: &std::path::Path| crate::lang::c::build_heal::sh_quote(&p.display().to_string());
+    let mut cmd = format!("{} -fsanitize=address -O1", q(compiler));
+    if let Some(std) = facts.c_std.as_deref() {
+        cmd.push_str(&format!(" -std={std}"));
+    }
+    // `defines` 是 `(name, value)` 对，与 `clang_command` 同一渲染方式
+    for (k, v) in &facts.defines {
+        cmd.push_str(&format!(" -D{k}={v}"));
+    }
     for inc in &facts.include_dirs {
         cmd.push_str(" -I");
-        cmd.push_str(&crate::lang::c::build_heal::sh_quote(&inc.display().to_string()));
+        cmd.push_str(&q(inc));
     }
-    for lib in &facts.libs {
+    cmd.push(' ');
+    cmd.push_str(&q(tu));
+    for a in facts.link_args() {
         cmd.push(' ');
-        cmd.push_str(&crate::lang::c::build_heal::sh_quote(&lib.display().to_string()));
+        cmd.push_str(&a);
     }
-    for f in &facts.link_flags {
-        cmd.push(' ');
-        cmd.push_str(f);
-    }
+    cmd.push_str(" -o ");
+    cmd.push_str(&q(bin));
     cmd.push_str(" 2>&1");
+    cmd
+}
+
+/// 每个归档取一个锚点（最多 8 个归档）：坏掉 11 个库也能被看见。
+async fn smoke_anchors(
+    runner: &std::sync::Arc<dyn crate::tool::CommandRunner>,
+    src: &Path,
+    facts: &faio_core::BuildFacts,
+) -> Vec<SmokeAnchor> {
+    let mut anchors: Vec<SmokeAnchor> = Vec::new();
+    for lib in facts.libs.iter().take(8) {
+        let spec = crate::tool::ShellSpec {
+            command: format!(
+                "nm --defined-only -g {} 2>/dev/null",
+                crate::lang::c::build_heal::sh_quote(&lib.display().to_string())
+            ),
+            cwd: src.to_path_buf(),
+            timeout: std::time::Duration::from_secs(120),
+        };
+        let Ok(out) = runner.run(&spec).await else {
+            continue;
+        };
+        for line in out.stdout_raw().lines() {
+            let Some((ty, name)) = parse_nm_line(line) else {
+                continue;
+            };
+            if is_smoke_anchor_sym(&ty, &name) {
+                anchors.push((lib.clone(), name));
+                break;
+            }
+        }
+    }
+    anchors
+}
+
+/// 跑一次烟测；`Err` 里是**原始输出**（调用方决定怎么归因）。
+async fn smoke_run(
+    runner: &std::sync::Arc<dyn crate::tool::CommandRunner>,
+    src: &Path,
+    facts: &faio_core::BuildFacts,
+    compiler: &std::path::Path,
+    tu: &std::path::Path,
+    bin: &std::path::Path,
+    anchors: &[SmokeAnchor],
+    header: Option<&str>,
+) -> Result<(), String> {
+    std::fs::write(tu, smoke_tu_source(anchors, header))
+        .map_err(|e| format!("烟测：写 TU 失败：{e}"))?;
+    let _ = std::fs::remove_file(bin);
+    let cmd = smoke_link_command(facts, compiler, tu, bin);
     let out = runner
         .run(&crate::tool::ShellSpec {
             command: cmd,
@@ -2577,19 +2686,97 @@ async fn smoke_facts_link(
             timeout: std::time::Duration::from_secs(300),
         })
         .await
-        .map_err(|e| format!("facts 烟测：链接命令无法执行：{e}"))?;
-    let _ = std::fs::remove_dir_all(&dir);
+        .map_err(|e| format!("烟测：链接命令无法执行：{e}"))?;
     if out.success() && bin.is_file() {
         return Ok(());
     }
-    let raw = out.stderr_raw();
-    let cls = crate::lang::c::archive_gate::classify_link_failure(raw);
-    Err(format!(
-        "facts 可用性烟测失败：用 facts 的 libs/link_flags 真链接一个引用 `{sym}` 的 TU 不通过。\
-         说明 `facts.json` 的 link_flags/include_dirs/c_std 与本机构建系统不一致（不是 harness 写法问题）。\n{}\n\n--- 输出（已裁，完整见 build 日志） ---\n{}",
-        cls.headline(),
-        crate::lang::c::archive_gate::capped(raw, 30, 10)
-    ))
+    Err(out.stderr_raw().to_string())
+}
+
+/// facts 可用性烟测：用 facts 的 `include_dirs` / `c_std` / `defines` / `link_args()`
+/// **真编译 + 真链接**一个引用真实归档符号的 C++ TU。
+///
+/// 为什么必须真链接（2026-11-29 POCO 首轮实测）：`/usr/bin/ld: cannot find -lssl`
+/// 只在**链接阶段**报；空 TU / `-fsyntax-only` 一条都拦不住。那次 4 路 harness
+/// 各调 15–19 次 `compile_and_check_harness`、合计 183 万 tokens 才发现
+/// "`facts.link_flags` 写的 `-lssl` 在本机没有 dev 包可解析"。
+///
+/// 三项事实各有失败面：`link_flags` → `cannot find -lNAME` / `undefined reference`
+/// （走 `link_args()`，与真实 harness 同源）；`c_std` → `invalid -std=` 或库里
+/// `#error "requires C++NN"`；`include_dirs` → `fatal error: 'xxx.h' file not found`。
+///
+/// 只链接、不执行：验证"参数可用"，不验证"库能跑"。
+async fn smoke_facts_link(
+    runner: &std::sync::Arc<dyn crate::tool::CommandRunner>,
+    src: &Path,
+) -> Result<(), String> {
+    let facts = crate::lang::c::tool::facts_from_dir(src, None);
+    if facts.libs.is_empty() {
+        return Ok(()); // 动态库 / 尚未产出归档：交给编译期
+    }
+    let anchors = smoke_anchors(runner, src, &facts).await;
+    if anchors.is_empty() {
+        return Ok(()); // 没有可用锚点：不制造假阳
+    }
+    let compiler = facts
+        .compiler
+        .as_ref()
+        .map(|p| crate::lang::c::tool::cxx_compiler(p))
+        .unwrap_or_else(|| std::path::PathBuf::from("clang++"));
+    let dir = std::env::temp_dir().join(format!("ff-facts-smoke-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let tu = dir.join("smoke.cpp");
+    let bin = dir.join("smoke.bin");
+
+    // ① 带目标公开头：这样 `c_std` / `include_dirs` 也进验证范围
+    if let Some(h) = first_public_header(&facts) {
+        match smoke_run(
+            runner,
+            src,
+            &facts,
+            &compiler,
+            &tu,
+            &bin,
+            &anchors,
+            Some(&h),
+        )
+        .await
+        {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Ok(());
+            }
+            Err(raw) => {
+                // 头单独编不过有两种：库自己的 `#error`（真缺陷）vs 缺上下文（假阳）。
+                if raw.contains("#error") || raw.contains("requires C++") {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "facts 可用性烟测失败：用 facts 的 include_dirs/c_std 编译目标公开头 `{h}` 时触发库自己的 `#error`。\
+                         说明 `facts.c_std` 与库要求的标准不一致（不是 harness 写法问题）。\n{}",
+                        crate::lang::c::archive_gate::capped(&raw, 30, 10)
+                    ));
+                }
+                tracing::warn!(
+                    header = %h,
+                    "烟测：目标公开头不能单独编译（缺上下文），退回无头 TU 只验 link_flags/c_std"
+                );
+            }
+        }
+    }
+    // ② 无头版本：至少验证 `-std`、`link_args()` 与归档符号可解析
+    let res = smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, None)
+        .await
+        .map_err(|raw| {
+            let cls = crate::lang::c::archive_gate::classify_link_failure(&raw);
+            format!(
+                "facts 可用性烟测失败：用 facts 的 include_dirs/c_std/link_args() 真编译+真链接一个引用归档符号的 TU 不通过。\
+                 说明 `facts.json` 的三项与本机构建系统不一致（不是 harness 写法问题）。\n{}\n\n--- 输出（已裁，完整见 build 日志） ---\n{}",
+                cls.headline(),
+                crate::lang::c::archive_gate::capped(&raw, 30, 10)
+            )
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    res
 }
 
 pub fn verify_build_artifacts(
@@ -6141,34 +6328,59 @@ impl RoundDispatcher {
                     state_dir.join("config_error.json"),
                     serde_json::to_vec_pretty(&serde_json::json!({
                         "kind": "build_facts",
-                        "defects": defects,
+                        "defects": &defects,
                         "hint": "facts.json 的 include_dirs / c_std / link_flags 必须能从 \
 compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链接一次自检",
                     }))
                     .unwrap_or_default(),
                 );
-                if marker.is_file() {
-                    // **跨 restart 的残留标记**（2026-11-29 POCO 实测）：marker 写于上一
-                    // attempt，之后 build.sh / facts 被重写过，却仍被当成"已修过一次"→
-                    // 新产物被旧标记直接判死。marker 早于任一产物即视为过期。
-                    let mtime = |p: &std::path::Path| {
-                        std::fs::metadata(p).and_then(|m| m.modified()).ok()
-                    };
-                    let stale = match (mtime(&marker), mtime(&script), mtime(&facts)) {
-                        (Some(m), s, f) => {
-                            s.map(|x| x > m).unwrap_or(false) || f.map(|x| x > m).unwrap_or(false)
-                        }
-                        _ => false,
-                    };
-                    if stale {
-                        let _ = std::fs::remove_file(&marker);
-                    } else {
-                        return Err(format!(
-                            "{msg}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该改什么）"
-                        ));
+                // **历史只追加、永不删除**（2026-11-29 第二轮复审）：`config_error.json`
+                // 是"当前态"，缺陷一清就删；如果没有历史，Builder 第二次修好之后，
+                // 轮报告里就再也看不出"这轮曾因 facts 失败、曾多派一次 Builder"。
+                {
+                    use std::io::Write;
+                    if let Ok(mut fh) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(state_dir.join("config_error_history.jsonl"))
+                    {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let _ = writeln!(
+                            fh,
+                            "{}",
+                            serde_json::json!({
+                                "ts": ts,
+                                "kind": "build_facts",
+                                "defect_count": defects.len(),
+                                "dispatched_builder": true,
+                            })
+                        );
                     }
                 }
-                let _ = std::fs::write(&marker, b"1");
+                // **按内容哈希判新鲜度**（不是 mtime）：Builder 每次都会整文件重写
+                // build.sh，内容相同 mtime 也会变；用 mtime 会让"原样重写"也换来
+                // 又一次 20–60 万 token 的 Builder 派活（2026-11-29 第二轮复审）。
+                let stamp = {
+                    let sha = |p: &std::path::Path| {
+                        std::fs::read(p)
+                            .map(|b| crate::gate::sha256_hex(&b))
+                            .unwrap_or_default()
+                    };
+                    format!("{} {}", sha(&script), sha(&facts))
+                };
+                if marker.is_file() {
+                    let prev = std::fs::read_to_string(&marker).unwrap_or_default();
+                    if prev.trim() == stamp {
+                        return Err(format!(
+                            "{msg}\n（本轮已让 Builder 修过一次、产物内容未变：请人工判断 build.sh 该改什么）"
+                        ));
+                    }
+                    let _ = std::fs::remove_file(&marker);
+                }
+                let _ = std::fs::write(&marker, stamp.as_bytes());
                 tracing::warn!(
                     gate = "build_defect",
                     defects = defects.len(),
@@ -6565,10 +6777,22 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()))
             .unwrap_or_else(|| "build".to_string());
+            // 历史里的 build_facts 次数：让"这轮曾因 facts 失败过几次"永久可查，
+            // 即使 config_error.json 已被后续成功清掉。
+            let facts_defect_count = std::fs::read_to_string(
+                self.ctx.env.root().join("state/config_error_history.jsonl"),
+            )
+            .map(|t| {
+                t.lines()
+                    .filter(|l| l.contains("\"kind\":\"build_facts\""))
+                    .count()
+            })
+            .unwrap_or(0);
             let verdict = serde_json::json!({
                 "status": "failed",
                 "reason": format!("build_failed: {e}"),
                 "reason_kind": facts_kind,
+                "facts_defect_count": facts_defect_count,
                 "stage": "CampaignPending",
                 "marker_eligible": false,
             });
@@ -15093,6 +15317,68 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+
+    /// 烟测锚点只收强文本符号，且排除 libstdc++/运行时自带解析的弱模板与 thunk。
+    #[test]
+    fn smoke_anchor_filter_skips_weak_and_data() {
+        assert!(super::is_smoke_anchor_sym("T", "Poco_URI_ctor"));
+        assert!(super::is_smoke_anchor_sym("t", "static_fn"));
+        assert!(!super::is_smoke_anchor_sym("W", "_ZNSt6vectorIiE3endEv"));
+        assert!(!super::is_smoke_anchor_sym("T", "_ZNSt6vectorIiEC2Ev"));
+        assert!(!super::is_smoke_anchor_sym("T", "__cxa_atexit"));
+        assert!(!super::is_smoke_anchor_sym("D", "some_data"));
+        assert!(!super::is_smoke_anchor_sym("T", ""));
+    }
+
+    /// `nm` 两种输出形态都要能解析（`addr T name` 与 `U name`）。
+    #[test]
+    fn smoke_nm_line_parses_both_forms() {
+        assert_eq!(
+            super::parse_nm_line("0000000000000010 T _ZN4Poco3URI3URIEPKc"),
+            Some(("T".into(), "_ZN4Poco3URI3URIEPKc".into()))
+        );
+        assert_eq!(
+            super::parse_nm_line("U memcpy"),
+            Some(("U".into(), "memcpy".into()))
+        );
+        assert_eq!(super::parse_nm_line(""), None);
+    }
+
+    /// TU 里必须用 asm 标签引用修饰名，并带上目标公开头。
+    #[test]
+    fn smoke_tu_uses_asm_labels_and_header() {
+        let anchors = vec![(
+            std::path::PathBuf::from("/x/liba.a"),
+            "_ZN4Poco3URI3URIEPKc".to_string(),
+        )];
+        let tu = super::smoke_tu_source(&anchors, Some("URI.h"));
+        assert!(tu.contains("#include \"URI.h\""), "{tu}");
+        assert!(tu.contains("__asm__(\"_ZN4Poco3URI3URIEPKc\")"), "{tu}");
+        assert!(tu.contains("ff_smoke_0();"), "{tu}");
+    }
+
+    /// 烟测命令必须走 `facts.link_args()`（与真实 harness 同源），否则会假报缺陷。
+    #[test]
+    fn smoke_link_command_uses_link_args() {
+        let facts = faio_core::BuildFacts {
+            libs: vec![std::path::PathBuf::from("/x/liba.a")],
+            link_flags: vec!["-lz".to_string()],
+            c_std: Some("c++20".to_string()),
+            ..Default::default()
+        };
+        let cmd = super::smoke_link_command(
+            &facts,
+            std::path::Path::new("/usr/bin/clang++"),
+            std::path::Path::new("/t/smoke.cpp"),
+            std::path::Path::new("/t/a.out"),
+        );
+        assert!(cmd.contains("/x/liba.a"), "{cmd}");
+        assert!(cmd.contains("-lz"), "{cmd}");
+        assert!(cmd.contains("-std=c++20"), "{cmd}");
+        // `complete_link_flags` 自动补的系统库：漏了它烟测就会报 undefined reference
+        assert!(cmd.contains("-lpthread") || cmd.contains("-lstdc++"), "{cmd}");
+    }
+
 
     /// 回归（2026-11-23 审计阻断 1）：容差必须是 2×limit。
     /// 我重写时删掉了第二个窗口 → 620s 就杀，比原 bug 更激进。

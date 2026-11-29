@@ -240,15 +240,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ff-decl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("cmake-build")).unwrap();
+        // 必须指向真实存在的文件/目录（新校验要求）
+        let prefix = dir.join("prefix");
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
+        std::fs::create_dir_all(prefix.join("include")).unwrap();
+        std::fs::write(prefix.join("lib/libssl.so"), b"").unwrap();
+        let plib = prefix.join("lib").display().to_string();
+        let pinc = prefix.join("include").display().to_string();
         std::fs::write(
             dir.join("cmake-build/CMakeCache.txt"),
-            "OPENSSL_SSL_LIBRARY:FILEPATH=/opt/prefix/lib/libssl.so\n\
-             OPENSSL_INCLUDE_DIR:PATH=/opt/prefix/include\n",
+            format!("OPENSSL_SSL_LIBRARY:FILEPATH={plib}/libssl.so\nOPENSSL_INCLUDE_DIR:PATH={pinc}\n"),
         )
         .unwrap();
         let got = super::declared_prefixes(&dir);
-        assert!(got.contains(&std::path::PathBuf::from("/opt/prefix/lib")), "{got:?}");
-        assert!(got.contains(&std::path::PathBuf::from("/opt/prefix/include")), "{got:?}");
+        assert!(got.contains(&prefix.join("lib")), "{got:?}");
+        assert!(got.contains(&prefix.join("include")), "{got:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

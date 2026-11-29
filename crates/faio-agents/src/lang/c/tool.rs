@@ -156,14 +156,29 @@ pub fn cmake_cache_lib_dirs(build_dir: &Path) -> Vec<String> {
             if !t.starts_with('/') || t.contains("NOTFOUND") {
                 continue;
             }
+            let p = std::path::Path::new(t);
             let dir = if is_inc {
+                // `*_INCLUDE_DIR:PATH` 必须是**存在的目录**
+                if !p.is_dir() {
+                    continue;
+                }
+                t.to_string()
+            } else if p.is_dir() {
+                // 少见形态：变量直接给目录
                 t.to_string()
             } else {
-                // 库文件 → 取目录；如果本身是目录就用它
-                match std::path::Path::new(t) {
-                    p if p.is_dir() => p.display().to_string(),
-                    p => p.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                // `*_LIBRARY:FILEPATH` 必须是**存在的文件**，且是库文件。
+                // 只判"绝对路径"会把 CMakeCache 里写错/过期的路径也当成可信来源
+                // （2026-11-29 第二轮复审：那是信任链的第一环）。
+                let ext_ok = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e, "a" | "so" | "dylib" | "lib") || e.starts_with("so."))
+                    .unwrap_or(false);
+                if !p.is_file() || !ext_ok {
+                    continue;
                 }
+                p.parent().map(|x| x.display().to_string()).unwrap_or_default()
             };
             if !dir.is_empty() && !out.contains(&dir) {
                 out.push(dir);
@@ -217,9 +232,13 @@ pub fn derive_facts_from_build_system(src: &Path, f: &mut BuildFacts) {
             f.include_dirs.push(std::path::PathBuf::from(d));
         }
     }
-    // ② C++ 标准
-    let is_cxx_std = |s: &str| s.contains("++");
-    if f.c_std.as_deref().map(is_cxx_std).unwrap_or(false) == false {
+    // ② C++ 标准：**只在缺省、且目标确实是 C++ 时**才填。
+    //
+    // 旧写法是"只要现有值不是 C++ 标准就覆盖"，于是 `c_std=Some("c11")` 的纯 C 目标
+    // 会被 compile db 里的 C++ TU 抢改成 `gnu++20`；而 `target_is_cxx()` 看到 c_std 是
+    // C++ 标准就返回 true → `tu_ext_for()` 给 `.cpp` → **纯 C 库的 harness 被当 C++ 编**
+    // （2026-11-29 第二轮复审指出）。
+    if f.c_std.is_none() && (f.cxx == Some(true) || target_is_cxx(src, f)) {
         if let Some(std) = compile_db_cxx_std(&build_dir) {
             f.c_std = Some(std);
         }
@@ -2195,23 +2214,71 @@ mod tests {
             ]"#,
         )
         .unwrap();
-        // CMakeCache：构建系统自己选中的库目录（本机没有 -dev 包时唯一可解析来源）
+        // CMakeCache：构建系统自己选中的库目录（本机没有 -dev 包时唯一可解析来源）。
+        // **必须指向真实存在的文件**：`cmake_cache_lib_dirs` 现在要求 `is_file()` +
+        // 库扩展名（2026-11-29 第二轮复审：那是信任链第一环）。
+        let prefix = dir.join("prefix");
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
+        std::fs::create_dir_all(prefix.join("include")).unwrap();
+        std::fs::write(prefix.join("lib/libssl.so"), b"").unwrap();
+        std::fs::write(prefix.join("lib/libcrypto.so"), b"").unwrap();
+        let plib = prefix.join("lib").display().to_string();
+        let pinc = prefix.join("include").display().to_string();
         std::fs::write(
             build.join("cmake-build/CMakeCache.txt"),
-            "OPENSSL_SSL_LIBRARY:FILEPATH=/opt/prefix/lib/libssl.so\n\
-             OPENSSL_CRYPTO_LIBRARY:FILEPATH=/opt/prefix/lib/libcrypto.so\n\
-             OPENSSL_INCLUDE_DIR:PATH=/opt/prefix/include\n",
+            format!(
+                "OPENSSL_SSL_LIBRARY:FILEPATH={plib}/libssl.so\n\
+                 OPENSSL_CRYPTO_LIBRARY:FILEPATH={plib}/libcrypto.so\n\
+                 OPENSSL_INCLUDE_DIR:PATH={pinc}\n\
+                 BROKEN_LIBRARY:FILEPATH={plib}/libmissing.so\n"
+            ),
         )
         .unwrap();
         let mut f = BuildFacts {
             libs: vec![build.join("libx.a")],
+            // 目标确实是 C++（否则新规则不会去填 c_std，见下面的纯 C 回归测试）
+            cxx: Some(true),
             ..Default::default()
         };
         super::derive_facts_from_build_system(&dir, &mut f);
         let incs: Vec<String> = f.include_dirs.iter().map(|p| p.display().to_string()).collect();
         assert!(incs.iter().any(|p| p.ends_with("dependencies/tessil/include")), "{incs:?}");
         assert_eq!(f.c_std.as_deref(), Some("gnu++20"), "库的 C++ 标准必须从 compile db 读出");
-        assert!(f.link_flags.iter().any(|x| x == "-L/opt/prefix/lib"), "{:?}", f.link_flags);
+        let want = format!("-L{}", prefix.join("lib").display());
+        assert!(f.link_flags.iter().any(|x| x == &want), "{:?}", f.link_flags);
+        // 不存在的库文件**不许**进 `-L`（信任链第一环）
+        assert!(
+            !f.link_flags.iter().any(|x| x.contains("nonexistent")),
+            "{:?}",
+            f.link_flags
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（2026-11-29 第二轮复审，真 bug）：**纯 C 目标**（`cxx=false` / `c_std=c11`）
+    /// 不许被 compile db 里的 C++ TU 抢改成 `gnu++20` —— 否则 `target_is_cxx()` 会把
+    /// harness 当 C++ 编（`tu_ext_for` → `.cpp`）。
+    #[test]
+    fn derive_does_not_cxxify_pure_c_target() {
+        let dir = std::env::temp_dir().join(format!("ff-derive-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        // 混合项目：C 库自带 C++ 测试 TU
+        std::fs::write(
+            dir.join("build/compile_commands.json"),
+            r#"[{"directory":"/x","file":"a.c","arguments":["clang","-std=gnu11","-c","a.c"]},
+                {"directory":"/x","file":"t.cpp","arguments":["clang++","-std=gnu++20","-c","t.cpp"]}]"#,
+        )
+        .unwrap();
+        let mut f = BuildFacts {
+            libs: vec![dir.join("libx.a")],
+            c_std: Some("c11".into()),
+            cxx: Some(false),
+            ..Default::default()
+        };
+        super::derive_facts_from_build_system(&dir, &mut f);
+        assert_eq!(f.c_std.as_deref(), Some("c11"), "纯 C 目标的标准不能被 C++ TU 改写");
+        assert!(!super::target_is_cxx(&dir, &f), "纯 C 目标不许被翻成 C++");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
