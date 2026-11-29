@@ -12565,7 +12565,21 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 sp.slices = slices;
                 sp.independent_corpus = true;
                 sp.identity = identity.get(&plan.id).cloned().unwrap_or_default();
-                sp.fork = forks.get(i).copied().unwrap_or(1).max(1);
+                // Election 相位：**执行层也不许再按 RSS 逐 lane 压 fork**，否则
+                // 计划值相等而实际值不等 → Δ 判据不可用（2026-11-30 评审）。
+                let equal_fork: Option<u32> = if phase
+                    == faio_core::fork_plan::ElectionPhase::Election
+                {
+                    Some(faio_core::fork_plan::equalized_fork(
+                        &forks,
+                        &measured,
+                        per_lane_budget,
+                        600,
+                    ))
+                } else {
+                    None
+                };
+                sp.fork = equal_fork.unwrap_or_else(|| forks.get(i).copied().unwrap_or(1).max(1));
                 // **A 方案只在 Exploit 相位生效**（2026-11-30 评审）：
                 // Election 相位的 `plan_lane_forks_phased` 已经把全体 lane 的 fork
                 // 取最小值（资源完全对等）；`yield_fork_cap` 若在它之后覆盖，
@@ -12573,7 +12587,15 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 // 正好把 elite_elect 模块文档点名要消灭的自强化环装回来。
                 sp.fork_adaptive =
                     phase == faio_core::fork_plan::ElectionPhase::Exploit;
-                sp.auto_fork_budget_mb = Some(per_lane_budget);
+                // Election 相位：按 equalized 反推预算，**不能置 None** ——
+                // `auto_fork_budget_mb` 是 OOM 安全阀（B' 的原始注释：4 路 × fork=8
+                // 在本机 15GB 上会直接 OOM 并丢证据）。RSS 未超预算的 lane 会精确
+                // 拿到 equalized（于是资源相等）；超了的 lane 拿得更少 → forks 不等
+                // → 由 driver 的 keep-incumbent 接管，不产生虚假结论。
+                sp.auto_fork_budget_mb = match equal_fork {
+                    Some(eq) => Some(u64::from(eq).saturating_mul(600)),
+                    None => Some(per_lane_budget),
+                };
                 sp.rss_limit_mb = measured
                     .get(i)
                     .and_then(|m| *m)

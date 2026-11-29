@@ -45,6 +45,40 @@ pub fn plan_lane_forks(
 }
 
 /// 带相位的版本：`Election` 相位强制全体等 fork 且忽略加成。
+/// Election 相位用：把**执行层**也会压出来的差异一起算平，返回全体共用的 fork。
+///
+/// 为什么需要（2026-11-30）：`plan_lane_forks_phased` 只保证**计划值**相等（取 min）；
+/// 执行层还会算 `eff = min(per_lane_budget_mb / 实测RSS, cap)` —— 重 harness 的 lane
+/// 实测 RSS 高 → 实际 fork 更少，于是"资源对等"在执行层被打破，精英选举的 Δ 判据
+/// 不可用（`forks_uniform=false`），只能退回被资源差污染的存量覆盖判据。
+///
+/// 这里返回 `min_i(min(planned_i, budget/rss_i))`：所有 lane 用它作为固定 fork
+/// （调用方把 `auto_fork_budget_mb` 置 None，避免执行层再逐 lane 重算）。
+pub fn equalized_fork(
+    planned: &[u32],
+    measured_rss_mb: &[Option<u64>],
+    per_lane_budget_mb: u64,
+    default_rss_mb: u64,
+) -> u32 {
+    let mut out = u32::MAX;
+    for (i, f) in planned.iter().enumerate() {
+        let rss = measured_rss_mb
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|v| *v > 0)
+            .unwrap_or(default_rss_mb)
+            .max(1);
+        let by_mem = (per_lane_budget_mb / rss).max(1) as u32;
+        out = out.min((*f).min(by_mem).max(1));
+    }
+    if out == u32::MAX {
+        1
+    } else {
+        out.max(1)
+    }
+}
+
 pub fn plan_lane_forks_phased(
     measured_rss_mb: &[Option<u64>],
     mem_available_mb: u64,
@@ -118,6 +152,41 @@ pub fn plan_lane_forks_phased(
 
 #[cfg(test)]
 mod tests {
+
+    /// 同质目标（POCO 实测 RSS 451/452/455/463，预算 2666）：全体都能拿 5，
+    /// 所以 B 方案在真实同质目标上**代价为零**。
+    #[test]
+    fn equalized_fork_matches_real_poco_rss() {
+        let planned = [8u32, 8, 8, 8];
+        let rss = [Some(451u64), Some(452), Some(455), Some(463)];
+        assert_eq!(super::equalized_fork(&planned, &rss, 2666, 600), 5);
+    }
+
+    /// 离群 lane（1400MB）会把全体压到 1：宁可少跑，也要可比。
+    #[test]
+    fn equalized_fork_outlier_forces_one() {
+        let planned = [8u32, 8, 8, 8];
+        let rss = [Some(451u64), Some(1400), Some(452), Some(463)];
+        assert_eq!(super::equalized_fork(&planned, &rss, 2666, 600), 1);
+    }
+
+
+    /// 2026-11-30：Election 相位要连**执行层**的 RSS 差异一起算平。
+    #[test]
+    fn equalized_fork_takes_rss_into_account() {
+        // 计划都是 8，但第二个 lane 的 RSS 只有一半预算 → 执行层本来会给它 2
+        let planned = [8u32, 8, 8];
+        let rss = [Some(300u64), Some(1400), Some(300)];
+        // 2676/1400 = 1 → 全体压到 1
+        assert_eq!(super::equalized_fork(&planned, &rss, 2676, 600), 1);
+        // 预算足够时不该压：2676/300 = 8
+        assert_eq!(super::equalized_fork(&planned, &[Some(300), Some(300), Some(300)], 2676, 600), 8);
+        // 缺 RSS 的 lane 用默认值 600：2676/600 = 4
+        assert_eq!(super::equalized_fork(&planned, &[None, None, None], 2676, 600), 4);
+        // 计划值本身更小时取计划值
+        assert_eq!(super::equalized_fork(&[2u32, 2], &[Some(100), Some(100)], 2676, 600), 2);
+    }
+
     use super::*;
 
     /// 2026-11-24 实测数据回归：232/482/495/629MB、可用 10GB。
