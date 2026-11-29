@@ -171,6 +171,29 @@ void harness(const uint8_t *data, size_t size) {
 不要写 main、不要写 LLVMFuzzerTestOneInput（入口由工具生成）。
 不要在 harness 里做会掩盖崩溃的 catch_unwind / signal handler。
 每次调用结束后要释放本次分配的堆内存——否则 LeakSanitizer 会把正常输入报成崩溃。
+
+### 硬性契约（G 规则，机械可判；违反的 harness 会被判浅、不计入有效 K）
+
+G1 **禁止预置成型样本**：代码里不许出现含 `\r\n` 的字符串字面量；决定解析路径的常量
+   （method、路径、Content-Type、boundary、长度、chunk 大小）必须由 `data[i]` 派生。
+   唯一允许的字面量是 ≤16 字节的协议关键字（如 `"GET"`、`"bytes="`）。
+G2 **尺寸边界**：`size==0` 必须至少完成一次目标调用；不许 `if (size < N) return;`。
+G3 **禁止对无状态函数重复调用凑增量**：`parse_*`/`encode_*`/`decode_*`/`is_valid_*`/
+   `remove_*`/`extract_*` 这类纯函数，一个输入内最多调用 1 次。只有有状态对象
+   （同一实例分多次喂字节）才允许在循环里重复。
+G4 **状态只构造一次**：`for`/`while` 体内不许再次构造解析器/上下文对象；循环里必须
+   推进读取位置（`off +=`/`substr`/`consume`），不许每步重喂同一段字节。
+G5 **报文流水**（服务端/客户端方向必须）：用同一个流对象连续处理 ≥2 个报文，第二个
+   报文从第一个的 body 之后开始。
+G6 **无副作用**：不许 sleep/thread/fork/写文件；WebSocket 方向必须关掉心跳，服务端方向
+   必须把 server 标成 running（否则 `read` 立刻返回）。
+G7 **数据必须真进库**：`data/size` 必须是拼接进请求/响应/流对象的**实参**，不许只用来
+   选分支或算长度。
+G8 **一个输入一条真实路径**：模式差异由字节选，不许用固定 `kSteps = 12/20` 无条件枚举。
+G9 **oracle**：至少写一条真不变量（长度守恒 / 往返等价 / 截断拒绝），用工具注入的
+   `FAIO_ORACLE_*` 宏断言，不要自己打印再 grep。
+G10 **单入口**：只写 `void harness(const uint8_t*, size_t)`；不许写 `main` /
+   `LLVMFuzzerTestOneInput` / 信号处理。
 本 TU 与目标库用**同一组宏**编译（工具自动对齐，保证二进制语义一致）：
 若某个宏把函数变成 #error（例如目标禁用某些不安全函数），按编译器给出的提示
 改用替代函数；**不要 #undef 那个宏**——那会让 harness 与库编出两份不同代码。"#

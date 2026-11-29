@@ -787,12 +787,84 @@ impl Tool for CompileCHarnessTool {
             }
         }
 
+        // **深度探针**：编译通过 ≠ 打到东西。这里把"浅"变成可验收的数字。
+        let depth = probe_depth(&self.sb, &self.runner, &binary_path, &body).await;
+        let depth_line = match &depth {
+            Some(d) => {
+                let stem = binary_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let state = self.sb.out_root().join("state");
+                let _ = std::fs::create_dir_all(&state);
+                let _ = std::fs::write(
+                    state.join(format!("depth_{stem}.json")),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "harness": stem,
+                        "lib_functions_hit": d.lib_functions_hit,
+                        "state_steps": d.state_steps,
+                        "entry": d.entry,
+                        "uncovered": d.uncovered,
+                        "shallow": d.shallow,
+                        "reason": d.reason,
+                    }))
+                    .unwrap_or_default(),
+                );
+                if d.shallow {
+                    tracing::warn!(
+                        harness = %stem,
+                        lib_functions_hit = d.lib_functions_hit,
+                        state_steps = d.state_steps,
+                        "深度不足（浅）：只打到少量库函数，cov 增量不能当深度"
+                    );
+                }
+                format!(
+                    "\n深度探针：库函数 {} 个（hits>0），其中非 harness 自身 {} 个；入口 {}；{}",
+                    d.lib_functions_hit,
+                    d.state_steps,
+                    if d.entry.is_empty() { "-" } else { &d.entry },
+                    d.reason
+                )
+            }
+            None => String::new(),
+        };
         Ok(format!(
-            "编译成功：{}\n{}",
+            "编译成功：{}\n{}{}",
             binary_path.display(),
-            out.render()
+            out.render(),
+            depth_line
         ))
     }
+}
+
+/// 深度探针：跑一次 fixed-input 并读 `-print_coverage=1`，得到"碰了多少目标函数"。
+///
+/// 为什么不用 campaign 的边数：边数高 ≠ 打到危险代码。实测四路 harness 里三路是
+/// "字符串拼装 → 调一个叶子纯函数"，边数 209/331/431，但传输/报文层 0 命中。
+/// 这里不给"通过/拒绝"，只把"浅"显性化，避免用 cov 增量冒充深度。
+async fn probe_depth(
+    sb: &FileSandbox,
+    runner: &Arc<dyn CommandRunner>,
+    binary: &std::path::Path,
+    harness_body: &str,
+) -> Option<crate::lang::c::depth::DepthReport> {
+    let dir = std::env::temp_dir().join(format!("ff-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::write(dir.join("empty"), b"").ok()?;
+    let ramp: Vec<u8> = (0..=255u8).collect();
+    std::fs::write(dir.join("ramp"), &ramp).ok()?;
+    let spec = crate::tool::ShellSpec {
+        command: format!(
+            "{} -runs=1 -print_coverage=1 {} 2>&1",
+            crate::lang::c::build_heal::sh_quote(&binary.display().to_string()),
+            crate::lang::c::build_heal::sh_quote(&dir.display().to_string())
+        ),
+        cwd: sb.src_root().to_path_buf(),
+        timeout: std::time::Duration::from_secs(120),
+    };
+    let o = runner.run(&spec).await.ok()?;
+    let funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
+    Some(crate::lang::c::depth::assess(&funcs, harness_body))
 }
 
 /// H1 门禁开关：默认开；`FAIO_TARGET_LINK_FLOOR=0`（或 off/false/no）关闭。

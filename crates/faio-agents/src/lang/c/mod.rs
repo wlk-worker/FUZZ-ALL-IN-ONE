@@ -3,6 +3,7 @@
 pub mod archive_gate;
 pub mod build_heal;
 pub mod crash;
+pub mod depth;
 pub mod lang;
 pub mod link_gate;
 pub mod link_resolve;

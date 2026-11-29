@@ -790,64 +790,9 @@ pub fn prompt_head() -> &'static str {
   且必须晚于所有 INIT 项。
 - 块就是上面这 6 行（第 1–6 行），代码从第 7 行开始；多写一行也行，行号以真实为准。
 - 行号不用手数：写完在 bash 里跑下面这条，它打印真实行号并直接判 CONTRACT-OK/BAD：
-```bash
-python3 - harnesses/harness_XXXX.c <<'PY'
-import re,sys
-L=open(sys.argv[1],encoding='utf-8',errors='replace').read().splitlines()
-def bad(m): print('CONTRACT-BAD: '+m); sys.exit(0)
-if not L or not L[0].lstrip().startswith('/* CONTRACT'): bad('块必须从文件第 1 个字符开始，用 /* … */')
-e=next((i for i,l in enumerate(L) if '*/' in l), None)
-if e is None: bad('没有 */ 收尾')
-ini=[]; drv=None; none=False
-for k,b in re.findall(r'(INIT|DRIVE|TEARDOWN):([^\n]*)', '\n'.join(L[:e+1])):
-    if k=='INIT':
-        for item in b.split():
-            m=re.match(r'(\d+):([A-Za-z_]\w*)\(([^)]*)\)', item)
-            if not m:
-                if item.lower() in ('none',) or item.lower().endswith(':none'): none=True; continue
-                bad('INIT 项格式应为 序号:函数名(行号)')
-            idx,fn,arg=int(m.group(1)),m.group(2),m.group(3)
-            n=arg.strip().rsplit(':',1)[-1].strip()
-            if not n.isdigit(): bad(f'INIT {fn}({arg})：括号里必须是本文件行号')
-            n=int(n)
-            if n<=e+1 or n>len(L): bad(f'INIT {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')
-            if fn+'(' not in re.sub(r'/\*.*?\*/|//.*$','',L[n-1]): bad(f'INIT {fn}({n})：第 {n} 行不含 {fn}(')
-            ini.append((idx,n,fn))
-    elif k=='DRIVE':
-        m=re.match(r'([A-Za-z_]\w*)\s*\(([^)]*)\)', b.strip())
-        if not m: bad('DRIVE 行应为 函数名(行号)')
-        fn,arg=m.group(1),m.group(2)
-        n=arg.strip().rsplit(':',1)[-1].strip()
-        if not n.isdigit(): bad(f'DRIVE {fn}({arg})：括号里必须是本文件行号')
-        n=int(n)
-        if n<=e+1 or n>len(L): bad(f'DRIVE {fn}({n})：必须 >{e+1}（块外）且 ≤{len(L)}')
-        if fn+'(' not in re.sub(r'/\*.*?\*/|//.*$','',L[n-1]): bad(f'DRIVE {fn}({n})：第 {n} 行不含 {fn}(')
-        drv=(n,fn)
-if drv is None: bad('没有 DRIVE 项')
-STRONG=('_new','_create','_init','_open','_alloc','_obtain','_set_callbacks','_register','_set_utf8')
-calls=[]
-for i,l in enumerate(L[e+1:drv[0]-1], start=e+2):
-    code=re.sub(r'/\*.*?\*/|//.*$','',l).strip()
-    if not code or code.startswith(('#','extern ')): continue
-    for fn in re.findall(r'([A-Za-z_]\w*)\s*\(', code):
-        if any(f in fn.lower() for f in STRONG): calls.append((i,fn))
-named={(n,fn) for _,n,fn in ini}
-if none and not ini:
-    if calls: bad('DRIVE 之前有建状态调用，不能写 INIT: 1:none')
-    print('CONTRACT-OK'); sys.exit(0)
-if not ini: bad('没有 INIT 项（不许留空）')
-for a,b2 in zip(ini,ini[1:]):
-    if b2[0]<=a[0]: bad('INIT 序号必须递增')
-    if b2[1]<=a[1]: bad('INIT 行号必须递增')
-if ini[-1][1]>=drv[0]: bad('INIT 必须在 DRIVE 之前')
-for i,fn in calls:
-    if (i,fn) not in named: bad(f'第 {i} 行 {fn} 是建状态调用，但 INIT 没点名')
-for n,fn in [(n,fn) for _,n,fn in ini]+[drv]:
-    for i,l in enumerate(L[:n-1]):
-        if re.match(r'\s*if\s*\(.*(size|len|count).*\)', l) and 'return' in l: bad(f'{fn}({n}) 被第 {i+1} 行提前 return 挡住')
-print('CONTRACT-OK')
-PY
-```
+（行号不用手数：`compile_and_check_harness` 会把真实行号与 CONTRACT 判定一起回包；
+   工具是唯一权威，不要自己写脚本复算。这条以前内联过一段 2.7KB 的 python 校验器，
+   每轮被重读 20 遍——2026-11-29 移除。）
 "#
 }
 
@@ -1373,65 +1318,21 @@ mod extra_tests {
         assert!(rules.contains("INIT: 1:none"), "{rules}");
     }
 
-/// 2026-11-26 四轮复核 B：内嵌自检脚本必须真的能跑（转义/heredoc/参数），
-    /// 且与 gate 同向（好文件 OK、坏文件 BAD）。没有 python3 则跳过。
+/// 2026-11-29：内联自检脚本已从提示词移除（2.7KB × 20 轮重读）。
+    ///
+    /// 现在唯一权威是 `compile_and_check_harness` 的回包：它会把真实行号与
+    /// CONTRACT 判定一起返回。这条测试锁住"不要又把脚本塞回提示词"。
     #[test]
-    fn embedded_script_runs_and_agrees_with_gate() {
+    fn prompt_no_longer_embeds_a_contract_script() {
         let head = prompt_head();
-        let start = head
-            .find("python3 - harnesses/harness_XXXX.c <<'PY'")
-            .expect("脚本标记存在");
-        let rest = &head[start..];
-        let body_start = rest.find('\n').expect("换行") + 1;
-        let body_end = rest.find("\nPY").expect("PY 结束标记");
-        let script: String = rest[body_start..body_end].to_string();
-        let d = std::env::temp_dir().join(format!("ffscript_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-
-        let run = |name: &str, content: &str| -> Option<String> {
-            let p = d.join(name);
-            std::fs::write(&p, content).unwrap();
-            let mut child = std::process::Command::new("python3")
-                .arg("-")
-                .arg(&p)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .ok()?;
-            use std::io::Write;
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(script.as_bytes())
-                .ok()?;
-            let out = child.wait_with_output().ok()?;
-            Some(String::from_utf8_lossy(&out.stdout).to_string())
-        };
-
-        let good = "/* CONTRACT v1\n * INIT: 1:foo_new(8)\n * DRIVE: foo_write(9)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  foo_new();\n  foo_write();\n}\n";
-        let bad = "/* CONTRACT v1\n * INIT: 1:none\n * DRIVE: foo_write(9)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  foo_new();\n  foo_write();\n}\n";
-        let Some(out_good) = run("good.c", good) else {
-            let _ = std::fs::remove_dir_all(&d);
-            return;
-        };
-        assert!(out_good.contains("CONTRACT-OK"), "OUT=[{out_good}]");
-        let out_bad = run("bad.c", bad).expect("python3 可用");
-        assert!(out_bad.contains("CONTRACT-BAD"), "{out_bad}");
-
-        // 零 setup 型目标：允许 none，脚本与 gate 必须同向（都 OK）。
-        let none_ok = "/* CONTRACT v1\n * INIT: 1:none\n * DRIVE: foo_parse(8)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  foo_parse();\n}\n";
-        let out_none = run("none_ok.c", none_ok).expect("python3 可用");
-        assert!(out_none.contains("CONTRACT-OK"), "{out_none}");
-        assert!(validate_contract_block(none_ok).is_ok(), "gate 必须也接受零 setup 的 none");
-
-        // 序号倒序：脚本与 gate 都必须 BAD。
-        let order_bad = "/* CONTRACT v1\n * INIT: 2:foo_new(8) 1:bar_init(7)\n * DRIVE: foo_write(9)\n * TEARDOWN: none\n */\nint x;\nvoid h(void){\n  bar_init();\n  foo_new();\n  foo_write();\n}\n";
-        let out_order = run("order_bad.c", order_bad).expect("python3 可用");
-        assert!(out_order.contains("CONTRACT-BAD"), "{out_order}");
-        assert!(validate_contract_block(order_bad).is_err(), "gate 必须也拒序号倒序");
-        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            !head.contains("python3 - harnesses/harness_XXXX.c"),
+            "提示词里不应再有内嵌校验脚本（每次 epoch 都会重读）"
+        );
+        assert!(
+            head.contains("compile_and_check_harness"),
+            "必须指向工具回包作为唯一权威：{head}"
+        );
     }
 
     #[test]

@@ -8088,8 +8088,32 @@ impl RoundDispatcher {
 
         let mut ok = Vec::new();
         let mut bad = Vec::new();
+        // **扇出熔断**（2026-11-29 专家复核）：如果前 4 个回收的槽位一个都没
+        // `exited`，说明问题在**共享的**工具链/提示词上，而不是某一路的写法。
+        // 继续把剩下的槽位跑完只会烧同样的预算——实测两波扇出共烧掉约 200 万 token。
+        // 熔断后剩余槽位直接 abort，结果按"工具链坏了"归因，不再重派。
+        let mut consecutive_fail = 0usize;
+        let mut breaker_open = false;
         while let Some(joined) = set.join_next().await {
             trace_step(self.ctx.env.root(), "fanout:slot:join", "");
+            {
+                let this_ok =
+                    matches!(&joined, Ok((_, Ok(run))) if run.outcome.starts_with("exited"));
+                if this_ok {
+                    consecutive_fail = 0;
+                } else {
+                    consecutive_fail += 1;
+                }
+                if ok.is_empty() && consecutive_fail >= 4 && !breaker_open {
+                    breaker_open = true;
+                    tracing::warn!(
+                        slots_failed = consecutive_fail,
+                        "扇出熔断：前 4 路无一路正常退出，判定为共享工具链/提示词问题，中止剩余槽位"
+                    );
+                    set.abort_all();
+                    break;
+                }
+            }
             {
                 let ms = fanout_t0.elapsed().as_millis() as u64;
                 match &joined {
@@ -12072,6 +12096,41 @@ impl RoundDispatcher {
             state_dir.join("budget_decision.json"),
             serde_json::to_vec_pretty(&decision).unwrap_or_default(),
         );
+        // **配置错 vs 目标难打**（2026-11-29 专家复核）：live 吞吐低于 10 exec/s，
+        // 几乎必然是配置问题（典型：1MB 种子把 libFuzzer 的 `lim` 顶到 1MB，
+        // 每个变异体都在解 1MB 输入 → 215 exec/s，而同 harness 的 smoke 是 107k）。
+        // 这类 lane 的"没发现问题"没有信息量，必须单独记账。
+        {
+            let round = self.round_number();
+            let low: Vec<serde_json::Value> = samples
+                .iter()
+                .filter(|s| s.round == round)
+                .filter_map(|s| {
+                    let live = s.exec_per_sec();
+                    (live > 0.0 && live < 10.0).then(|| {
+                        serde_json::json!({
+                            "lane": s.lane.label(),
+                            "exec_per_sec": live,
+                            "reason": "throughput_too_low: 种子体积 / lim 配置错，不是目标难打",
+                        })
+                    })
+                })
+                .collect();
+            if !low.is_empty() {
+                tracing::warn!(
+                    count = low.len(),
+                    "疑似配置错：有 lane 吞吐低于 10 exec/s（先修配置再谈覆盖）"
+                );
+                let _ = std::fs::write(
+                    state_dir.join("config_error.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "round": round,
+                        "lanes": low,
+                    }))
+                    .unwrap_or_default(),
+                );
+            }
+        }
 
         let results = runner.run_set(sp_plans).await?;
 
@@ -12358,12 +12417,23 @@ impl RoundDispatcher {
                 fingerprint: d.fingerprint.clone(),
                 label: d.label(),
                 line: d.patch_instruction(),
-                api_group: d
-                    .targets
-                    .iter()
-                    .map(|t| t.key())
-                    .collect::<Vec<_>>()
-                    .join("、"),
+                // **`api_group` 不许是空串**（2026-11-29 实测：4 路全是空串，
+                // 去重键退化成"标签文字哈希"，四路拿的是四个通用模板，落点收敛到
+                // 同族叶子函数）。没有 targets 时回落到方向文本，至少让台账能看出
+                // 这一路真正要求什么；真正的调用面去重需要 plan 期把 target 传下来。
+                api_group: {
+                    let g = d
+                        .targets
+                        .iter()
+                        .map(|t| t.key())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    if g.is_empty() {
+                        format!("(无 targets：{})", d.label())
+                    } else {
+                        g
+                    }
+                },
             };
             match entries
                 .iter_mut()
@@ -12468,12 +12538,23 @@ impl RoundDispatcher {
                 fingerprint: d.fingerprint.clone(),
                 label: d.label(),
                 line: d.patch_instruction(),
-                api_group: d
-                    .targets
-                    .iter()
-                    .map(|t| t.key())
-                    .collect::<Vec<_>>()
-                    .join("、"),
+                // **`api_group` 不许是空串**（2026-11-29 实测：4 路全是空串，
+                // 去重键退化成"标签文字哈希"，四路拿的是四个通用模板，落点收敛到
+                // 同族叶子函数）。没有 targets 时回落到方向文本，至少让台账能看出
+                // 这一路真正要求什么；真正的调用面去重需要 plan 期把 target 传下来。
+                api_group: {
+                    let g = d
+                        .targets
+                        .iter()
+                        .map(|t| t.key())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    if g.is_empty() {
+                        format!("(无 targets：{})", d.label())
+                    } else {
+                        g
+                    }
+                },
             });
             ledger.register(&d.fingerprint, &d.label());
             added += 1;
