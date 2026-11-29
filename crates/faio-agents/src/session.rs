@@ -654,6 +654,14 @@ pub struct AgentSession {
     last_write_epoch: Option<u32>,
     /// 最近一次"验证类工具"成功的轮次。
     last_verified_epoch: Option<u32>,
+    /// 上一次编译失败的**归一化错误签名**（去地址/去行号/截断）。
+    ///
+    /// 2026-11-29 实测：0001 连续 3 次撞同一条 `ff_harness_body` 错误，
+    /// 每次都花掉一整个 epoch。同一错误重复出现说明"改的方式不对或工具链坏了"，
+    /// 再试一次没有信息增益。
+    last_compile_err: Option<String>,
+    /// 同一错误签名连续出现的次数。
+    same_compile_err: u32,
     /// 最近一次 **fixed-input 自检**（`./fuzz -runs=N`）成功的轮次。
     ///
     /// 2026-11-29 cpp-httplib R1：`exit` 的唯一完成判据绑在 `compile_and_check_harness`
@@ -762,6 +770,8 @@ impl AgentSession {
             contract_error: None,
             last_write_epoch: None,
             last_verified_epoch: None,
+            last_compile_err: None,
+            same_compile_err: 0,
             last_selfcheck_epoch: None,
             last_dispatch_epoch: None,
             token_reminded: false,
@@ -805,6 +815,8 @@ impl AgentSession {
             contract_error: None,
             last_write_epoch: None,
             last_verified_epoch: None,
+            last_compile_err: None,
+            same_compile_err: 0,
             last_selfcheck_epoch: None,
             last_dispatch_epoch: None,
             token_reminded: false,
@@ -1413,6 +1425,18 @@ impl AgentSession {
     /// 进展 = 本 agent 产物目录新增/内容变化（复用 ExitGate 的目录快照判据），
     /// 或验证类工具成功（复用 `last_verified_epoch` 路径）。任何进展都清零连续计数。
     fn note_epoch_progress(&mut self, epoch: u32) -> Option<SessionOutcome> {
+        // **同一编译错误连续 2 次 → 止损**（2026-11-29 专家复核）。
+        // 这类重复不是"再试一次就好"，而是"改法/工具链有问题"；继续试只会烧预算。
+        if self.same_compile_err >= 2 {
+            return Some(SessionOutcome::Stopped {
+                reason: format!(
+                    "同一编译错误连续 {} 次（{}）；改法没有变化，止损",
+                    self.same_compile_err,
+                    self.last_compile_err.clone().unwrap_or_default()
+                ),
+                epochs: epoch,
+            });
+        }
         // Manager：连续 N 个 epoch 没成功派活就收尾（证据驱动，不再靠 epoch 用完）。
         if dispatch_starved(&self.cfg.completion, self.last_dispatch_epoch, epoch) {
             let limit = match &self.cfg.completion {
@@ -1606,6 +1630,22 @@ impl AgentSession {
                 self.last_verified_epoch = Some(epoch);
             }
         }
+        // **同一编译错误连续 2 次就止损**：归一化（去地址/去行号/截断）后相同
+        // 即视为同一错误。判定在 `note_epoch_progress` 里。
+        if call.name == "compile_and_check_harness" {
+            if ok {
+                self.last_compile_err = None;
+                self.same_compile_err = 0;
+            } else {
+                let sig = compile_error_signature(&text);
+                if self.last_compile_err.as_deref() == Some(sig.as_str()) {
+                    self.same_compile_err += 1;
+                } else {
+                    self.same_compile_err = 1;
+                    self.last_compile_err = Some(sig);
+                }
+            }
+        }
         // fixed-input 自检回执：libFuzzer `-runs=N` 的固定输出（不是模型自述）。
         if ok
             && call.name == "bash"
@@ -1695,6 +1735,43 @@ impl AgentSession {
             ),
         });
     }
+}
+
+/// 编译错误的归一化签名：去掉地址/行号抖动，只留"错误行"。
+///
+/// 目的不是精确比较，而是回答"这是不是同一个错"：同一类错误连续出现两次
+/// 就说明改法没变（或工具链坏了），再试一次没有信息增益。
+fn compile_error_signature(text: &str) -> String {
+    let mut sig = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !(line.contains("error:") || line.contains("Error:") || line.contains("undefined reference"))
+        {
+            continue;
+        }
+        let mut cleaned = String::new();
+        let mut prev_digit = false;
+        for ch in line.chars() {
+            if ch.is_ascii_digit() {
+                if !prev_digit {
+                    cleaned.push('#');
+                }
+                prev_digit = true;
+                continue;
+            }
+            prev_digit = false;
+            cleaned.push(ch);
+        }
+        sig.push_str(&cleaned);
+        sig.push('\n');
+        if sig.len() > 240 {
+            break;
+        }
+    }
+    sig
 }
 
 use std::sync::Arc;
