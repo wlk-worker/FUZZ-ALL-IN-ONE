@@ -2487,6 +2487,109 @@ fn ubsan_stamp(src: &std::path::Path) -> Option<(u64, u64)> {
     Some((meta.len(), mtime))
 }
 
+/// 烟测 TU 的源码：用 `__asm__` 标签引用一个**修饰名**符号。
+///
+/// 为什么不是 `extern void f(void);`：静态库里 C++ 符号是修饰名
+/// （`_ZN4Poco3URI...`），C 声明对不上；asm 标签能让 C TU 引用同名符号，
+/// 从而强制链接器解析该归档成员 + `link_flags` 里的每个 `-l`。
+fn smoke_tu_source(sym: &str) -> String {
+    format!(
+        "extern void ff_smoke_anchor(void) __asm__(\"{sym}\");\nint main(void) {{ ff_smoke_anchor(); return 0; }}\n"
+    )
+}
+
+/// facts 可用性烟测：用 `facts` 的 `libs` + `link_flags` **真链接**一个引用
+/// 真实归档符号的小 TU。
+///
+/// 为什么必须真链接（2026-11-29 POCO 首轮实测）：`/usr/bin/ld: cannot find -lssl`
+/// 只在**链接阶段**报；空 TU / `-fsyntax-only` 一条都拦不住。那次 4 路 harness
+/// 各调 15–19 次 `compile_and_check_harness`、合计 183 万 tokens 才发现
+/// "`facts.link_flags` 写的 `-lssl` 在本机没有 dev 包可解析"。
+///
+/// 为什么用 `__asm__` 标签引用符号：静态库里 C++ 符号是修饰名，C TU 直接
+/// `extern void foo(void)` 对不上；asm 标签能强制引用**同名**符号，从而逼链接器
+/// 把该归档成员拉进来、顺带解析 `link_flags` 里的每一个 `-l`。
+///
+/// 只链接、不执行：目的是验证"参数可用"，不是验证"库能跑"。
+async fn smoke_facts_link(
+    runner: &std::sync::Arc<dyn crate::tool::CommandRunner>,
+    src: &Path,
+) -> Result<(), String> {
+    let facts = crate::lang::c::tool::facts_from_dir(src, None);
+    if facts.libs.is_empty() {
+        // 动态库 / 尚未产出归档：交给编译期处理，不制造假阳
+        return Ok(());
+    }
+    let lib = &facts.libs[0];
+    let spec = crate::tool::ShellSpec {
+        command: format!(
+            "nm --defined-only -g {} 2>/dev/null | awk '$2 ~ /^[TtDdRrBbWw]$/ && $3 !~ /^(main|_start|_init|_fini)$/ {{print $3; exit}}'",
+            crate::lang::c::build_heal::sh_quote(&lib.display().to_string())
+        ),
+        cwd: src.to_path_buf(),
+        timeout: std::time::Duration::from_secs(120),
+    };
+    let nm = runner
+        .run(&spec)
+        .await
+        .map_err(|e| format!("facts 烟测：取归档符号失败：{e}"))?;
+    let sym = nm.stdout_raw().lines().next().unwrap_or("").trim().to_string();
+    if sym.is_empty() {
+        // 归档里没有可引用的全局符号：跳过（不制造假阳）
+        return Ok(());
+    }
+    let dir = std::env::temp_dir().join(format!("ff-facts-smoke-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let tu = dir.join("smoke.c");
+    let bin = dir.join("smoke.bin");
+    let src_text = smoke_tu_source(&sym);
+    std::fs::write(&tu, src_text).map_err(|e| format!("facts 烟测：写 TU 失败：{e}"))?;
+    let compiler = facts
+        .compiler
+        .as_ref()
+        .map(|p| crate::lang::c::tool::cxx_compiler(p))
+        .unwrap_or_else(|| std::path::PathBuf::from("clang++"));
+    let mut cmd = format!(
+        "{} -fsanitize=address -O0 -x c {} -o {}",
+        crate::lang::c::build_heal::sh_quote(&compiler.display().to_string()),
+        crate::lang::c::build_heal::sh_quote(&tu.display().to_string()),
+        crate::lang::c::build_heal::sh_quote(&bin.display().to_string()),
+    );
+    for inc in &facts.include_dirs {
+        cmd.push_str(" -I");
+        cmd.push_str(&crate::lang::c::build_heal::sh_quote(&inc.display().to_string()));
+    }
+    for lib in &facts.libs {
+        cmd.push(' ');
+        cmd.push_str(&crate::lang::c::build_heal::sh_quote(&lib.display().to_string()));
+    }
+    for f in &facts.link_flags {
+        cmd.push(' ');
+        cmd.push_str(f);
+    }
+    cmd.push_str(" 2>&1");
+    let out = runner
+        .run(&crate::tool::ShellSpec {
+            command: cmd,
+            cwd: src.to_path_buf(),
+            timeout: std::time::Duration::from_secs(300),
+        })
+        .await
+        .map_err(|e| format!("facts 烟测：链接命令无法执行：{e}"))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    if out.success() && bin.is_file() {
+        return Ok(());
+    }
+    let raw = out.stderr_raw();
+    let cls = crate::lang::c::archive_gate::classify_link_failure(raw);
+    Err(format!(
+        "facts 可用性烟测失败：用 facts 的 libs/link_flags 真链接一个引用 `{sym}` 的 TU 不通过。\
+         说明 `facts.json` 的 link_flags/include_dirs/c_std 与本机构建系统不一致（不是 harness 写法问题）。\n{}\n\n--- 输出（已裁，完整见 build 日志） ---\n{}",
+        cls.headline(),
+        crate::lang::c::archive_gate::capped(raw, 30, 10)
+    ))
+}
+
 pub fn verify_build_artifacts(
     src: &std::path::Path,
     want_ubsan: bool,
@@ -6018,13 +6121,50 @@ impl RoundDispatcher {
                 // 归档问题更可执行，放前面；插桩问题随后。
                 defects.push(e);
             }
+            // **facts 能不能真的链接**（2026-11-29 POCO 首轮）：编译通过不代表
+            // `link_flags` 可解析；这里真链接一次，失败交给 Builder 改 facts，
+            // 而不是让 4 路 harness 各烧 20 个 epoch 去猜。
+            if let Err(e) = smoke_facts_link(&self.ctx.toolbox.runner, &self.ctx.src).await {
+                defects.push(e);
+            }
             if !defects.is_empty() {
                 let marker = self.ctx.env.root().join("state/build_defect_repair_attempted");
                 let msg = defects.join("\n\n");
+                // **机器可读的失败事实**（2026-11-29 POCO：183 万 tokens 烧在
+                // `-lssl` 上，而 `round_verdict` 只写 `no_campaign`，账本上看不出
+                // 这是环境/事实问题）。与"吞吐 <10 exec/s"那条 `config_error.json` 并列。
+                let state_dir = self.ctx.env.root().join("state");
+                let _ = std::fs::create_dir_all(&state_dir);
+                let _ = std::fs::write(
+                    state_dir.join("config_error.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "kind": "build_facts",
+                        "defects": defects,
+                        "hint": "facts.json 的 include_dirs / c_std / link_flags 必须能从 \
+compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链接一次自检",
+                    }))
+                    .unwrap_or_default(),
+                );
                 if marker.is_file() {
-                    return Err(format!(
-                        "{msg}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该改什么）"
-                    ));
+                    // **跨 restart 的残留标记**（2026-11-29 POCO 实测）：marker 写于上一
+                    // attempt，之后 build.sh / facts 被重写过，却仍被当成"已修过一次"→
+                    // 新产物被旧标记直接判死。marker 早于任一产物即视为过期。
+                    let mtime = |p: &std::path::Path| {
+                        std::fs::metadata(p).and_then(|m| m.modified()).ok()
+                    };
+                    let stale = match (mtime(&marker), mtime(&script), mtime(&facts)) {
+                        (Some(m), s, f) => {
+                            s.map(|x| x > m).unwrap_or(false) || f.map(|x| x > m).unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    if stale {
+                        let _ = std::fs::remove_file(&marker);
+                    } else {
+                        return Err(format!(
+                            "{msg}\n（本轮已让 Builder 修过一次仍未解决：请人工判断 build.sh 该改什么）"
+                        ));
+                    }
                 }
                 let _ = std::fs::write(&marker, b"1");
                 tracing::warn!(
@@ -6034,6 +6174,20 @@ impl RoundDispatcher {
                 );
                 archive_hint = Some(msg);
                 ready = false;
+            }
+        }
+        if archive_hint.is_none() {
+            // 缺陷清了就把事实级错误也清掉：否则老伤口会一直污染后续归因
+            let ce = self.ctx.env.root().join("state/config_error.json");
+            if ce.is_file()
+                && std::fs::read_to_string(&ce)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()))
+                    .as_deref()
+                    == Some("build_facts")
+            {
+                let _ = std::fs::remove_file(&ce);
             }
         }
         // **早退路径也要有锁**（2026-11-20 评审）：`needs_build_script` 只看
@@ -6400,9 +6554,19 @@ impl RoundDispatcher {
             // 构建失败是"这一轮没跑起来"，不是"这个目标没漏洞"。driver 靠
             // `reason` 前缀区分两者：只有 `build_failed:` 才允许重试本轮。
             // v14 实测：一次构建失败 → 整轮作废 → 56 万 token 白烧。
+            // `reason_kind` 让 driver / 报告能机械区分"构建事实不成立"与
+            // "harness 写得不对"——两者的处置完全不同（前者修环境/ facts，后者重生成）。
+            let facts_kind = std::fs::read_to_string(
+                self.ctx.env.root().join("state/config_error.json"),
+            )
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "build".to_string());
             let verdict = serde_json::json!({
                 "status": "failed",
                 "reason": format!("build_failed: {e}"),
+                "reason_kind": facts_kind,
                 "stage": "CampaignPending",
                 "marker_eligible": false,
             });

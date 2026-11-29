@@ -98,11 +98,147 @@ pub fn try_facts_from_dir(
             src.join(BUILD_DIR).display()
         ));
     }
+    // **以构建系统为准补全三项**（P0，2026-11-29 POCO 首轮）：LLM 手写的 facts
+    // 不含 vendored 依赖 include、不含库自身的 C++ 标准、`-lNAME` 也可能解析不了。
+    derive_facts_from_build_system(src, &mut f);
     Ok(f)
 }
 
 /// C++ 翻译单元的默认标准（build.sh 没声明 `c_std` 时用）。
 pub const DEFAULT_CXX_STD: &str = "c++17";
+
+/// 找 `CMakeCache.txt`（`<build>/**/CMakeCache.txt`，最深 2 层）。
+pub fn find_cmake_cache(build_dir: &Path) -> Option<PathBuf> {
+    let direct = build_dir.join("CMakeCache.txt");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rd = std::fs::read_dir(build_dir).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let c = p.join("CMakeCache.txt");
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// `CMakeCache.txt` 里构建系统**自己选中**的库目录（`*_LIBRARY:FILEPATH=/x/libfoo.so`）。
+///
+/// 为什么必须读它（2026-11-29 POCO 首轮）：LLM 写的 `facts.link_flags` 是 `-lssl`，
+/// 而本机没有 `libssl-dev`（只有 `libssl.so.3` 运行时）；CMake 实际用的是 conda 的
+/// OpenSSL（`OPENSSL_SSL_LIBRARY:FILEPATH=/home/wlk/miniconda3/lib/libssl.so`）。
+/// 没有这个目录，`-lssl` 永远解析不了 —— 4 路 harness 各烧 20 epoch 才发现。
+pub fn cmake_cache_lib_dirs(build_dir: &Path) -> Vec<String> {
+    let Some(cache) = find_cmake_cache(build_dir) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&cache) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        // 只认库/包含目录这两类，且必须是绝对路径
+        let is_lib = key.contains("_LIBRARY:FILEPATH") || key.contains("_LIBRARIES:STRING");
+        let is_inc = key.contains("_INCLUDE_DIR:PATH");
+        if !is_lib && !is_inc {
+            continue;
+        }
+        for tok in val.split(';') {
+            let t = tok.trim();
+            if !t.starts_with('/') || t.contains("NOTFOUND") {
+                continue;
+            }
+            let dir = if is_inc {
+                t.to_string()
+            } else {
+                // 库文件 → 取目录；如果本身是目录就用它
+                match std::path::Path::new(t) {
+                    p if p.is_dir() => p.display().to_string(),
+                    p => p.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                }
+            };
+            if !dir.is_empty() && !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// 从 `compile_commands.json` 取**库自己编译时用的 C++ 标准**（出现最多的 `-std=`）。
+pub fn compile_db_cxx_std(build_dir: &Path) -> Option<String> {
+    let db = find_compile_db(build_dir)?;
+    let text = std::fs::read_to_string(&db).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let arr = v.as_array()?;
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for e in arr {
+        let args: Vec<String> = match (e.get("arguments").and_then(|a| a.as_array()),
+                                      e.get("command").and_then(|c| c.as_str())) {
+            (Some(a), _) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+            (None, Some(c)) => c.split_whitespace().map(|s| s.to_string()).collect(),
+            _ => continue,
+        };
+        for a in args {
+            if let Some(std) = a.strip_prefix("-std=") {
+                if std.contains("++") {
+                    *counts.entry(std.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts.into_iter().max_by_key(|(_, n)| *n).map(|(s, _)| s)
+}
+
+/// **把 facts 从构建系统补全**（2026-11-29 POCO 首轮，P0）。
+///
+/// `facts.json` 是 LLM 手写的，它不知道本机环境：漏 vendored 依赖的 include、
+/// 漏库自己的 C++ 标准、`link_flags` 写 `-lNAME` 而本机没有 dev 包。
+/// 这三类事实其实都在构建产物里：`compile_commands.json`（`-I` 全集、`-std=`）
+/// 与 `CMakeCache.txt`（`*_LIBRARY` / `*_INCLUDE_DIR` 的绝对路径）。
+///
+/// 规则（只增不改，避免破坏既有目标的正确配置）：
+/// - `include_dirs`：并入 compile database 的 `-I` 全集；
+/// - `c_std`：缺省或不是 C++ 标准时，用 compile database 的 `-std=`；
+/// - `link_flags`：并入 CMakeCache 的库目录（`-L<dir>`），让 `-lNAME` 能解析。
+pub fn derive_facts_from_build_system(src: &Path, f: &mut BuildFacts) {
+    let build_dir = src.join(BUILD_DIR);
+    // ① include_dirs
+    for d in compile_db_include_dirs(&build_dir) {
+        if !f.include_dirs.iter().any(|p| p.display().to_string() == d) {
+            f.include_dirs.push(std::path::PathBuf::from(d));
+        }
+    }
+    // ② C++ 标准
+    let is_cxx_std = |s: &str| s.contains("++");
+    if f.c_std.as_deref().map(is_cxx_std).unwrap_or(false) == false {
+        if let Some(std) = compile_db_cxx_std(&build_dir) {
+            f.c_std = Some(std);
+        }
+    }
+    // ③ 链接目录
+    let mut extra: Vec<String> = Vec::new();
+    for d in cmake_cache_lib_dirs(&build_dir) {
+        let flag = format!("-L{d}");
+        if !f.link_flags.iter().any(|x| x == &flag) {
+            extra.push(flag);
+        }
+    }
+    if !extra.is_empty() {
+        // `-L` 放最前面：链接器按顺序搜索，库必须在 `-l` 之前出现。
+        for (i, flag) in extra.into_iter().enumerate() {
+            f.link_flags.insert(i, flag);
+        }
+    }
+}
 
 /// 在 `PATH` 里找可执行文件。
 ///
@@ -2042,6 +2178,64 @@ impl crate::lang::LangToolFactory for CToolFactory {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-29 POCO 首轮，P0）：`facts` 三项必须能从构建系统补全。
+    #[test]
+    fn derive_facts_from_build_system_fills_three_fields() {
+        let dir = std::env::temp_dir().join(format!("ff-derive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let build = dir.join("build");
+        std::fs::create_dir_all(build.join("cmake-build")).unwrap();
+        // compile database：-I 全集 + 库自己的 -std
+        std::fs::write(
+            build.join("compile_commands.json"),
+            r#"[
+              {"directory":"/x","file":"a.cpp","arguments":["clang++","-std=gnu++20","-I/x/include","-I/x/dependencies/tessil/include","-c","a.cpp"]},
+              {"directory":"/x","file":"b.cpp","arguments":["clang++","-std=gnu++20","-I/x/include","-c","b.cpp"]}
+            ]"#,
+        )
+        .unwrap();
+        // CMakeCache：构建系统自己选中的库目录（本机没有 -dev 包时唯一可解析来源）
+        std::fs::write(
+            build.join("cmake-build/CMakeCache.txt"),
+            "OPENSSL_SSL_LIBRARY:FILEPATH=/opt/prefix/lib/libssl.so\n\
+             OPENSSL_CRYPTO_LIBRARY:FILEPATH=/opt/prefix/lib/libcrypto.so\n\
+             OPENSSL_INCLUDE_DIR:PATH=/opt/prefix/include\n",
+        )
+        .unwrap();
+        let mut f = BuildFacts {
+            libs: vec![build.join("libx.a")],
+            ..Default::default()
+        };
+        super::derive_facts_from_build_system(&dir, &mut f);
+        let incs: Vec<String> = f.include_dirs.iter().map(|p| p.display().to_string()).collect();
+        assert!(incs.iter().any(|p| p.ends_with("dependencies/tessil/include")), "{incs:?}");
+        assert_eq!(f.c_std.as_deref(), Some("gnu++20"), "库的 C++ 标准必须从 compile db 读出");
+        assert!(f.link_flags.iter().any(|x| x == "-L/opt/prefix/lib"), "{:?}", f.link_flags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `c_std` 已经是 C++ 标准时**不许**被 compile db 覆盖（避免多 TU 项目来回摇）。
+    #[test]
+    fn derive_keeps_existing_cxx_std() {
+        let dir = std::env::temp_dir().join(format!("ff-derive2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(
+            dir.join("build/compile_commands.json"),
+            r#"[{"directory":"/x","file":"a.cpp","arguments":["clang++","-std=gnu++17","-c","a.cpp"]}]"#,
+        )
+        .unwrap();
+        let mut f = BuildFacts {
+            libs: vec![dir.join("libx.a")],
+            c_std: Some("c++20".into()),
+            ..Default::default()
+        };
+        super::derive_facts_from_build_system(&dir, &mut f);
+        assert_eq!(f.c_std.as_deref(), Some("c++20"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 环境变量是**进程全局**的：并行测试里改 `FF_*` 会互相踩
     /// （2026-11-23 实测：guard/oracle 测试与 ubsan 测试并发时互相污染）。
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -120,21 +120,54 @@ pub fn normalize(p: &Path) -> PathBuf {
 /// 用 `serde_json::Value` 而不是给 `BuildFacts` 加字段：那个结构体没有
 /// `#[serde(default)]`，加必填字段会让所有现存 `facts.json` 反序列化失败。
 pub fn declared_prefixes(build_dir: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(build_dir.join("facts.json")) else {
-        return Vec::new();
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    v.get("declared_prefixes")
-        .and_then(|x| x.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(build_dir.join("facts.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(a) = v.get("declared_prefixes").and_then(|x| x.as_array()) {
+                out.extend(a.iter().filter_map(|x| x.as_str()).map(PathBuf::from));
+            }
+        }
+    }
+    // **构建系统自己选中的前缀也算"已声明"**（2026-11-29 POCO 实测）：
+    // CMake 用 conda 的 OpenSSL 编了那 12 个 `.a`（`CMakeCache.txt` 的
+    // `OPENSSL_SSL_LIBRARY` 是硬证据），但 `missing_lib_dirs` 推出来的
+    // `-L/home/wlk/miniconda3/lib` 会被 `foreign_prefixes` 判 `Foreign` 直接拒绝 ——
+    // 模型看到的是"外来前缀被拒绝"，而不是"缺 -lssl"，于是永远修不对。
+    // 这不是放宽策略，是把工具链自己的选择视为已声明。
+    for p in cmake_cache_prefixes(build_dir) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `CMakeCache.txt` 里构建系统选中的前缀：库目录 + include 目录。
+fn cmake_cache_prefixes(build_dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = crate::lang::c::tool::cmake_cache_lib_dirs(build_dir)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Some(cache) = crate::lang::c::tool::find_cmake_cache(build_dir) {
+        if let Ok(text) = std::fs::read_to_string(&cache) {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                if !k.contains("_INCLUDE_DIR:PATH") {
+                    continue;
+                }
+                let t = v.trim();
+                if t.starts_with('/') && !t.contains("NOTFOUND") {
+                    let p = PathBuf::from(t);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 把 `-L<dir>` / `-I<dir>` 参数里**不该用**的前缀挑出来（去重、保持原顺序）。
@@ -199,6 +232,26 @@ pub fn deny_message(paths: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-29 POCO，P2-5）：CMake 自己选中的前缀必须算"已声明"，
+    /// 否则 `missing_lib_dirs` 推出来的 `-L<conda>/lib` 会被 Foreign 判死。
+    #[test]
+    fn declared_prefixes_include_cmake_cache_dirs() {
+        let dir = std::env::temp_dir().join(format!("ff-decl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cmake-build")).unwrap();
+        std::fs::write(
+            dir.join("cmake-build/CMakeCache.txt"),
+            "OPENSSL_SSL_LIBRARY:FILEPATH=/opt/prefix/lib/libssl.so\n\
+             OPENSSL_INCLUDE_DIR:PATH=/opt/prefix/include\n",
+        )
+        .unwrap();
+        let got = super::declared_prefixes(&dir);
+        assert!(got.contains(&std::path::PathBuf::from("/opt/prefix/lib")), "{got:?}");
+        assert!(got.contains(&std::path::PathBuf::from("/opt/prefix/include")), "{got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {

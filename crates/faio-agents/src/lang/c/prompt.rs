@@ -268,6 +268,31 @@ pub fn builder_prompt_c(crate_name: &str, src_root: &str) -> String {
 这个库怎么编出来，取决于这个项目的构建系统；写错了，后面每一条 harness
 都编不出来，整轮直接报废。所以你要先读源码树判断构建方式，再动手写脚本。
 
+# `facts.json` 的三项必须从构建系统导出（不许凭经验手写）
+
+`facts.json` 是下游编译 harness 的**唯一**参数来源。下面三项写错时，错误不会在
+你这里暴露，而是在 4 路 harness 上各烧 20 个 epoch 才炸（2026-11-29 POCO 实测：
+四项全错、183 万 tokens、一轮报废）。所以：
+
+1. **`include_dirs`** 必须等于 `compile_commands.json` 里 TU 的 `-I` **全集**。
+   vendored 依赖（`dependencies/*/include`、`third_party/*/include`、
+   `vendor/*/include`）必须包含。漏了就是
+   `fatal error: 'Poco/ordered_map.h' file not found`。
+2. **`c_std`** 必须是**库自己编译时用的标准**：从 `compile_commands.json` 的
+   `-std=` 或 `CMakeCache.txt` 的 `CMAKE_CXX_STANDARD` 读出来写进去。
+   留空会让下游按 c++17 编，而库里 `#error "requires C++20"` 的守卫会直接失败
+   （POCO 的 `Foundation/include/Poco/Config.h` 就是这样）。
+3. **`link_flags`** 里的 `-lNAME` 只有在 `libNAME.so`/`libNAME.a` 能被搜到时才写。
+   本机可能没有 `-dev` 包（只有 `libfoo.so.3` 运行时），此时 `-lfoo` 必然
+   `cannot find -lfoo`。**正确做法**：从 `CMakeCache.txt` 的
+   `*_LIBRARY:FILEPATH=<dir>/libfoo.so` 取目录，写 `-L<dir>` + `-lfoo`
+   （保留 `-l` 形式，工具才能自愈补 `-L`）+ `-Wl,-rpath,<dir>`。
+
+**自检（必须做，不能只编译）**：用 `facts` 的 `libs` + `link_flags`
+**真链接**一个引用归档里某个符号的小 TU（C 里用
+`extern void f(void) __asm__("<符号>");` 引用，这样 C++ 修饰名也能对得上）。
+`ld: cannot find -lX` 只在链接阶段报，`-fsyntax-only` 或空 TU 一条都拦不住。
+
 # 硬性产物（缺一个就算失败）
 
 1. `@SRC@/build/build.sh` —— 可执行的 bash 脚本，**从干净源码树开始能重复跑通**。

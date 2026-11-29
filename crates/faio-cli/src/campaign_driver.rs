@@ -1329,6 +1329,34 @@ fn last_marker_time(base: &Path) -> Option<String> {
 /// 三个计数互斥、同源（`round_tally`）：`rounds_completed`（完成）/
 /// `rounds_advanced`（推进，degraded+continued）/ `rounds_failed`（没越过本轮）。
 /// 机器消费者不要自己再去数 marker，那会重演"三处各自解释同一个字段"。
+/// 构建环境 provenance：cmake 版本 + OpenSSL 来源。
+///
+/// 为什么记（2026-11-29 POCO 首轮）：那一轮的关键事实是"cmake 是 pip --user 装的
+/// 3.31.6（系统 3.22 低于 POCO 要求的 3.26）、OpenSSL 来自 conda 而不是 system
+/// `libssl-dev`"，但这些只活在会话里 —— 换机器/重跑就静默回退，没人能从账本看出来。
+fn build_env_fields(base: &std::path::Path) -> serde_json::Value {
+    let cache = base.join("src/build/cmake-build/CMakeCache.txt");
+    let text = std::fs::read_to_string(&cache).unwrap_or_default();
+    let pick = |key: &str| -> Option<String> {
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_once('=').map(|(_, v)| v.trim().to_string()))
+            .filter(|v| !v.is_empty() && !v.contains("NOTFOUND"))
+    };
+    let cmake = std::process::Command::new("cmake")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()));
+    serde_json::json!({
+        "cmake": cmake,
+        "cmake_cache_present": cache.is_file(),
+        "openssl_ssl_library": pick("OPENSSL_SSL_LIBRARY:FILEPATH"),
+        "openssl_crypto_library": pick("OPENSSL_CRYPTO_LIBRARY:FILEPATH"),
+    })
+}
+
 fn write_manifest(args: &CampaignArgs, tally: RoundTally) {
     let last = last_marker_time(&args.base);
     let mut manifest = serde_json::json!({
@@ -1352,6 +1380,8 @@ fn write_manifest(args: &CampaignArgs, tally: RoundTally) {
                 obj.insert(k.clone(), v.clone());
             }
         }
+        // 构建环境（cmake 版本 / OpenSSL 来源）：换机器会静默回退，必须进账本
+        obj.insert("build_env".to_string(), build_env_fields(&args.base));
     }
     let path = args.base.join("manifest.json");
     let _ = std::fs::write(
