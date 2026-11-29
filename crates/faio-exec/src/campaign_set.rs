@@ -231,16 +231,52 @@ fn slice_should_continue(
     prev_new: u64,
     new_artifacts: u64,
 ) -> bool {
+    slice_should_continue_pct(completed, floor, cur_new, prev_new, new_artifacts, 10)
+}
+
+/// 与 [`slice_should_continue`] 同逻辑，但收敛比例可配。
+///
+/// 2026-11-30 实测（POCO）：片 0 合计 7596 新边、片 1 只有 100（**1.3%**），
+/// 片 2 合计 9、片 3 合计 5；且第 5 片续跑 1787s / 7.6M execs **新覆盖 0 边**。
+/// 旧规则"前 3 片是地板、第 4 片起才判 10%"意味着在 1.3% 的数据上仍要多烧 1 小时。
+/// 现在默认：**片 1 结束就判**（floor=2）、阈值 **25%**——即"第二片还不到第一片
+/// 四分之一就收轮"。两者都可用 `FAIO_MARGINAL_FLOOR_SLICES` /
+/// `FAIO_MARGINAL_RATIO_PCT` 回退（设 3 / 10 即旧行为）。
+fn slice_should_continue_pct(
+    completed: usize,
+    floor: usize,
+    cur_new: u64,
+    prev_new: u64,
+    new_artifacts: u64,
+    ratio_pct: u64,
+) -> bool {
     if completed < floor {
         return true;
     }
+    // 崩溃永远优先：有 artifact 就不许省片。
     if new_artifacts > 0 {
         return true;
     }
     if prev_new == 0 {
         return cur_new > 0;
     }
-    (cur_new as f64) >= (prev_new as f64) * 0.10
+    (cur_new as f64) >= (prev_new as f64) * (ratio_pct as f64) / 100.0
+}
+
+/// 边际收敛的两个旋钮（env 可回退到旧行为 3 片 / 10%）。
+fn marginal_floor_and_ratio(slices: u32) -> (usize, u64) {
+    let floor = std::env::var("FAIO_MARGINAL_FLOOR_SLICES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1)
+        .min(slices as usize);
+    let ratio = std::env::var("FAIO_MARGINAL_RATIO_PCT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(25)
+        .clamp(1, 100);
+    (floor, ratio)
 }
 
 /// 一片的观测。全部来自该片日志，**不读 corpus 目录**（目录会因 reduce/compact 变小）。
@@ -2260,13 +2296,8 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                 };
                 let new_artifacts = crash_artifacts_in(&spec.artifact_root)
                     .saturating_sub(evidence_before_slice);
-                if !slice_should_continue(
-                    completed,
-                    3.min(spec.slices as usize),
-                    cur_new,
-                    prev_new,
-                    new_artifacts,
-                ) {
+                let (floor, ratio) = marginal_floor_and_ratio(spec.slices);
+                if !slice_should_continue_pct(completed, floor, cur_new, prev_new, new_artifacts, ratio) {
                     plateau.reached = true;
                     tracing::info!(
                         slices_run,
@@ -2274,7 +2305,9 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                         cur_new,
                         prev_new,
                         new_artifacts,
-                        "边际收敛：新边不足上一片 10% 且无新 artifact → 停止切片（上限 {}）",
+                        "边际收敛：新边不足上一片 {}% 且无新 artifact → 停止切片（floor={}，上限 {}）",
+                        ratio,
+                        floor,
                         spec.slices
                     );
                     // 显示口径：这条 break 早于下面统一的 `plateau.slices = slices_run`，
@@ -3735,12 +3768,13 @@ exit 71
         let dir = base("plateau");
         let good = script(&dir, "good.sh", GOOD);
         let mut s = spec(good, &dir, "0003", 6);
-        // 脚本每片只可能新增 1 个文件，第 1 片后不再增长 → 第 3 片收敛
+        // 脚本每片只可能新增 1 个文件，第 1 片后不再增长。
+        // 2026-11-30：边际判据前移到片 1 结束（floor=2 / 25%），所以第 2 片收敛。
         s.duration = Duration::from_secs(1);
         let out = run_campaign_set(vec![s]).await.expect("set");
         let o = &out[0];
         assert!(o.plateau.reached, "{o:?}");
-        assert_eq!(o.slices_run, 3);
+        assert_eq!(o.slices_run, 2);
         assert_eq!(o.new_units, 1);
     }
 
@@ -4073,6 +4107,43 @@ mod plateau_v2_tests {
         assert!(!slice_should_continue(3, 3, 0, 0, 0));
         // 恰好 10% 继续（边界不抖动）
         assert!(slice_should_continue(3, 3, 100, 1000, 0));
+    }
+
+    /// 2026-11-30 新默认口径：**片 1 结束就判**（floor=2）、阈值 25%。
+    /// 用 POCO 实测序列回放：片 0=2578、片 1=78（3.0%）→ 必须停；
+    /// 而旧口径（floor=3）会再跑两片（片 2=9、片 3=5），白烧约 1 小时。
+    #[test]
+    fn marginal_default_stops_after_one_extra_slice() {
+        // 片 1 完成时（completed=2）
+        assert!(
+            !slice_should_continue_pct(2, 2, 78, 2578, 0, 25),
+            "78/2578 = 3% < 25% → 必须停"
+        );
+        // 旧口径（floor=3、10%）在同一数据上继续
+        assert!(slice_should_continue_pct(2, 3, 78, 2578, 0, 10));
+        // 若片 1 仍长出 30%（671 边），继续
+        assert!(slice_should_continue_pct(2, 2, 800, 2578, 0, 25));
+        // 有 artifact 一律继续
+        assert!(slice_should_continue_pct(2, 2, 0, 2578, 1, 25));
+        // 上一片为 0：本片有新边才继续
+        assert!(slice_should_continue_pct(2, 2, 1, 0, 0, 25));
+        assert!(!slice_should_continue_pct(2, 2, 0, 0, 0, 25));
+    }
+
+    /// 第 5 片实测（1787s / 7.6M execs / 0 新边）——这条序列在新口径下
+    /// 第一片之后就该停，而不是跑到上限。
+    #[test]
+    fn poco_saturated_sequence_stops_at_two_slices() {
+        // (completed, cur, prev)：片 0=2578、片 1=78、片 2=9、片 3=5
+        let seq = [(1usize, 2578u64, 0u64), (2, 78, 2578), (3, 9, 78), (4, 5, 9)];
+        let mut ran = 0;
+        for (completed, cur, prev) in seq {
+            ran = completed;
+            if !slice_should_continue_pct(completed, 2, cur, prev, 0, 25) {
+                break;
+            }
+        }
+        assert_eq!(ran, 2, "应在片 1 结束（completed=2）就停，实际跑到 {ran}");
     }
 
     #[test]
