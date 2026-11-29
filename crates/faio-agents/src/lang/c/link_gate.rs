@@ -106,9 +106,67 @@ pub fn referenced_symbols(body: &str, target: &BTreeSet<String>) -> Vec<String> 
     out.into_iter().take(MAX_REFS).collect()
 }
 
-/// 解析 `nm -A --defined-only -g` 的归档清单：`符号 -> 定义所在成员`。
+/// 从 demangle 后的符号文本里取"裸函数名"。
+///
+/// `httplib::detail::parse_query_text(char const*, unsigned long, ...)` → `parse_query_text`
+///
+/// 为什么需要（2026-11-29 cpp-httplib R1 实测）：H1 门禁拿 harness 源码里的**裸标识符**
+/// 去和 `nm` 的符号表求交，而 C++ 的符号是 `_ZN7httplib6detail17parse_query_textEPKcm…`
+/// —— `target.contains("parse_query_text")` 恒假 → `refs` 恒空 → 每次编译都被判
+/// "没有调用目标库的任何导出符号" → 而 `exit` 的完成判据又绑在编译成功上
+/// （`ArtifactAndVerified`）→ 四路 agent 永远无法收尾，只能烧满 20 epoch。
+///
+/// 只收长度 ≥4 的纯标识符：`get`/`add`/`run` 这类短名做裸名会误命中（`targetget`）。
+pub fn bare_symbol_name(demangled: &str) -> Option<String> {
+    let head = strip_param_list(demangled.trim());
+    let last = head.rsplit("::").next()?.trim();
+    let last = last.trim_start_matches('~');
+    let last = last.split('<').next()?.trim();
+    if last.len() < 4 {
+        return None;
+    }
+    if !last.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if last.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    Some(last.to_string())
+}
+
+/// 去掉 demangle 名末尾的参数表。
+///
+/// 不能简单 `split('(')`：`(anonymous namespace)::piece(...)` 里第一个 `(` 在名字**前面**。
+/// 从尾部往前做括号配对，找到与最后 `)` 匹配的那个 `(` 再切。
+fn strip_param_list(s: &str) -> &str {
+    if !s.ends_with(')') {
+        return s;
+    }
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    for i in (0..b.len()).rev() {
+        match b[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &s[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// 解析 `nm -A --defined-only -g -C` 的归档清单：`符号 -> 定义所在成员`。
 ///
 /// 行格式：`lib.a:member.o:0000000000000000 T sym`（地址段可能为空）。
+///
+/// **必须配合 `-C`（demangle）**：demangle 后名字里可能带空格
+/// （`(anonymous namespace)::piece`、`char const*`），所以不能再取"最后一个空白段"，
+/// 而是取"地址 + 类型字符 + 其余全部"。同时把**裸名**也登记成键，
+/// 供 `referenced_symbols` 用源码里的标识符直接命中。
 pub fn parse_archive_symbols(listing: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in listing.lines() {
@@ -121,13 +179,22 @@ pub fn parse_archive_symbols(listing: &str) -> BTreeMap<String, String> {
         let _archive = parts.next();
         let Some(member) = parts.next() else { continue };
         let Some(rest) = parts.next() else { continue };
-        let Some(sym) = rest.split_whitespace().last() else {
-            continue;
-        };
-        if sym.is_empty() || member.is_empty() {
+        let rest = rest.trim_start();
+        let mut it = rest.splitn(3, ' ');
+        let _addr = it.next();
+        let Some(ty) = it.next() else { continue };
+        if ty.len() != 1 {
             continue;
         }
-        out.insert(sym.to_string(), member.to_string());
+        let Some(name) = it.next() else { continue };
+        let name = name.trim();
+        if name.is_empty() || member.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        out.insert(name.to_string(), member.to_string());
+        if let Some(bare) = bare_symbol_name(name) {
+            out.entry(bare).or_insert_with(|| member.to_string());
+        }
     }
     out
 }
@@ -220,6 +287,54 @@ mod acceptance_fixes_2026_11_24 {
 
     fn target(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// C++ 还原名 → 裸函数名（H1 门禁的匹配键）。
+    #[test]
+    fn bare_symbol_name_extracts_cxx_function() {
+        assert_eq!(
+            bare_symbol_name("httplib::detail::parse_query_text(char const*, unsigned long, ...)"),
+            Some("parse_query_text".to_string())
+        );
+        assert_eq!(
+            bare_symbol_name("(anonymous namespace)::piece(unsigned char const*, unsigned long)"),
+            Some("piece".to_string())
+        );
+        // 短名与运算符不登记（做裸名会误命中）
+        assert_eq!(bare_symbol_name("httplib::detail::get(int)"), None);
+        assert_eq!(bare_symbol_name("httplib::operator==(a const&, a const&)"), None);
+        // 纯 C 符号：没有 `::`、没有括号 → 原样
+        assert_eq!(bare_symbol_name("parse_url"), Some("parse_url".to_string()));
+    }
+
+    /// 归档清单必须同时登记**全名与裸名**，否则源码里的裸标识符永远对不上。
+    #[test]
+    fn parse_archive_symbols_indexes_bare_names() {
+        let listing = "\
+lib.a:h.o:0000000000000000 T httplib::detail::parse_query_text(char const*, unsigned long, ...)
+lib.a:h.o:0000000000000000 T httplib::detail::parse_range_header(char const*, Ranges&)
+lib.a:h.o:0000000000000000 T remove_dot_segments(std::string const&)
+";
+        let m = parse_archive_symbols(listing);
+        // 裸名可查，且都指向同一个成员
+        assert_eq!(m.get("parse_query_text").map(|s| s.as_str()), Some("h.o"));
+        assert_eq!(m.get("parse_range_header").map(|s| s.as_str()), Some("h.o"));
+        assert_eq!(m.get("remove_dot_segments").map(|s| s.as_str()), Some("h.o"));
+        // 全名也在（含空格、括号）
+        assert!(m.contains_key("httplib::detail::parse_query_text(char const*, unsigned long, ...)"));
+        assert_eq!(m.len(), 6, "3 个全名 + 3 个裸名");
+    }
+
+    /// 单成员归档（header-only / 单 TU 库）在符号层判不了，必须放行而不是整轮全拒。
+    #[test]
+    fn single_member_archive_passes_even_without_refs() {
+        let j = judge(1, &[], &BTreeMap::new(), None);
+        assert!(j.pass, "单成员归档应放行：{j:?}");
+        assert_eq!(j.reason, "single_member_archive");
+        // 多成员归档没有可达符号仍然要拒（原有的保护不能丢）
+        let j = judge(3, &[], &BTreeMap::new(), None);
+        assert!(!j.pass);
+        assert_eq!(j.reason, "no_reachable_symbol");
     }
 
     #[test]
@@ -371,6 +486,13 @@ pub fn judge(
     def_member_of: &BTreeMap<String, String>,
     dominant: Option<&str>,
 ) -> Judgement {
+    // **单成员归档（header-only / 单 TU 库）提前放行**：这类归档在符号层无从判别
+    // "是目标自己还是被打包进来的依赖"（判据注释见下），而误拒的代价是整轮全废
+    // ——2026-11-29 cpp-httplib 四路就是这样被拦到 token 耗尽。
+    // 深度由 `verify_harness` 的锚点覆盖接管（见 tool.rs 的门禁注释）。
+    if reachable.is_empty() && archive_members <= 1 {
+        return Judgement { pass: true, members: 0, reason: "single_member_archive" };
+    }
     if reachable.is_empty() {
         return Judgement { pass: false, members: 0, reason: "no_reachable_symbol" };
     }

@@ -806,7 +806,10 @@ fn link_gate_enabled() -> bool {
     }
 }
 
-/// 目标库归档的 `符号 -> 定义成员`（`nm -A --defined-only -g`）。
+/// 目标库归档的 `符号 -> 定义成员`（`nm -A --defined-only -g -C`）。
+///
+/// **`-C` 是必须的**：C++ 目标不 demangle 时符号是 `_ZN7httplib…`，
+/// 与 harness 源码里的裸标识符永远对不上（详见 `link_gate::bare_symbol_name`）。
 ///
 /// `nm` 失败 / 没有归档（动态库目标）→ 空表：**不阻断**，门禁自行跳过。
 async fn archive_symbols(
@@ -818,7 +821,7 @@ async fn archive_symbols(
     for lib in &facts.libs {
         let spec = crate::tool::ShellSpec {
             command: format!(
-                "nm -A --defined-only -g {} 2>/dev/null",
+                "nm -A --defined-only -g -C {} 2>/dev/null",
                 crate::lang::c::build_heal::sh_quote(&lib.display().to_string())
             ),
             cwd: sb.src_root().to_path_buf(),
@@ -843,7 +846,7 @@ async fn binary_symbols(
 ) -> Option<std::collections::BTreeSet<String>> {
     let spec = crate::tool::ShellSpec {
         command: format!(
-            "nm {} 2>/dev/null | awk '{{print $NF}}'",
+            "nm -C {} 2>/dev/null",
             crate::lang::c::build_heal::sh_quote(&binary.display().to_string())
         ),
         cwd: sb.src_root().to_path_buf(),
@@ -856,12 +859,27 @@ async fn binary_symbols(
     }
     let mut out = std::collections::BTreeSet::new();
     // 机器解析：二进制符号流有 5 万+ 行，绝不能走展示用截断。
+    // `nm -C` 的行是 `addr type name...`，demangle 后名字里可能有空格，取"其余全部"。
     for line in o.stdout_raw().lines() {
-        let sym = line.trim();
-        if sym.is_empty() || sym.ends_with(':') || sym.starts_with('.') {
+        let line = line.trim_start();
+        if line.is_empty() || line.ends_with(':') {
             continue;
         }
-        out.insert(normalize_symbol(sym));
+        let mut it = line.splitn(3, ' ');
+        let _addr = it.next();
+        let Some(ty) = it.next() else { continue };
+        if ty.len() != 1 {
+            continue;
+        }
+        let Some(name) = it.next() else { continue };
+        let name = name.trim();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        out.insert(normalize_symbol(name));
+        if let Some(bare) = crate::lang::c::link_gate::bare_symbol_name(name) {
+            out.insert(bare);
+        }
     }
     Some(out)
 }

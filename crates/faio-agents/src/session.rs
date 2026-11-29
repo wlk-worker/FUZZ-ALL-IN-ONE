@@ -654,6 +654,13 @@ pub struct AgentSession {
     last_write_epoch: Option<u32>,
     /// 最近一次"验证类工具"成功的轮次。
     last_verified_epoch: Option<u32>,
+    /// 最近一次 **fixed-input 自检**（`./fuzz -runs=N`）成功的轮次。
+    ///
+    /// 2026-11-29 cpp-httplib R1：`exit` 的唯一完成判据绑在 `compile_and_check_harness`
+    /// 上，而那条链在 C++ 目标上曾因符号匹配恒失败（见 `link_gate::bare_symbol_name`）
+    /// → 四路 agent 永远无法收尾，各烧 40–52 万 token 后撞 epoch 上限。
+    /// 现在"写完文件之后真跑过一次执行"也算一个可观测的完成事实。
+    last_selfcheck_epoch: Option<u32>,
     /// 最近一次成功派活的 epoch（`send_agent_task` 成功）。Manager 的证据驱动判据用。
     last_dispatch_epoch: Option<u32>,
     token_reminded: bool,
@@ -755,6 +762,7 @@ impl AgentSession {
             contract_error: None,
             last_write_epoch: None,
             last_verified_epoch: None,
+            last_selfcheck_epoch: None,
             last_dispatch_epoch: None,
             token_reminded: false,
             epoch_nudged: false,
@@ -797,6 +805,7 @@ impl AgentSession {
             contract_error: None,
             last_write_epoch: None,
             last_verified_epoch: None,
+            last_selfcheck_epoch: None,
             last_dispatch_epoch: None,
             token_reminded: false,
             epoch_nudged: false,
@@ -1369,6 +1378,17 @@ impl AgentSession {
             }
         }
         if let CompletionRule::ArtifactAndVerified { tool } = self.cfg.completion {
+            // 两条独立事实任一成立即可收尾（2026-11-29 实测：只认编译成功时，
+            // 一个工具链 bug 就能让整轮 4 路 × 20 epoch 全部无法退出）：
+            //   ① 最后一次写盘之后编译成功；
+            //   ② 最后一次写盘之后真的用 fixed-input 跑过一次（`-runs=N` 回执）。
+            let selfchecked = match (self.last_selfcheck_epoch, self.last_write_epoch) {
+                (Some(s), Some(w)) => s >= w,
+                _ => false,
+            };
+            if selfchecked {
+                return None;
+            }
             match (self.last_verified_epoch, self.last_write_epoch) {
                 (None, _) => {
                     return Some(format!(
@@ -1585,6 +1605,14 @@ impl AgentSession {
             if ok && call.name == verified {
                 self.last_verified_epoch = Some(epoch);
             }
+        }
+        // fixed-input 自检回执：libFuzzer `-runs=N` 的固定输出（不是模型自述）。
+        if ok
+            && call.name == "bash"
+            && (text.contains("executed the target code on a fixed set of inputs")
+                || text.contains("stat::number_of_executed_units"))
+        {
+            self.last_selfcheck_epoch = Some(epoch);
         }
         // NoProgress：验证类工具成功就是一次"验证状态变化"，复用同一字段。
         if (self.cfg.no_progress_epochs.is_some()
