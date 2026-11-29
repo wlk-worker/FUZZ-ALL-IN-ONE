@@ -557,10 +557,24 @@ fn check_site(
                 if !mentions_call(&stripped, name) {
                     return false;
                 }
+                // 定义行判据：参数表跨行（`(` 多于 `)`）或以 `,`/`(`/`{` 收尾。
+                // 实测 R1/0001 第 110 行的定义是以 `,` 收尾的多行签名，只判 `{` 会漏掉它。
                 let t = stripped.trim_end();
-                !(t.ends_with('{') && !t.ends_with(';'))
+                let opens = t.matches('(').count();
+                let closes = t.matches(')').count();
+                if opens > closes {
+                    return false;
+                }
+                !(t.ends_with('{') || t.ends_with(',') || t.ends_with('('))
             })
-            .min_by_key(|(i, _)| ((*i as i64 + 1) - ln as i64).abs())
+            .min_by_key(|(i, _)| {
+                let line = *i as i64 + 1;
+                // 并列时优先取原行号**之后**的行：调用通常写在声明/定义之后。
+                (
+                    (line - ln as i64).abs(),
+                    if line < ln as i64 { 1i64 } else { 0i64 },
+                )
+            })
             .map(|(i, _)| format!("；第 {} 行看起来才是对的", i + 1))
             .unwrap_or_default();
         return Err(format!(

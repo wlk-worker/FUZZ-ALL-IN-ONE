@@ -282,34 +282,62 @@ pub fn assess_with_drive(
     let Some(drive) = drive_name else {
         return base;
     };
-    // 锚点必须是**目标**函数：同名的 STL 函数（`size`/`clear`）不算命中。
-    let found = functions
+    // 锚点判定分四段（顺序即优先级）：
+    //  ① 库侧同名函数**执行到了** → 正常判定（含边覆盖 <30% 的 advisory）；
+    //  ② 库侧同名函数在表里但没执行，而 **harness 自己的同名函数执行了** →
+    //     "DRIVE 写成了自家辅助函数"，只报告、不阻断（实测 R1/0001：httplib 自己也有
+    //     `read_response_head`（Target, hits=0），harness 调的是它自己那份 helper）；
+    //  ③ 库侧同名函数存在但一次没执行（没有自家同名命中）→ 硬事实，阻断；
+    //  ④ 一个都找不到 → `drive_anchor_missing`，只有"表里确实有目标函数"时才阻断。
+    let same_name: Vec<&FuncCov> = functions
         .iter()
         .filter(|f| f.bare_name() == drive)
+        .collect();
+    let target_hit = same_name
+        .iter()
+        .copied()
+        .find(|f| f.location_class() == LocationClass::Target && f.hits > 0);
+    let helper_hit = same_name
+        .iter()
+        .copied()
+        .find(|f| f.location_class() == LocationClass::Harness && f.hits > 0);
+    let target_any = same_name
+        .iter()
+        .copied()
         .find(|f| f.location_class() == LocationClass::Target);
-    let Some(f) = found else {
-        base.shallow = true;
-        base.reason = format!("drive_anchor_missing: 覆盖数据里没有 `{drive}` 这个目标函数");
-        // "缺失"可能是内联造成的（目标函数不再作为独立函数出现）：只有覆盖表里
-        // 确实存在别的目标函数时，才说明是 DRIVE 写错了 → 可以阻断。
-        base.blocking = base.target_functions_present > 0;
-        return base;
-    };
-    if f.hits == 0 {
-        base.shallow = true;
-        base.blocking = true;
-        base.reason = format!("drive_anchor_not_hit: `{drive}` 一次都没执行到");
+
+    if let Some(f) = target_hit {
+        if f.total > 0 && f.covered * 10 < f.total * 3 {
+            base.shallow = true;
+            base.blocking = false;
+            base.reason = format!(
+                "drive_coverage_low: `{drive}` 只覆盖 {}/{} 条边（<30%），说明映射打在入口表层",
+                f.covered, f.total
+            );
+        }
         return base;
     }
-    if f.total > 0 && f.covered * 10 < f.total * 3 {
+    if let Some(h) = helper_hit {
         base.shallow = true;
         base.blocking = false;
         base.reason = format!(
-            "drive_coverage_low: `{drive}` 只覆盖 {}/{} 条边（<30%），说明映射打在入口表层",
-            f.covered, f.total
+            "drive_anchor_on_harness_helper: `{drive}` 只命中 harness 自己的同名函数（{} hits），\
+             库侧同名函数一次都没执行——锚点写成了自家辅助函数",
+            h.hits
         );
         return base;
     }
+    if let Some(f) = target_any {
+        if f.hits == 0 {
+            base.shallow = true;
+            base.blocking = true;
+            base.reason = format!("drive_anchor_not_hit: `{drive}` 一次都没执行到");
+            return base;
+        }
+    }
+    base.shallow = true;
+    base.blocking = base.target_functions_present > 0;
+    base.reason = format!("drive_anchor_missing: 覆盖数据里没有 `{drive}` 这个目标函数");
     base
 }
 
@@ -634,6 +662,39 @@ UNCOVERED_FUNC: hits: 0 edges: 0/20 httplib::detail::parse_url(char const*) /b/h
         let r = assess_with_drive(&f, "void harness(...){}", None);
         assert!(r.shallow);
         assert!(r.reason.contains("only_1_target_function"), "{}", r.reason);
+    }
+
+    /// 回归（2026-11-29 第三轮复审）：DRIVE 写成了 **harness 自己的同名辅助函数**时
+    /// 只能 advisory。httplib 自己也有 `read_response_head`（Target、hits=0），
+    /// 若据此判 `drive_anchor_not_hit` 会把 R1 最深的一路直接隔离。
+    #[test]
+    fn drive_anchor_on_harness_helper_is_advisory() {
+        let text = "\
+UNCOVERED_FUNC: hits: 0 edges: 0/40 httplib::detail::read_response_head(Stream&, int&) /b/build/gen/httplib.cc:4081
+COVERED_FUNC: hits: 27 edges: 9/15 read_response_head(Stream&, int&) /b/build/harness_0001.cpp:181
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&, Headers&) /b/build/gen/httplib.cc:3982
+";
+        let f = parse_print_coverage(text);
+        let r = assess_with_drive(&f, "void harness(...){}", Some("read_response_head"));
+        assert!(
+            r.reason.starts_with("drive_anchor_on_harness_helper"),
+            "{}",
+            r.reason
+        );
+        assert!(!r.blocking(), "{r:?}");
+    }
+
+    /// 库侧同名函数存在但没执行、harness 也没有同名命中 → 仍是硬事实，阻断。
+    #[test]
+    fn drive_anchor_not_hit_still_blocks_without_helper() {
+        let text = "\
+UNCOVERED_FUNC: hits: 0 edges: 0/40 httplib::detail::read_headers(Stream&, Headers&) /b/build/gen/httplib.cc:3982
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::parse_status_line(char const*, unsigned long, std::string&, unsigned long&) /b/build/gen/httplib.cc:4041
+";
+        let f = parse_print_coverage(text);
+        let r = assess_with_drive(&f, "void harness(...){}", Some("read_headers"));
+        assert!(r.reason.starts_with("drive_anchor_not_hit"), "{}", r.reason);
+        assert!(r.blocking(), "{r:?}");
     }
 
     /// DRIVE 只匹配**目标**函数：同名的 STL 函数（`clear`/`size`）不算锚点命中。

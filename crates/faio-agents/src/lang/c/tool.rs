@@ -1054,31 +1054,48 @@ async fn probe_depth(
     // **解析失败不能静默降级**：旧写法 `.ok()` 把错误吞掉，于是 DRIVE 全轮不参与、
     // 台账只跑基线判定，而 agent 以为自己的锚点被用了。实测 R1 四份 CONTRACT 全部
     // 校验失败（行号偏一行 + C++ 构造式写法），锚点判定一次都没生效。
-    let (drive, anchor_note) = match crate::contract::validate_contract_block(harness_body) {
-        Ok(c) => (c.drive.map(|(name, _)| name), None),
-        Err(e) => {
-            // 校验失败**不等于没有锚点**：锚点要的是"哪个函数"，行号只是定位。
-            // 用原文里的 DRIVE 名继续做锚点判定，这样 `drive_anchor_not_hit` 仍然有效
-            // （否则"把行号写错"就能一跳绕过阻断规则），也不必因此扣掉证据资格。
-            let salvaged = crate::contract::salvage_drive(harness_body);
-            let note = match &salvaged {
-                Some(n) => format!("contract_invalid: {e}；仍用原文 DRIVE 名 `{n}` 做锚点判定"),
-                None => format!("contract_invalid: {e}"),
-            };
-            tracing::warn!(
-                binary = %binary.display(),
-                error = %e,
-                salvaged = ?salvaged,
-                "CONTRACT 校验失败：尽力用原文 DRIVE 名做锚点判定"
-            );
-            (salvaged, Some(note))
-        }
-    };
+    // 第三个分量 = "锚点是从原文抠出来的参考锚点"。
+    //
+    // 为什么它只能 advisory（2026-11-29 实测）：httplib **自己也有** `read_response_head`
+    // （`httplib.cc:4081`，Target、hits=0），而 0001 写的是同名 harness 辅助函数。
+    // 抠出来的名字会命中库里那个 `hits=0` 的 → `drive_anchor_not_hit` → **硬隔离**，
+    // 比"丢证据"更贵。所以抠出来的锚点只用于报告，绝不据此阻断。
+    let (drive, anchor_note, anchor_advisory) =
+        match crate::contract::validate_contract_block(harness_body) {
+            Ok(c) => (c.drive.map(|(name, _)| name), None, false),
+            Err(e) => {
+                let salvaged = crate::contract::salvage_drive(harness_body);
+                let note = match &salvaged {
+                    Some(n) => format!(
+                        "contract_invalid: {e}；已从原文抠出 DRIVE 名 `{n}` 作为**参考**锚点（不阻断）"
+                    ),
+                    // 连 DRIVE 名都抠不出来 = 这一路没有可验证的锚点。不阻断（避免误杀），
+                    // 但要把证据资格降下来：否则"CONTRACT 里一行不写"就等价于免检。
+                    None => format!(
+                        "contract_invalid_no_drive: {e}；没有可用的 DRIVE 锚点（本路 finding 不计入证据）"
+                    ),
+                };
+                tracing::warn!(
+                    binary = %binary.display(),
+                    error = %e,
+                    salvaged = ?salvaged,
+                    "CONTRACT 校验失败：原文 DRIVE 名只作参考锚点"
+                );
+                (salvaged, Some(note), true)
+            }
+        };
     let mut report =
         crate::lang::c::depth::assess_with_drive(&funcs, harness_body, drive.as_deref());
     if corpus_kind == "synthetic" {
         // 合成输入上的"浅"是判据自带的，不是 harness 的问题
         report.blocking = false;
+    }
+    if anchor_advisory {
+        // 参考锚点：命中情况不可靠（可能撞上库里同名函数），只报告、不阻断。
+        report.blocking = false;
+        if report.reason.starts_with("drive_anchor") {
+            report.reason = format!("{}（参考锚点，不阻断）", report.reason);
+        }
     }
     ProbeOutcome::Judged(report, corpus_kind, anchor_note)
 }
@@ -2492,6 +2509,45 @@ mod tests {
             ProbeOutcome::Failed(code) => panic!(
                 "探针不该失败（说明解析用的是 render() 截断文本，前 225 行里没有任何函数）：exit {code}"
             ),
+        }
+    }
+
+    /// 回归（2026-11-29 第三轮复审）：CONTRACT 校验失败时从原文抠出的 DRIVE 名只能作
+    /// **参考**锚点。httplib 自己也有同名函数（`read_response_head`，Target、hits=0），
+    /// 若据此判 `drive_anchor_not_hit` 会把 R1 最深的一路硬隔离。
+    #[tokio::test]
+    async fn salvaged_anchor_never_blocks() {
+        let f = Fixture::new("probe-salvage");
+        std::fs::create_dir_all(f.sb.out_root().join("seeds")).unwrap();
+        std::fs::write(f.sb.out_root().join("seeds/s000"), b"x").unwrap();
+        // CONTRACT 行号写错（118），真实调用在 126
+        let body = format!(
+            "// CONTRACT\n// DRIVE: read_response_head(118)\n// INIT: 1:Stream(20)\n{BODY}"
+        );
+        // 库里有一个同名的 Target 函数，且一次都没执行
+        let stdout = "\
+UNCOVERED_FUNC: hits: 0 edges: 0/40 httplib::detail::read_response_head(Stream&, int&) /b/build/gen/httplib.cc:4081
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::parse_status_line(char const*, unsigned long, std::string&, unsigned long&) /b/build/gen/httplib.cc:4041
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&, Headers&) /b/build/gen/httplib.cc:3982
+";
+        let reply = ShellOutput {
+            status: 0,
+            stdout: stdout.to_string(),
+            ..Default::default()
+        };
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![reply]));
+        match probe_depth(&f.sb, &runner, Path::new("/b/build/fuzz_0001"), &body).await {
+            ProbeOutcome::Judged(r, _, note) => {
+                assert!(
+                    r.reason.contains("参考锚点") || !r.reason.starts_with("drive_anchor"),
+                    "参考锚点必须标出不阻断：{r:?}"
+                );
+                assert!(!r.blocking(), "参考锚点绝不能阻断：{r:?}");
+                let note = note.unwrap_or_default();
+                assert!(note.contains("contract_invalid"), "{note}");
+                assert!(note.contains("参考"), "{note}");
+            }
+            ProbeOutcome::Failed(code) => panic!("不该失败：exit {code}"),
         }
     }
 

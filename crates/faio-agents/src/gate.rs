@@ -276,6 +276,14 @@ impl Gate {
         // CONTRACT 无效 → 这一轮没有锚点判定，`drive_anchor_not_hit` 根本不可能触发。
         // 不阻断（R1/0001 只是行号写错一行），但证据资格降级：修一行的成本远低于丢证据。
         let anchor = v.get("anchor").and_then(|a| a.as_str()).unwrap_or("");
+        if anchor.starts_with("contract_invalid_no_drive") {
+            // 连锚点名都抠不出来：这一路没有任何可验证的深度入口。
+            // 不阻断（避免误杀），但证据资格降级——否则"CONTRACT 里什么都不写"就等价于免检。
+            return DepthVerdict::Note {
+                note: format!("{anchor}"),
+                penalize: true,
+            };
+        }
         if anchor.starts_with("contract_invalid") {
             // **不降证据资格**：`evidence_eligible=false` 在 `findings_cmd` 里是"删除"——
             // 该 finding 连重放自证都进不去。而 R1/0001（唯一打到传输/解压层的一路、
