@@ -1326,6 +1326,19 @@ struct DirPick {
     api_group: String,
 }
 
+/// 由轮目录（`<base>/rN`）推上一轮目录（`<base>/r{N-1}`）。
+///
+/// 跨轮 guidance 搬运需要它：上一轮 `coverage_guidance/*.md` 是本轮输入。
+/// `r1` 没有上一轮 → `None`；名字不是 `rN` 形态也返回 `None`（不猜）。
+fn previous_round_dir(root: &Path) -> Option<PathBuf> {
+    let name = root.file_name()?.to_string_lossy().to_string();
+    let n: u32 = name.strip_prefix('r')?.parse().ok()?;
+    if n <= 1 {
+        return None;
+    }
+    Some(root.parent()?.join(format!("r{}", n - 1)))
+}
+
 fn dir_plan_path(root: &Path) -> PathBuf {
     root.join("state/dir_plan.json")
 }
@@ -6899,6 +6912,48 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                     moved = stale.len(),
                     "输出目录里的旧 guidance 已搬到 inputs/prev_guidance，本轮输出从空开始"
                 );
+            }
+        }
+        // **跨轮 guidance 接线**（2026-11-30）：上一轮的 `coverage_guidance/*.md` 是本轮输入。
+        //
+        // 此前只有“复用同一个 out 目录”时才会把旧文件搬进 `inputs/prev_guidance`；
+        // 跨轮（r1→r2→…）没有搬运者 → `load_prev_guidance` 恒为空 →
+        // 每轮按 fallback 方向盲跑（libssh2 R2–R6 实测 guidance n=0）。
+        {
+            let keep = self.ctx.env.root().join("inputs/prev_guidance");
+            let has_any = std::fs::read_dir(&keep)
+                .map(|it| {
+                    it.flatten().any(|e| {
+                        e.path().extension().map(|x| x == "md").unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !has_any {
+                if let Some(prev) = previous_round_dir(&self.ctx.env.root()) {
+                    let src = prev.join("coverage_guidance");
+                    let mut copied = 0usize;
+                    if let Ok(it) = std::fs::read_dir(&src) {
+                        std::fs::create_dir_all(&keep).ok();
+                        for e in it.flatten() {
+                            let p = e.path();
+                            if p.extension().map(|x| x != "md").unwrap_or(true) {
+                                continue;
+                            }
+                            if let Some(name) = p.file_name() {
+                                if std::fs::copy(&p, keep.join(name)).is_ok() {
+                                    copied += 1;
+                                }
+                            }
+                        }
+                    }
+                    if copied > 0 {
+                        tracing::info!(
+                            copied,
+                            from = %src.display(),
+                            "上一轮 guidance 已接入 inputs/prev_guidance"
+                        );
+                    }
+                }
             }
         }
         // 每轮开始就把 panic 表落盘（M5 triage 只读带 sha 的这份；旧表会把契约 panic 判成 Candidate）
@@ -12585,11 +12640,22 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 });
                 if let Some(r) = &depth_note {
                     if r.starts_with("drive_coverage_low") {
-                        sp.slices = 1;
+                        // **浅 harness 跑 2 个半长片，而不是 1 个整长片**（2026-11-30 评审 A3）。
+                        //
+                        // 原来设 `slices = 1`：总墙钟一样，但 `variant_checks` 要求“≥2 片”
+                        // 才能判收敛 → 浅路恒 `insufficient(切片不足2片)`
+                        // → `measured_variants = 0` → `no_measured_variant` → degraded
+                        // → 每轮空转重生成 harness（libssh2 R2–R6 实测）。
+                        //
+                        // 拆成 2 片（每片半长）：总墙钟不变、测量不变量不放松，
+                        // 2 条 SliceStat 就能进入 plateau 判定，不需要新状态。
+                        sp.slices = 2;
+                        sp.duration_secs = (per_lane_secs / u64::from(slices) / 2).max(1);
                         tracing::warn!(
                             harness = %plan.id,
+                            slice_secs = sp.duration_secs,
                             reason = %r,
-                            "浅 harness：只跑 1 个探针片（不烧满预算），墙钟留给深的路"
+                            "浅 harness：跑 2 个半长片（墙钟不变，满足 ≥2 片测量不变量）"
                         );
                     }
                 }
@@ -15449,6 +15515,17 @@ pub fn default_slice_duration(secs: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn previous_round_dir_maps_r_n_to_previous() {
+        use std::path::Path;
+        assert_eq!(
+            super::previous_round_dir(Path::new("/base/r3")),
+            Some(std::path::PathBuf::from("/base/r2"))
+        );
+        assert_eq!(super::previous_round_dir(Path::new("/base/r1")), None);
+        assert_eq!(super::previous_round_dir(Path::new("/base/notaround")), None);
+    }
+
 
     /// 烟测锚点只收强文本符号，且排除 libstdc++/运行时自带解析的弱模板与 thunk。
     #[test]
