@@ -692,6 +692,31 @@ pub struct SeedAcceptance {
 /// **不算**：`exit == 1`（libFuzzer 的 usage/超时/oom 都走 1）、
 /// 纯 `ERROR: LeakSanitizer`（harness 没释放，是 harness 的错）、
 /// 以及任何无 sanitizer 报告的普通非零。
+/// 全部 `runtime error:` 行是否都属于**良性截断**类（UBSan 的
+/// `implicit-integer-truncation` / `implicit-signed-integer-truncation`）。
+///
+/// 返回 `true` 仅当：至少有一条 runtime error，且**每一条**都是截断类。
+/// 任何一条非截断（signed-overflow / shift / div-by-zero / null / enum-load /
+/// bounds…）都返回 `false` —— 那些是有价值的 UB 证据。
+fn ub_reports_are_benign_truncation(stderr: &str) -> bool {
+    let mut any = false;
+    for line in stderr.lines() {
+        if !line.contains("runtime error:") {
+            continue;
+        }
+        any = true;
+        let benign = line.contains("implicit conversion")
+            || line.contains("implicit truncation")
+            || line.contains("implicit-integer-truncation")
+            || line.contains("implicit signed integer conversion")
+            || line.contains("changed the value");
+        if !benign {
+            return false;
+        }
+    }
+    any
+}
+
 fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
     if status >= 128 {
         return true;
@@ -708,7 +733,12 @@ fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
     // 永远进不了 confirmed。但这里曾把裸 `Assertion` 算真崩溃 → 同一个 artifact
     // 执行层当真（驱动 measured/repair/选举）、报告层不认，等于让进化朝 harness
     // 合约缺陷跑。现在只有 sanitizer / UB 报告 / FF-ORACLE-ASSERT 才算真崩溃。
-    stderr.contains("runtime error:")
+    // **良性 UB 不算崩溃**（2026-11-30 评审）：`tool.rs` 默认启用
+    // `implicit-integer-truncation,implicit-signed-integer-truncation`，它们的报告
+    // 形态是 `runtime error: implicit conversion from type ... changed the value`。
+    // 这类截断在 C 里大量良性存在（哈希/解码器故意依赖），若算真崩溃，
+    // 种子验收会把它写成 `crash_reports/seed_*`，等于用噪声驱动 repair/选举。
+    (!ub_reports_are_benign_truncation(stderr) && stderr.contains("runtime error:"))
         || stderr.contains("UndefinedBehaviorSanitizer")
         || stderr.contains("ERROR: AddressSanitizer")
         || stderr.contains("AddressSanitizer: SEGV")
@@ -1633,6 +1663,20 @@ pub fn write_accepted(
 
 #[cfg(test)]
 mod tests {
+    /// 2026-11-30：UBSan 的**截断类**报告是良性的（tool.rs 默认开
+    /// `implicit-integer-truncation`），不能算真崩溃；其它 UB 仍算。
+    #[test]
+    fn benign_ub_truncation_is_not_a_crash() {
+        let trunc = "x.c:3:10: runtime error: implicit conversion from type 'int' of value 300 to type 'unsigned char' changed the value to 44";
+        assert!(!is_real_crash_exit(1, trunc), "良性截断不算崩溃");
+        assert!(is_real_crash_exit(1, "x.c:3:10: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented"));
+        // 混合：只要有一条非截断 UB，就仍算崩溃
+        let mixed = format!("{trunc}\nx.c:9:1: runtime error: shift exponent 40 is too large");
+        assert!(is_real_crash_exit(1, &mixed));
+        // ASan 不受影响
+        assert!(is_real_crash_exit(1, "==1==ERROR: AddressSanitizer: heap-buffer-overflow"));
+    }
+
 
     /// 回归（2026-11-29 POCO 复盘）：`*/fuzzing/seed` 里的**文本**语料必须被收，
     /// 而同一目录下的 README / 源码 / 构建文件必须被挡掉。

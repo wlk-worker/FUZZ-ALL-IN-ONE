@@ -631,7 +631,7 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
         }
     }
     let mut s = format!(
-        "findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
+        "findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  harness_contract={harness_contract}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
         near.len(),
         if missing_note.is_empty() {
             String::new()
@@ -994,6 +994,8 @@ mod tests {
         assert!(text.contains("findings_real=0"), "{text}");
         assert!(text.contains("findings_injected=0"), "{text}");
         assert!(text.contains("candidate=1"), "{text}");
+        // 2026-11-30：这个档位曾被「计数但格式串漏掉」吞掉过，必须可见。
+        assert!(text.contains("harness_contract=0"), "{text}");
     }
 
     #[test]
