@@ -1060,7 +1060,7 @@ async fn probe_depth(
     // （`httplib.cc:4081`，Target、hits=0），而 0001 写的是同名 harness 辅助函数。
     // 抠出来的名字会命中库里那个 `hits=0` 的 → `drive_anchor_not_hit` → **硬隔离**，
     // 比"丢证据"更贵。所以抠出来的锚点只用于报告，绝不据此阻断。
-    let (drive, anchor_note, anchor_advisory) =
+    let (drive, mut anchor_note, anchor_advisory) =
         match crate::contract::validate_contract_block(harness_body) {
             Ok(c) => (c.drive.map(|(name, _)| name), None, false),
             Err(e) => {
@@ -1093,6 +1093,18 @@ async fn probe_depth(
     if anchor_advisory {
         // 参考锚点：命中情况不可靠（可能撞上库里同名函数），只报告、不阻断。
         report.blocking = false;
+        // 抠出来的名字**没有解析到任何命中**（`drive_anchor_missing` = 表里没这个名字，
+        // `drive_anchor_not_hit` = 有这个名字但一次没执行）= 这一路没有可验证的锚点。
+        // 不扣证据资格的话，"把 DRIVE 写成库里没有的名字"就换来完全免检（比删掉 DRIVE 更划算）。
+        // 所以把台账前缀切成 gate 会降证据资格的那一类——**仍然不阻断**，不误杀没有 DRIVE
+        // 的合法 harness；只有 `drive_anchor_on_harness_helper`（R1/0001 那种自家同名 helper）
+        // 保持不罚。
+        if report.reason.starts_with("drive_anchor_missing")
+            || report.reason.starts_with("drive_anchor_not_hit")
+        {
+            anchor_note = anchor_note
+                .map(|n| n.replacen("contract_invalid:", "contract_invalid_no_drive:", 1));
+        }
         if report.reason.starts_with("drive_anchor") {
             report.reason = format!("{}（参考锚点，不阻断）", report.reason);
         }
@@ -2546,6 +2558,64 @@ COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&, Headers&
                 let note = note.unwrap_or_default();
                 assert!(note.contains("contract_invalid"), "{note}");
                 assert!(note.contains("参考"), "{note}");
+            }
+            ProbeOutcome::Failed(code) => panic!("不该失败：exit {code}"),
+        }
+    }
+
+    /// 回归（2026-11-29 第五轮复审）：把 DRIVE 写成一个**库里不存在**的名字不能换来免检。
+    /// 这种情况是 `drive_anchor_missing`（参考锚点不阻断），但台账前缀必须切成
+    /// `contract_invalid_no_drive:`，让 gate 降证据资格。
+    #[tokio::test]
+    async fn bogus_drive_name_is_not_a_free_pass() {
+        let f = Fixture::new("probe-bogus");
+        std::fs::create_dir_all(f.sb.out_root().join("seeds")).unwrap();
+        std::fs::write(f.sb.out_root().join("seeds/s000"), b"x").unwrap();
+        let body = format!("/* CONTRACT v1\n DRIVE: not_in_this_library(4)\n*/\n{BODY}");
+        let stdout = "\
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::parse_status_line(char const*, unsigned long, std::string&, unsigned long&) /b/build/gen/httplib.cc:4041
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&, Headers&) /b/build/gen/httplib.cc:3982
+";
+        let reply = ShellOutput {
+            status: 0,
+            stdout: stdout.to_string(),
+            ..Default::default()
+        };
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![reply]));
+        match probe_depth(&f.sb, &runner, Path::new("/b/build/fuzz_0001"), &body).await {
+            ProbeOutcome::Judged(r, _, note) => {
+                assert!(r.reason.starts_with("drive_anchor_missing"), "{}", r.reason);
+                assert!(!r.blocking(), "参考锚点不阻断：{r:?}");
+                let note = note.unwrap_or_default();
+                assert!(
+                    note.starts_with("contract_invalid_no_drive"),
+                    "乱写 DRIVE 名必须降证据资格：{note}"
+                );
+            }
+            ProbeOutcome::Failed(code) => panic!("不该失败：exit {code}"),
+        }
+
+        // 同一路换成"库里存在但一次没执行"的函数名：仍不阻断，但同样要降证据资格
+        let body = format!("/* CONTRACT v1\n DRIVE: read_headers(4)\n*/\n{BODY}");
+        let stdout = "\
+UNCOVERED_FUNC: hits: 0 edges: 0/76 httplib::detail::read_headers(Stream&, Headers&) /b/build/gen/httplib.cc:3982
+COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::parse_status_line(char const*, unsigned long, std::string&, unsigned long&) /b/build/gen/httplib.cc:4041
+";
+        let reply = ShellOutput {
+            status: 0,
+            stdout: stdout.to_string(),
+            ..Default::default()
+        };
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![reply]));
+        match probe_depth(&f.sb, &runner, Path::new("/b/build/fuzz_0001"), &body).await {
+            ProbeOutcome::Judged(r, _, note) => {
+                assert!(r.reason.starts_with("drive_anchor_not_hit"), "{}", r.reason);
+                assert!(!r.blocking(), "{r:?}");
+                let note = note.unwrap_or_default();
+                assert!(
+                    note.starts_with("contract_invalid_no_drive"),
+                    "参考锚点没命中任何函数必须降证据资格：{note}"
+                );
             }
             ProbeOutcome::Failed(code) => panic!("不该失败：exit {code}"),
         }
