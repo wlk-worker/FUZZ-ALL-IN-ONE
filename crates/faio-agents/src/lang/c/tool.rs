@@ -2425,6 +2425,56 @@ mod tests {
         assert!(err.0.contains("自检未完成"), "{}", err.0);
     }
 
+    /// 回归（2026-11-29 实战）：深度探针必须解析**未截断**的 stdout。
+    ///
+    /// `ShellOutput::render()` 只给模型看前 225 行，而真实 `-print_coverage=1`
+    /// 输出有 4940~6759 行。用 `render()` 解析会把 R1/0001 的目标函数数从 71 算成 3
+    /// （少报 20~35 倍），整套深度台账因此没有度量能力。
+    /// 本测试把目标函数全部放在第 225 行之后：用 `render()` 会一个都看不到。
+    #[tokio::test]
+    async fn probe_depth_uses_untruncated_output() {
+        let f = Fixture::new("probe-trunc");
+        // 有 seeds 才走真实语料分支（合成语料会强制 advisory）
+        std::fs::create_dir_all(f.sb.out_root().join("seeds")).unwrap();
+        std::fs::write(f.sb.out_root().join("seeds/s000"), b"x").unwrap();
+
+        let mut stdout = String::new();
+        for i in 0..240usize {
+            stdout.push_str(&format!("  UNCOVERED_PC: /b/build/gen/httplib.cc:{i}\n"));
+        }
+        for name in [
+            "httplib::detail::read_headers(Stream&)",
+            "httplib::detail::parse_status_line(char const*, unsigned long, std::string&, unsigned long&)",
+            "httplib::detail::ChunkedDecoder::read_payload(Stream&, char*, unsigned long)",
+        ] {
+            stdout.push_str(&format!(
+                "COVERED_FUNC: hits: 9 edges: 4/9 {name} /b/build/gen/httplib.cc:3982\n"
+            ));
+        }
+        let reply = ShellOutput {
+            status: 0,
+            stdout,
+            ..Default::default()
+        };
+        let runner: Arc<dyn CommandRunner> = Arc::new(ScriptedRunner::new(vec![reply]));
+        match probe_depth(&f.sb, &runner, Path::new("/b/build/fuzz_0001"), BODY).await {
+            ProbeOutcome::Judged(r, corpus, anchor_note) => {
+                assert_eq!(corpus, "seeds");
+                assert_eq!(r.state_steps, 3, "第 225 行之后的目标函数必须被算进去：{r:?}");
+                assert_eq!(r.target_functions_present, 3, "{r:?}");
+                assert!(!r.blocking(), "{r:?}");
+                // 测试用 BODY 没有 CONTRACT 块 → 必须显式带出"没有锚点判定"，不许静默
+                assert!(
+                    anchor_note.as_deref().unwrap_or("").contains("contract_invalid"),
+                    "{anchor_note:?}"
+                );
+            }
+            ProbeOutcome::Failed(code) => panic!(
+                "探针不该失败（说明解析用的是 render() 截断文本，前 225 行里没有任何函数）：exit {code}"
+            ),
+        }
+    }
+
     fn ok() -> ShellOutput {
         ShellOutput {
             status: 0,
