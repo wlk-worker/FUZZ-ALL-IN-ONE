@@ -1008,6 +1008,9 @@ impl Tool for CompileCHarnessTool {
                         "target_functions_present": d.target_functions_present,
                         "entry": d.entry,
                         "uncovered": d.uncovered,
+                        // 实测命中/未命中的目标函数名（不再只有计数）
+                        "target_hit_functions": d.target_hit_functions,
+                        "stubs": d.stubs,
                         "shallow": d.shallow,
                         // gate 只对 blocking 结论下手（连函数都没进 / 锚点存在但没执行）
                         "blocking": d.blocking(),

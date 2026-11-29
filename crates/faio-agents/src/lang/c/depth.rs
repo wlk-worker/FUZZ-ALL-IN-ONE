@@ -152,6 +152,17 @@ pub struct DepthReport {
     /// 是否**阻断**（见模块文档：只允许两类硬事实，另两类要"目标函数确实存在"作前提）。
     pub blocking: bool,
     pub reason: String,
+    /// **实测命中**的目标函数名（`LocationClass::Target` 且 hits>0）。
+    ///
+    /// 为什么必须落盘（2026-11-30 评审 D1）：此前只存 `state_steps` 计数，
+    /// 而"缺哪几条边 / 哪些目标函数进了"这份数据在 `parse_print_coverage` 里
+    /// **已经算出来又被丢掉**。方向去重（是否两路打同一片）与"缺的边"诊断都靠它。
+    pub target_hit_functions: Vec<String>,
+    /// harness 里用到的输入驱动替身（回调/虚接口/流的自定义实现）。
+    ///
+    /// 现在恒为空；一旦 harness 开始用替身就必须填，否则"崩在桩路径上"的
+    /// caller-contract 误报无法归因（评审 R2）。
+    pub stubs: Vec<String>,
 }
 
 impl DepthReport {
@@ -416,6 +427,15 @@ fn assess_baseline(functions: &[FuncCov], drive: Option<&str>) -> DepthReport {
     } else {
         format!("{state_steps}_target_functions_hit")
     };
+    // 目标函数名集合：`target` 已经按 `LocationClass::Target` 过滤过，
+    // 这里只取**实际命中**（hits>0）的裸名，按名字排序保证跨轮可比。
+    let mut target_hit_functions: Vec<String> = target
+        .iter()
+        .filter(|f| f.hits > 0)
+        .map(|f| f.bare_name())
+        .collect();
+    target_hit_functions.sort();
+    target_hit_functions.dedup();
     DepthReport {
         lib_functions_hit: hit.len(),
         state_steps,
@@ -425,6 +445,8 @@ fn assess_baseline(functions: &[FuncCov], drive: Option<&str>) -> DepthReport {
         shallow,
         blocking,
         reason,
+        target_hit_functions,
+        stubs: Vec::new(),
     }
 }
 
@@ -488,6 +510,28 @@ COVERED_FUNC: hits: 4 edges: 2/6 std::unique_ptr<httplib::detail::SSEParser, std
         assert!(f[1].name.contains("::~unique_ptr()"));
         assert_eq!(f[0].location_class(), LocationClass::Target);
         assert_eq!(f[1].location_class(), LocationClass::System);
+    }
+
+    /// 2026-11-30（P1/D1）：目标函数**名集合**必须落盘，不能只留计数。
+    /// 只含 `LocationClass::Target` 且 `hits>0` 的裸名；harness 自身与 STL 不算。
+    #[test]
+    fn target_hit_functions_lists_measured_target_names_only() {
+        let text = "\
+COVERED_FUNC: hits: 50 edges: 8/10 httplib::detail::parse_url(char const*) /b/out/httplib.h:923
+COVERED_FUNC: hits: 7 edges: 4/9 httplib::detail::read_headers(Stream&) /b/out/httplib.cc:3982
+COVERED_FUNC: hits: 0 edges: 0/9 httplib::detail::never_called() /b/out/httplib.cc:4000
+COVERED_FUNC: hits: 9 edges: 3/10 std::__cxx11::basic_string<...>::size() /usr/include/c++/11/bits/basic_string.h:900
+COVERED_FUNC: hits: 2 edges: 1/4 piece(unsigned char const*, unsigned long) /b/out/harness_0003.cpp:18
+";
+        let f = parse_print_coverage(text);
+        let r = assess(&f, "void harness(){}");
+        assert_eq!(
+            r.target_hit_functions,
+            vec!["parse_url".to_string(), "read_headers".to_string()],
+            "{:?}",
+            r.target_hit_functions
+        );
+        assert!(r.stubs.is_empty(), "替身列表默认空");
     }
 
     /// 依赖子树（`build/deps/…`）不算目标自己的代码。

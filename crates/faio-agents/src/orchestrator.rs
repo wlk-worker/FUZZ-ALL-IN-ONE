@@ -12563,6 +12563,34 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 let per_lane_secs = (total_lane_secs / u64::from(live.max(1))).max(1);
                 sp.duration_secs = (per_lane_secs / u64::from(slices)).max(1);
                 sp.slices = slices;
+                // **浅 harness 不许烧满预算**（2026-11-30 评审 P0.5）：深度门已经把
+                // `drive_coverage_low` 算出来了（入口只覆盖 <30% 边），但它是
+                // `blocking=false` → 浅 harness 照样跑满 4 片。这里让它只跑 1 片
+                // 探针片（时长保持单片长度，不是 1/4 的缩水片），把墙钟留给深的路。
+                let depth_note = std::fs::read_to_string(
+                    self.ctx
+                        .env
+                        .root()
+                        .join("state")
+                        .join(format!("depth_fuzz_{}.json", plan.id)),
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("reason")
+                        .and_then(|r| r.as_str())
+                        .map(|s| s.to_string())
+                });
+                if let Some(r) = &depth_note {
+                    if r.starts_with("drive_coverage_low") {
+                        sp.slices = 1;
+                        tracing::warn!(
+                            harness = %plan.id,
+                            reason = %r,
+                            "浅 harness：只跑 1 个探针片（不烧满预算），墙钟留给深的路"
+                        );
+                    }
+                }
                 sp.independent_corpus = true;
                 sp.identity = identity.get(&plan.id).cloned().unwrap_or_default();
                 // Election 相位：**执行层也不许再按 RSS 逐 lane 压 fork**，否则

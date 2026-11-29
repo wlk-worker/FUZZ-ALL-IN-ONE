@@ -1631,7 +1631,23 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     // **P-3 红线**：优先用编排层按实测 RSS 推导出的上限（1.5×实测），
     // 让 libFuzzer 自己在内核介入前停下来并写 `oom-` artifact；否则聚合内存
     // 先耗尽 → 内核 SIGKILL 随机杀 worker → 崩溃输入永久丢失、无法审计。
-    let rss_mb = spec.rss_limit_mb.unwrap_or_else(|| env_u64("FAIO_FUZZ_RSS_MB", 0));
+    // **rss_limit 必须永远下发**（2026-11-30 评审 R4）：编排层在"首轮无实测 RSS"
+    // 时会传 None，于是这里不下发，回到内核 OOM killer 随机杀 worker、证据丢失。
+    // 兜底值按 lane 预算/并发 fork 推：每个 worker 至少 256MB，最低 1024MB。
+    let rss_mb = spec
+        .rss_limit_mb
+        .or_else(|| {
+            let per_worker = spec
+                .auto_fork_budget_mb
+                .map(|b| b / u64::from(spec.fork.max(1)))
+                .unwrap_or(0);
+            Some(per_worker.max(1024))
+        })
+        .or_else(|| {
+            let v = env_u64("FAIO_FUZZ_RSS_MB", 0);
+            (v > 0).then_some(v)
+        })
+        .unwrap_or(1024);
     if rss_mb > 0 {
         args.push(format!("-rss_limit_mb={rss_mb}"));
     }
@@ -1656,7 +1672,12 @@ pub fn fuzz_argv_for(spec: &CampaignSpec, duration: Duration) -> Vec<String> {
     // 而 timeout artifact 照常落盘、照样进 triage。
     // （2026-11-16 readline r1 实测：1,684,234 execs + 8387 新语料，被一次 timeout 全部作废。）
     args.push("-ignore_timeouts=1".to_string());
-    args.push("-ignore_ooms=1".to_string());
+    // **OOM 不再忽略**（2026-11-30 评审 R2）：`-ignore_ooms=1` 让 libFuzzer 检测到
+    // OOM 后既不写 `oom-` artifact 也不报错，与上一段 `-rss_limit_mb` 的既定目的
+    //（"让 libFuzzer 在内核介入前停下来并写 artifact"）正好相反 —— 资源类问题
+    // 会变成零证据。改成 0：一个病态输入中止本片，但 `oom-` artifact 落盘，
+    // triage 侧按 `FaultClass::Resource` 收（不进 confirmed）。
+    args.push("-ignore_ooms=0".to_string());
     // **stderr 限流**（2026-11-24 专家测算）：被测目标解析失败时每条约 75 字节，
     // 实测 SP 槽 stderr 达 3.05 MB/s，4 路 ≈7 MB/s → 2 小时 ≈ **50 GB/轮**。
     // `FAIO_STDERR_QUIET=1` 时给 libFuzzer 加 `-close_fd_mask=2`（关掉 stderr 写）。
@@ -3859,13 +3880,16 @@ exit 0
                 "-print_final_stats=1".to_string(),
                 "-artifact_prefix=/work/fuzzer/crashes/".to_string(),
                 "-timeout=30".to_string(),
+                // 2026-11-30（R4）：rss 上限永远下发，None 时兜底 max(预算/fork,1024)
+                "-rss_limit_mb=1024".to_string(),
                 "-dict=/work/tokens.dict".to_string(),
                 // 2026-11-22：比较反馈默认开（FAIO_VALUE_PROFILE=0 可回退）
                 "-use_value_profile=1".to_string(),
                 // 2026-11-16 起：超时/OOM 不再中断整片（一个病态输入不该作废几十万次执行）
                 // 说明：detect_stack_use_after_return 通过 ASAN_OPTIONS 下发（见 executor）
                 "-ignore_timeouts=1".to_string(),
-                "-ignore_ooms=1".to_string(),
+                // 2026-11-30（R2）：OOM 不再忽略，否则 `oom-` artifact 永不落盘
+                "-ignore_ooms=0".to_string(),
                 "/work/fuzzer/corpus".to_string(),
             ],
             "默认 argv 必须与今天的执行路径逐字节一致"
@@ -3969,7 +3993,8 @@ exit 0
             argv.contains(&"-ignore_crashes=1000".to_string()),
             "{argv:?}"
         );
-        assert!(argv.contains(&"-ignore_ooms=1".to_string()), "{argv:?}");
+        // 2026-11-30（R2）：OOM 必须落 artifact → `-ignore_ooms=0`
+        assert!(argv.contains(&"-ignore_ooms=0".to_string()), "{argv:?}");
         assert!(
             argv.contains(&"-ignore_timeouts=1".to_string()),
             "{argv:?}"
@@ -4417,6 +4442,28 @@ mod acceptance_fixes_bprime {
     }
 
     /// P-3 回归：spec 推导出的 rss 上限必须真正出现在命令行里。
+    /// 2026-11-30（R2）：`-ignore_ooms` 必须是 0 —— 否则 OOM 不写 `oom-` artifact，
+    /// 资源类问题变成零证据（与 `-rss_limit_mb` 的既定目的相反）。
+    #[test]
+    fn ooms_are_not_ignored_so_artifacts_land() {
+        let a = fuzz_argv(&spec(4));
+        assert!(a.iter().any(|x| x == "-ignore_ooms=0"), "{a:?}");
+        assert!(!a.iter().any(|x| x == "-ignore_ooms=1"), "{a:?}");
+    }
+
+    /// 2026-11-30（R4）：编排层给 None（首轮无实测 RSS）时也必须下发一个兜底值，
+    /// 否则回落内核 OOM killer、证据丢失。
+    #[test]
+    fn rss_limit_defaults_when_unspecified() {
+        let a = fuzz_argv(&spec(4));
+        let v = a
+            .iter()
+            .find_map(|x| x.strip_prefix("-rss_limit_mb="))
+            .expect("必须下发 -rss_limit_mb");
+        let n: u64 = v.parse().expect("数值");
+        assert!(n >= 1024, "兜底值太小: {n}");
+    }
+
     #[test]
     fn rss_limit_is_pushed_down() {
         let a = fuzz_argv(&spec(4).rss_limit_mb(768));
