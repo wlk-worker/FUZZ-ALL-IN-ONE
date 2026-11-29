@@ -864,6 +864,17 @@ async fn probe_depth(
     };
     let o = runner.run(&spec).await.ok()?;
     let funcs = crate::lang::c::depth::parse_print_coverage(&o.render());
+    // **探针本身失败 ≠ harness 浅**（2026-11-29 实测）：fuzz_0003 在极小输入上直接
+    // 段错误，`-print_coverage=1` 一行都没输出，于是被误判成 "no_function_hit: 浅"。
+    // 覆盖数据一条都没解析出来时返回 None —— 宁可不给结论，也不给错结论。
+    if funcs.is_empty() {
+        tracing::warn!(
+            binary = %binary.display(),
+            status = o.status,
+            "深度探针无输出（进程可能崩溃或该二进制不支持 -print_coverage），本次不判深度"
+        );
+        return None;
+    }
     // CONTRACT 里点名的 DRIVE 就是"锚点"：它必须真的被执行到。
     let drive = crate::contract::validate_contract_block(harness_body)
         .ok()

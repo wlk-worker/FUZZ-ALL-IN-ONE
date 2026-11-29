@@ -8099,7 +8099,17 @@ impl RoundDispatcher {
             {
                 let this_ok =
                     matches!(&joined, Ok((_, Ok(run))) if run.outcome.starts_with("exited"));
-                if this_ok {
+                // **只有"失败且没产出二进制"才计入熔断**（2026-11-29 实测修正）：
+                // 第一版把"agent 提前收尾（超时/模型自停）"也算失败，于是 4 路一收尾就把
+                // 还在写 harness 的两路 abort 掉，k 从 4 掉到 1。真正要拦的是
+                // "共享工具链坏了，一路都没编出东西"。
+                let produced = matches!(&joined, Ok((id, _)) if self
+                    .ctx
+                    .src
+                    .join("build")
+                    .join(format!("fuzz_{id}"))
+                    .is_file());
+                if this_ok || produced {
                     consecutive_fail = 0;
                 } else {
                     consecutive_fail += 1;
