@@ -612,12 +612,30 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
     let mut needs_triage = 0usize;
     // harness 契约违约：可复现但触发前提是 harness 用错库；单列，不计入 headline。
     let mut harness_contract = 0usize;
+    // 漏洞计分（影子口径，**不接选举**）：把机械可判的类别聚合成一个可审计的量。
+    let mut vuln_items: Vec<faio_core::vuln_account::VulnItem> = Vec::new();
     for p in &findings {
         if let Ok(text) = std::fs::read_to_string(p) {
             if let Ok(f) = serde_json::from_str::<Finding>(&text) {
                 // 幂等：当前门槛不接受的条目不进 headline、也不出现在清单里
                 if !f.missing_fields().is_empty() {
                     continue;
+                }
+                let triage_name = format!("{:?}", f.triage);
+                if let Some(cat) = faio_core::vuln_account::classify(
+                    &f.evidence_kind,
+                    &triage_name,
+                    &f.ub_kind,
+                ) {
+                    vuln_items.push(faio_core::vuln_account::VulnItem {
+                        category: cat,
+                        impact: faio_core::vuln_account::Impact::High,
+                        dedup_key: faio_core::vuln_account::dedup_key_for(
+                            &f.api_impl,
+                            &f.evidence_kind,
+                        ),
+                        attributed_to_library: f.downgraded_by_contract.is_none(),
+                    });
                 }
                 match f.triage {
                     FindingTriage::Confirmed => real += 1,
@@ -630,8 +648,12 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
             }
         }
     }
+    let vuln_cfg = faio_core::vuln_account::VulnCfg::default();
+    let vuln = faio_core::vuln_account::score(&vuln_items, &vuln_cfg);
+    let vuln_total = vuln.total;
+    let vuln_counted = vuln.counted;
     let mut s = format!(
-        "findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  harness_contract={harness_contract}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
+        "vuln_score={vuln_total:.2}  vuln_items={vuln_counted}  findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  harness_contract={harness_contract}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
         near.len(),
         if missing_note.is_empty() {
             String::new()
@@ -1007,7 +1029,10 @@ mod tests {
         bad.binary_sha256 = String::new();
         let _ = record(&d, bad, Some(&a));
         let text = render_index(&d, 1, 0);
-        assert!(text.starts_with("findings_real=0  findings_injected=0"), "{text}");
+        // 2026-11-30：索引行现在以 `vuln_score=` 开头（影子计分），
+        // 这里只约束 headline 的三个计数，不再约束行首。
+        assert!(text.contains("findings_real=0  findings_injected=0"), "{text}");
+        assert!(text.contains("vuln_score=0.00"), "{text}");
         assert!(text.contains("near_misses=1"), "{text}");
         assert!(text.contains("unclassified=1"), "{text}");
         assert!(text.contains("missing: binary_sha256×1"), "{text}");
