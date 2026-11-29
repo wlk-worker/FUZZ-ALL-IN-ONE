@@ -104,10 +104,36 @@ pub fn try_facts_from_dir(
 /// C++ 翻译单元的默认标准（build.sh 没声明 `c_std` 时用）。
 pub const DEFAULT_CXX_STD: &str = "c++17";
 
-/// C++ 驱动：`clang` 不会自动链 libstdc++，`std::string` 会缺符号。
+/// 在 `PATH` 里找可执行文件。
 ///
-/// 只做同目录改名（`clang` → `clang++`），**改名后的文件存在才用**；否则退回原编译器
+/// 为什么需要：`facts.compiler` 可能只是裸名字（`clang`）。此时
+/// `Path::with_file_name("clang++")` 得到的是**相对路径**，`exists()` 相对当前工作目录
+/// 判断 → 永远是 false → 退回 C 驱动。2026-11-29 cpp-httplib R1 现场就是这么退回去的：
+/// `clang -std=c++17 harness.cpp ffz_mirror.c ffz_guard.c` 报两条
+/// `invalid argument '-std=c++17' not allowed with 'C'`（两条 = 两个 .c 运行时源）。
+fn which_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// 先找同目录同名文件，再查 `PATH`；都没有就退回原编译器
 /// —— 宁可给出一条读得懂的链接错误，也不要在事实层直接失败。
+fn resolve_toolchain(compiler: &Path, alt: &str) -> PathBuf {
+    if let Some(parent) = compiler.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let p = parent.join(alt);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Some(p) = which_on_path(alt) {
+        return p;
+    }
+    compiler.to_path_buf()
+}
+
+/// C++ 驱动：`clang` 不会自动链 libstdc++，`std::string` 会缺符号。
 pub fn cxx_compiler(compiler: &Path) -> PathBuf {
     let name = compiler
         .file_name()
@@ -123,12 +149,27 @@ pub fn cxx_compiler(compiler: &Path) -> PathBuf {
         "cc" | "c89" | "c99" => "c++",
         _ => return compiler.to_path_buf(),
     };
-    let p = compiler.with_file_name(alt);
-    if p.exists() {
-        p
-    } else {
-        compiler.to_path_buf()
-    }
+    resolve_toolchain(compiler, alt)
+}
+
+/// 反推 C 驱动（`clang++` → `clang`，`g++` → `gcc`，`c++` → `cc`）。
+///
+/// C++ 目标的两步构建要用它把运行时源（`.c`）单独编成 `.o`：
+/// 交给 `clang++` 会被当 C++ 编（入口符号被 mangle → libFuzzer 找不到），
+/// 给 C 驱动加 `-std=c++17` 又直接报 `not allowed with 'C'`。
+pub fn c_compiler(compiler: &Path) -> PathBuf {
+    let name = compiler
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let alt: String = match name.as_str() {
+        "g++" => "gcc".to_string(),
+        "c++" => "cc".to_string(),
+        n if n.ends_with("++") => n.trim_end_matches("++").to_string(),
+        _ => return compiler.to_path_buf(),
+    };
+    resolve_toolchain(compiler, &alt)
 }
 
 /// `c_std` 是不是 C++ 标准（`c++17` / `gnu++20` …）。
@@ -211,10 +252,11 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
         source.extension().and_then(|e| e.to_str()),
         Some("cpp") | Some("cc") | Some("cxx") | Some("c++")
     );
+    let orig_compiler = compiler;
     let compiler = if is_cxx {
-        cxx_compiler(compiler)
+        cxx_compiler(orig_compiler)
     } else {
-        compiler.to_path_buf()
+        orig_compiler.to_path_buf()
     };
     // **harness TU 永远是 C**：body 由 `c_lang::wrap_body` 包成 C，
     // 公开头（某 C/C++ 媒体库/heif*.h）也是 C API。
@@ -271,6 +313,60 @@ pub fn clang_command(compiler: &Path, facts: &BuildFacts, source: &Path, out: &P
         "-D_FORTIFY_SOURCE=3".into(),
     ];
     parts.extend(facts.compile_args());
+    if is_cxx {
+        // **C++ 目标必须分两步编**（2026-11-29 cpp-httplib R1 实测）：
+        // ① 运行时源（`ffz_mirror.c` / `ffz_guard.c`）是 C，塞进 `clang++` 同名命令会被
+        //    当 C++ 编（`-Wdeprecated` 警告），入口符号被 mangle → libFuzzer 找不到
+        //    `LLVMFuzzerTestOneInput`；而给 C 驱动加 `-std=c++17` 又直接报
+        //    `invalid argument '-std=c++17' not allowed with 'C'`（两个运行时源 = 两条
+        //    一模一样的报错，正是四路 harness 全灭的现场）。
+        // ② `-DLLVMFuzzerTestOneInput=ff_harness_body` 只许作用在 harness 上，
+        //    否则 guard 自己的真入口也被改名。单条命令做不到这两件事。
+        let c_cc = c_compiler(orig_compiler);
+        let mut runtime: Vec<std::path::PathBuf> = Vec::new();
+        match mirror_runtime_source() {
+            Some(m) => runtime.push(m),
+            None => return format!("{} -ff-runtime-materialize-failed", compiler.display()),
+        }
+        let guard_on = guard_input_enabled();
+        if guard_on {
+            if let Some(g) = guard_runtime_source() {
+                runtime.push(g);
+            }
+        }
+        let mut script = String::from("set -e\n");
+        let mut objs: Vec<String> = Vec::new();
+        for (i, rt) in runtime.iter().enumerate() {
+            let obj = out.with_extension(format!("rt{i}.o"));
+            script.push_str(&format!(
+                "{} -g -O1 -c -x c {} -o {}\n",
+                c_cc.display(),
+                rt.display(),
+                obj.display()
+            ));
+            objs.push(obj.display().to_string());
+        }
+        parts.push("-o".into());
+        parts.push(out.display().to_string());
+        parts.push(source.display().to_string());
+        if guard_on {
+            parts.push("-DLLVMFuzzerTestOneInput=ff_harness_body".into());
+        }
+        if oracle_enabled() {
+            if let Some(h) = oracle_header_source() {
+                parts.push("-include".into());
+                parts.push(h.display().to_string());
+            }
+        }
+        parts.extend(objs);
+        for w in crate::lang::c::build_heal::repair_link_dirs(&facts.link_flags) {
+            eprintln!("[ff] 依赖目录软链: {w}");
+        }
+        parts.extend(facts.link_args());
+        script.push_str(&parts.join(" "));
+        script.push('\n');
+        return script;
+    }
     parts.push("-o".into());
     parts.push(out.display().to_string());
     parts.push(source.display().to_string());
@@ -1550,6 +1646,65 @@ mod tests {
         assert!(cmd.contains("-std=c11"), "C 标准不能被误丢：{cmd}");
     }
 
+    /// 裸名字（`clang`）也必须解析到 `clang++`：`with_file_name` 得到的是相对路径，
+    /// `exists()` 相对 cwd 判断会永远失败 —— 这正是 R1 退回 C 驱动的直接原因。
+    #[test]
+    fn cxx_compiler_resolves_bare_name_through_path() {
+        let p = cxx_compiler(Path::new("clang"));
+        assert!(
+            p.to_string_lossy().contains("clang++"),
+            "裸名字 clang 必须解析到 clang++，实际 {p:?}"
+        );
+        // 反推 C 驱动（两步构建的第一阶段用）
+        let c = c_compiler(Path::new("/usr/bin/clang++"));
+        assert_eq!(c, PathBuf::from("/usr/bin/clang"));
+        // 已经是 C++ 驱动就原样返回
+        assert_eq!(
+            cxx_compiler(Path::new("/usr/bin/clang++")),
+            PathBuf::from("/usr/bin/clang++")
+        );
+    }
+
+    /// C++ 目标必须是**两步脚本**：运行时源用 C 驱动单独编，harness 用 C++ 驱动链接。
+    ///
+    /// 单条命令做不到：两个 `.c` 运行时源 + `-std=c++17` 会报两条
+    /// `invalid argument ... not allowed with 'C'`，本轮四路 harness 就是这么全灭的。
+    #[test]
+    fn cpp_target_builds_in_two_steps() {
+        let facts = BuildFacts {
+            cxx: Some(true),
+            ..Default::default()
+        };
+        let script = clang_command(
+            Path::new("/usr/bin/clang"),
+            &facts,
+            Path::new("/b/harness_0001.cpp"),
+            Path::new("/b/fuzz_0001"),
+        );
+        let lines: Vec<&str> = script.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines[0], "set -e", "必须是脚本：{script}");
+        let link = lines.last().copied().unwrap_or("");
+        assert!(link.contains("harness_0001.cpp"), "末行必须是链接：{link}");
+        assert!(link.contains("clang++"), "链接必须用 C++ 驱动：{link}");
+        // 运行时源只在前面单独编，不参与链接命令行
+        assert!(
+            !link.contains("ffz_guard.c") && !link.contains("ffz_mirror.c"),
+            "运行时源不能进链接行：{link}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("-c -x c") && l.contains(".c")),
+            "运行时源必须用 C 驱动单独编：{script}"
+        );
+        // 改名宏只落在 harness 那一行（guard 自己的真入口不能被改名）
+        assert!(link.contains("-DLLVMFuzzerTestOneInput=ff_harness_body"), "{link}");
+        assert!(
+            !lines[..lines.len() - 1]
+                .iter()
+                .any(|l| l.contains("LLVMFuzzerTestOneInput=ff_harness_body")),
+            "改名宏不能作用到运行时源：{script}"
+        );
+    }
+
     /// C++ TU：驱动必须是 `clang++`，标准必须是 C++，C 标准不能混进去。
     ///
     /// 回归 2026-11-29 cpp-httplib R1：harness 落成 `.c`、用 clang 编 → `static_assert`
@@ -1566,9 +1721,11 @@ mod tests {
             Path::new("/b/harness_0001.cpp"),
             Path::new("/b/fuzz_0001"),
         );
-        assert!(cmd.starts_with("/usr/bin/clang++"), "必须是 C++ 驱动：{cmd}");
-        assert!(cmd.contains("-std=c++17"), "必须给 C++ 标准：{cmd}");
-        assert!(!cmd.contains("-std=c11"), "C 标准不能进 C++ TU：{cmd}");
+        // C++ 目标返回的是两步脚本，编译驱动在**最后一行**
+        let link = cmd.lines().last().unwrap_or("");
+        assert!(link.starts_with("/usr/bin/clang++"), "必须是 C++ 驱动：{link}");
+        assert!(link.contains("-std=c++17"), "必须给 C++ 标准：{link}");
+        assert!(!link.contains("-std=c11"), "C 标准不能进 C++ TU：{link}");
     }
 
     /// 显式声明的 C++ 标准要用上，不被 `c++17` 覆盖。
