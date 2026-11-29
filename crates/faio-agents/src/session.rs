@@ -1684,10 +1684,11 @@ impl AgentSession {
     fn push_tool_result(&mut self, call: &ToolCall, text: &str) {
         self.history.push(ChatMessage::Tool {
             tool_call_id: call.id.clone(),
+            // **不再回显 `<TOOL_CALL>`**（2026-11-29 专家复核）：历史里已经有
+            // assistant 那一轮的 tool_call，回显纯属重复。实测工具回包占输入 token
+            // 的 43%，其中这部分是纯冗余。
             content: format!(
-                "<TOOL_CALL>\nsystem$ {}({})\n</TOOL_CALL>\n\n<OBSERVATION>\n{}\n</OBSERVATION>\n(Current directory: {})\n\n{}",
-                call.name,
-                call.arguments,
+                "<OBSERVATION>\n{}\n</OBSERVATION>\n(Current directory: {})\n\n{}",
                 text,
                 self.env.root().display(),
                 NEXT_ACTION_PLANNING

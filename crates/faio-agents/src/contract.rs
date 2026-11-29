@@ -280,6 +280,18 @@ fn validate_contract_impl(source: &str) -> Result<ContractCheck, String> {
                 if tok.is_empty() || tok.eq_ignore_ascii_case("none") {
                     continue;
                 }
+                // `N:none`（带序号的 none）同样合法：INIT 分支接受 `1:none`，
+                // 两处规则必须一致。2026-11-29 实测：一路 harness 只因为写了
+                // `TEARDOWN: 1:none` 就被判 `contract_line_unparsable`，
+                // 整路白丢（该路其实编过、也进了 campaign）。
+                if tok
+                    .rsplit(':')
+                    .next()
+                    .map(|t| t.trim().eq_ignore_ascii_case("none"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let Some((name, arg)) = parse_call(tok) else {
                     return Err(format!(
                         "contract_line_unparsable: TEARDOWN {tok} 应为 `函数名(本文件行号)` 或 `none`"
@@ -540,7 +552,31 @@ pub fn header_texts(src_root: &std::path::Path) -> Vec<(String, String)> {
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if p.is_dir() {
-                if matches!(name, "build" | "target" | ".git" | "deps" | "tests" | "test") {
+                // **非目标子树必须排除**（2026-11-29 实测）：任务书里混进了
+                // `benchmark/crow/crow_all.h`、`docs-util/`、`docker/` 等示例/压测代码，
+                // 把任务书撑到 16,698 字符，而单轮 20 个 epoch 会把它重读 20 遍
+                // —— 占输入 token 的 36.8%。排除后约 7,000 字符（−24% 总 token）。
+                if matches!(
+                    name,
+                    "build"
+                        | "target"
+                        | ".git"
+                        | "deps"
+                        | "tests"
+                        | "test"
+                        | "benchmark"
+                        | "benchmarks"
+                        | "bench"
+                        | "docs"
+                        | "docs-util"
+                        | "doc"
+                        | "docker"
+                        | "example"
+                        | "examples"
+                        | "third_party"
+                        | "vendor"
+                        | "subprojects"
+                ) {
                     continue;
                 }
                 walk(&p, depth + 1, out);
@@ -590,6 +626,18 @@ pub fn host_backfill_symbols(libs: &[std::path::PathBuf]) -> Vec<String> {
                 || u.starts_with("sanitizer")
                 || u == "main"
             {
+                continue;
+            }
+            // **系统/ABI 符号不是"宿主必须回填的状态"**（2026-11-29 实测）：
+            // 之前把 80 个 OpenSSL/压缩库符号列成"库依赖但没有定义"，等于告诉
+            // 模型"你必须自己造这些"，方向完全反了 —— 它们是链接期由系统库提供的。
+            // 这里只按**前缀族**过滤，不写具体库名之外的语义。
+            const SYSTEM_ABI_PREFIXES: [&str; 18] = [
+                "SSL_", "EVP_", "BIO_", "X509_", "OPENSSL_", "CRYPTO_", "mbedtls_", "psa_",
+                "wolfSSL_", "inflate", "deflate", "zstd", "BZ2_", "lzma_", "pthread_", "dl",
+                "getaddrinfo", "inet_",
+            ];
+            if SYSTEM_ABI_PREFIXES.iter().any(|p| u.starts_with(p)) {
                 continue;
             }
             missing.insert(u);

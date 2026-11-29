@@ -872,13 +872,13 @@ impl Ctx {
                         tool: "compile_and_check_harness",
                     },
                     progress_path: Some(self.out.join("state/agent_progress.jsonl")),
-                    // 这里**故意不配** no_progress_epochs。
-                    //
-                    // pltx-ver3 r1 实测：12 路 harness 只产出 2 路，10 路的结局都是
-                    // "连续 6 个 epoch 没有新产物/验证变化"——它们在 open/goto 读源码，
-                    // 还没写文件就被判空转。写 harness 本来就要先读一批源码。
-                    // Harness 的退出已由 `ArtifactAndVerified` 门控（不编译成功不许 exit），
-                    // 卡死由心跳处理，再加上限 `agent_epochs`，不需要空转判据。
+                    // **恢复空转判据**（2026-11-29 专家复核，值取 8 而不是 6）：
+                    // pltx-ver3 当年 6 轮误杀，是因为判据看"产物/验证变化"，
+                    // 而写 harness 本来就要先读一批源码。现在判据仍是"产物变化"，
+                    // 但阈值放到 8，并且下面 `A5` 的"同一编译错误连续 2 次"会先一步止损。
+                    // 实测本轮：0004 一路 20 个 epoch 里只有 1 次 write_file，
+                    // 其余全在 `nm`/`sed` 考古 —— 这正是要拦的形态。
+                    no_progress_epochs: Some(8),
                     max_tokens: agent_max_tokens(),
                     // **契约软门**（2026-11-26 复核）：只在 C/C++ 上挂；失败只拒一次 exit，
                     // 模型下一个 epoch 补一行注释即可（不需要重新探索），force 仍放行但降档。
@@ -1708,23 +1708,27 @@ fn semantic_source_equal(a: &str, b: &str) -> bool {
 
 /// 没有 guidance 时按槽位给互斥方向，避免 K 路变成同一句"加深 +50%"。
 fn fallback_direction(slot: u32) -> String {
+    // **方向必须落在"报文/协议状态机"上**（2026-11-29 专家复核）：
+    // 旧模板里有"新增一个类型实例化（不同泛型/容量/容器）"这种**语言绑定**措辞，
+    // 派给 C/C++ 字符串解析库只会让四路收敛到同族叶子函数（parse_url、
+    // parse_range_header、parse_multipart_boundary、SSEParser::parse）。
+    // 现在按"入口层级"分，且每路必须携带跨 chunk / 跨报文的状态。
     let axis = match slot % 12 {
-        0 => "加深状态序列（操作步数 +25%）",
-        1 => "加深状态序列（操作步数 +50%）",
-        2 => "互相交叉的两个对象（A 的输入由 B 的状态决定）",
-        3 => "新增一个类型实例化（不同泛型/容量/容器类型）",
-        4 => "增加一组满/空边界操作对（len==cap、首尾索引往返）",
-        5 => "新增一个此前未覆盖的 API 组（只加不删）",
-        6 => "构造一个长生命周期对象并跨 reset/clear 复用",
-        7 => "增加大对象与对齐组合（不同尺寸、不同对齐）",
-        8 => "只测构造/失败路径（try_*、空输入、容量不足）",
-        9 => "增加 drop/析构顺序与多对象交叉释放",
-        10 => "把单步操作改成短序列（3–5 步一组）",
-        _ => "换一个 trait/迭代器入口（只加不删）",
+        0 => "服务端请求线缆：喂完整报文，让目标走 解析→路由→响应写出（必须是同一条连接上的多请求循环）",
+        1 => "客户端响应线缆：喂完整响应，让目标走 状态行→头→body→解压→trailers",
+        2 => "帧/分块协议：喂分块或帧序列，把切点落在 CRLF、长度行、边界中间",
+        3 => "有状态解析器：同一对象分多次喂入，覆盖跨 chunk 状态（跨 CRLF 的事件、跨长度的续块）",
+        4 => "边界与上限：头长度/头数量/嵌套层数/长度字段的极限值",
+        5 => "编解码往返：编码后立刻解码，用 oracle 断言往返等价",
+        6 => "长生命周期对象复用：跨 reset/clear/reuse",
+        7 => "错误路径：非法/截断/超长输入，只走失败分支",
+        8 => "头部字段状态机：重复头、大小写、obs-fold、LF-only 行尾",
+        9 => "元数据注入：trailer/声明长度与实际不一致、CL/TE 冲突",
+        10 => "多报文流水：同一条连接上连续多个报文，第二个请求从第一个 body 之后开始",
+        _ => "换一个此前未覆盖的子系统入口（只加不删）",
     };
-    let cap = 1u32 << (slot % 8);
     let steps = 8 + slot * 4;
-    format!("{axis}；本槽参数：容量={cap}，步数={steps}，其余部分原样保留")
+    format!("{axis}；本槽参数：输入切片数={steps}，其余部分原样保留")
 }
 
 /// 一个 API 标签 → ApiId。支持 `owner::method`、裸 `method`（历史 guidance）
@@ -9046,6 +9050,19 @@ impl RoundDispatcher {
                             let _ = std::fs::create_dir_all(&corpus);
                             for name in list {
                                 let p = root.join("seeds").join(name);
+                                // **大种子必须挡在门外**（2026-11-29 实测）：libFuzzer
+                                // 用**最大种子**决定 `lim`。灌进 1MB 的 clusterfuzz
+                                // testcase 后 lim 变成 1,041,826，每个变异体都在解 1MB
+                                // 输入 → exec/s 从 10,211 掉到 215（同一二进制）。
+                                // 大样本只作 `-runs=0` 回归输入，不进 campaign corpus。
+                                const SEED_MAX_BYTES: u64 = 4096;
+                                let too_big = p
+                                    .metadata()
+                                    .map(|m| m.len() > SEED_MAX_BYTES)
+                                    .unwrap_or(true);
+                                if too_big {
+                                    continue;
+                                }
                                 if p.is_file() && !corpus.join(name).exists() {
                                     let _ = std::fs::copy(&p, corpus.join(name));
                                 }
