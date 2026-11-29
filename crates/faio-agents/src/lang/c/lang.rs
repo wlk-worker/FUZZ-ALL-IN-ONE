@@ -303,7 +303,16 @@ pub fn inject_mirror_record(src: String) -> String {
     // **先声明原型**（2026-11-23 实测）：LLM 写的 harness 里没有这个声明，
     // 注入调用后 clang 报 `implicit declaration of function 'ffz_mirror_record'`，
     // 每路 harness 都吃一条警告、还把模型的注意力带偏。
-    out.push_str("\n  void ffz_mirror_record(const void*, unsigned long);");
+    // **原型必须是 C 链接名**（2026-11-29 实测）：C++ TU 里不带 `extern "C"` 声明的
+    // 函数是 C++ 链接（mangled），而 `ffz_mirror.c` 提供的是 C 链接
+    // → 链接期 `undefined reference to ffz_mirror_record(void const*, unsigned long)`
+    // （demangle 后的形态）。历史失败里这一条占 8 次，agent 每次都要自己写
+    // `__asm__("ffz_mirror_record")` 垫片绕过，白烧一个 epoch。
+    out.push_str(
+        "\n#ifdef __cplusplus\n  \
+         void ffz_mirror_record(const void*, unsigned long) __asm__(\"ffz_mirror_record\");\n\
+         #else\n  void ffz_mirror_record(const void*, unsigned long);\n#endif",
+    );
     out.push_str("\n  ffz_mirror_record(data, size); /* 崩溃前落盘 */");
     out.push_str(&src[brace + 1..]);
     out
