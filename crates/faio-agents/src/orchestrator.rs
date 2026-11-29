@@ -2553,20 +2553,21 @@ fn smoke_tu_source(anchors: &[SmokeAnchor], header: Option<&str>, is_cxx: bool) 
     s
 }
 
-/// 从 `include_dirs` 里挑一个**能直接 include 的公开头**（扫两层，按名字排序取第一个）。
+/// 从 `include_dirs` 里挑**候选公开头**（扫两层，按名字排序，取前 `limit` 个）。
 ///
-/// 为什么要扫一层子目录（2026-11-29 POCO 实测）：`include_dirs` 通常指向
-/// `<lib>/include`，真正的头在 `<lib>/include/Poco/*.h`；只扫一层会永远拿不到头，
-/// 于是"库自己 `#error` 要求 C++20"这一路（`Config.h`）就永远测不到。
-fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
+/// 为什么给多个候选（2026-11-29 第四轮复审）：字母序第一个头可能是可选/私有头
+/// （依赖某个没编进去的后端头），拿它判 `file not found` 会误伤。多试几个再判。
+fn first_public_headers(facts: &faio_core::BuildFacts, limit: usize) -> Vec<String> {
     let is_hdr = |p: &std::path::Path| {
         p.extension()
             .and_then(|x| x.to_str())
             .map(|ext| matches!(ext, "h" | "hpp" | "hh" | "hxx"))
             .unwrap_or(false)
     };
-    let one = |dir: &std::path::Path, prefix: &str| -> Option<String> {
-        let rd = std::fs::read_dir(dir).ok()?;
+    let one = |dir: &std::path::Path, prefix: &str| -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
         let mut names: Vec<String> = rd
             .flatten()
             .filter_map(|e| {
@@ -2578,27 +2579,35 @@ fn first_public_header(facts: &faio_core::BuildFacts) -> Option<String> {
             })
             .collect();
         names.sort();
-        names.into_iter().next()
+        names
     };
+    let mut out: Vec<String> = Vec::new();
     for inc in &facts.include_dirs {
-        if let Some(h) = one(inc, "") {
-            return Some(h);
+        for n in one(inc, "") {
+            if out.len() >= limit {
+                return out;
+            }
+            out.push(n);
         }
         let Ok(rd) = std::fs::read_dir(inc) else {
             continue;
         };
-        let mut subs: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        let mut subs: Vec<std::path::PathBuf> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         subs.sort();
         for sub in subs.into_iter().take(8) {
             let Some(name) = sub.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if let Some(h) = one(&sub, &format!("{name}/")) {
-                return Some(h);
+            for n in one(&sub, &format!("{name}/")) {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(n);
             }
         }
     }
-    None
+    out
 }
 
 /// 烟测的编译+链接命令：与真实 harness **同一渲染路径**（`compile_args()` + `link_args()`）。
@@ -2616,9 +2625,22 @@ fn smoke_link_command(
     let q = |p: &std::path::Path| crate::lang::c::build_heal::sh_quote(&p.display().to_string());
     let mut cmd = format!("{} -fsanitize=address -O1", q(compiler));
     for a in facts.compile_args() {
-        // C TU 不能带 C++ 标准（`-std=c++20` 会直接报 invalid argument）
-        if !is_cxx && a.starts_with("-std=") && a.contains("++") {
-            continue;
+        // **标准必须与目标语言一致**（双向，与 `clang_command` 同源）：
+        // - C TU 带 C++ 标准 → `invalid argument '-std=c++20' not allowed with 'C'`；
+        // - C++ TU 带 C 标准（`facts.cxx` 缺省时 `has_cxx_sources` 可能把树里
+        //   某个 .cpp 当成 C++，而 `c_std` 还是 "c11"）→
+        //   `invalid argument '-std=c11' not allowed with 'C++'`。
+        // 后者是 2026-11-29 第四轮复审指出的镜像分支：`clang_command` 对这种情况
+        // 会把标准替换成 `DEFAULT_CXX_STD`，烟测必须同样处理，否则又变成假报缺陷。
+        if let Some(std) = a.strip_prefix("-std=") {
+            let cxx_std = std.contains("++");
+            if !is_cxx && cxx_std {
+                continue;
+            }
+            if is_cxx && !cxx_std {
+                cmd.push_str(&format!(" -std={}", crate::lang::c::tool::DEFAULT_CXX_STD));
+                continue;
+            }
         }
         cmd.push(' ');
         cmd.push_str(&a);
@@ -2665,6 +2687,17 @@ async fn smoke_anchors(
         }
     }
     anchors
+}
+
+/// 把烟测输出里的**临时目录**抹掉再进日志/账本。
+///
+/// 为什么（2026-11-29 第四轮复审）：失败信息里带 `ff-facts-smoke-<pid>/smoke.cpp`，
+/// 而 pid 每次不同 → 同一条缺陷每次算出不同文本 → `build_defect_repair_attempted`
+/// 的内容哈希永不匹配 → "每轮只让 Builder 修一次"退化成"每轮都拉一次 Builder"
+/// （20–60 万 token）。归一化后同一缺陷的指纹才是稳定的。
+fn sanitize_smoke_out(raw: &str, dir: &std::path::Path) -> String {
+    let d = dir.display().to_string();
+    raw.replace(&d, "<smoke-tmp>")
 }
 
 /// 跑一次烟测；`Err` 里是**原始输出**（调用方决定怎么归因）。
@@ -2740,9 +2773,12 @@ async fn smoke_facts_link(
     let tu = dir.join(if is_cxx { "smoke.cpp" } else { "smoke.c" });
     let bin = dir.join("smoke.bin");
 
-    // ① 带目标公开头：`c_std` / `include_dirs` 也进验证范围
-    if let Some(h) = first_public_header(&facts) {
-        match smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, Some(&h), is_cxx).await
+    // ① 带目标公开头：`c_std` / `include_dirs` 也进验证范围（最多 3 个候选）
+    let mut header_fallback: Option<(String, String)> = None;
+    let mut saw_not_found = false;
+    for h in first_public_headers(&facts, 3) {
+        match smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, Some(&h), is_cxx)
+            .await
         {
             Ok(()) => {
                 let _ = std::fs::remove_file(src.join("state/smoke_header_skipped.json"));
@@ -2750,43 +2786,57 @@ async fn smoke_facts_link(
                 return Ok(());
             }
             Err(raw) => {
-                // 库自己的 `#error`（标准不符）与"头根本找不到"（include_dirs 不全）
-                // 都是**真缺陷**，不许 fallback —— 否则这两面永远不被验证。
-                let hard = raw.contains("#error")
-                    || raw.contains("requires C++")
-                    || raw.contains("file not found")
-                    || raw.contains("No such file");
-                if hard {
+                let raw = sanitize_smoke_out(&raw, &dir);
+                // 库自己的 `#error` 与 C++ 标准不符：**任何**头都会撞上，立即判缺陷
+                if raw.contains("#error") || raw.contains("requires C++") {
                     let _ = std::fs::remove_dir_all(&dir);
                     return Err(format!(
-                        "facts 可用性烟测失败：用 facts 的 include_dirs/c_std 编译目标公开头 `{h}` 失败\
-                         （`#error` = 标准不符；`file not found` = include_dirs 不全）。这不是 harness 写法问题。\n{}",
+                        "facts 可用性烟测失败：用 facts 的 include_dirs/c_std 编译目标公开头 `{h}` 时触发库自己的 `#error`。\
+                         说明 `facts.c_std` 与库要求的标准不一致（不是 harness 写法问题）。\n{}",
                         crate::lang::c::archive_gate::capped(&raw, 30, 10)
                     ));
                 }
-                // 其余（缺上下文宏/顺序）只降级，但要**留痕**，不能静默
-                let state = src.join("state");
-                let _ = std::fs::create_dir_all(&state);
-                let _ = std::fs::write(
-                    state.join("smoke_header_skipped.json"),
-                    serde_json::to_vec_pretty(&serde_json::json!({
-                        "header": h,
-                        "reason": "头单独编译失败但不是 #error/file-not-found（缺上下文），已退回无头 TU",
-                        "stderr_head": crate::lang::c::archive_gate::capped(&raw, 8, 2),
-                    }))
-                    .unwrap_or_default(),
-                );
-                tracing::warn!(
-                    header = %h,
-                    "烟测：目标公开头不能单独编译（缺上下文），退回无头 TU 只验 link_flags/c_std（已记 state/smoke_header_skipped.json）"
-                );
+                // 头找不到：换下一个候选再试；3 个都找不到才是 include_dirs 不全
+                if raw.contains("file not found") || raw.contains("No such file") {
+                    saw_not_found = true;
+                    continue;
+                }
+                // 缺上下文宏/顺序：只降级，但要留痕
+                header_fallback = Some((h.clone(), raw));
             }
         }
+    }
+    // 所有候选都"找不到"= include_dirs 不全 → 真缺陷（不许静默降级）
+    if saw_not_found && header_fallback.is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!(
+            "facts 可用性烟测失败：facts.include_dirs 里找不到任何可 include 的公开头\
+             （试了 `{}` 的候选）：说明 `include_dirs` 与本机构建系统不一致。",
+            facts.include_dirs.len()
+        ));
+    }
+    if let Some((h, raw)) = header_fallback {
+        let state = src.join("state");
+        let _ = std::fs::create_dir_all(&state);
+        let _ = std::fs::write(
+            state.join("smoke_header_skipped.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "header": h,
+                "reason": "头单独编译失败但不是 #error/file-not-found（缺上下文），已退回无头 TU",
+                "stderr_head": crate::lang::c::archive_gate::capped(&raw, 8, 2),
+            }))
+            .unwrap_or_default(),
+        );
+        tracing::warn!(
+            header = %h,
+            "烟测：目标公开头不能单独编译（缺上下文），退回无头 TU 只验 link_flags/c_std（已记 state/smoke_header_skipped.json）"
+        );
     }
     // ② 无头版本：至少验证 `-std`、`link_args()` 与归档符号可解析
     let res = smoke_run(runner, src, &facts, &compiler, &tu, &bin, &anchors, None, is_cxx)
         .await
         .map_err(|raw| {
+            let raw = sanitize_smoke_out(&raw, &dir);
             let cls = crate::lang::c::archive_gate::classify_link_failure(&raw);
             format!(
                 "facts 可用性烟测失败：用 facts 的 compile_args()/link_args() 真编译+真链接一个引用归档符号的 TU 不通过。\
@@ -15417,6 +15467,52 @@ mod tests {
             false,
         );
         assert!(cmd2.contains("-std=c11"), "{cmd2}");
+    }
+
+    /// 回归（2026-11-29 第四轮复审，镜像分支）：目标判成 C++ 但 facts 里是 C 标准时，
+    /// 烟测必须像 `clang_command` 一样换成 `DEFAULT_CXX_STD`，不能把 `-std=c11`
+    /// 交给 clang++（`invalid argument '-std=c11' not allowed with 'C++'` → 假报缺陷）。
+    #[test]
+    fn smoke_command_substitutes_cxx_std_when_facts_std_is_c() {
+        let facts = faio_core::BuildFacts {
+            libs: vec![std::path::PathBuf::from("/x/liba.a")],
+            c_std: Some("c11".to_string()),
+            cxx: Some(true),
+            ..Default::default()
+        };
+        let cmd = super::smoke_link_command(
+            &facts,
+            std::path::Path::new("/usr/bin/clang++"),
+            std::path::Path::new("/t/smoke.cpp"),
+            std::path::Path::new("/t/a.out"),
+            true,
+        );
+        assert!(!cmd.contains("-std=c11"), "{cmd}");
+        assert!(
+            cmd.contains(&format!(
+                "-std={}",
+                crate::lang::c::tool::DEFAULT_CXX_STD
+            )),
+            "{cmd}"
+        );
+    }
+
+    /// 头候选按名字排序、最多 3 个（多试几个才判 include_dirs 不全，避免误伤私有头）。
+    #[test]
+    fn public_header_candidates_are_sorted_and_capped() {
+        let dir = std::env::temp_dir().join(format!("ff-hdrs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["z.h", "a.h", "m.h", "b.hpp"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let facts = faio_core::BuildFacts {
+            include_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let got = super::first_public_headers(&facts, 3);
+        assert_eq!(got, vec!["a.h", "b.hpp", "m.h"], "{got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 空 value 的 define 必须渲染成裸 `-DNAME`（与 `compile_args()` 一致），

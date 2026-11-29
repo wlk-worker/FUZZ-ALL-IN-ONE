@@ -1369,6 +1369,9 @@ fn build_env_fields(base: &std::path::Path) -> serde_json::Value {
             .map(|b| faio_agents::gate::sha256_hex(&b))
     };
     let compile_db = base.join("src/build/compile_commands.json");
+    // `-L` 的来源（哪个 CMakeCache 变量、哪个文件、文件 sha256）：没有任何地方
+    // 记录"这个 harness 链的是哪个 libssl.so"时，证据链在这一环是断的。
+    let prefix_sources = faio_agents::lang::c::tool::cmake_cache_lib_sources(&base.join("src/build"));
     serde_json::json!({
         "cmake": cmake,
         "cmake_path": cmake_path,
@@ -1377,6 +1380,7 @@ fn build_env_fields(base: &std::path::Path) -> serde_json::Value {
         "compile_commands_sha256": sha(&compile_db),
         "openssl_ssl_library": pick("OPENSSL_SSL_LIBRARY:FILEPATH"),
         "openssl_crypto_library": pick("OPENSSL_CRYPTO_LIBRARY:FILEPATH"),
+        "link_prefix_sources": prefix_sources,
     })
 }
 
