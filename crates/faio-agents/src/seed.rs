@@ -43,7 +43,140 @@ fn ensure_seeds(src: &Path, root: &Path) -> usize {
             n += 1;
         }
     }
-    n + harvest_crate_assets(src, &dir)
+    n + harvest_crate_assets(src, &dir) + harvest_fuzzing_corpora(src, &dir)
+}
+
+/// 收集仓库里 **上游 fuzz 语料**（`*/fuzzing/{seed,corpus}`、`test/fuzzing/corpus`）。
+///
+/// 为什么单独一遍（2026-11-29 POCO 复盘）：`harvest_crate_assets` 的目录清单里
+/// 没有 `fuzzing/`，而且它按"文本 = 不是语料"过滤；POCO 的 91 个自带语料大多是
+/// 文本/JSON（Net 28 / JSON 17 / Foundation 16 / JWT 16），于是一个都没进来。
+///
+/// 与普通资产的差别：
+/// - 来自 fuzzing 语料目录的文件**豁免**文本过滤与扩展名黑名单（它们就是语料）；
+/// - 但保留 basename 拒绝表（`fuzzing/` 里混着 README、build.sh、CMakeLists.txt）；
+/// - 单独配额（96 个），不吃普通资产的 64 个限额。
+fn harvest_fuzzing_corpora(src: &Path, dir: &Path) -> usize {
+    // 96 太小：POCO 单是 Net/fuzzing/seed 下就有 HTTP/Mail 两个子目录、28 个文件，
+    // 全树 7 个语料目录合计 100+；给到 256 仍然有界（总量另有 8 MiB 闸）。
+    const MAX_FILES: usize = 256;
+    const MAX_EACH_TEXT: u64 = 64 * 1024;
+    const MAX_EACH_BIN: u64 = 1 << 20;
+    const MAX_TOTAL: u64 = 8 << 20;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    find_fuzzing_corpus_dirs(src, &mut dirs, 0);
+    dirs.sort();
+    dirs.dedup();
+    let mut n = 0usize;
+    let mut total = 0u64;
+    for d in dirs {
+        if !d.is_dir() {
+            continue;
+        }
+        // **必须递归**：上游常见 `fuzzing/seed/<Format>/*`（POCO 就是 seed/HTTP、seed/Mail）。
+        // 只看一层会得到 0 个文件 —— 2026-11-29 实测第一版就是这样。
+        let mut files: Vec<PathBuf> = Vec::new();
+        walk_assets(&d, &mut files, 0);
+        files.retain(|p| p.is_file());
+        files.sort();
+        if std::env::var_os("FAIO_SEED_DEBUG").is_some() {
+            eprintln!("[seed-debug] dir={} files={}", d.display(), files.len());
+        }
+        for p in files {
+            if n >= MAX_FILES || total >= MAX_TOTAL {
+                return n;
+            }
+            let Some(name) = p.file_name().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            if is_corpus_denied(name) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
+            if meta.len() == 0 {
+                continue;
+            }
+            let text = looks_like_text(&p);
+            let cap = if text { MAX_EACH_TEXT } else { MAX_EACH_BIN };
+            if meta.len() > cap || total + meta.len() > MAX_TOTAL {
+                continue;
+            }
+            // 名字带来源目录，避免不同 lib 的同名语料互相覆盖
+            let rel = p.strip_prefix(src).unwrap_or(&p);
+            let dst = dir.join(format!("fuzz_{}", sanitize_rel(rel)));
+            if dst.is_file() {
+                continue;
+            }
+            match std::fs::copy(&p, &dst) {
+                Ok(_) => {
+                    n += 1;
+                    total += meta.len();
+                }
+                Err(e) => {
+                    if std::env::var_os("FAIO_SEED_DEBUG").is_some() {
+                        eprintln!("[seed-debug] copy failed {} -> {}: {e}", p.display(), dst.display());
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// `fuzzing/` 目录里必须拒掉的文件：文档、脚本、构建文件。
+fn is_corpus_denied(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("readme")
+        || lower.starts_with("license")
+        || lower.starts_with("copying")
+        || lower.starts_with("changelog")
+        || lower == "makefile"
+        || lower == "dockerfile"
+        || lower == ".gitignore"
+        || lower == "cmakelists.txt"
+    {
+        return true;
+    }
+    matches!(
+        name.rsplit('.').next().unwrap_or(""),
+        "md" | "sh" | "py" | "yml" | "yaml" | "cmake" | "txt~" | "orig" | "rej"
+    ) || matches!(
+        name.rsplit('.').next().unwrap_or(""),
+        // 源码/构建文件不是语料
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "rs" | "am" | "in" | "ac"
+    )
+}
+
+/// 找 `*/fuzzing/{seed,corpus}` 与 `*/fuzzing/*/corpus` 这类上游语料目录。
+fn find_fuzzing_corpus_dirs(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if matches!(name.as_str(), "target" | ".git" | "node_modules" | "cmake-build") {
+            continue;
+        }
+        let under_fuzzing = p
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy() == "fuzzing");
+        if under_fuzzing && matches!(name.as_str(), "seed" | "corpus" | "testdata" | "fixtures") {
+            out.push(p.clone());
+        }
+        find_fuzzing_corpus_dirs(&p, out, depth + 1);
+    }
 }
 
 /// 历史上生成的 3 字节 ops 种子（**已不再生成**）。
@@ -344,47 +477,127 @@ pub fn shared_corpus_dir(root: &Path) -> PathBuf {
     }
 }
 
+/// 仓库自带词典的收割结果（生产与测试共用这一份逻辑，避免两边各写一遍）。
+pub struct RepoDictHarvest {
+    pub tokens: Vec<Vec<u8>>,
+    pub dropped_lines: usize,
+    pub files: Vec<serde_json::Value>,
+}
+
+/// 读仓库里的 `*.dict` 并按文件**轮转交错**。
+///
+/// 为什么轮转（2026-11-29 实测）：按文件顺序拼接时，前几个文件就能吃满 256 的配额，
+/// `Net/fuzzing/http.dict` 这种最相关的反而被整份挤掉；轮转保证每份词典都有代表。
+pub fn collect_repo_dict_tokens(src: &Path) -> RepoDictHarvest {
+    let mut per_file: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut dropped_lines = 0usize;
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    for p in crate::dictionary::discover_repo_dicts(src) {
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let (toks, drop) = crate::dictionary::parse_dict_bytes(&text);
+        dropped_lines += drop;
+        files.push(serde_json::json!({
+            "path": p.display().to_string(),
+            "tokens": toks.len(),
+            "dropped_lines": drop,
+        }));
+        per_file.push(toks);
+    }
+    let mut tokens: Vec<Vec<u8>> = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let mut advanced = false;
+        for toks in &per_file {
+            if let Some(t) = toks.get(idx) {
+                tokens.push(t.clone());
+                advanced = true;
+            }
+        }
+        if !advanced {
+            break;
+        }
+        idx += 1;
+    }
+    RepoDictHarvest {
+        tokens,
+        dropped_lines,
+        files,
+    }
+}
+
 fn ensure_dictionary(src: &Path, root: &Path) -> Option<PathBuf> {
     let dir = root.join("dictionary");
     let path = dir.join("tokens.dict");
-    // **幂等合并**（2026-11-28 审计）：原来"文件已存在就返回"会让后续轮永远补不进
-    // 新字面量/新前置条件；而 rig-core 那轮干脆拿到 `dictionary=None`。
-    // 现在把已有 token 读回来一起并，再整体重写。
-    let mut toks = BTreeSet::new();
-    if let Ok(old) = std::fs::read_to_string(&path) {
-        for line in old.lines() {
-            let t = line.trim().trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\");
-            if !t.is_empty() {
-                toks.insert(t);
-            }
-        }
-    }
+
+    // ① 仓库自带词典（人工精选，配额最高）
+    let harvest = collect_repo_dict_tokens(src);
+    let repo_tokens = harvest.tokens;
+    let dropped = harvest.dropped_lines;
+    let dict_sources = harvest.files;
+
+    // ② 源码字符串字面量（语言无关：扩展名来自 `lang::dict_source_exts()`）
     let base = if src.join("src").is_dir() {
         src.join("src")
     } else {
         src.to_path_buf()
     };
-    collect(&base, &mut toks);
-    if toks.is_empty() {
+    let mut lits: BTreeSet<String> = BTreeSet::new();
+    collect(&base, &mut lits);
+    let lit_tokens: Vec<Vec<u8>> = lits.iter().map(|s| s.as_bytes().to_vec()).collect();
+
+    if repo_tokens.is_empty() && lit_tokens.is_empty() {
+        // 仍要留账本：回答"为什么这轮没有词典"
+        write_harvest(root, &dict_sources, dropped, 0, 0, None);
         return None;
     }
-    let before = toks.len();
-    let mut body = String::new();
-    for t in toks.iter().take(512) {
-        body.push('"');
-        for c in t.chars() {
-            match c {
-                '\\' => body.push_str("\\\\"),
-                '"' => body.push_str("\\\""),
-                _ => body.push(c),
-            }
-        }
-        body.push_str("\"\n");
-    }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = before;
-    std::fs::write(&path, body).ok()?;
+    let report = crate::dictionary::upsert(
+        &path,
+        &[
+            (crate::dictionary::TokenSource::RepoDict, repo_tokens.clone()),
+            (crate::dictionary::TokenSource::SourceLiteral, lit_tokens.clone()),
+        ],
+        dropped,
+    )
+    .ok()?;
+    write_harvest(
+        root,
+        &dict_sources,
+        dropped,
+        repo_tokens.len(),
+        lit_tokens.len(),
+        Some(&report),
+    );
     Some(path)
+}
+
+/// `state/seed_harvest.json`：这次词典/语料到底收了什么、为什么没收进来。
+///
+/// 没有它，"为什么这轮 dictionary 是 0 / 为什么只用了 3 个语料"只能靠猜
+/// （2026-11-29 POCO 复盘就是这么发现"91 个自带语料一个没用上"的）。
+fn write_harvest(
+    root: &Path,
+    dict_sources: &[serde_json::Value],
+    dropped_lines: usize,
+    repo_tokens: usize,
+    literal_tokens: usize,
+    report: Option<&crate::dictionary::DictReport>,
+) {
+    let state = root.join("state");
+    let _ = std::fs::create_dir_all(&state);
+    let body = serde_json::json!({
+        "dict_files": dict_sources.len(),
+        "dict_file_details": dict_sources,
+        "dropped_lines": dropped_lines,
+        "repo_dict_tokens": repo_tokens,
+        "source_literal_tokens": literal_tokens,
+        "tokens_dict": report,
+    });
+    let _ = std::fs::write(
+        state.join("seed_harvest.json"),
+        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+    );
 }
 
 fn collect(dir: &Path, out: &mut BTreeSet<String>) {
@@ -402,9 +615,14 @@ fn collect(dir: &Path, out: &mut BTreeSet<String>) {
                 continue;
             }
             collect(&p, out);
-        } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                scan(&text, out);
+        } else {
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+            // **语言无关**：扩展名表由 `lang::dict_source_exts()` 回答。
+            // 原来硬编码 `.rs` → 纯 C/C++ 目标永远 `dictionary=None`（POCO 实测）。
+            if crate::lang::dict_source_exts().contains(&ext) {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    scan(&text, out);
+                }
             }
         }
     }
@@ -413,6 +631,7 @@ fn collect(dir: &Path, out: &mut BTreeSet<String>) {
 fn scan(text: &str, out: &mut BTreeSet<String>) {
     for line in text.lines() {
         let t = line.trim();
+        // `pub fn` 名只对 Rust 有意义；C/C++ 抽函数名进 dict 没有价值（还会污染配额）
         if let Some(rest) = t.strip_prefix("pub fn ") {
             if let Some(name) = rest.split(['(', '<']).next() {
                 if (3..=24).contains(&name.len())
@@ -433,6 +652,20 @@ fn scan(text: &str, out: &mut BTreeSet<String>) {
             }
         }
     }
+}
+
+/// 仅供测试/诊断：对真实源码树跑一遍 fuzz 语料收割，返回收了多少个文件。
+pub fn harvest_fuzzing_corpora_for_test(src: &Path, dir: &Path) -> usize {
+    harvest_fuzzing_corpora(src, dir)
+}
+
+/// 仅供测试/诊断：列出会被当作 fuzz 语料的目录。
+pub fn fuzzing_corpus_dirs_for_test(src: &Path) -> Vec<PathBuf> {
+    let mut d: Vec<PathBuf> = Vec::new();
+    find_fuzzing_corpus_dirs(src, &mut d, 0);
+    d.sort();
+    d.dedup();
+    d
 }
 
 /// 逐 harness 验证种子的结果。`matrix[id]` 只含该 harness 实际 exit=0 的种子。
@@ -1394,6 +1627,53 @@ pub fn write_accepted(
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-29 POCO 复盘）：`*/fuzzing/seed` 里的**文本**语料必须被收，
+    /// 而同一目录下的 README / 源码 / 构建文件必须被挡掉。
+    #[test]
+    fn harvests_fuzzing_corpora_but_not_docs_or_sources() {
+        let root = std::env::temp_dir().join(format!("ff-fuzzcorp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seed_dir = root.join("Net/fuzzing/seed");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::write(seed_dir.join("0001"), b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        std::fs::write(seed_dir.join("0002.json"), b"{\"a\":1}").unwrap();
+        std::fs::write(seed_dir.join("README.md"), b"# docs").unwrap();
+        std::fs::write(seed_dir.join("CMakeLists.txt"), b"project(x)").unwrap();
+        std::fs::write(seed_dir.join("main.cpp"), b"int main(){}").unwrap();
+        let out = root.join("seeds");
+        std::fs::create_dir_all(&out).unwrap();
+        let n = super::harvest_fuzzing_corpora(&root, &out);
+        assert_eq!(n, 2, "只该收 2 个真实语料（文本+json），实收 {n}");
+        let names: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n.contains("0001")), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("README")), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("main.cpp")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 词典来源去语言化：C/C++ 源码里的字面量也要能进 dict（不再只看 `.rs`）。
+    #[test]
+    fn dictionary_collects_literals_from_c_sources() {
+        let root = std::env::temp_dir().join(format!("ff-cdict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/parse.c"),
+            "static const char *k = \"Content-Type\";\nstatic const char *b = \"--boundary\";\n",
+        )
+        .unwrap();
+        let mut toks = std::collections::BTreeSet::new();
+        super::collect(&root.join("src"), &mut toks);
+        assert!(toks.contains("Content-Type"), "{toks:?}");
+        assert!(toks.contains("--boundary"), "{toks:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
 // ---- 语料压缩契约（2026-11-25 专家复核 P0/P1）----

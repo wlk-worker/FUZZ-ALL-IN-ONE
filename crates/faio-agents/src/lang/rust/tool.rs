@@ -1116,26 +1116,17 @@ fn ensure_precondition_dict(sb: &FileSandbox, path: &Path) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // 与 `seed::ensure_dictionary` 共用一本：先读回已有 token，再并集重写。
-    let mut all: std::collections::BTreeSet<String> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().trim_matches('"').to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let before = all.len();
-    for t in &tokens {
-        all.insert(t.clone());
-    }
-    let mut body = String::new();
-    for t in &all {
-        let escaped = t.replace('\\', "\\\\").replace('"', "\\\"");
-        body.push_str(&format!("\"{escaped}\"\n"));
-    }
-    std::fs::write(path, body).is_ok() && all.len() >= before
+    // **唯一 writer**（2026-11-29 评审）：`seed.rs::ensure_dictionary` 也写同一本
+    // `tokens.dict`；两边各自"读回旧内容 → 并集 → 整体重写"时，后写的一方会把另一方
+    // 的 token 全丢掉（现在仓库自带 dict 也进这本，丢的就不止字面量）。
+    let toks: Vec<Vec<u8>> = tokens.iter().map(|t| t.as_bytes().to_vec()).collect();
+    crate::dictionary::upsert(
+        path,
+        &[(crate::dictionary::TokenSource::Precondition, toks)],
+        0,
+    )
+    .map(|r| r.entries > 0)
+    .unwrap_or(false)
 }
 
 /// 构建失败是否属于"换构建策略可能救回来"的那类。

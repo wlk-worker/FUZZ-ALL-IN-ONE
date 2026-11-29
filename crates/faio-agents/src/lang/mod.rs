@@ -82,6 +82,15 @@ impl LangToolFactory for NullToolFactory {
 /// 行为与加多语言之前逐字节一致。
 pub const HARNESS_EXTS: &[&str] = &["rs", "c", "cc", "cpp"];
 
+/// 抽 dict token 时视为"源码"的扩展名（2026-11-29 POCO 复盘）。
+///
+/// 为什么单独一张表：`seed.rs` 里原来硬编码 `.rs`，于是纯 C/C++ 目标
+/// `dictionary=None`（POCO 实测），而仓库自带的 `*/fuzzing/*.dict` 也没人读。
+/// 这张表由语言层回答，**不许**在 seed.rs 里就地写死。
+pub fn dict_source_exts() -> &'static [&'static str] {
+    &["rs", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"]
+}
+
 /// 拼一个 harness 源文件名。
 pub fn harness_source_name(id: &str, ext: &str) -> String {
     format!("harness_{id}.{ext}")

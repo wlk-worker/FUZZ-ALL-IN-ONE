@@ -28,6 +28,7 @@ pub mod evolve;
 pub mod findings;
 pub mod focus;
 pub mod gate;
+pub mod dictionary;
 pub mod lang;
 pub mod campaign;
 pub mod dispatch;
