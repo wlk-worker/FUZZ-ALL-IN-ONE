@@ -30,6 +30,9 @@ pub struct CampaignPlan {
     pub independent_corpus: bool,
     /// 可选 execs 上限（SP 的短预算）；None = 只按 duration 收口。
     pub max_execs: Option<u64>,
+    /// **A 方案（fork 随边际产出浮动）是否允许在本路生效**。
+    /// 编排层只在 Exploit 相位置 true；Election 相位必须保持资源对等。
+    pub fork_adaptive: bool,
     /// harness 源码 sha256（前 16 位）——跨轮身份键（分配器只认同身份的历史样本）。
     pub identity: String,
     /// 显式 `-rss_limit_mb`（P-3 红线：不传则内核 OOM 杀进程且丢证据）。

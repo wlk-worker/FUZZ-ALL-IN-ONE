@@ -3172,6 +3172,10 @@ pub fn unique_against(
 #[derive(Debug, Clone, Default)]
 struct LaneStat {
     fork_max: u32,
+    /// **fork × 该片实测秒数** 的总和。判"资源是否对等"必须用它，不能用峰值：
+    /// A 方案按片改 fork，`8/8/8/8` 与 `8/2/2/2` 的峰值都是 8，但后者 CPU 只有
+    /// 前者的约 44%（2026-11-30 评审：用峰值会把不公平的比较**认证成公平**）。
+    fork_secs: u64,
     execs: u64,
     wall_secs: u64,
     covered: u64,
@@ -3197,11 +3201,22 @@ fn lane_stats(out: &Path, round: u32) -> std::collections::BTreeMap<String, Lane
         // 同一轮被重跑时账本是 append-only：fork 取最大（历史片的最大实际值），
         // covered 取最大（末值），wall 累加（总墙钟）。
         e.fork_max = e.fork_max.max(sample.fork);
+        e.fork_secs = e
+            .fork_secs
+            .saturating_add(u64::from(sample.fork).saturating_mul(sample.elapsed_real_secs.max(1)));
         e.execs = e.execs.max(sample.execs);
         e.wall_secs += sample.elapsed_real_secs;
         e.covered = e.covered.max(sample.covered);
     }
     map
+}
+
+/// 资源是否对等：按 **fork×秒总量** 判，不按峰值。
+///
+/// 峰值口径会把 `8/8/8/8` 与 `8/2/2/2` 判成同一资源（都是 max=8），
+/// 从而让一次约 2 倍 CPU 差的选举在账本里"看起来公平"（2026-11-30 评审）。
+fn forks_uniform_by_secs(fork_secs: &[u64]) -> bool {
+    fork_secs.len() >= 2 && fork_secs.windows(2).all(|w| w[0] == w[1])
 }
 
 /// 本轮是否 Election 相位（`orchestrator` 写进 `budget_decision.json`）。
@@ -3623,7 +3638,10 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
     let lane_stat = lane_stats(&out, round);
     let phase = election_phase_of(&out);
     let forks: Vec<u32> = lane_stat.values().map(|s| s.fork_max).collect();
-    let forks_uniform = forks.len() >= 2 && forks.windows(2).all(|w| w[0] == w[1]);
+    // **资源对等按 fork×秒判**（不是峰值）。峰值口径会把 `8/8/8/8` 与 `8/2/2/2`
+    // 判成同一资源，从而让一次 8 倍差距的选举看起来"公平"（2026-11-30 评审）。
+    let fork_secs: Vec<u64> = lane_stat.values().map(|s| s.fork_secs).collect();
+    let forks_uniform = forks_uniform_by_secs(&fork_secs);
     let covered_base = if old_hits.is_empty() {
         old_covered
     } else {
@@ -3680,10 +3698,35 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
         denominator_total: denominator_total(&out),
         reign,
     };
+    // 每路选举输入明细：回答"这次换人是不是因为 fork 多/execs 多"（2026-11-30 评审）。
+    // 原来 fallback 路径只写 `forks` 这个**没有 harness id 的裸数组**，赢家也不记 →
+    // "精英换了人"在账本里看似正常（有 reason），但不可复现。
+    let lane_rows: Vec<serde_json::Value> = ballots
+        .iter()
+        .map(|b| {
+            let st = lane_stat.get(&b.harness);
+            serde_json::json!({
+                "harness": b.harness,
+                "fork_max": st.map(|s| s.fork_max).unwrap_or(0),
+                "fork_secs": st.map(|s| s.fork_secs).unwrap_or(0),
+                "execs": st.map(|s| s.execs).unwrap_or(0),
+                "wall_secs": st.map(|s| s.wall_secs).unwrap_or(0),
+                "covered": b.covered,
+                "cov_delta": b.cov_delta,
+                "debt": b.debt,
+                "is_incumbent": b.is_incumbent,
+                "lines": b.lines,
+            })
+        })
+        .collect();
     let mut decision = serde_json::json!({
         "round": round,
         "primary": "covered_legacy",
         "reason": "not_evaluated",
+        "lanes": lane_rows,
+        "uniform_basis": "fork_secs",
+        "forks_uniform": forks_uniform,
+        "normalization": "none",
     });
     let mut election_keep: Option<&'static str> = None;
     match faio_core::elite_elect::elect(&ballots, &elect_ctx) {
@@ -3691,9 +3734,15 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
             decision = serde_json::json!({
                 "round": round,
                 "primary": "covered_legacy",
+                "metric": "covered_legacy",
                 "reason": why,
+                "winner": best.as_ref().map(|c| c.id.clone()),
                 "election_phase": phase,
                 "forks": forks,
+                "lanes": decision.get("lanes").cloned().unwrap_or_default(),
+                "uniform_basis": "fork_secs",
+                "forks_uniform": forks_uniform,
+                "normalization": "none",
             });
             tracing::info!(round, reason = why, "选举闸门未通过：退回存量覆盖判据");
         }
@@ -3712,6 +3761,10 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
                 "covered_hwm": covered_hwm,
                 "election_phase": phase,
                 "forks": forks,
+                "lanes": decision.get("lanes").cloned().unwrap_or_default(),
+                "uniform_basis": "fork_secs",
+                "forks_uniform": forks_uniform,
+                "metric": "delta",
             });
         }
         faio_core::elite_elect::Verdict::Elect {
@@ -3737,6 +3790,11 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
                 "reign_before": reign,
                 "election_phase": phase,
                 "forks": forks,
+                "lanes": decision.get("lanes").cloned().unwrap_or_default(),
+                "uniform_basis": "fork_secs",
+                "forks_uniform": forks_uniform,
+                "metric": "delta",
+                "normalization": "none",
             });
             tracing::info!(
                 round,
@@ -5665,6 +5723,21 @@ mod preflight_scope_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-30）：uniform 必须按 fork×秒判，峰值口径会把 8/2/2/2 认证成"公平"。
+    #[test]
+    fn forks_uniform_uses_fork_seconds_not_peak() {
+        assert!(super::forks_uniform_by_secs(&[1767 * 4, 1767 * 4, 1767 * 4]));
+        // 峰值同为 8，但总量差 2 倍 → 必须判不等
+        assert!(!super::forks_uniform_by_secs(&[
+            1767 * 8,
+            1767 * 2,
+            1767 * 2
+        ]));
+        // 单路不成"选举"
+        assert!(!super::forks_uniform_by_secs(&[1767 * 8]));
+    }
+
 
     /// 回归（2026-11-24）：单轮超时必须是"fuzz 墙钟 + 非 fuzz 开销"。
     /// 旧公式 `fuzz×(2k+2)+45min` 在 k=4、fuzz=28260 时给出 78.5 小时，

@@ -55,6 +55,11 @@ pub struct CampaignSpec {
     /// **必须由编排层按实测 RSS 推导后填入**：默认不传时聚合内存先耗尽，
     /// 内核 OOM killer 直接 SIGKILL，来不及写 `oom-` artifact = 崩溃输入永久丢失。
     pub rss_limit_mb: Option<u64>,
+    /// **A 方案只在 Exploit 相位生效**（2026-11-30 评审）：Election 相位的
+    /// `fork_plan` 本来就把全体 lane 的 fork 取最小值（资源完全对等），
+    /// `yield_fork_cap` 在它之后覆盖会让 `forks_uniform=false` →
+    /// 精英选举退回"存量覆盖"判据 = 把模块文档点名要消灭的自强化环装回去。
+    pub fork_adaptive: bool,
     /// harness 源码 sha256（前 16 位）——跨轮身份键，写进 `LaneSample.binary_sha`。
     pub identity: String,
     /// 每 lane 的内存预算（MB）。Some 时本 lane 的 fork 数由**实测 RSS**逐片推导：
@@ -84,6 +89,8 @@ impl CampaignSpec {
             slices: 6,
             dictionary: None,
             fork: 0,
+            // 默认允许 A 方案；**Election 相位由编排层显式置 false**（资源对等是判决前提）。
+            fork_adaptive: true,
             independent_corpus: true,
             max_execs: None,
             rss_limit_mb: None,
@@ -1706,6 +1713,20 @@ fn specs_first_out_dir(
 ///
 /// `nproc` 传的是**这一路可用的核**（`nproc / 存活路数`），所以 k>4 时不会超订。
 /// 上限仍受"每 lane 内存预算 / 实测 RSS"约束（调用点里 `min(budget/seen, cap)`）。
+/// 相位门：**只有 Exploit 相位允许 A 方案**（fork 随边际产出浮动）。
+///
+/// Election 相位的 `plan_lane_forks_phased` 已经把全体 lane 的 fork 取最小值
+/// （资源完全对等，`fork_plan.rs` 的注释原文）；若 `yield_fork_cap` 在它之后覆盖，
+/// `forks_uniform` 会变 false → 精英选举退回"存量覆盖"判据 → 把 `elite_elect`
+/// 模块文档点名要消灭的"fork 多者当选"自强化环装回去（2026-11-30 评审）。
+fn phase_aware_fork_cap(adaptive: bool, streak: u32, last_edges: u64, base: u32, nproc: u32) -> u32 {
+    if adaptive {
+        yield_fork_cap(streak, last_edges, base, nproc)
+    } else {
+        base.max(1).min(8)
+    }
+}
+
 fn yield_fork_cap(streak: u32, last_edges: u64, base: u32, nproc: u32) -> u32 {
     const GROW_CAP: u32 = 8;
     let base = base.max(1);
@@ -1860,7 +1881,14 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                 .filter(|n| *n >= 1)
                 .unwrap_or(4);
             let cores_per_lane = (nproc / lanes).max(1);
-            let cap = yield_fork_cap(zero_edge_streak, last_edges, spec.fork, cores_per_lane);
+            // Election 相位不跑 A 方案：资源对等是"用 Δ 判人"的结构前提。
+            let cap = phase_aware_fork_cap(
+                spec.fork_adaptive,
+                zero_edge_streak,
+                last_edges,
+                spec.fork,
+                cores_per_lane,
+            );
             if cap != spec.fork {
                 tracing::info!(
                     streak = zero_edge_streak,
@@ -2931,6 +2959,21 @@ mod replay_stability_tests {
 #[cfg(test)]
 mod tests {
 
+    /// 回归（2026-11-30）：Election 相位（adaptive=false）**不许**被 A 方案抬 fork。
+    #[test]
+    fn election_phase_does_not_adapt_fork() {
+        // A 方案本来会把它抬到 8
+        assert_eq!(super::yield_fork_cap(0, 5000, 4, 32), 8);
+        // 相位门关掉后必须回到基础值
+        assert_eq!(super::phase_aware_fork_cap(false, 0, 5000, 4, 32), 4);
+        // Exploit 相位（adaptive=true）才允许抬
+        assert_eq!(super::phase_aware_fork_cap(true, 0, 5000, 4, 32), 8);
+        // 连续零边时 A 压到 1；相位门关闭时保持基础值
+        assert_eq!(super::yield_fork_cap(2, 0, 4, 32), 2);
+        assert_eq!(super::phase_aware_fork_cap(false, 2, 0, 4, 32), 4);
+    }
+
+
     /// 回归（2026-11-29 用户定稿 A 方案）：墙钟与片数不变，只按边际产出挪 CPU。
     #[test]
     fn yield_fork_cap_ladder() {
@@ -2964,6 +3007,8 @@ mod tests {
             slices: 1,
             dictionary: None,
             fork: 0,
+            // 默认允许 A 方案；**Election 相位由编排层显式置 false**（资源对等是判决前提）。
+            fork_adaptive: true,
             independent_corpus: true,
             max_execs: None,
             rss_limit_mb: None,
@@ -4354,6 +4399,7 @@ mod acceptance_fixes_bprime {
             slices: 2,
             dictionary: None,
             fork,
+            fork_adaptive: true,
             independent_corpus: true,
             max_execs: None,
             rss_limit_mb: None,

@@ -9682,6 +9682,8 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 // 默认单层行为：每路独立 corpus。fork/内存预算/身份由
                 // `run_single_layer` 在起跑前按实测内存与上轮样本填入（B'）。
                 fork: 0,
+                // 占位；下面 `phase` 已知处按相位覆盖（Election → false）
+                fork_adaptive: true,
                 independent_corpus: true,
                 max_execs: None,
                 identity: String::new(),
@@ -12564,6 +12566,13 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 sp.independent_corpus = true;
                 sp.identity = identity.get(&plan.id).cloned().unwrap_or_default();
                 sp.fork = forks.get(i).copied().unwrap_or(1).max(1);
+                // **A 方案只在 Exploit 相位生效**（2026-11-30 评审）：
+                // Election 相位的 `plan_lane_forks_phased` 已经把全体 lane 的 fork
+                // 取最小值（资源完全对等）；`yield_fork_cap` 若在它之后覆盖，
+                // `forks_uniform` 会变 false → 精英选举退回"存量覆盖"旧判据，
+                // 正好把 elite_elect 模块文档点名要消灭的自强化环装回来。
+                sp.fork_adaptive =
+                    phase == faio_core::fork_plan::ElectionPhase::Exploit;
                 sp.auto_fork_budget_mb = Some(per_lane_budget);
                 sp.rss_limit_mb = measured
                     .get(i)
@@ -18790,6 +18799,7 @@ mod tests {
             dictionary: None,
             gate_key: "gate".to_string(),
             fork: 0,
+            fork_adaptive: true,
             independent_corpus: true,
             max_execs: None,
             identity: String::new(),
