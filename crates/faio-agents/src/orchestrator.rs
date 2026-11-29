@@ -12553,14 +12553,16 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             .filter(|(_, p)| !denied.contains(&p.id))
             .map(|(i, plan)| {
                 let mut sp = plan.clone();
-                // **可用路数 < 计划路数时，把预算还给活着的 lane**（2026-11-28 审计 #13）：
-                // 原来每路恒定 `sp_secs/slices`，于是"只编出 2 个可用 harness"时，
-                // 另外 2 路的墙钟直接蒸发；难写 crate 上有效 fuzz 时间被稀释。
-                // 现在按 `sp_secs × sp_count / live` 重算，总预算不变。
-                let total_lane_secs = budget
-                    .sp_secs
-                    .saturating_mul(u64::from(budget.sp_count.max(1)));
-                let per_lane_secs = (total_lane_secs / u64::from(live.max(1))).max(1);
+                // **每路墙钟恒定 = `budget.sp_secs`**（2026-11-30 用户裁决 + 评审 C）。
+                //
+                // 旧实现按 `sp_secs × sp_count / live` 把"死掉的 lane 的预算还给活着的 lane"，
+                // 结果是**路越少、每路跑越久**：live=2 时每路 14,130s，而单轮硬上限只有
+                // 9,765s → 每轮必被 timeout 砍掉 4,365s；而用户的要求是"每轮 fuzz 上限
+                // 1 小时、可以提前收、但绝不超过"。
+                //
+                // 现在：墙钟是常量（一轮 fuzz 上限），存活路数只影响 **fork/CPU** 分配
+                // （`per_lane_budget_mb` 本来就按 live 摊内存，fork 会跟着涨）。
+                let per_lane_secs = budget.sp_secs.max(1);
                 sp.duration_secs = (per_lane_secs / u64::from(slices)).max(1);
                 sp.slices = slices;
                 // **浅 harness 不许烧满预算**（2026-11-30 评审 P0.5）：深度门已经把
@@ -12651,7 +12653,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                     // （片间会按边际产出在 [2,8] 内自适应）。
                     "fork_cap_initial": sp.fork,
                     "fork_adaptive": true,
-                    // A 方案下墙钟恒为 `per_lane_secs`（不因存活的 lane 数变化），
+                    // 墙钟恒为 `per_lane_secs`（= `sp_secs`，不因存活 lane 数变化）；
                     // `allocate()` 的 weights 目前**不消费**（A 的天花板在
                     // `per_lane_budget_mb`，接它要先做 `-fork=4/6/7` 的实测）。
                     "granted_by": "equal",

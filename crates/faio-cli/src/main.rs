@@ -1718,9 +1718,14 @@ mod tests {
         // 写错 → 未知 preset
         let err = super::resolve_preset(Some("nope")).expect_err("未知 preset 必须报错");
         assert!(format!("{err}").contains("未知 preset"), "{err}");
-        // 唯一的合法值：campaign（k=4、每路 fuzz 墙钟约 2 小时、token 不设上限）
+        // 唯一的合法值：campaign（k=4、每路 fuzz 墙钟 **上限 1 小时**、token 不设上限）
+        // 2026-11-30 用户裁决："可以提前收敛结束，但最多就一个小时"。
         let (k, fuzz, _, _, tokens) = super::resolve_preset(Some("campaign")).expect("campaign");
-        assert_eq!((k, fuzz, tokens), (4, 28_260, 0), "campaign: 四路、2 小时墙钟、不限 token");
+        assert_eq!(
+            (k, fuzz, tokens),
+            (4, 14_400, 0),
+            "campaign: 四路、fuzz 上限 1 小时、不限 token"
+        );
     }
 
     /// 回归（评审 P0）：agent-round 的错误文本不能覆盖 orchestrator 写的 build_failed。

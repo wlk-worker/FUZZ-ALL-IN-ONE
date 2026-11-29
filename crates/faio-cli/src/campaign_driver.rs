@@ -4731,16 +4731,20 @@ fn source_tree_sha(src: &Path) -> String {
 /// 2026-11-24 按用户要求改默认值：
 /// - `k = 4`：默认四路；
 /// - `max_round_tokens = 0`：**不设 token 上限**（0 的语义见 `orchestrator` 的预算闸门）；
-/// - `campaign` 的 `fuzz_secs = 28260`：这是"每轮 fuzz 墙钟 ≈ 2 小时"的反推值，不是拍脑袋 ——
-///   分配公式（`faio-core/src/budget.rs::plan_budget`；B' 后单层：全局层已删除、`global_secs` 恒 0）：
+/// - `campaign` 的 `fuzz_secs = 14400`：**每轮 fuzz 墙钟上限 1 小时**（2026-11-30 用户裁决：
+///   "可以提前收敛结束，但最多就一个小时"）。分配公式（`faio-core/src/budget.rs::plan_budget`；
+///   B' 后单层：全局层已删除、`global_secs` 恒 0）：
 ///     sp_count = min(fuzz_secs/60, k) = 4
-///     per_sp   = fuzz_secs / sp_count = 28260/4 = 7065
-///     墙钟     = per_sp               = 7065s ≈ 1.96h（k 路同墙钟并行，无全局层）
+///     per_sp   = fuzz_secs / sp_count = 14400/4 = 3600
+///     墙钟     = per_sp               = 3600s = 1h（k 路同墙钟并行，无全局层）
+///   片长由 `FAIO_MIN_SLICE_SECS`（默认 1200s）派生：3600/1200 = **3 片 × 20 分钟**；
+///   片 1 结束（40 分钟）即按边际判据判断，最多 3 片（60 分钟）。
 ///   `smoke` 的 60s 保持不变：它是"只验管道"的档位，不是用来挖洞的。
 pub fn preset(name: &str) -> Option<(u32, u64, u32, u32, u64)> {
     match name {
         // (k, fuzz_secs, agent_epochs, manager_epochs, max_round_tokens)
-        "campaign" => Some((4, 28_260, 18, 16, 0)),
+        // 每轮 fuzz 上限 1 小时（4 路 × 3600s = 14400s）
+        "campaign" => Some((4, 14_400, 18, 16, 0)),
         _ => None,
     }
 }
