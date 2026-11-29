@@ -54,7 +54,7 @@ const STRONG_INIT_FAMILIES: &[&str] = &[
 ];
 
 /// 释放族。
-const FREE_FAMILIES: &[&str] = &["_free", "_destroy", "_close", "_release_DEFAULT"];
+const FREE_FAMILIES: &[&str] = &["_free", "_destroy", "_close", "_release"];
 
 /// 该调用行是否落在"带 size/len 守卫且提前 return"的 if 块里；返回守卫条件片段。
 ///
@@ -126,7 +126,7 @@ pub fn extract_chain(headers: &[(String, String)]) -> Vec<(String, String, Strin
             let is_init = INIT_FAMILIES.iter().any(|f| low.ends_with(f) || low.contains(f));
             let is_free = FREE_FAMILIES
                 .iter()
-                .filter(|f| **f != "_release_DEFAULT")
+                .filter(|f| **f != "_release_DEFAULT") // 旧拼写兼容：已无匹配项
                 .any(|f| low.ends_with(f));
             if !is_init && !is_free {
                 continue;

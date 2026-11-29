@@ -703,13 +703,19 @@ fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
     // 既没有 `ERROR: UndefinedBehaviorSanitizer` 前缀，退出码还是 1。
     // 原来两条判据都覆盖不到 → 一个 6/6 次稳定复现的 UB 报告被判成"没崩"
     // （某 C/C++ 媒体库 v8 实测：codec_enc.cc:53 的 invalid enum load 被丢弃）。
+    // **口径与 findings 层统一**（2026-11-30 评审）：`findings.rs::base_evidence_kind`
+    // 把 `Assertion`/`Fatal error` 归 `contract-assert`，不在 `HARD_EVIDENCE_KINDS` →
+    // 永远进不了 confirmed。但这里曾把裸 `Assertion` 算真崩溃 → 同一个 artifact
+    // 执行层当真（驱动 measured/repair/选举）、报告层不认，等于让进化朝 harness
+    // 合约缺陷跑。现在只有 sanitizer / UB 报告 / FF-ORACLE-ASSERT 才算真崩溃。
     stderr.contains("runtime error:")
         || stderr.contains("UndefinedBehaviorSanitizer")
         || stderr.contains("ERROR: AddressSanitizer")
         || stderr.contains("AddressSanitizer: SEGV")
         || stderr.contains("AddressSanitizer: heap-")
         || stderr.contains("AddressSanitizer: stack-")
-        || stderr.contains("Assertion `")
+        // harness 自己的 oracle 失败（唯一标记，见 contract v2 的 ORACLE 指令）
+        || stderr.contains("FF-ORACLE-ASSERT")
 }
 
 pub const SEED_CRASH_DIR: &str = "crash_reports";

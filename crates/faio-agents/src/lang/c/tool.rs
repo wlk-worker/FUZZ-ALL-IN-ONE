@@ -1291,8 +1291,18 @@ async fn probe_depth(
     let mut report =
         crate::lang::c::depth::assess_with_drive(&funcs, harness_body, drive.as_deref());
     if corpus_kind == "synthetic" {
-        // 合成输入上的"浅"是判据自带的，不是 harness 的问题
-        report.blocking = false;
+        // 合成输入上的"浅"是判据自带的，不是 harness 的问题；
+        // 但**零命中不能一起豁免**（2026-11-30 评审 R-1）：`no_function_hit` /
+        // `no_target_function_hit` 是硬事实——一个从没进过目标的 harness 照样准入、
+        // 跑满整片，会让"0 崩溃"分不清是库干净还是根本没执行目标代码。
+        if report.reason.starts_with("drive_coverage_low") {
+            report.blocking = false;
+        } else if report.reason.starts_with("no_function_hit")
+            || report.reason.starts_with("no_target_function_hit")
+        {
+            report.blocking = true;
+            report.reason = format!("undetermined_no_seed: 无种子且{}", report.reason);
+        }
     }
     if anchor_advisory {
         // 参考锚点：命中情况不可靠（可能撞上库里同名函数），只报告、不阻断。

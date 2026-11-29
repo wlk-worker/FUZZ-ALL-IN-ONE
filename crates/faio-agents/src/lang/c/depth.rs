@@ -318,12 +318,14 @@ pub fn assess_with_drive(
         .find(|f| f.location_class() == LocationClass::Target);
 
     if let Some(f) = target_hit {
-        if f.total > 0 && f.covered * 10 < f.total * 3 {
+        if f.total > 0 && f.covered * 2 < f.total {
             base.shallow = true;
             base.blocking = false;
             base.reason = format!(
-                "drive_coverage_low: `{drive}` 只覆盖 {}/{} 条边（<30%），说明映射打在入口表层",
-                f.covered, f.total
+                "drive_coverage_low: `{drive}` 只覆盖 {}/{} 条边（<50%，未覆盖 {} 条），说明映射打在入口表层",
+                f.covered,
+                f.total,
+                f.total.saturating_sub(f.covered)
             );
         }
         return base;
@@ -510,6 +512,34 @@ COVERED_FUNC: hits: 4 edges: 2/6 std::unique_ptr<httplib::detail::SSEParser, std
         assert!(f[1].name.contains("::~unique_ptr()"));
         assert_eq!(f[0].location_class(), LocationClass::Target);
         assert_eq!(f[1].location_class(), LocationClass::System);
+    }
+
+    /// 2026-11-30：阈值 30% → 50% 的回归。用真实量级：
+    /// `nextPart` 准入时 8/28=28.6%（旧阈值触发）、跑一小时后 9/28=32.1%（旧阈值**不触发**）。
+    /// 新阈值下两者都必须判 `drive_coverage_low`。
+    #[test]
+    fn drive_low_threshold_is_now_fifty_percent() {
+        let mk = |covered: u64| {
+            format!(
+                "COVERED_FUNC: hits: 5 edges: {covered}/28 Poco::Net::MultipartReader::nextPart() /b/Net/src/MultipartReader.cpp:462\n\
+                 COVERED_FUNC: hits: 3 edges: 1/9 Poco::Net::MessageHeader::read() /b/Net/src/MessageHeader.cpp:100\n"
+            )
+        };
+        for covered in [8u64, 9] {
+            let f = parse_print_coverage(&mk(covered));
+            let r = assess_with_drive(&f, "", Some("nextPart"));
+            assert!(
+                r.reason.starts_with("drive_coverage_low"),
+                "{covered}/28 应判浅：{}",
+                r.reason
+            );
+            assert!(r.reason.contains("<50%"), "{}", r.reason);
+            assert!(r.reason.contains("未覆盖"), "{}", r.reason);
+        }
+        // 覆盖到 20/28 ≈ 71% → 不再判浅
+        let f = parse_print_coverage(&mk(20));
+        let r = assess_with_drive(&f, "", Some("nextPart"));
+        assert!(!r.reason.starts_with("drive_coverage_low"), "{}", r.reason);
     }
 
     /// 2026-11-30（P1/D1）：目标函数**名集合**必须落盘，不能只留计数。

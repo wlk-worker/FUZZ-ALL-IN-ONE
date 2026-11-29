@@ -3422,6 +3422,9 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
 
     struct Cand {
         id: String,
+        /// 准入时被判"浅"（入口边覆盖不足 / 状态跨不出去）。浅 harness 可以跑、
+        /// 可以有 finding，但**不得当选精英**（2026-11-30 评审 P2）。
+        shallow: bool,
         covered: u64,
         /// 剪枝轮里主动卸掉、但历史上覆盖过的分支数（不参与 fuzz，只参与记账）。
         banked: u64,
@@ -3565,6 +3568,14 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
             empty_slots.push(id.clone());
             continue;
         }
+        // 浅不浅：读本轮深度台账（gate 也用同一份文件）。
+        let shallow = std::fs::read_to_string(
+            out.join("state").join(format!("depth_fuzz_{id}.json")),
+        )
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("shallow").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
         // harness 行数：同覆盖下更短的优先（防精英膨胀）。
         let cand_lines = faio_agents::lang::find_harness_source(&out.join("harnesses"), &id)
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -3585,6 +3596,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
         };
         all_cands.push(Cand {
             id: id.clone(),
+            shallow,
             covered,
             banked,
             effective,
@@ -3607,6 +3619,7 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
             }
             best = Some(Cand {
                 id: id.clone(),
+                shallow,
                 covered,
                 banked,
                 effective,
@@ -3629,6 +3642,34 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
         }))
         .unwrap_or_default(),
     );
+    // **浅 harness 不得当选精英**（2026-11-30 评审 P2）：
+    // 它可以跑、可以有 finding，但"进得浅"不该成为下一轮的母体——那会把
+    // 只覆盖入口表层的映射复制到下一代。全浅时保持原判（否则整轮无精英）。
+    if best.as_ref().map(|b| b.shallow).unwrap_or(false) {
+        let ranks = |a: &Cand, b: &Cand| {
+            let ra = Rank { effective: a.effective, novelty: a.novelty, execs: a.execs, lines: a.lines };
+            let rb = Rank { effective: b.effective, novelty: b.novelty, execs: b.execs, lines: b.lines };
+            if ra.better_than(&rb) {
+                std::cmp::Ordering::Greater
+            } else if rb.better_than(&ra) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        };
+        if let Some(alt) = all_cands.iter().filter(|c| !c.shallow).max_by(|a, b| ranks(a, b)) {
+            tracing::info!(
+                round,
+                shallow = %best.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
+                chosen = %alt.id,
+                "精英候选是浅 harness → 改选非浅候选"
+            );
+            best = Some(alt.clone());
+        } else {
+            tracing::warn!(round, "本轮所有候选都是浅 harness：保持原判（无更好选择）");
+        }
+    }
+
     // ── 精英选举：Δcov 主判据（2026-11-28 裁决） ──────────────────────────
     //
     // 主判据从"存量覆盖（absolute）"换成边际增量 `Δ = |H_i ∩ 𝒟 \ B|`，
@@ -3667,8 +3708,11 @@ fn select_elite(args: &CampaignArgs, round: u32) -> Result<(), FaioError> {
                 .and_then(|p| std::fs::read(p).ok())
                 .map(|b| sha256_hex(&b))
         });
+    // 有非浅候选时，浅的不进选票；全浅时照旧（否则无候选可选）。
+    let any_deep = all_cands.iter().any(|c| !c.shallow);
     let ballots: Vec<faio_core::elite_elect::Ballot> = all_cands
         .iter()
+        .filter(|c| !any_deep || !c.shallow)
         .map(|c| {
             let lin = candidate_lineage(&out, &c.id);
             let cand_sha = faio_agents::lang::find_harness_source(&out.join("harnesses"), &c.id)
