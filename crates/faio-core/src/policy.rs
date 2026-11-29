@@ -266,30 +266,6 @@ pub const MIN_USEFUL_WINDOW_SECS: u64 = 120;
 ///
 /// 这条函数**取代**“全局层固定拿 min(round/4,180)”与“固定切 N 片”两个常量：
 /// 全局层拿多少取决于它自己的边际边率，而不是一个和 k/墙钟无关的数字。
-/// 该 lane **末尾连续**"零新边且零 artifact"的片数（按 `slice` 排序后从尾部数）。
-///
-/// 为什么不用整轮聚合（2026-11-29 R1 实测）：`agg()` 把首片产出的边摊到后面每一片，
-/// 于是一条"首片之后 8 亿次执行零新边"的 lane 仍有正的 `eta` → `NoEdgeYield` 永不触发
-/// → 下一轮继续给它满预算。整轮聚合本来是为 crash-restart 设计的（低 execs 但出洞的槽
-/// 最后一片可能在重启里打转），那条保护现在由"**出过 artifact 的片算有产出**"精确表达，
-/// 不需要靠摊平历史。
-pub fn trailing_flat_slices(samples: &[LaneSample], lane: &LaneId) -> u32 {
-    let mut mine: Vec<&LaneSample> = samples.iter().filter(|s| &s.lane == lane).collect();
-    if mine.is_empty() {
-        return 0;
-    }
-    mine.sort_by_key(|s| s.slice);
-    let mut streak = 0u32;
-    for s in mine.iter().rev() {
-        if s.edges_new == 0 && s.artifacts_new == 0 {
-            streak += 1;
-        } else {
-            break;
-        }
-    }
-    streak
-}
-
 pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Allocation {
     let mut denied: Vec<(LaneId, DenyReason)> = Vec::new();
 
@@ -325,16 +301,8 @@ pub fn allocate(budget: u64, lanes: &[LaneId], samples: &[LaneSample]) -> Alloca
                     continue;
                 }
                 let eta = a.edges_per_sec();
-                // ① 整轮一条边都没出、也没有 artifact → 零产出
+                // 有 artifact 的 lane 永不被判"零产出"
                 if eta <= 0.0 && a.artifacts == 0 {
-                    denied.push((lane.clone(), DenyReason::NoEdgeYield));
-                    continue;
-                }
-                // ② **末尾连续 2 片零新边且零 artifact** → 边际已耗尽。
-                //    用末尾窗口（不是整轮聚合），否则首片的边会把后面的零片摊平。
-                //    有 artifact 的片算有产出：crash-restart 期间看不到新边是正常的，
-                //    这条精确替代了原来"整轮聚合"那层保护。
-                if trailing_flat_slices(samples, lane) >= 2 {
                     denied.push((lane.clone(), DenyReason::NoEdgeYield));
                     continue;
                 }
@@ -458,96 +426,6 @@ impl Agg {
 
 #[cfg(test)]
 mod tests {
-
-    /// 回归（2026-11-29 R1 实测）：判定必须看**末尾连续零片**，不能被整轮聚合摊平。
-    #[test]
-    fn trailing_flat_slices_ignores_early_edges() {
-        let lane = |h: &str| LaneId::Sp { harness: h.to_string() };
-        let mk = |slice: u32, edges: u64, artifacts: u64| LaneSample {
-            round: 1,
-            lane: LaneId::Sp { harness: "0002".to_string() },
-            slice,
-            planned_secs: 1766,
-            elapsed_secs: 1766,
-            execs: 60_000_000,
-            edges_new: edges,
-            features_new: 0,
-            corpus_files: 1500,
-            counters_total: 0,
-            covered: 5731,
-            replay_secs: 5,
-            entered_fuzz_loop: true,
-            artifacts_new: artifacts,
-            elapsed_real_secs: 1766,
-            binary_sha: String::new(),
-            fork: 4,
-            peak_rss_kb: 0,
-            stderr_bytes_total: 0,
-            stderr_bytes_kept: 0,
-            stderr_flood: String::new(),
-            metrics_degraded: false,
-            stderr_cap_effective: 0,
-        };
-        let samples = vec![mk(0, 587, 0), mk(1, 0, 0), mk(2, 0, 0)];
-        assert_eq!(trailing_flat_slices(&samples, &lane("0002")), 2);
-        // 末片出了 artifact → streak 归零（crash-restart 不当零产出）
-        let with_artifact = vec![mk(0, 587, 0), mk(1, 0, 0), mk(2, 0, 1)];
-        assert_eq!(trailing_flat_slices(&with_artifact, &lane("0002")), 0);
-        // 首片的边不算"末尾"
-        let grew_late = vec![mk(0, 0, 0), mk(1, 0, 0), mk(2, 12, 0)];
-        assert_eq!(trailing_flat_slices(&grew_late, &lane("0002")), 0);
-    }
-
-    /// 末尾连续两片零新边 + 零 artifact → 拒绝；还在长的 lane 保留权重。
-    #[test]
-    fn allocate_denies_trailing_flat_lane_but_keeps_growing_one() {
-        let mk = |h: &str, slice: u32, edges: u64, execs: u64| LaneSample {
-            round: 1,
-            lane: LaneId::Sp { harness: h.to_string() },
-            slice,
-            planned_secs: 1766,
-            elapsed_secs: 1766,
-            execs,
-            edges_new: edges,
-            features_new: 0,
-            corpus_files: 1000,
-            counters_total: 0,
-            covered: 5000,
-            replay_secs: 5,
-            entered_fuzz_loop: true,
-            artifacts_new: 0,
-            elapsed_real_secs: 1766,
-            binary_sha: String::new(),
-            fork: 4,
-            peak_rss_kb: 0,
-            stderr_bytes_total: 0,
-            stderr_bytes_kept: 0,
-            stderr_flood: String::new(),
-            metrics_degraded: false,
-            stderr_cap_effective: 0,
-        };
-        let growing = LaneId::Sp { harness: "0001".to_string() };
-        let flat = LaneId::Sp { harness: "0002".to_string() };
-        let samples = vec![
-            mk("0001", 0, 5058, 8_000_000),
-            mk("0001", 1, 257, 12_000_000),
-            mk("0002", 0, 587, 64_000_000),
-            mk("0002", 1, 0, 148_000_000),
-            mk("0002", 2, 0, 150_000_000),
-        ];
-        let a = allocate(28_260, &[growing.clone(), flat.clone()], &samples);
-        assert!(
-            a.denied.iter().any(|(l, r)| l == &flat && matches!(r, DenyReason::NoEdgeYield)),
-            "末尾两片零新边的 lane 必须被拒：{:?}",
-            a.denied
-        );
-        assert!(
-            !a.denied.iter().any(|(l, _)| l == &growing),
-            "还在长的 lane 不能被拒：{:?}",
-            a.denied
-        );
-    }
-
     use super::*;
 
     fn sample(execs: u64, edges: u64, secs: u64, replay: u64, counters: u64, covered: u64) -> LaneSample {

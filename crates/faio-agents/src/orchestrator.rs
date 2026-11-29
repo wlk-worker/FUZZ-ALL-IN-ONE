@@ -12030,6 +12030,23 @@ impl RoundDispatcher {
         let live = plans.iter().filter(|p| !denied.contains(&p.id)).count().max(1) as u64;
         // 75% 给 fuzz 进程，其余留给 OS / ASan 影子内存 / 编排进程
         let per_lane_budget = (mem_avail / 4 * 3 / live).max(256);
+        // 被拒的 lane 也要在 `budget_decision.json` 里留一行：否则账本里它们整行消失，
+        // "三条路烧了 N 次执行零新边" 的叙事无法复盘（2026-11-29 第二轮复审）。
+        let denied_rows: Vec<serde_json::Value> = alloc
+            .denied
+            .iter()
+            .filter_map(|(l, why)| match l {
+                faio_core::policy::LaneId::Sp { harness } => Some(serde_json::json!({
+                    "lane": harness.clone(),
+                    "status": "denied",
+                    "deny_reason": format!("{why:?}"),
+                    "wall_secs": 0,
+                    "slices": 0,
+                    "fork_cap_initial": 0,
+                })),
+                _ => None,
+            })
+            .collect();
         let has_elite = root
             .parent()
             .map(|p| p.join("elite.json").is_file())
@@ -12053,6 +12070,8 @@ impl RoundDispatcher {
             &elite_bonus,
             phase,
         );
+        // `campaign_set` 用它把"每路可用核"算成 `nproc / 存活路数`，避免 k>4 时超订。
+        std::env::set_var("FAIO_LIVE_LANES", live.to_string());
         tracing::info!(
             k = plans.len(),
             live,
@@ -12108,9 +12127,14 @@ impl RoundDispatcher {
                     "slices": sp.slices,
                     // fork 只是**起点**；片间还会按边际产出在 [1,8] 内自适应
                     // （`campaign_set::yield_fork_cap`，A 方案）。
-                    "fork_cap": sp.fork,
+                    // 轮首计划值；**真值**在 `lane_samples.jsonl` 的 `fork` 字段
+                    // （片间会按边际产出在 [2,8] 内自适应）。
+                    "fork_cap_initial": sp.fork,
                     "fork_adaptive": true,
-                    "granted_by": if samples.is_empty() { "equal" } else { "weights_or_deny" },
+                    // A 方案下墙钟恒为 `per_lane_secs`（不因存活的 lane 数变化），
+                    // `allocate()` 的 weights 目前**不消费**（A 的天花板在
+                    // `per_lane_budget_mb`，接它要先做 `-fork=4/6/7` 的实测）。
+                    "granted_by": "equal",
                     "fork_source": "fork_plan(measured_rss_or_probe)",
                     "identity": sp.identity.clone(),
                     "auto_fork_budget_mb": per_lane_budget,
@@ -12120,6 +12144,9 @@ impl RoundDispatcher {
                 sp
             })
             .collect();
+        for row in &denied_rows {
+            effective.push(row.clone());
+        }
 
         // ---- 5) 决策账本：**写真正生效的值**（M2：以前写的是没执行的提议） ----
         let decision = serde_json::json!({

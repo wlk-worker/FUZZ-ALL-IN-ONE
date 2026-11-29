@@ -1694,20 +1694,23 @@ fn specs_first_out_dir(
 /// A 方案的前提是不改墙钟、不改片数（延长轮长会失去"多轮进化"的意义），
 /// 所以能动的只有 CPU：把已经平掉的路的进程让给还在长边的路。
 ///
-/// 阶梯（`streak` = 末尾连续零新边片数）：
-/// - `streak >= 2` → **1 fork**：已经两片没长边，只留 1 个进程继续观察，
-///   上界由墙钟决定，不会因为少开进程而丢证据（libFuzzer 的 corpus 还在）；
+/// 阶梯（`streak` = 末尾连续零新边**且零 artifact**的片数）：
+/// - `streak >= 2` → **2 fork**（不是 1）：同一墙钟里 fork 数近似线性决定变异次数，
+///   压到 1 等于把稀有 crash 的命中率砍掉 75%；留 2 个 worker 仍能省下一半核，
+///   命中率损失压到 50% 以内（2026-11-29 第二轮复审）。
+///   注：`campaign_set` 的 per-lane 早停（`rate_flat >= 2`）通常在同一个片边界
+///   就把进程收掉，所以这一支多数时候是"兜底"；
 /// - `streak == 1` → **base**：刚变平，不加速也不减（单片零边是噪声）；
 /// - `streak == 0` 且上一片有新边 → **GROW_CAP**：真正在长的路允许吃满 8 个 worker；
 /// - 其余 → base。
 ///
-/// 上限仍受"每 lane 内存预算 / 实测 RSS"约束（调用点里 `min(budget/seen, cap)`），
-/// 所以放开 cap 不会把内存打爆。
+/// `nproc` 传的是**这一路可用的核**（`nproc / 存活路数`），所以 k>4 时不会超订。
+/// 上限仍受"每 lane 内存预算 / 实测 RSS"约束（调用点里 `min(budget/seen, cap)`）。
 fn yield_fork_cap(streak: u32, last_edges: u64, base: u32, nproc: u32) -> u32 {
     const GROW_CAP: u32 = 8;
     let base = base.max(1);
     if streak >= 2 {
-        return 1;
+        return 2.min(base);
     }
     if streak == 1 {
         return base;
@@ -1849,7 +1852,15 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
             let nproc = std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4);
-            let cap = yield_fork_cap(zero_edge_streak, last_edges, spec.fork, nproc);
+            // **每路可用核**：`FAIO_LIVE_LANES` 由编排器在本轮开跑前写入（默认 4）。
+            // 不除的话 k=8 时 8×8=64 个进程在 32 核上超订 2×。
+            let lanes = std::env::var("FAIO_LIVE_LANES")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or(4);
+            let cores_per_lane = (nproc / lanes).max(1);
+            let cap = yield_fork_cap(zero_edge_streak, last_edges, spec.fork, cores_per_lane);
             if cap != spec.fork {
                 tracing::info!(
                     streak = zero_edge_streak,
@@ -2546,8 +2557,13 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
         // 兜底：连续 3 片零新边就停，不看 execs。
         // 慢 harness（jq 0002：44 exec/s）永远达不到速率判据的样本下限，
         // 只能按**墙钟**判断——3 片 = 15 分钟一条新边都没有，不值得继续。
+        // **streak 必须同时看 artifact**（2026-11-29 第二轮复审）：crash-restart 的 lane
+        // 每片 `covered_new` 都是 0，只看边就会把它判成"平台"并降 fork —— 而它恰恰是
+        // 唯一有深语料的那条。口径与"零产出"一致：零新边**且**零新 artifact 才算平台。
+        let slice_artifacts =
+            crash_artifacts_in(&spec.artifact_root).saturating_sub(evidence_before_slice);
         if let Some(last) = slice_stats.last() {
-            if last.covered_new == 0 {
+            if last.covered_new == 0 && slice_artifacts == 0 {
                 zero_edge_streak += 1;
             } else {
                 zero_edge_streak = 0;
@@ -2924,9 +2940,11 @@ mod tests {
         assert_eq!(super::yield_fork_cap(0, 257, 4, 3), 4);
         // 刚变平（单片零边）→ 保持原样，不加速也不减
         assert_eq!(super::yield_fork_cap(1, 0, 4, 32), 4);
-        // 连续两片零边 → 压到 1（省下的核让给还在长的路）
-        assert_eq!(super::yield_fork_cap(2, 0, 4, 32), 1);
-        assert_eq!(super::yield_fork_cap(5, 0, 8, 32), 1);
+        // 连续两片零边 → 压到 2（不压到 1：fork 数近似线性决定稀有 crash 命中率）
+        assert_eq!(super::yield_fork_cap(2, 0, 4, 32), 2);
+        assert_eq!(super::yield_fork_cap(5, 0, 8, 32), 2);
+        // base 已经是 1 时不抬高
+        assert_eq!(super::yield_fork_cap(3, 0, 1, 32), 1);
         // 没测到边（首片）→ 保持原样
         assert_eq!(super::yield_fork_cap(0, 0, 4, 32), 4);
     }
