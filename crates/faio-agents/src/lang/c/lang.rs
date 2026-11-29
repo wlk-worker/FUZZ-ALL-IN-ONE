@@ -133,8 +133,19 @@ pub fn detect_shape(source: &str) -> SourceShape {
 /// body 里**没有** `data`/`size` 这两个名字以外的约定——它们由入口传进来，
 /// agent 只能通过形参使用，这与 Rust 侧「body 里没有 `data`」等价。
 pub fn wrap_body(body: &str) -> String {
+    // **入口必须是 C 链接名**：`clang++` 编 C++ TU 时，`int LLVMFuzzerTestOneInput(...)`
+    // 会被 mangle 成 `_Z15ff_harness_bodyPKhm` 之类，而 libFuzzer 与 `ffz_guard.c`
+    // 都按 C 链接名 `LLVMFuzzerTestOneInput` / `ff_harness_body` 查找
+    // → 链接期 `undefined reference to 'ff_harness_body'`。
+    // 2026-11-29 cpp-httplib R1 实测：四路 harness 全卡在这一步。
+    //
+    // 用 `#ifdef __cplusplus` 让同一份 TU 在 C 与 C++ 下都合法：C 下 `extern "C"`
+    // 不存在，等价于原来的纯 C 入口，C 目标行为零变化。
     format!(
         "{PROLOGUE}{body}\n\n\
+         #ifdef __cplusplus\n\
+         extern \"C\"\n\
+         #endif\n\
          int {FUZZER_ENTRY}(const uint8_t *data, size_t size) {{\n    \
          {BODY_ENTRY}(data, size);\n    return 0;\n}}\n"
     )
@@ -429,6 +440,35 @@ mod tests {
             SourceShape::MissingEntry,
             "只有调用没有定义，不算 body"
         );
+    }
+
+    /// 入口必须是 **C 链接名**：C++ 下不加 `extern "C"` 会被 mangle，
+    /// libFuzzer 与 ffz_guard.c 都按 C 链接名查找 → `undefined reference to ff_harness_body`。
+    ///
+    /// 回归 2026-11-29 cpp-httplib R1（四路 harness 全卡在链接）。
+    #[test]
+    fn wrapped_entry_has_c_linkage_in_cpp() {
+        let tu = wrap_body("void harness(const uint8_t *data, size_t size) { (void)data; (void)size; }");
+        let pos = tu.find("LLVMFuzzerTestOneInput").expect("必须生成入口");
+        let head = &tu[..pos];
+        assert!(
+            head.contains("#ifdef __cplusplus"),
+            "C++ 分支守卫缺失：
+{tu}"
+        );
+        assert!(head.contains("extern \"C\""), "入口必须显式 C 链接：
+{tu}");
+        // C 分支下 `extern "C"` 不可见 → 纯 C 目标的 TU 形态不变
+        let stripped: String = tu
+            .lines()
+            .filter(|l| {
+                !l.contains("#ifdef __cplusplus")
+                    && !l.contains("#endif")
+                    && !l.contains("extern \"C\"")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(stripped.contains("int LLVMFuzzerTestOneInput"), "{stripped}");
     }
 
     #[test]
