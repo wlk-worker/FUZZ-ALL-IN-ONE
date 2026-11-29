@@ -292,6 +292,20 @@ fn validate_contract_impl(source: &str) -> Result<ContractCheck, String> {
                 {
                     continue;
                 }
+                // `N:fn(line)` 与 `fn(line)` 等价（2026-11-29 实测）：只把 `N:none`
+                // 特判掉是不够的 —— 唯一跑满 20 epoch 的那条 lane 写了
+                // `TEARDOWN: 1:reset(93)`，`parse_call` 拿到 `1:reset(93)` 解析失败，
+                // exit 被判 unparsable 拒掉，44.6 万 token（本轮 32%）白烧。
+                let tok = tok
+                    .split_once(':')
+                    .map(|(head, rest)| {
+                        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+                            rest.trim()
+                        } else {
+                            tok
+                        }
+                    })
+                    .unwrap_or(tok);
                 let Some((name, arg)) = parse_call(tok) else {
                     return Err(format!(
                         "contract_line_unparsable: TEARDOWN {tok} 应为 `函数名(本文件行号)` 或 `none`"

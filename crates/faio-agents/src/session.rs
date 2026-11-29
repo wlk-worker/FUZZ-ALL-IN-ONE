@@ -1434,6 +1434,20 @@ impl AgentSession {
     fn note_epoch_progress(&mut self, epoch: u32) -> Option<SessionOutcome> {
         // **同一编译错误连续 2 次 → 止损**（2026-11-29 专家复核）。
         // 这类重复不是"再试一次就好"，而是"改法/工具链有问题"；继续试只会烧预算。
+        // **第一次写盘之前不算空转**（2026-11-29 专家复核，实测代价最大的一处）：
+        // 上一条把 `no_progress_epochs` 配成 8 之后，9 个 session 里有 8 个在
+        // "读源码阶段"就被判空转杀掉（`harness_0001` 连续 8 个 epoch 全是 sed/grep，
+        // 一次 write_file 都没有），于是 4 路里只有 1 路活到能写 —— k 从 4 掉到 1。
+        // 读源码是写 harness 的前置工作（httplib.h 就有 18k 行），不该被死刑对待。
+        // 写盘之后如果还连续 8 轮不动，那才是真空转。
+        // 例外：显式声明 `CompletionRule::NoProgress` 的调用方（老行为/测试）保持原语义，
+        // 它们本来就是"什么都不做也该停"的场景；这条守卫只针对
+        // `ArtifactAndVerified + no_progress_epochs` 这个组合（harness 会话）。
+        if self.last_write_epoch.is_none()
+            && !matches!(self.cfg.completion, CompletionRule::NoProgress { .. })
+        {
+            return None;
+        }
         if self.same_compile_err >= 2 {
             return Some(SessionOutcome::Stopped {
                 reason: format!(
