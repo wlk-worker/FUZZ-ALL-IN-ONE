@@ -629,12 +629,20 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
                 ) {
                     vuln_items.push(faio_core::vuln_account::VulnItem {
                         category: cat,
-                        impact: faio_core::vuln_account::Impact::High,
+                        impact: faio_core::vuln_account::impact_for(cat),
                         dedup_key: faio_core::vuln_account::dedup_key_for(
                             &f.api_impl,
                             &f.evidence_kind,
                         ),
-                        attributed_to_library: f.downgraded_by_contract.is_none(),
+                        // 归因门（2026-11-30 评审 R-5）：只有**证据种类本身**能指向库侧
+                        // 才计分；`downgraded_by_contract.is_none()` 只是“没被契约降档”，
+                        // 覆盖不到“归因不明”，会把 score() 的归因归零规则旁路掉。
+                        attributed_to_library: f.downgraded_by_contract.is_none()
+                            && matches!(
+                                f.evidence_kind.as_str(),
+                                "sanitizer" | "oracle-assert" | "leak"
+                                    | "ub-precondition" | "tsan-race"
+                            ),
                     });
                 }
                 match f.triage {
@@ -653,7 +661,7 @@ pub fn render_index(out: &Path, unclassified: usize, llm_error: usize) -> String
     let vuln_total = vuln.total;
     let vuln_counted = vuln.counted;
     let mut s = format!(
-        "vuln_score={vuln_total:.2}  vuln_items={vuln_counted}  findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  harness_contract={harness_contract}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}\n",
+        "findings_real={real}  findings_injected={injected}  findings_dos={dos}  needs_triage={needs_triage}  harness_contract={harness_contract}  candidate={candidate}  near_misses={}{}  unclassified={}  llm_error={}  vuln_score={vuln_total:.2}  vuln_items={vuln_counted}\n",
         near.len(),
         if missing_note.is_empty() {
             String::new()

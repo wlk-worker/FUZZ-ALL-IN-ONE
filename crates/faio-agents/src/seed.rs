@@ -705,11 +705,12 @@ fn ub_reports_are_benign_truncation(stderr: &str) -> bool {
             continue;
         }
         any = true;
-        let benign = line.contains("implicit conversion")
+        // **精确组合**（2026-11-30 评审 R-2）：单看 `implicit conversion` 或
+        // `changed the value` 会把 sign-change 等非良性 UB 一起吞掉。
+        let benign = (line.contains("implicit conversion from type")
+            && line.contains("changed the value"))
             || line.contains("implicit truncation")
-            || line.contains("implicit-integer-truncation")
-            || line.contains("implicit signed integer conversion")
-            || line.contains("changed the value");
+            || line.contains("implicit-integer-truncation");
         if !benign {
             return false;
         }
@@ -738,8 +739,12 @@ fn is_real_crash_exit(status: i32, stderr: &str) -> bool {
     // 形态是 `runtime error: implicit conversion from type ... changed the value`。
     // 这类截断在 C 里大量良性存在（哈希/解码器故意依赖），若算真崩溃，
     // 种子验收会把它写成 `crash_reports/seed_*`，等于用噪声驱动 repair/选举。
-    (!ub_reports_are_benign_truncation(stderr) && stderr.contains("runtime error:"))
-        || stderr.contains("UndefinedBehaviorSanitizer")
+    // **必须收进同一个门**（2026-11-30 评审 R-1）：真实 UBSan 输出的第二行永远是
+    // `SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ...`，所以原来那个
+    // 独立的 `|| stderr.contains("UndefinedBehaviorSanitizer")` 在真实形态下**恒真**，
+    // 良性截断门形同不存在。
+    ((stderr.contains("runtime error:") || stderr.contains("UndefinedBehaviorSanitizer"))
+        && !ub_reports_are_benign_truncation(stderr))
         || stderr.contains("ERROR: AddressSanitizer")
         || stderr.contains("AddressSanitizer: SEGV")
         || stderr.contains("AddressSanitizer: heap-")
@@ -1667,8 +1672,9 @@ mod tests {
     /// `implicit-integer-truncation`），不能算真崩溃；其它 UB 仍算。
     #[test]
     fn benign_ub_truncation_is_not_a_crash() {
-        let trunc = "x.c:3:10: runtime error: implicit conversion from type 'int' of value 300 to type 'unsigned char' changed the value to 44";
-        assert!(!is_real_crash_exit(1, trunc), "良性截断不算崩溃");
+        // 真实 UBSan 形态：报告行 + SUMMARY 行（缺 SUMMARY 的夹具测不出死分支）
+        let trunc = "x.c:3:10: runtime error: implicit conversion from type \'int\' of value 300 to type \'unsigned char\' changed the value to 44\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior x.c:3:10";
+        assert!(!is_real_crash_exit(1, trunc), "良性截断不算崩溃（含 SUMMARY 行）");
         assert!(is_real_crash_exit(1, "x.c:3:10: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented"));
         // 混合：只要有一条非截断 UB，就仍算崩溃
         let mixed = format!("{trunc}\nx.c:9:1: runtime error: shift exponent 40 is too large");
