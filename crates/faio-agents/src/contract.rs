@@ -544,14 +544,23 @@ fn check_site(
         // 自动纠错：往后找一个**看起来是**调用/构造的行，直接把行号告诉模型。
         // 实测 R1/0001 的 `DRIVE: read_response_head(118)` 真实调用在 126 行，
         // 这种偏一行如果只报"第 118 行不对"，模型要靠猜。
+        // 取**离原行号最近**的候选，并跳过疑似"定义行"（以 `{` 收尾、不以 `;` 收尾）。
+        // 旧写法取文件里第一处匹配：R1/0001 会指到 110 行的 `bool read_response_head(...) {`
+        // 定义行，模型照改 → 该函数属于 harness 自己 → 判 Harness → `drive_anchor_missing`
+        // → 把一路从准入推进隔离。指错比不指更糟。
         let hint = lines
             .iter()
             .enumerate()
             .skip(block_end_line as usize)
-            .find(|(_, l)| {
+            .filter(|(_, l)| {
                 let stripped = crate::gate::strip_comments_and_strings(l);
-                mentions_call(&stripped, name)
+                if !mentions_call(&stripped, name) {
+                    return false;
+                }
+                let t = stripped.trim_end();
+                !(t.ends_with('{') && !t.ends_with(';'))
             })
+            .min_by_key(|(i, _)| ((*i as i64 + 1) - ln as i64).abs())
             .map(|(i, _)| format!("；第 {} 行看起来才是对的", i + 1))
             .unwrap_or_default();
         return Err(format!(
@@ -641,6 +650,42 @@ fn mentions_call(text: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// CONTRACT 校验失败时，仍从原文里把 `DRIVE` 的函数名抠出来。
+///
+/// 为什么需要（2026-11-29 实战）：R1/0001 的 `DRIVE: read_response_head(118)` 行号偏了一行
+/// （真实调用在 126），校验失败 → 锚点判定整轮失效。但**锚点要的是"哪个函数"**，
+/// 行号只是给人定位的。抠不出来（真没写 DRIVE）才返回 `None`。
+pub fn salvage_drive(body: &str) -> Option<String> {
+    for line in body.lines() {
+        // CONTRACT 块通常在注释里（`// DRIVE: parse(67)` / `/* DRIVE: … */`），
+        // 先把注释标记剥掉，否则一行也抠不出来。
+        let t = line.trim();
+        let t = t
+            .trim_start_matches("//")
+            .trim_start_matches("/*")
+            .trim_start_matches('*')
+            .trim();
+        let Some(rest) = t.strip_prefix("DRIVE:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        // `read_response_head(118)` / `svr.process_request(...)` / `parse`
+        let head = rest.split('(').next().unwrap_or(rest).trim();
+        let head = head.trim_end_matches(|c: char| c.is_ascii_digit()).trim();
+        if head.is_empty() {
+            continue;
+        }
+        if !head
+            .bytes()
+            .all(|b| b == b'_' || b == b':' || b == b'.' || b == b'>' || b == b'-' || b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        return Some(head.to_string());
+    }
+    None
 }
 
 /// 递归收集源码树里的公开头文件文本（跳过 build/、target/、.git/）。
@@ -908,6 +953,25 @@ pub fn prompt_head() -> &'static str {
 }
 
 #[cfg(test)]
+    /// 回归（2026-11-29 实战）：CONTRACT 行号写错（R1/0001 的 118 vs 真实 126）不该让
+    /// 锚点判定整轮失效——锚点要的是"哪个函数"，行号只是定位。
+    #[test]
+    fn salvage_drive_reads_name_even_when_validation_fails() {
+        let body = "// CONTRACT\n// DRIVE: read_response_head(118)\nvoid harness(...) {}\n";
+        assert_eq!(
+            salvage_drive(body),
+            Some("read_response_head".to_string()),
+            "DRIVE 名必须能从注释块里抠出来"
+        );
+        assert_eq!(
+            salvage_drive("  /* DRIVE: svr.process_request(strm, req) */"),
+            Some("svr.process_request".to_string())
+        );
+        // 没有 DRIVE 就返回 None（不瞎猜）
+        assert_eq!(salvage_drive("// INIT: 1:SSEParser(37)"), None);
+        assert_eq!(salvage_drive("DRIVE:   "), None);
+    }
+
     /// 回归（2026-11-29 实战）：C++ 的声明式构造 `类型 变量(实参)` 里没有
     /// `类型(` 这个子串，旧 `check_site` 只认 `name(` → 所有构造类 CONTRACT 永远
     /// `contract_line_mismatch`，DRIVE/INIT 锚点判定整轮失效（R1 的 0002/0003 就是）。

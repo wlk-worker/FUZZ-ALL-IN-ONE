@@ -1057,12 +1057,21 @@ async fn probe_depth(
     let (drive, anchor_note) = match crate::contract::validate_contract_block(harness_body) {
         Ok(c) => (c.drive.map(|(name, _)| name), None),
         Err(e) => {
+            // 校验失败**不等于没有锚点**：锚点要的是"哪个函数"，行号只是定位。
+            // 用原文里的 DRIVE 名继续做锚点判定，这样 `drive_anchor_not_hit` 仍然有效
+            // （否则"把行号写错"就能一跳绕过阻断规则），也不必因此扣掉证据资格。
+            let salvaged = crate::contract::salvage_drive(harness_body);
+            let note = match &salvaged {
+                Some(n) => format!("contract_invalid: {e}；仍用原文 DRIVE 名 `{n}` 做锚点判定"),
+                None => format!("contract_invalid: {e}"),
+            };
             tracing::warn!(
                 binary = %binary.display(),
                 error = %e,
-                "CONTRACT 校验失败：本轮没有 DRIVE 锚点判定（只跑基线）"
+                salvaged = ?salvaged,
+                "CONTRACT 校验失败：尽力用原文 DRIVE 名做锚点判定"
             );
-            (None, Some(format!("contract_invalid: {e}")))
+            (salvaged, Some(note))
         }
     };
     let mut report =

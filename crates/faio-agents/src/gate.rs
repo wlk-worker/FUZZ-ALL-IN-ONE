@@ -277,9 +277,14 @@ impl Gate {
         // 不阻断（R1/0001 只是行号写错一行），但证据资格降级：修一行的成本远低于丢证据。
         let anchor = v.get("anchor").and_then(|a| a.as_str()).unwrap_or("");
         if anchor.starts_with("contract_invalid") {
+            // **不降证据资格**：`evidence_eligible=false` 在 `findings_cmd` 里是"删除"——
+            // 该 finding 连重放自证都进不去。而 R1/0001（唯一打到传输/解压层的一路、
+            // 71 个目标函数）只是 CONTRACT 行号偏一行；用一行格式错误换掉全轮最深的证据，
+            // 代价不对等。绕过面已经用另一条堵住：`probe_depth` 在校验失败时仍从原文
+            // 抠出 DRIVE 名继续做锚点判定，所以 `drive_anchor_not_hit` 照样会触发。
             return DepthVerdict::Note {
-                note: format!("{anchor}（本轮没有 DRIVE 锚点判定）"),
-                penalize: true,
+                note: format!("{anchor}（CONTRACT 需修正；锚点判定已按原文 DRIVE 名尽力执行）"),
+                penalize: false,
             };
         }
         if !blocking {
@@ -1358,6 +1363,53 @@ mod tests {
         let r = admit("0001");
         assert!(r.admitted, "{r:?}");
         assert!(r.soft_fails.iter().any(|s| s.contains("probe_failed")), "{r:?}");
+
+        // ④b CONTRACT 行号类错误 → 准入但证据不合格（可自愈，修一行重编即恢复）
+        std::fs::write(
+            out.join("state/depth_fuzz_0001.json"),
+            serde_json::json!({
+                "harness": "fuzz_0001",
+                "status": "ok",
+                "binary_sha256": bin_sha,
+                "anchor": "contract_invalid: contract_line_mismatch: 第 118 行没有调用 `read_response_head`；第 126 行看起来才是对的",
+                "blocking": false,
+                "reason": "2_target_functions_hit",
+                "state_steps": 2,
+                "lib_functions_hit": 9,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r = admit("0001");
+        assert!(r.admitted, "{r:?}");
+        // **不降证据资格**：`evidence_eligible=false` 会把这个 harness 的 finding 直接丢掉，
+        // 而 CONTRACT 行号写错可以用"第 N 行看起来才是对的"提示自愈；绕过面由
+        // `probe_depth` 的 `salvage_drive` 堵（锚点照旧判定）。
+        assert!(
+            r.evidence_eligible,
+            "CONTRACT 行号类错误不能扣证据资格：{r:?}"
+        );
+        assert!(r.soft_fails.iter().any(|s| s.contains("contract_invalid")), "{r:?}");
+
+        // ④c 近似扫描类（括号计数）不能降证据资格：误报会让好 harness 无从自证
+        std::fs::write(
+            out.join("state/depth_fuzz_0001.json"),
+            serde_json::json!({
+                "harness": "fuzz_0001",
+                "status": "ok",
+                "binary_sha256": bin_sha,
+                "anchor": "contract_invalid: contract_init_incomplete: INIT 之后没有无条件调用",
+                "blocking": false,
+                "reason": "2_target_functions_hit",
+                "state_steps": 2,
+                "lib_functions_hit": 9,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r = admit("0001");
+        assert!(r.admitted, "{r:?}");
+        assert!(r.evidence_eligible, "近似扫描类不得降证据资格：{r:?}");
 
         // ⑤ 只是"浅"（单目标函数/锚点覆盖低）不阻断
         depth("only_1_target_function(s)_hit: 叶子巡礼", false, &bin_sha);

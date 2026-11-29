@@ -87,8 +87,8 @@ const EXTERNAL_MARKERS: &[&str] = &[
     "/build/deps/",
     "/build/vendor/",
     "/build/external/",
-    "/third_party/",
-    "/third-party/",
+    "/build/third_party/",
+    "/build/third-party/",
 ];
 
 /// 去掉 `:行号` 后缀（`/b/h.cc:3982` → `/b/h.cc`）。
