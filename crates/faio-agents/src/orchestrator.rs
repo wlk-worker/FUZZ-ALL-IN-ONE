@@ -2549,8 +2549,10 @@ async fn smoke_facts_link(
         .as_ref()
         .map(|p| crate::lang::c::tool::cxx_compiler(p))
         .unwrap_or_else(|| std::path::PathBuf::from("clang++"));
+    // **`-x none` 必须紧跟 TU**：`-x c` 对后续所有文件生效，会把 `.a` 也当成 C 源
+    // （2026-11-29 实测：`libPocoAIMCPHTTP.a:1:1: error: expected identifier or '('`）。
     let mut cmd = format!(
-        "{} -fsanitize=address -O0 -x c {} -o {}",
+        "{} -fsanitize=address -O0 -x c {} -x none -o {}",
         crate::lang::c::build_heal::sh_quote(&compiler.display().to_string()),
         crate::lang::c::build_heal::sh_quote(&tu.display().to_string()),
         crate::lang::c::build_heal::sh_quote(&bin.display().to_string()),
