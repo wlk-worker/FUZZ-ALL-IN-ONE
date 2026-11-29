@@ -1689,6 +1689,35 @@ fn specs_first_out_dir(
     fallback.map(|p| p.to_path_buf())
 }
 
+/// 按**边际产出**决定下一片的 fork 数（2026-11-29 用户定稿的 A 方案）。
+///
+/// A 方案的前提是不改墙钟、不改片数（延长轮长会失去"多轮进化"的意义），
+/// 所以能动的只有 CPU：把已经平掉的路的进程让给还在长边的路。
+///
+/// 阶梯（`streak` = 末尾连续零新边片数）：
+/// - `streak >= 2` → **1 fork**：已经两片没长边，只留 1 个进程继续观察，
+///   上界由墙钟决定，不会因为少开进程而丢证据（libFuzzer 的 corpus 还在）；
+/// - `streak == 1` → **base**：刚变平，不加速也不减（单片零边是噪声）；
+/// - `streak == 0` 且上一片有新边 → **GROW_CAP**：真正在长的路允许吃满 8 个 worker；
+/// - 其余 → base。
+///
+/// 上限仍受"每 lane 内存预算 / 实测 RSS"约束（调用点里 `min(budget/seen, cap)`），
+/// 所以放开 cap 不会把内存打爆。
+fn yield_fork_cap(streak: u32, last_edges: u64, base: u32, nproc: u32) -> u32 {
+    const GROW_CAP: u32 = 8;
+    let base = base.max(1);
+    if streak >= 2 {
+        return 1;
+    }
+    if streak == 1 {
+        return base;
+    }
+    if last_edges > 0 {
+        return GROW_CAP.min(nproc.max(1)).max(base);
+    }
+    base
+}
+
 async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
     let started = Instant::now();
     let log_dir = if spec.log_dir.as_os_str().is_empty() {
@@ -1814,7 +1843,22 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
         let mut eff_fork = spec.fork;
         let mut eff_rss_mb = spec.rss_limit_mb;
         if let Some(budget_mb) = spec.auto_fork_budget_mb {
-            let cap = spec.fork.max(1).min(8);
+            // **A 方案：按边际产出重新分 CPU**（墙钟/片数不变）。
+            // 上一片有新边 → 允许长到 8 个 worker；连续两片零新边 → 压到 1 个。
+            let last_edges = slice_stats.last().map(|s| s.covered_new).unwrap_or(0);
+            let nproc = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4);
+            let cap = yield_fork_cap(zero_edge_streak, last_edges, spec.fork, nproc);
+            if cap != spec.fork {
+                tracing::info!(
+                    streak = zero_edge_streak,
+                    last_edges,
+                    fork_cap = cap,
+                    planned = spec.fork,
+                    "B' 产出调速：按边际产出调整 fork（A 方案）"
+                );
+            }
             if peak_rss_kb == 0 {
                 eff_fork = 1; // 探测片：只开 1 个进程量饭量
             } else {
@@ -2870,6 +2914,23 @@ mod replay_stability_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归（2026-11-29 用户定稿 A 方案）：墙钟与片数不变，只按边际产出挪 CPU。
+    #[test]
+    fn yield_fork_cap_ladder() {
+        // 还在长边 → 允许吃满 8
+        assert_eq!(super::yield_fork_cap(0, 257, 4, 32), 8);
+        // 机器核少时不超过核数
+        assert_eq!(super::yield_fork_cap(0, 257, 4, 3), 4);
+        // 刚变平（单片零边）→ 保持原样，不加速也不减
+        assert_eq!(super::yield_fork_cap(1, 0, 4, 32), 4);
+        // 连续两片零边 → 压到 1（省下的核让给还在长的路）
+        assert_eq!(super::yield_fork_cap(2, 0, 4, 32), 1);
+        assert_eq!(super::yield_fork_cap(5, 0, 8, 32), 1);
+        // 没测到边（首片）→ 保持原样
+        assert_eq!(super::yield_fork_cap(0, 0, 4, 32), 4);
+    }
+
 
     /// 回归（2026-11-24）：stderr 限流是**显式开关**，默认不能悄悄改变行为。
     #[test]

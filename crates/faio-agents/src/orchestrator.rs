@@ -12101,9 +12101,16 @@ impl RoundDispatcher {
                     .filter(|n| *n > 0);
                 effective.push(serde_json::json!({
                     "lane": plan.id.clone(),
-                    "wall_secs": budget.sp_secs,
+                    // **写实际下发的墙钟，不是计划值**（2026-11-29 实测：这里原来恒定写
+                    // `budget.sp_secs` 7065，而实际每路只有 `per_lane_secs`，账本在说谎）。
+                    "wall_secs": sp.duration_secs.saturating_mul(u64::from(sp.slices)),
                     "slice_secs": sp.duration_secs,
+                    "slices": sp.slices,
+                    // fork 只是**起点**；片间还会按边际产出在 [1,8] 内自适应
+                    // （`campaign_set::yield_fork_cap`，A 方案）。
                     "fork_cap": sp.fork,
+                    "fork_adaptive": true,
+                    "granted_by": if samples.is_empty() { "equal" } else { "weights_or_deny" },
                     "fork_source": "fork_plan(measured_rss_or_probe)",
                     "identity": sp.identity.clone(),
                     "auto_fork_budget_mb": per_lane_budget,
