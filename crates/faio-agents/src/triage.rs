@@ -1040,7 +1040,14 @@ fn classify_attribution(ev: &CrashEvidence, t: &Triage) -> Attribution {
 /// 真正的定位在 `#N 0x... in func path:line` 的帧行里。
 fn first_user_frame_location(ev: &CrashEvidence) -> Option<String> {
     for replay in &ev.replays {
-        for text in [replay.message.as_deref(), replay.stack_top.as_deref()] {
+        // **必须也扫 raw_stderr**：ASan 的栈在完整输出里，`stack_top` 只有 ERROR 行
+        // （2026-11-30 实测：漏了它 → `first_user_frame_location` 恒 None → 锚点退化成
+        // ASan 标题 → findings 判 anchor_in_src=false → 真库越界写永远进不了 confirmed）。
+        for text in [
+            replay.message.as_deref(),
+            replay.stack_top.as_deref(),
+            replay.raw_stderr.as_deref(),
+        ] {
             let Some(text) = text else { continue };
             for frame in asan_user_frames(text) {
                 // 只认**库帧**：harness 源码行不是"库漏洞的位置"。
@@ -1140,9 +1147,14 @@ fn asan_user_frames(log: &str) -> Vec<String> {
     for line in log.lines() {
         let Some(pos) = line.find(" in ") else { continue };
         let rest = &line[pos + 4..];
-        let mut it = rest.split_whitespace();
-        let func = it.next().unwrap_or("");
-        let Some(loc) = it.next() else { continue };
+        // **按最后一个 `" /"` 切分**（C++ demangle 后的函数名里可以有空格：
+        // `void iguana::from_pb<Mixed>(...)  /src/.../pb_reader.hpp:244`）。
+        // 旧实现取 `split_whitespace()` 的前两个词，遇到 C++ 函数名就把
+        // `iguana::from_pb<...>` 当成"位置"→ 无法解析 → 整帧被丢掉，最终锚点
+        // 落到 harness 帧或 libc 包装帧（2026-11-30 yalantinglibs 实测）。
+        let Some(slash) = rest.rfind(" /") else { continue };
+        let func = rest[..slash].trim();
+        let loc = rest[slash + 1..].trim();
         if func.starts_with("__asan")
             || func.starts_with("__ubsan")
             || func.starts_with("__interceptor")
