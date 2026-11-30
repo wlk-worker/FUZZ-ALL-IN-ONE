@@ -324,9 +324,15 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
         }
 
         // 命令构造（含 rustfilt demangle）在 lang/rust/coverage.rs：那是语言知识。
+        let export_path = cov_root.join("export.json");
         let export = runner
             .run(&ShellSpec {
-                command: crate::lang::rust::coverage::export_command(&llvm, &profdata, &covbin),
+                command: crate::lang::rust::coverage::export_command(
+                    &llvm,
+                    &profdata,
+                    &covbin,
+                    &export_path,
+                ),
                 cwd: args.src.join("fuzz"),
                 timeout: Duration::from_secs(600),
             })
@@ -338,14 +344,24 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
             continue;
         }
 
-        let profile = parse_export(&export.stdout, &marker)?;
+        // 从**文件**读完整输出（stdout 走 runner 的 8MB 有界读会把 JSON 拦腰截断）。
+        let export_text = std::fs::read_to_string(&export_path).map_err(|e| {
+            FaioError::Coverage(format!(
+                "读 llvm-cov 导出文件失败（{}）：{e}",
+                export_path.display()
+            ))
+        })?;
+        if std::env::var("FAIO_COV_DUMP").is_ok() {
+            let _ = std::fs::write(format!("/tmp/faio_cov_dump_{id}.json"), &export_text);
+        }
+        let profile = parse_export(&export_text, &marker)?;
         // unsafe 覆盖率：llvm-cov 的**区域命中** × 站点清单。
         // 分支覆盖率回答不了这个（`get_unchecked` 那类行通常没有分支）。
         // 逐行命中落盘（`profile.json` 只有分支三元组，没有"任意行"的命中；
         // 可达性证明需要任意行 → 这里存一份原始行表，供同轮与后续轮复核）。
         {
             let hits = faio_cov::unsafe_cov::line_hits_from_export(
-                &export.stdout,
+                &export_text,
                 &args.src.display().to_string(),
             );
             let rows: Vec<serde_json::Value> = hits
@@ -357,7 +373,7 @@ pub async fn run(args: CoverageArgs, runner: &dyn CommandRunner) -> Result<(), F
                 serde_json::to_vec_pretty(&rows).unwrap_or_default(),
             );
         }
-        let uncov = faio_cov::unsafe_cov::report_for(&args.src, &export.stdout);
+        let uncov = faio_cov::unsafe_cov::report_for(&args.src, &export_text);
         if uncov.total > 0 {
             let body = faio_cov::unsafe_cov::to_json(&uncov, &id, &cov_root.join("unsafe.json"));
             let _ = std::fs::write(

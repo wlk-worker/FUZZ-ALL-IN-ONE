@@ -63,7 +63,10 @@ pub fn rustfilt_path() -> Option<PathBuf> {
 }
 
 /// `llvm-cov export` 的命令行（含 demangle 管道）。
-pub fn export_command(llvm: &Path, profdata: &Path, covbin: &Path) -> String {
+/// 导出到**文件**而不是 stdout：`llvm-cov export` 的 JSON 可达十几 MB，
+/// 而 runner 有 8MB 有界读（头尾各 4MB + 截断标记）→ 拼出来的 JSON 必然非法
+/// （tquic 实测：17.8MB → `expected ident at line 2 column 0`）。
+pub fn export_command(llvm: &Path, profdata: &Path, covbin: &Path, out: &Path) -> String {
     let demangle = match rustfilt_path() {
         Some(path) => format!(" | '{}'", path.display()),
         None => {
@@ -74,11 +77,12 @@ pub fn export_command(llvm: &Path, profdata: &Path, covbin: &Path) -> String {
         }
     };
     format!(
-        "'{}' export --instr-profile='{}' '{}' -format=text{}",
+        "'{}' export --instr-profile='{}' '{}' -format=text{} > '{}'",
         llvm.join("llvm-cov").display(),
         profdata.display(),
         covbin.display(),
-        demangle
+        demangle,
+        out.display()
     )
 }
 
@@ -105,9 +109,11 @@ mod tests {
             Path::new("/opt/llvm/bin"),
             Path::new("/src/fuzz/coverage/h/coverage.profdata"),
             Path::new("/src/fuzz/target/t/coverage/h"),
+            Path::new("/tmp/out.json"),
         );
         assert!(cmd.contains("--instr-profile='/src/fuzz/coverage/h/coverage.profdata'"), "{cmd}");
         assert!(cmd.contains("'/src/fuzz/target/t/coverage/h'"), "{cmd}");
         assert!(cmd.contains("-format=text"), "{cmd}");
+        assert!(cmd.contains("> '/tmp/out.json'"), "必须重定向到文件（绕开 8MB 截断）：{cmd}");
     }
 }
