@@ -14753,15 +14753,21 @@ fn render_prev_findings(prev: &Path) -> String {
                         )
                     });
                     if let Some(bad) = violation {
-                        // **无出处 ORACLE：保留该路**，只留档并降证据档。
-                        if bad.judge.starts_with("oracle_unsourced") {
+                        // **ORACLE 类问题：保留该路**，只留档并降证据档
+                        // （2026-11-30 用户裁决，先用于 unsourced，后推广到 budget）：
+                        // 断言过多是模型写法问题，剔除它等于把 k 打成 1；而 oracle
+                        // 证据本来就要过 ORACLE-SOURCE 与 triage attribution 两道门，
+                        // 保路不会让假阳性进 confirmed。
+                        if bad.judge.starts_with("oracle_unsourced")
+                            || bad.judge.starts_with("oracle_budget")
+                        {
                             record_rejected_oracle(self.ctx.env.root(), id0, &text, &bad.judge);
                             tracing::warn!(
-                                step = "gate:oracle_unsourced",
+                                step = "gate:oracle_kept",
                                 id = %id0,
                                 judge = %bad.judge,
                                 what = %bad.detail,
-                                "无出处 ORACLE：保留该路，证据降为疑似（不剔除）"
+                                "ORACLE 类问题：保留该路，证据降为疑似（不剔除）"
                             );
                             return true;
                         }
