@@ -75,6 +75,87 @@ impl CompileHarnessTool {
     pub fn new(sb: FileSandbox, runner: Arc<dyn CommandRunner>) -> Self {
         Self { sb, runner }
     }
+
+    /// **Rust 深度探针 v0**（2026-11-30 评审 P3）。
+    ///
+    /// cargo-fuzz 的产物就是 libFuzzer 二进制，`-print_coverage=1` 是**运行时** flag，
+    /// 所以先试零成本路径：跑一遍合成语料，解析 `COVERED_FUNC/UNCOVERED_FUNC`，
+    /// 用与 C 完全相同的 `assess` 判定，写同 schema 的 `state/depth_fuzz_<id>.json`。
+    ///
+    /// 探针不可用（没有 COVERED_FUNC / 跑不起来）时写 `status=probe_failed`：
+    /// gate 会按"有台账但不可采信"降证据资格，而不是静默放行。
+    async fn probe_depth_rust(&self, id: &str, bin: &Path, sha: &str) {
+        let state = self.sb.out_root().join("state");
+        let _ = std::fs::create_dir_all(&state);
+        let ledger = state.join(format!("depth_fuzz_{id}.json"));
+        let corpus = std::env::temp_dir().join(format!(
+            "ff_rust_depth_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&corpus);
+        // 合成语料：空 corpus 不会执行 harness，覆盖会全 0。
+        let samples: [Vec<u8>; 6] = [
+            vec![0u8],
+            vec![0xffu8],
+            vec![0u8; 8],
+            b"AAAA".to_vec(),
+            (0..64u8).collect(),
+            (0..128u8).map(|x| x.wrapping_mul(37)).collect(),
+        ];
+        for (i, b) in samples.iter().enumerate() {
+            let _ = std::fs::write(corpus.join(format!("s{i}")), b);
+        }
+        let spec = ShellSpec {
+            command: format!(
+                "'{}' -print_coverage=1 -runs=0 '{}'",
+                bin.display(),
+                corpus.display()
+            ),
+            cwd: std::env::temp_dir(),
+            timeout: std::time::Duration::from_secs(60),
+        };
+        let out = self.runner.run(&spec).await;
+        let _ = std::fs::remove_dir_all(&corpus);
+        let text = match out {
+            Ok(o) => format!("{}\n{}", o.stdout, o.stderr),
+            Err(_) => {
+                let _ = std::fs::write(
+                    &ledger,
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "harness": id,
+                        "status": "probe_failed",
+                        "reason": "probe_run_failed",
+                        "binary_sha256": sha,
+                        "source": "rust_print_coverage",
+                    }))
+                    .unwrap_or_default(),
+                );
+                return;
+            }
+        };
+        let funcs = crate::lang::c::depth::parse_print_coverage(&text);
+        let report = crate::lang::c::depth::assess_with_drive(&funcs, "", None);
+        let status = if funcs.is_empty() { "probe_failed" } else { "ok" };
+        let body = serde_json::json!({
+            "harness": id,
+            "status": status,
+            "reason": report.reason,
+            "state_steps": report.state_steps,
+            "lib_functions_hit": report.lib_functions_hit,
+            "target_functions_present": report.target_functions_present,
+            "target_hit_functions": report.target_hit_functions,
+            "entry": report.entry,
+            "shallow": report.shallow,
+            "blocking": report.blocking,
+            "binary_sha256": sha,
+            "covered_functions": funcs.len(),
+            "source": "rust_print_coverage",
+        });
+        let _ = std::fs::write(
+            &ledger,
+            serde_json::to_vec_pretty(&body).unwrap_or_default(),
+        );
+    }
 }
 
 /// 把 `[[bin]]` 注册进 fuzz 的 Cargo.toml（幂等）。
@@ -701,6 +782,8 @@ impl Tool for CompileHarnessTool {
                 facts_path.display()
             )));
         }
+        // 深度探针（零重建；探针不可用时写 probe_failed 让 gate 降证据资格）。
+        self.probe_depth_rust(&id, &bin, &sha).await;
         Ok(format!(
             "编译通过：harness_{id}（sanitizer={sanitizer}，{}ms，sha256={}）\n\
              链接证明：目标 crate `{}` 在调试信息里出现 {} 次 / 调试源码引用 {} 条（总符号 {}）\n\
