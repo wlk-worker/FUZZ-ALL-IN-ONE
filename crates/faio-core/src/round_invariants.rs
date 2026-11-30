@@ -28,6 +28,12 @@ pub struct RoundFacts {
     pub max_gate_submissions: u32,
     /// finding 缺 `repro_command` 的条数。
     pub findings_missing_repro: usize,
+    /// `state/artifact_conservation_*.json` 的条数（fork 父进程报崩溃但磁盘没有样本）。
+    pub artifact_conservation: usize,
+    /// `state/depth_missing_*.json` 的条数（有深度探针的语言台账缺失）。
+    pub depth_missing: usize,
+    /// `state/depth_unverified_*.json` 的条数（该语言没有深度探针；信息性，不算违规）。
+    pub depth_unverified: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,13 +108,35 @@ pub fn check(f: &RoundFacts) -> Vec<Violation> {
     }
 
     // I9：验收重派死循环（历史 canary 就死在这里：单 lane 被拒 50 次、0 产出）。
-    if f.max_gate_submissions > 10 {
+    // 阈值 5：正常状态机每个方向最多 5 次提交，第 6 次就说明在空转（2026-11-30 评审）。
+    if f.max_gate_submissions > 5 {
         out.push(Violation {
             code: "I9",
             detail: format!(
-                "单 lane 验收提交次数 {} > 10（重派死循环）",
+                "单 lane 验收提交次数 {} > 5（重派死循环）",
                 f.max_gate_submissions
             ),
+            pipeline_defect: true,
+        });
+    }
+
+    // I11：fork 父进程报告了崩溃，磁盘上却没有样本 —— 证据在丢（2026-11-30 实测）。
+    if f.artifact_conservation > 0 {
+        out.push(Violation {
+            code: "I11",
+            detail: format!(
+                "{} 条 artifact 守恒违反（父进程报崩溃、磁盘无 crash-*）",
+                f.artifact_conservation
+            ),
+            pipeline_defect: true,
+        });
+    }
+
+    // I12：有深度探针的语言，台账却缺失 —— 深度门这一轮等于不存在。
+    if f.depth_missing > 0 {
+        out.push(Violation {
+            code: "I12",
+            detail: format!("{} 条深度台账缺失（depth_missing）", f.depth_missing),
             pipeline_defect: true,
         });
     }
@@ -147,6 +175,9 @@ mod tests {
             prev_denominator_sha: Some("a".into()),
             max_gate_submissions: 2,
             findings_missing_repro: 0,
+            artifact_conservation: 0,
+            depth_missing: 0,
+            depth_unverified: 0,
         }
     }
 
@@ -172,6 +203,21 @@ mod tests {
         assert!(has_pipeline_defect(&check(&f)));
         f.stop_reason = Some("all_shallow_probe".into());
         assert!(!has_pipeline_defect(&check(&f)));
+    }
+
+    #[test]
+    fn conservation_violation_and_missing_ledger_are_defects() {
+        let mut f = ok();
+        f.artifact_conservation = 1;
+        let v = check(&f);
+        assert!(v.iter().any(|x| x.code == "I11"), "{v:?}");
+        assert!(has_pipeline_defect(&v));
+
+        let mut g = ok();
+        g.depth_missing = 2;
+        let v = check(&g);
+        assert!(v.iter().any(|x| x.code == "I12"), "{v:?}");
+        assert!(has_pipeline_defect(&v));
     }
 
     #[test]

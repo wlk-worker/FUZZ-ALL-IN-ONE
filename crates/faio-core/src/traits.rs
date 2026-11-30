@@ -121,6 +121,16 @@ pub trait HarnessShape: Send + Sync {
     /// 语言 id（`"rust"` / `"c"` …）。写进报告与 gate 的协议标识。
     fn id(&self) -> &'static str;
 
+    /// 该语言**有没有深度探针**（写 `state/depth_fuzz_<id>.json`）。
+    ///
+    /// gate 用它区分两种"没有台账"（2026-11-30 评审 R1）：
+    /// - `false`（Rust 现状）→ `NotApplicable`：账本记 `depth_unverified`，不惩罚；
+    /// - `true` 但台账读不到 → `Missing`：**有探针却没结论**，降证据资格并记管线缺陷。
+    /// 旧实现把两者都当 `None` 静默放行，于是 C 的台账写失败也被当成"该语言无探针"。
+    fn has_depth_probe(&self) -> bool {
+        false
+    }
+
     /// 判定源码形态。默认 `MissingEntry`：没显式实现的语言不会被当成可准入。
     fn detect_shape(&self, _source: &str) -> SourceShape {
         SourceShape::MissingEntry
