@@ -14771,6 +14771,20 @@ fn render_prev_findings(prev: &Path) -> String {
                             );
                             return true;
                         }
+                        // **边界档位缺失也只降档、不剔除**（2026-11-30 用户裁决的延伸）：
+                        // `no_boundary_states` 的判据是"body 里至少两处 len()-1/cap() 这类
+                        // 容器边界标记"，对**协议解析类目标**（tquic：报文/帧）几乎必然误伤——
+                        // 它没有容器可推。tquic 实测 3 路因此被踢回，k 从 4 掉到 1。
+                        if bad.judge.starts_with("no_boundary_states") {
+                            tracing::warn!(
+                                step = "gate:boundary_kept",
+                                id = %id0,
+                                what = %bad.detail,
+                                "边界档位缺失：保留该路（记 soft_fail，不剔除）"
+                            );
+                            record_rejected(self.ctx.env.root(), id0, &format!("advisory:{}", bad.judge));
+                            return true;
+                        }
                         tracing::warn!(
                             step = "gate:fake_harness",
                             id = %id0,
