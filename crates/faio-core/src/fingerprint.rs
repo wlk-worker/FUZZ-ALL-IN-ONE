@@ -45,7 +45,22 @@ impl CrashFingerprint {
 ///
 /// **只用于 ASan 帧筛选**：panic 站点里出现 `::` 是正常 Rust 路径，不能按它丢指纹。
 fn is_runtime_path(site: &str) -> bool {
-    const RUNTIME: [&str; 10] = [
+    // **没有源码位置的 ASan 内联帧**：站点用 `fn:<函数名>` 表示。这类站点要按函数名判
+    // 运行时（`__asan_*`/`memcpy`/`std::`），但不能按 `::` 一刀切——`iguana::from_pb`
+    // 这种目标函数名里本来就有 `::`。
+    if let Some(rest) = site.strip_prefix("fn:") {
+        let low = rest.to_lowercase();
+        return low.starts_with("__asan")
+            || low.contains("__interceptor")
+            || low.contains("sanitizer")
+            || low.contains("memcpy")
+            || low.contains("memmove")
+            || low.contains("memset")
+            || low.contains("strlen")
+            || low.starts_with("std::")
+            || low.contains("::__gnu_cxx::");
+    }
+    const RUNTIME: [&str; 15] = [
         "libfuzzer",
         "libc.so",
         "libstdc++",
@@ -56,9 +71,18 @@ fn is_runtime_path(site: &str) -> bool {
         "sanitizer_common",
         "<unknown>",
         "::",
+        // **libc/libstdc++ 的内联包装帧**（2026-11-30 yalantinglibs 实测）：
+        // `memcpy /usr/include/.../string_fortified.h:29` 被当成站点，把一个 iguana
+        // 的越界写拆成了 `string_fortified` / `memmove-…S:373` / `…S:375` 三个站点。
+        "/usr/include/",
+        "/usr/lib/",
+        "/lib/x86_64-linux-gnu/",
+        "string_fortified",
+        "interceptor",
     ];
     let low = site.to_lowercase();
-    RUNTIME.iter().any(|p| low.contains(p))
+    // 汇编帧（`memmove-vec-unaligned-erms.S:373`）也算运行时。
+    RUNTIME.iter().any(|p| low.contains(p)) || low.contains(".s:")
 }
 
 /// `file:line:col` → `file:line`；`file:line` 原样返回（**不能**把行号当列号丢掉）。
@@ -117,6 +141,43 @@ pub fn site_of_line(line: &str) -> Option<String> {
         .or_else(|| crate::fuzzlog::first_site(line))
         .or_else(|| site_in_frame(line))
         .map(|loc| normalize_site(&loc))
+        .or_else(|| site_from_frame_name(line))
+}
+
+/// 剥掉模板实参：`from_pb<Mixed>` → `from_pb`（`operator<` 保留）。
+fn strip_template(s: &str) -> &str {
+    match s.find('<') {
+        Some(i) if !s[..i].trim_end().ends_with("operator") => s[..i].trim_end(),
+        _ => s,
+    }
+}
+
+/// 内联帧没有源码位置时的兜底站点：`fn:<函数名>`。
+///
+/// 2026-11-30 yalantinglibs 实测：`#2 0x… in void iguana::detail::from_pb_impl<…>(…)`
+/// 这一帧没有 `file:line`（模板内联），旧逻辑会掉到下一个有路径的帧（`memcpy` 的
+/// libc 包装）→ 同一个库 bug 被拆成多个站点。用**库侧函数名**当站点，既稳定又能
+/// 区分不同函数。
+fn site_from_frame_name(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    if !t.starts_with('#') {
+        return None;
+    }
+    let idx = t.find(" in ")?;
+    let rest = &t[idx + 4..];
+    // 去掉绝对路径与参数表
+    let head = rest.split(" /").next().unwrap_or(rest);
+    let head = head.split('(').next().unwrap_or(head);
+    let head = strip_template(head).trim();
+    // 去掉返回类型：从第一个带 `::` 的 token 开始
+    let name = head
+        .split_whitespace()
+        .find(|w| w.contains("::"))
+        .unwrap_or(head);
+    if name.is_empty() || name.starts_with("0x") {
+        return None;
+    }
+    Some(normalize_site(&format!("fn:{name}")))
 }
 
 /// 断言/报告**类别**（粗分类，稳定字符串，不含具体数值）。
@@ -418,6 +479,36 @@ index out of bounds: the len is 0 but the index is 3
             mk("assertion failed: a.len() == 2"),
             mk("assertion failed: a.len() == 5")
         );
+    }
+
+    #[test]
+    fn asan_inline_frames_without_path_use_the_library_function_name() {
+        // 2026-11-30 yalantinglibs 实测形态：`__asan_memcpy` → libc 的 memcpy 包装帧
+        // → 内联的库函数（没有 file:line）。站点必须落到库函数上，而不是 memcpy 的
+        // 包装头文件（否则同一 bug 会被拆成 string_fortified / memmove 多个站点）。
+        let log = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000059\n\
+WRITE of size 39 at 0x602000000059 thread T0\n\
+    #0 0x5e1 in __asan_memcpy (/b/harness_0004+0x103179)\n\
+    #1 0x5e2 in memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:29:10\n\
+    #2 0x5e3 in void iguana::detail::from_pb_impl<std::vector<iguana::fixed32_t> >(std::vector<iguana::fixed32_t>&, std::string_view)\n\
+    #3 0x5e4 in try_pb<Mixed>(std::string_view) /b/build/harness_0004.cpp:106:5\n";
+        let fps = in_text(log);
+        assert_eq!(fps.len(), 1, "{fps:?}");
+        let key = fps.iter().next().map(|(k, _)| k.clone()).unwrap_or_default();
+        assert!(
+            key.ends_with("@fn:iguana::detail::from_pb_impl"),
+            "站点必须落到库函数名：{key}"
+        );
+    }
+
+    #[test]
+    fn asan_assembly_and_libc_frames_are_skipped() {
+        let log = "==1==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000\n\
+    #0 0x1 in memmove /lib/x86_64-linux-gnu/libc.so.6\n\
+    #1 0x2 in memmove-vec-unaligned-erms.S:373\n\
+    #2 0x3 in iguana::from_pb<Mixed> /src/include/ylt/iguana/pb_reader.hpp:244\n";
+        let key = of_replay(log).map(|f| f.key()).unwrap_or_default();
+        assert!(key.ends_with("@/src/include/ylt/iguana/pb_reader.hpp:244"), "{key}");
     }
 
     #[test]
