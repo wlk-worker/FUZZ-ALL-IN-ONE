@@ -357,6 +357,22 @@ fn build_finding(
             false,
         ),
     };
+    // **泄漏归因**（2026-11-30 评审）：LSan 只能证明"有内存没释放"，不能证明是谁的。
+    // 分配站点落在 harness 自己的 TU 上（例如 `inflateInit2_` 由 harness 直接调用、
+    // 没配 `inflateEnd`）→ 判 `leak-harness`（契约问题，不计分）；只有分配站点落在
+    // 库源码里，才保留 `leak` 记账。
+    let evidence_kind = if evidence_kind == "leak" {
+        let text = self_replay
+            .as_ref()
+            .map(|ev| ev.output.as_str())
+            .unwrap_or_default();
+        match faio_core::crash::leak_attribution(text) {
+            faio_core::crash::LeakAttribution::Harness => "leak-harness".to_string(),
+            _ => evidence_kind,
+        }
+    } else {
+        evidence_kind
+    };
     // **锚点仲裁**（2026-11-24 实测）：自证重放（gdb）用单一基址解析 DWARF 相对路径，
     // 库帧（相对 DWARF 路径，如 `<subdir>/<file>.c:NNNN`）解析失败 → 跳过，最终返回 **harness 帧**
     // `build/harness_0004.c:116`，把真实崩溃点覆盖掉；报告因此写"崩溃于 harness"。
