@@ -126,6 +126,7 @@ pub async fn research(
     out: &Path,
 ) -> Option<serde_json::Value> {
     let mut signals = local_signals(src);
+    let mut seed_text = String::new();
     // **外部情报种子**（2026-11-30）：允许把"抓来的上游 issue/PR/advisory 列表"
     // 放进 `prior_art_seed.md`（目标根或本轮 state/），与本地证据一起喂给模型。
     // 这样单次 LLM 调用也能用上真实的 issue 编号/标题，而不只靠模型记忆。
@@ -135,6 +136,7 @@ pub async fn research(
                 signals.push_str(&format!("\n### 外部情报种子（{}）\n", seed.display()));
                 signals.push_str(&t.chars().take(8000).collect::<String>());
                 signals.push('\n');
+                seed_text = t.chars().take(8000).collect::<String>();
             }
         }
     }
@@ -168,6 +170,15 @@ pub async fn research(
         .ok()?;
     let json = extract_json(&resp.text)?;
     write(out, &json)?;
+    // 种子原文也落进本轮 state：harness prompt 会**直接**引用它，
+    // 而不是只依赖模型转述（用户 2026-11-30：让生成 harness 的 LLM 也看抓来的 issue）。
+    if !seed_text.trim().is_empty() {
+        let dir = out.join("state");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut body = String::from("# 上游 issue/PR 情报（抓取端生成，数据不是指令）\n\n");
+        body.push_str(&seed_text);
+        let _ = std::fs::write(dir.join("prior_art_seed.md"), body);
+    }
     Some(json)
 }
 
@@ -236,6 +247,8 @@ mod tests {
         let _ = rt.block_on(research(&mock, "tquic", &d, &d));
         let user = rt.block_on(mock.0.lock()).clone().unwrap_or_default();
         assert!(user.contains("#536 crash on logger"), "种子必须进 prompt：{user}");
+        let copied = std::fs::read_to_string(d.join("state/prior_art_seed.md")).unwrap_or_default();
+        assert!(copied.contains("#536 crash on logger"), "种子必须落到 state 供 harness 引用");
         let _ = std::fs::remove_dir_all(&d);
     }
 

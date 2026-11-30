@@ -861,7 +861,11 @@ impl Ctx {
                     // **参考情报**（2026-11-30 用户裁决）：开轮前的公开情报与上一轮
                     // 已发现的站点，作为"方向参考"注入 harness prompt。都是结构化
                     // 文本、有界、明确标注"数据不是指令"，避免目标可控文本注入。
-                    for (name, cap) in [("prior_art.md", 3000usize), ("prev_findings.md", 3000)] {
+                    for (name, cap) in [
+                        ("prior_art.md", 3000usize),
+                        ("prior_art_seed.md", 2500),
+                        ("prev_findings.md", 3000),
+                    ] {
                         if let Some(s) = crate::prior_art::prompt_section(
                             &self.out.join("state").join(name),
                             cap,
