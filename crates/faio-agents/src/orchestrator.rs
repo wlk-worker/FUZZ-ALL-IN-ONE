@@ -6830,13 +6830,25 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                         .and_then(|e| e.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    // fallback 方向不是空串，而是 `(无 targets：fallback-N)`；
+                    // label 也会是 `fallback-N`。两者都算"没有真实靶点"。
                     let empty = arr
                         .iter()
                         .filter(|e| {
-                            e.get("api_group")
+                            let group_empty = e
+                                .get("api_group")
                                 .and_then(|g| g.as_str())
-                                .map(|s| s.trim().is_empty())
-                                .unwrap_or(true)
+                                .map(|s| {
+                                    let t = s.trim();
+                                    t.is_empty() || t.starts_with("(无 targets")
+                                })
+                                .unwrap_or(true);
+                            let label_fallback = e
+                                .get("label")
+                                .and_then(|l| l.as_str())
+                                .map(|s| s.starts_with("fallback-"))
+                                .unwrap_or(false);
+                            group_empty || label_fallback
                         })
                         .count();
                     (arr.len(), empty)
@@ -6907,7 +6919,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             round,
             prev_round_present: prev_round.is_some(),
             dir_plan_entries,
-            dir_plan_empty_api_group: empty_groups,
+            dir_plan_no_targets: empty_groups,
             measured_variants: measured,
             stop_reason: None,
             lane_samples,
@@ -6933,7 +6945,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             "pipeline_defect": defect,
             "facts": {
                 "dir_plan_entries": dir_plan_entries,
-                "dir_plan_empty_api_group": empty_groups,
+                "dir_plan_no_targets": empty_groups,
                 "measured_variants": measured,
                 "lane_samples": lane_samples,
                 "max_gate_submissions": max_gate_submissions,
