@@ -14610,18 +14610,31 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                     // **ORACLE 出处门**（2026-11-28 rig 实测：无出处的自建断言撞一次就
                     // `deadly signal` 早退，一片内 restarts=6，而证据只会降档成 suspected）。
                     // 在 boundary 之前：边界写得再好、期望值没出处仍然是假阳性制造机。
+                    // 边界先判：边界坏掉的路仍然要剔除（与 oracle 出处无关）。
+                    .or_else(|| crate::lang::rust::gate::boundary_states_violation(&text))
+                    .or_else(|| crate::lang::rust::oracle_source::oracle_budget_violation(&text))
+                    // **ORACLE 出处门放在最后且不再剔除**（用户裁决 2026-11-30）：
+                    // 无出处断言只把该路证据降为疑似（triage 的 classify_attribution
+                    // 已按 `has_source` 处理），不该把 4 路打成 1 路。预算滥用
+                    // （oracle_budget）仍按假 harness 剔除。
                     .or_else(|| {
                         crate::lang::rust::oracle_source::oracle_source_violation(
                             &text,
                             &self.cfg.src,
                         )
-                    })
-                    .or_else(|| crate::lang::rust::oracle_source::oracle_budget_violation(&text))
-                    .or_else(|| crate::lang::rust::gate::boundary_states_violation(&text));
+                    });
                     if let Some(bad) = violation {
-                        // **补偿**：因"没出处"被拒的 oracle 断言必须留档（用户裁决 2026-11-28）。
+                        // **无出处 ORACLE：保留该路**，只留档并降证据档。
                         if bad.judge.starts_with("oracle_unsourced") {
                             record_rejected_oracle(self.ctx.env.root(), id0, &text, &bad.judge);
+                            tracing::warn!(
+                                step = "gate:oracle_unsourced",
+                                id = %id0,
+                                judge = %bad.judge,
+                                what = %bad.detail,
+                                "无出处 ORACLE：保留该路，证据降为疑似（不剔除）"
+                            );
+                            return true;
                         }
                         tracing::warn!(
                             step = "gate:fake_harness",
