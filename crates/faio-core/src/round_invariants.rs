@@ -12,8 +12,12 @@ pub struct RoundFacts {
     /// 上一轮目录是否存在（`r1` 为 false）。
     pub prev_round_present: bool,
     pub dir_plan_entries: usize,
-    /// `dir_plan.entries[].api_group` 为空串的条数。
-    pub dir_plan_empty_api_group: usize,
+    /// `dir_plan.entries[]` **没有真实靶点**的条数。
+    ///
+    /// 注意：fallback 方向不是空串，而是字面量 `(无 targets：fallback-N)`，
+    /// 所以判据必须是"以 `(无 targets` 开头 或 label 以 `fallback-` 开头"，
+    /// 只判空串会漏掉全部 fallback（2026-11-30 离线回放实测）。
+    pub dir_plan_no_targets: usize,
     pub measured_variants: u32,
     /// 若为 `None`，表示"本轮没有任何被解释的收尾原因"。
     pub stop_reason: Option<String>,
@@ -46,12 +50,13 @@ pub fn check(f: &RoundFacts) -> Vec<Violation> {
     let mut out = Vec::new();
 
     // I7（最关键）：方向必须有靶点。正是这条 bug 杀掉了 R2–R5 四轮。
-    if f.dir_plan_entries > 0 && f.dir_plan_empty_api_group > 0 {
+    // `r1`（bootstrap）没有上一轮覆盖，fallback 是预期行为 → 豁免。
+    if f.prev_round_present && f.dir_plan_entries > 0 && f.dir_plan_no_targets > 0 {
         out.push(Violation {
             code: "I7",
             detail: format!(
-                "{} / {} 条方向的 api_group 为空（方向没有靶点）",
-                f.dir_plan_empty_api_group, f.dir_plan_entries
+                "{} / {} 条方向没有真实靶点（fallback / 空 api_group）",
+                f.dir_plan_no_targets, f.dir_plan_entries
             ),
             pipeline_defect: true,
         });
@@ -134,7 +139,7 @@ mod tests {
             round: 3,
             prev_round_present: true,
             dir_plan_entries: 4,
-            dir_plan_empty_api_group: 0,
+            dir_plan_no_targets: 0,
             measured_variants: 2,
             stop_reason: Some("max_slices".into()),
             lane_samples: 4,
@@ -153,7 +158,7 @@ mod tests {
     #[test]
     fn empty_api_group_is_pipeline_defect() {
         let mut f = ok();
-        f.dir_plan_empty_api_group = 3;
+        f.dir_plan_no_targets = 3;
         let v = check(&f);
         assert!(v.iter().any(|x| x.code == "I7"), "{v:?}");
         assert!(has_pipeline_defect(&v));
@@ -192,6 +197,17 @@ mod tests {
         let v = check(&f);
         assert!(v.iter().any(|x| x.code == "I4"));
         assert!(!has_pipeline_defect(&v));
+    }
+
+    #[test]
+    fn fallback_directions_are_not_targets() {
+        // fallback 的 api_group 是字面量 `(无 targets：fallback-N)`，不是空串。
+        let mut f = ok();
+        f.dir_plan_no_targets = 3;
+        assert!(has_pipeline_defect(&check(&f)));
+        // r1 无上一轮覆盖，fallback 是预期行为 → 豁免。
+        f.prev_round_present = false;
+        assert!(!has_pipeline_defect(&check(&f)));
     }
 
     #[test]
