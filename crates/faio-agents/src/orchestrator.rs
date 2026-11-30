@@ -7571,7 +7571,22 @@ fn render_prev_findings(prev: &Path) -> String {
         // 失败只 warn，不阻断（网络/模型不可用不该让整轮停下）。
         {
             let root = self.ctx.env.root();
-            if previous_round_dir(root).is_none() && !root.join("state/prior_art.json").is_file()
+            // **情报 LLM 默认关闭**（2026-11-30 用户裁决）：实测它对本请求返回空 content，
+            // 每轮白花一次调用。置 `FAIO_PRIOR_ART_LLM=1` 才开启。
+            // 关闭时只发布种子（不花 LLM），harness prompt 仍能看到抓来的 issue 原文。
+            let llm_on = std::env::var("FAIO_PRIOR_ART_LLM")
+                .map(|v| !(v == "0" || v.is_empty()))
+                .unwrap_or(false);
+            if !root.join("state/prior_art.json").is_file()
+                && !root.join("state/prior_art.md").is_file()
+            {
+                if crate::prior_art::publish_seed(&self.ctx.src, root) {
+                    tracing::info!("已发布上游情报种子：state/prior_art_seed.md（不调用 LLM）");
+                }
+            }
+            if llm_on
+                && previous_round_dir(root).is_none()
+                && !root.join("state/prior_art.json").is_file()
             {
                 let started = std::time::Instant::now();
                 match crate::prior_art::research(
