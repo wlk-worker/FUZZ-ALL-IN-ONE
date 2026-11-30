@@ -30,6 +30,26 @@
 //! assert_eq!(gaps[0].function, "foo");
 //! ```
 
+/// **容错 JSON 解析**：`llvm-cov export` 有时会在 JSON 之前打印 warning/日志
+/// （tquic 实测：`expected ident at line 2 column 0`），直接 `from_str` 会失败。
+/// 先按原样解析；失败则从第一个 `{` 到最后一个 `}` 截取再试。
+pub(crate) fn parse_json_tolerant(text: &str) -> Result<serde_json::Value, serde_json::Error> {
+    match serde_json::from_str(text) {
+        Ok(v) => Ok(v),
+        Err(first) => {
+            if let (Some(s), Some(e)) = (text.find('{'), text.rfind('}')) {
+                if e > s {
+                    if let Ok(v) = serde_json::from_str(&text[s..=e]) {
+                        return Ok(v);
+                    }
+                }
+            }
+            Err(first)
+        }
+    }
+}
+
+
 pub mod lang;
 pub mod unsafe_cov;
 pub mod analyzer;
@@ -44,3 +64,26 @@ pub use analyzer::CoverageEngine;
 pub use gaps::{compute_gaps, MAX_REACHABLE_NEIGHBOURS};
 pub use lang::c::lcov::parse_lcov;
 pub use lang::rust::llvmcov::parse_llvm_cov_json;
+
+#[cfg(test)]
+mod tolerant_json_tests {
+    use super::*;
+
+    #[test]
+    fn json_after_warning_line_is_tolerated() {
+        let t = "warning: some llvm-cov notice\n{\"data\":[],\"type\":\"llvm.coverage.json.export\"}";
+        let v = parse_json_tolerant(t).expect("should parse tail JSON");
+        assert!(v.get("data").is_some());
+    }
+
+    #[test]
+    fn plain_json_still_parses() {
+        let v = parse_json_tolerant("{\"a\": 1}").expect("parse");
+        assert_eq!(v.get("a").and_then(|x| x.as_u64()), Some(1));
+    }
+
+    #[test]
+    fn garbage_still_errors() {
+        assert!(parse_json_tolerant("not json at all").is_err());
+    }
+}

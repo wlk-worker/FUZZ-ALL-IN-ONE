@@ -43,8 +43,10 @@ pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageSnapshot, FaioError> {
         return Ok(CoverageSnapshot::default());
     }
 
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| FaioError::Coverage(format!("llvm-cov JSON 不是合法 JSON: {e}")))?;
+    let root: Value = crate::parse_json_tolerant(text).map_err(|e| {
+        let head: String = text.chars().take(200).collect();
+        FaioError::Coverage(format!("llvm-cov JSON 不是合法 JSON: {e}（输出头：{head}）"))
+    })?;
 
     let data = root
         .get("data")

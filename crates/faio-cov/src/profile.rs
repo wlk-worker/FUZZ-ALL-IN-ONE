@@ -820,8 +820,10 @@ pub fn parse_export(text: &str, crate_marker: &str) -> Result<CoverageProfile, F
                 .to_string(),
         ));
     }
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| FaioError::Coverage(format!("llvm-cov export 不是合法 JSON: {e}")))?;
+    let root: Value = crate::parse_json_tolerant(text).map_err(|e| {
+        let head: String = text.chars().take(200).collect();
+        FaioError::Coverage(format!("llvm-cov export 不是合法 JSON: {e}（输出头：{head}）"))
+    })?;
     let data = root
         .get("data")
         .and_then(Value::as_array)
