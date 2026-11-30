@@ -1233,6 +1233,10 @@ pub struct ConfirmReport {
     pub unstable: u64,
     /// 参与探测分母的 artifact 总数（`probe_coverage` 的分母，写进账本供打折）。
     pub probe_total: u64,
+    /// 被判为"站点洪泛"、不再消耗探测名额的类别（`crash` / `leak` …）。
+    pub flooded_kinds: Vec<String>,
+    /// 因洪泛而**主动跳过**的 artifact 数（证据保留，reason=not_probed）。
+    pub flood_skipped: u64,
 }
 
 /// 分区键（确定顺序 + 可读）：崩溃证据按类别各自配额，避免 `crash-` 洪泛饿死 `leak-`。
@@ -1401,17 +1405,15 @@ pub(crate) fn confirm_crash_artifacts_with(
     }
     let n_total: usize = by_kind.values().map(|v| v.len()).sum();
 
-    // ---- 探测列表：每 kind 至少 1 个名额，其余按占比；等距覆盖 ----
+    // ---- 探测列表：**两段式**（2026-11-30 评审）----
+    // 阶段 A（发现）：每 kind 最多 `DISCOVERY_PER_KIND` 个等距样本 —— 足以看清
+    // "站点是否洪泛"；阶段 B（补探）在发现之后按站点分布重新分配名额。
+    // 旧实现按 artifact 占比一次性发满 256 个名额 → 2442 个同站点样本各占一个，
+    // 探测覆盖率 10.5% 全是同一站点。
+    const DISCOVERY_PER_KIND: usize = 16;
     let mut probe_list: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
     for (kind, items) in &by_kind {
-        let quota = if n_total == 0 {
-            0
-        } else {
-            std::cmp::max(
-                1,
-                (hard_cap as f64 * items.len() as f64 / n_total as f64).round() as usize,
-            )
-        };
+        let quota = DISCOVERY_PER_KIND.min(items.len());
         for idx in stride_indices(items.len(), quota) {
             probe_list.push((*kind, items[idx].clone()));
         }
@@ -1436,12 +1438,17 @@ pub(crate) fn confirm_crash_artifacts_with(
     // 否则 100 个同站点样本会从 100 次重放膨胀到 300 次（T3 测试即此约束）。
     let mut stable_cache: std::collections::BTreeMap<Option<String>, bool> =
         std::collections::BTreeMap::new();
-    for (kind, art) in &probe_list {
+    let discovery_len = probe_list.len();
+    let mut qi = 0usize;
+    let mut phase2_done = false;
+    while qi < probe_list.len() {
+        let (kind, art) = probe_list[qi].clone();
+        qi += 1;
         if started.elapsed() >= probe_budget {
             continue;
         }
         let t0 = std::time::Instant::now();
-        match replay_with_timeout(binary, art, replay_timeout) {
+        match replay_with_timeout(binary, &art, replay_timeout) {
             ReplayOutcome::Crashed(text) => {
                 costs.push(t0.elapsed().as_secs_f64());
                 probed_paths.insert(art.clone());
@@ -1458,7 +1465,7 @@ pub(crate) fn confirm_crash_artifacts_with(
                             true
                         } else {
                             let (ok, _tries) =
-                                replay_three_stable(binary, art, &text, replay_timeout);
+                                replay_three_stable(binary, &art, &text, replay_timeout);
                             stable_cache.insert(fp_key.clone(), ok);
                             ok
                         }
@@ -1473,7 +1480,7 @@ pub(crate) fn confirm_crash_artifacts_with(
                             .file_name()
                             .map(|n| n.to_os_string())
                             .unwrap_or_default();
-                        let _ = std::fs::rename(art, q.join(name));
+                        let _ = std::fs::rename(&art, q.join(name));
                     }
                     report.suspected.push(SuspectedArtifact {
                         artifact: art.clone(),
@@ -1489,7 +1496,7 @@ pub(crate) fn confirm_crash_artifacts_with(
                     None => report.unparsed += 1,
                 }
                 let site = site_key(&text).unwrap_or_else(|| "<unknown-site>".to_string());
-                let key = (*kind, site.clone());
+                let key = (kind, site.clone());
                 if let Some(g) = groups.get_mut(&key) {
                     g.members.push(art.clone());
                 } else {
@@ -1525,6 +1532,62 @@ pub(crate) fn confirm_crash_artifacts_with(
                     site: None,
                     reason: "flaky",
                 });
+            }
+        }
+        // **自适应补探**：发现阶段之后看站点分布。某 kind 的 top 站点占已探样本
+        // ≥85% 且已探 ≥8 → 判洪泛：不再为它消耗名额，剩余额度按未洪泛 kind 的
+        // 未探样本比例分配（等距抽样，避免结构性排除尾部站点）。
+        if !phase2_done && qi >= discovery_len {
+            phase2_done = true;
+            let mut per_kind: std::collections::BTreeMap<&'static str, (usize, usize)> =
+                std::collections::BTreeMap::new();
+            for ((k, _site), g) in &groups {
+                let e = per_kind.entry(*k).or_insert((0, 0));
+                e.0 += g.members.len();
+                e.1 = e.1.max(g.members.len());
+            }
+            let flooded: std::collections::BTreeSet<&'static str> = per_kind
+                .iter()
+                .filter(|(_, (total, top))| *total >= 8 && *top * 100 >= *total * 85)
+                .map(|(k, _)| *k)
+                .collect();
+            report.flooded_kinds = flooded.iter().map(|k| k.to_string()).collect();
+            report.flood_skipped = flooded
+                .iter()
+                .map(|k| {
+                    let total = by_kind.get(*k).map(|v| v.len()).unwrap_or(0);
+                    let done = by_kind
+                        .get(*k)
+                        .map(|v| v.iter().filter(|p| probed_paths.contains(*p)).count())
+                        .unwrap_or(0);
+                    total.saturating_sub(done) as u64
+                })
+                .sum();
+            let mut rest = hard_cap.saturating_sub(qi);
+            let non_flooded: Vec<(&'static str, &Vec<std::path::PathBuf>)> = by_kind
+                .iter()
+                .filter(|(k, _)| !flooded.contains(*k))
+                .map(|(k, v)| (*k, v))
+                .collect();
+            let left_total: usize = non_flooded.iter().map(|(_, v)| v.len()).sum();
+            for (k, items) in non_flooded {
+                let quota = if left_total == 0 || rest == 0 {
+                    0
+                } else {
+                    ((rest as f64 * items.len() as f64 / left_total as f64).round() as usize)
+                        .max(1)
+                        .min(items.len())
+                        .min(rest)
+                };
+                rest = rest.saturating_sub(quota);
+                let unprobed: Vec<std::path::PathBuf> = items
+                    .iter()
+                    .filter(|p| !probed_paths.contains(*p))
+                    .cloned()
+                    .collect();
+                for idx in stride_indices(unprobed.len(), quota) {
+                    probe_list.push((k, unprobed[idx].clone()));
+                }
             }
         }
     }
@@ -2757,6 +2820,13 @@ async fn run_one(spec: CampaignSpec) -> Result<CampaignOutcome, FaioError> {
                         report.confirmed.len(),
                         report.suspected.len()
                     );
+                    if !report.flooded_kinds.is_empty() {
+                        tracing::warn!(
+                            flooded = report.flooded_kinds.join("|"),
+                            skipped = report.flood_skipped,
+                            "站点洪泛：已停止为同站点样本消耗探测名额（证据保留为 not_probed）"
+                        );
+                    }
                     // faio-exec 不依赖 serde_json：手写 JSON（转义只需引号与反斜杠）
                     fn esc(s: &str) -> String {
                         s.replace('\\', "\\\\").replace('"', "\\\"")
@@ -3164,6 +3234,54 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         p
+    }
+
+    /// 2026-11-30 yalantinglibs 实测：2442 个 artifact 同一个站点，旧实现把 256 个
+    /// 名额全发出去，10.5% 的探测覆盖率全是同一站点。发现阶段判洪泛后必须**停止**
+    /// 为它消耗名额，只留确认所需的 3 次重放。
+    #[test]
+    fn flood_short_circuits_extra_probes() {
+        let d = std::env::temp_dir().join(format!("ff_flood_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        let names: Vec<String> = (0..400).map(|i| format!("crash-{i:04}")).collect();
+        mk_artifacts(&crashes, &names);
+        let log = d.join("spawns.txt");
+        let fake = fake_bin(
+            &d,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\n\
+                 echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2\n\
+                 echo '    #0 0x1 in __asan_memcpy (/b/h+0x1)' >&2\n\
+                 echo '    #1 0x2 in memcpy /usr/include/x/bits/string_fortified.h:29:10' >&2\n\
+                 echo '    #2 0x3 in void iguana::detail::from_pb_impl<std::vector<iguana::fixed32_t> >(std::vector<iguana::fixed32_t>&, std::string_view)' >&2\n\
+                 exit 2\n",
+                log.display()
+            ),
+        );
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            50,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(120),
+        );
+        let spawned = std::fs::read_to_string(&log).unwrap_or_default();
+        let n_spawn = spawned.lines().filter(|l| !l.trim().is_empty()).count();
+        assert!(
+            n_spawn <= 64,
+            "同站点洪泛不得继续烧探测名额（实际重放 {n_spawn} 次）：{spawned}"
+        );
+        assert_eq!(report.confirmed.len(), 1, "同站点只留一个代表");
+        assert!(
+            !report.flooded_kinds.is_empty(),
+            "洪泛类别必须记账：{:?}",
+            report.flooded_kinds
+        );
+        assert!(report.flood_skipped >= 300, "跳过数必须可审计：{}", report.flood_skipped);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// T1：`leak-*` 不得被 `crash-*` 洪泛结构性饿死（旧实现按文件名前缀取 50，leak 永远排不到）。
