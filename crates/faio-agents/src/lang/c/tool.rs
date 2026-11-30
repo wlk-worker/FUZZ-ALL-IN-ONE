@@ -909,7 +909,13 @@ impl Tool for CompileCHarnessTool {
         // 内联引擎 → 引擎符号也进"目标集" → 病态 harness 命中 1,972 全部 PASS。
         // 新判据看**可达性**：harness 直接引用的目标符号里，至少要有一个被目标自己的
         // 其它源码文件调用过（判据实现见 `crate::link_gate`）。
-        if link_gate_enabled() {
+        let header_only = self.facts.header_only.unwrap_or(false);
+        if header_only {
+            tracing::info!(
+                "header-only 目标（facts.header_only=true）：H1 符号门跳过，改由深度探针判定是否触及目标代码"
+            );
+        }
+        if link_gate_enabled() && !header_only {
             let archive = archive_symbols(&self.sb, &self.runner, &self.facts).await;
             if !archive.is_empty() {
                 let target: std::collections::BTreeSet<String> =

@@ -301,6 +301,11 @@ pub fn builder_prompt_c(crate_name: &str, src_root: &str) -> String {
      例：`lib/foo.c` → `build/foo.o`。覆盖率的源文件清单就是靠这个反推的，
      名字对不上 → 覆盖率整段失效。
    - `@SRC@/build/facts.json`：由 build.sh 自己写出（见下面的 schema）。
+   - **纯头文件库必须声明**：如果库里没有可编译的库源码（CMake target 是
+     `INTERFACE`，或只有头文件），在 `facts.json` 里写 `"header_only": true`，
+     并把 `include/` 交给 harness。不写会被 H1 符号门判成"没有触及目标代码"——
+     头文件模板会内联进 harness TU，归档里不会留下被引用的符号
+     （2026-11-30 yalantinglibs 实测：4 路全被拒、8 个子 agent 各烧 20 epoch）。
    - `@SRC@/build/compile_commands.json`：**标准 Compile Database 格式**。
      覆盖率要**重建整个库**做插桩，需要每个 TU 的完整命令行（含私有宏，
      如 `ENABLE_PLUGIN_LOADING=1`）。`facts.json` 只含给 harness 用的
