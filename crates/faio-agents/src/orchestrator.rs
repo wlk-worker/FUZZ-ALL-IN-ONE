@@ -6803,6 +6803,164 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
         Ok(())
     }
 
+
+    /// **M2：轮级不变量**（2026-11-30 评审）。
+    ///
+    /// 只用**已经落盘**的文件投影出事实，再交给 `faio_core::round_invariants::check`
+    /// 判定。产物 `state/round_invariants.json` 是"这一轮账本自洽吗"的唯一答案，
+    /// 其中 `pipeline_defect=true` 表示**管线缺陷**，不得与"目标没洞"混为一谈。
+    fn write_round_invariants(&self) {
+        let root = self.ctx.env.root();
+        let round: u32 = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .and_then(|n| n.strip_prefix('r').and_then(|x| x.parse().ok()))
+            .unwrap_or(0);
+        let read_json = |p: std::path::PathBuf| {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        };
+
+        let (dir_plan_entries, empty_groups) =
+            match read_json(root.join("state/dir_plan.json")) {
+                Some(v) => {
+                    let arr = v
+                        .get("entries")
+                        .and_then(|e| e.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let empty = arr
+                        .iter()
+                        .filter(|e| {
+                            e.get("api_group")
+                                .and_then(|g| g.as_str())
+                                .map(|s| s.trim().is_empty())
+                                .unwrap_or(true)
+                        })
+                        .count();
+                    (arr.len(), empty)
+                }
+                None => (0, 0),
+            };
+
+        let measured = read_json(root.join("state/variant_checks.json"))
+            .and_then(|v| v.as_object().cloned())
+            .map(|m| {
+                m.values()
+                    .filter(|x| {
+                        matches!(
+                            x.get("status").and_then(|s| s.as_str()),
+                            Some("pass") | Some("bootstrap_fresh")
+                        )
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0);
+
+        let lane_samples = std::fs::read_to_string(root.join("state/lane_samples.jsonl"))
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+
+        let denom_of = |base: &std::path::Path| {
+            read_json(base.join("coverage/attempt.json"))
+                .and_then(|v| v.get("denominator_sha").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        };
+        let denominator_sha = denom_of(root);
+        let prev_round = previous_round_dir(root);
+        let prev_denominator_sha = prev_round.as_deref().and_then(denom_of);
+
+        let max_gate_submissions = std::fs::read_to_string(root.join("state/slot_attempts.jsonl"))
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                    .filter_map(|v| v.get("submission").and_then(|s| s.as_u64()))
+                    .max()
+                    .unwrap_or(0) as u32
+            })
+            .unwrap_or(0);
+
+        let mut findings_missing_repro = 0usize;
+        if let Ok(it) = std::fs::read_dir(root.join("findings")) {
+            for e in it.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x != "json").unwrap_or(true) {
+                    continue;
+                }
+                if p.file_name().map(|n| n == "replay_candidates.json").unwrap_or(false) {
+                    continue;
+                }
+                if let Some(v) = read_json(p) {
+                    let ok = v
+                        .get("repro_command")
+                        .and_then(|x| x.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !ok {
+                        findings_missing_repro += 1;
+                    }
+                }
+            }
+        }
+
+        let facts = faio_core::round_invariants::RoundFacts {
+            round,
+            prev_round_present: prev_round.is_some(),
+            dir_plan_entries,
+            dir_plan_empty_api_group: empty_groups,
+            measured_variants: measured,
+            stop_reason: None,
+            lane_samples,
+            denominator_sha,
+            prev_denominator_sha,
+            max_gate_submissions,
+            findings_missing_repro,
+        };
+        let violations = faio_core::round_invariants::check(&facts);
+        let defect = faio_core::round_invariants::has_pipeline_defect(&violations);
+        let items: Vec<serde_json::Value> = violations
+            .iter()
+            .map(|v| {
+                serde_json::json!({
+                    "code": v.code,
+                    "detail": v.detail,
+                    "pipeline_defect": v.pipeline_defect,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "round": round,
+            "pipeline_defect": defect,
+            "facts": {
+                "dir_plan_entries": dir_plan_entries,
+                "dir_plan_empty_api_group": empty_groups,
+                "measured_variants": measured,
+                "lane_samples": lane_samples,
+                "max_gate_submissions": max_gate_submissions,
+                "findings_missing_repro": findings_missing_repro,
+            },
+            "violations": items,
+        });
+        let _ = std::fs::write(
+            root.join("state/round_invariants.json"),
+            serde_json::to_vec_pretty(&body).unwrap_or_default(),
+        );
+        if defect {
+            tracing::error!(
+                round,
+                codes = %violations
+                    .iter()
+                    .filter(|v| v.pipeline_defect)
+                    .map(|v| v.code)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "轮级不变量检出管线缺陷：state/round_invariants.json（pipeline_defect=true）"
+            );
+        } else {
+            tracing::info!(round, "轮级不变量全部通过（state/round_invariants.json）");
+        }
+    }
+
     pub async fn run_round(self: Arc<Self>) -> Result<RoundReport, FaioError> {
         let started_at = SystemTime::now();
         // 轮级心跳：编译 / smoke / campaign_set 这些“没有 agent 会话”的阶段也必须写，
@@ -7129,6 +7287,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
         };
         let coverage_status = self.coverage_status().label().to_string();
         self.write_round_outcome(&attribution, &verdict);
+        self.write_round_invariants();
         Ok(RoundReport {
             crate_name: self.cfg.crate_name.clone(),
             stage: final_stage,
@@ -7566,6 +7725,40 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             elapsed_ms = fanout_t0.elapsed().as_millis() as u64,
             "派活步骤"
         );
+        // **M1/G1：扇出前 fail-fast**（2026-11-30 评审）。
+        // R2–R5 四轮就是在这里"方向没有靶点"却照旧 spawn 4 路，跑满一小时后才
+        // 变成 `no_measured_variant`。答案在扇出这一秒就已经知道，不该再跑。
+        {
+            let root = self.ctx.env.root();
+            let round: u32 = root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .and_then(|n| n.strip_prefix('r').and_then(|x| x.parse().ok()))
+                .unwrap_or(0);
+            let prev_profile = previous_round_dir(root)
+                .map(|p| p.join("coverage/profile.json").is_file())
+                .unwrap_or(false);
+            if uncovered.is_empty() && round > 1 {
+                let body = serde_json::json!({
+                    "fail_fast": "direction_no_targets",
+                    "round": round,
+                    "prev_profile_present": prev_profile,
+                    "hint": "检查 load_uncovered_apis 与上一轮 coverage/profile.json；不要 spawn 4 路",
+                });
+                let _ = std::fs::write(
+                    root.join("state/fail_fast.json"),
+                    serde_json::to_vec_pretty(&body).unwrap_or_default(),
+                );
+                tracing::error!(
+                    round,
+                    prev_profile_present = prev_profile,
+                    "扇出前 fail-fast：方向没有靶点，本轮不派活（M1/G1，见 state/fail_fast.json）"
+                );
+                return Err(format!(
+                    "direction_no_targets: round={round} prev_profile={prev_profile}（本轮不派活）"
+                ));
+            }
+        }
         // guidance 的输入不再是裸 ApiId 列表：先抽 blocker（为什么没打到），
         // 再让 blocker 优先的 API 池决定方向；证据为空时 plan 内部显式降级。
         let blockers = self.round_blockers(&uncovered);
