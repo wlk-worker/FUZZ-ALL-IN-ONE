@@ -82,6 +82,15 @@ const SYSTEM_MARKERS: &[&str] = &[
     "/include/clang/",
     "/usr/include/",
     "/usr/lib/llvm",
+    // **Rust 标准库/工具链路径**（2026-11-30 tquic 实测）：`-print_coverage=1` 对
+    // cargo-fuzz 二进制有效，但 std/core 的源码路径是
+    // `/home/<u>/.rustup/toolchains/nightly.../lib/rustlib/src/rust/library/core/...`，
+    // 不含上面任何 C 标记 → 会被算成"目标代码"，`state_steps` 虚高。
+    "/.rustup/",
+    "/lib/rustlib/",
+    "/rust/library/",
+    "/rustc/",
+    "/.cargo/registry/",
 ];
 
 /// "编进同一个二进制、但不是目标自己的代码"（依赖/第三方子树）。
@@ -604,6 +613,37 @@ COVERED_FUNC: hits: 9 edges: 4/9 httplib::detail::read_headers(Stream&) /b/build
     }
 
     /// P1-3：harness **调用**的目标函数不能被扣掉；STL 与自身辅助才不算深度。
+    #[test]
+    fn rust_std_and_registry_paths_are_system_not_target() {
+        let std = FuncCov {
+            name: "core::ptr::drop_glue".to_string(),
+            hits: 49,
+            covered: 11,
+            total: 60,
+            location: "/home/wlk/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/drop_glue.rs:1".to_string(),
+            uncovered: vec![],
+        };
+        assert_eq!(std.location_class(), LocationClass::System);
+        let dep = FuncCov {
+            name: "ring::aead::seal".to_string(),
+            hits: 1,
+            covered: 1,
+            total: 2,
+            location: "/home/wlk/.cargo/registry/src/index.crates.io/ring-0.17.8/src/aead.rs:10".to_string(),
+            uncovered: vec![],
+        };
+        assert_eq!(dep.location_class(), LocationClass::System);
+        let target = FuncCov {
+            name: "tquic::packet::parse".to_string(),
+            hits: 3,
+            covered: 1,
+            total: 5,
+            location: "/home/wlk/targets/tquic/src/packet.rs:100".to_string(),
+            uncovered: vec![],
+        };
+        assert_eq!(target.location_class(), LocationClass::Target);
+    }
+
     #[test]
     fn counts_target_functions_by_location_not_by_text() {
         let text = "\
