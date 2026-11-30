@@ -281,6 +281,7 @@ fn build_finding(
     triage_meta: &TriageMeta,
 ) -> Finding {
     let repro = parse_field(triage_text, "- 复现命令：").unwrap_or_default();
+    let gate_penalty = gate_penalty(out, harness_id);
     let artifact = parse_field(triage_text, "- crash artifact：").unwrap_or_default();
     // md 是 agent 可写的：路径必须 canonicalize 到本轮 `fuzzers/fuzzer_<id>/crashes/`
     // 之下、文件名是 crash-/leak-、且非空；绝对路径与 `..` 一律不认。
@@ -456,8 +457,11 @@ fn build_finding(
     // 那是 agent 可写目录里的文本，等于第二套白名单（专家复审 F1）。
     // 算术溢出默认仍只算 candidate；`FAIO_CONFIRM_ARITHMETIC=1` 才按硬证据晋升。
     let hard_evidence = is_hard_evidence_with(&evidence_kind, arithmetic_confirmation_enabled());
-    let promotable_candidate =
-        verdict == "candidate" && reproducible && crate_frame_in_src && hard_evidence;
+    let promotable_candidate = verdict == "candidate"
+        && reproducible
+        && crate_frame_in_src
+        && hard_evidence
+        && gate_penalty.is_none();
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
     // -> confirmed；其余 candidate 仍不计入 headline。
     // **FAKED_STATE 的机械后果**（2026-11-26 复核）：harness 自己声明"手搓了库状态"
@@ -580,7 +584,7 @@ fn build_finding(
         downgraded_by_contract: if downgrade {
             Some(downgrade_reason.to_string())
         } else {
-            None
+            gate_penalty.clone()
         },
     }
 }
@@ -1201,6 +1205,30 @@ struct ReplayEvidence {
 
 /// 证据绑定：gate 记录、harness 源码 sha、二进制 sha、源树 sha 必须全部对齐。
 /// 返回 (二进制路径, 二进制 sha)。
+/// gate 记录里"证据资格被降级"的原因（有就返回，用于阻止晋升但保留证据）。
+fn gate_penalty(out: &Path, harness_id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(out.join("gate").join(format!("{harness_id}.json"))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if v.get("evidence_eligible").and_then(|x| x.as_bool()) != Some(false) {
+        return None;
+    }
+    let notes: Vec<String> = v
+        .get("soft_fails")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(if notes.is_empty() {
+        "gate_evidence_penalized".to_string()
+    } else {
+        format!("gate_evidence_penalized: {}", notes.join("; "))
+    })
+}
+
 fn gate_binding(
     out: &Path,
     harness_id: &str,
@@ -1216,9 +1244,11 @@ fn gate_binding(
     if gate.get("admitted").and_then(|x| x.as_bool()) != Some(true) {
         return None;
     }
-    if gate.get("evidence_eligible").and_then(|x| x.as_bool()) == Some(false) {
-        return None;
-    }
+    // **evidence_eligible=false 不等于"没有证据"**（2026-11-30 实测）：
+    // 0004 因为 CONTRACT 的 DRIVE 行号对不上被降级，但它的二进制/artifact 完全可复现，
+    // 结果 gate_binding 直接返回 None → replays 为空 → 一条真实的 iguana 堆越界写
+    // 以 near_miss("replays(3)") 被丢掉。证据必须保留；降级只影响**晋升**
+    // （见 build_finding 的 gate_penalty）。
     let gate_sha = gate
         .get("key")
         .and_then(|k| k.get("binary_sha256"))
