@@ -76,21 +76,46 @@ pub fn leak_attribution(text: &str) -> LeakAttribution {
             continue;
         };
         let lower = path.to_lowercase();
-        if lower.contains("/lib/")
+        // 运行时 / 系统库 / 依赖子树 / 我们自己的注入代码：**不当作目标库**。
+        // 默认 Unknown（而不是 Library）是刻意的：误伤零容忍下，"不认识的路径"
+        // 不能自动算成被测库的锅（2026-11-30 AppSec 复核 R-1）。
+        if lower.starts_with("/lib/")
             || lower.contains("/usr/lib/")
+            || lower.contains("/lib/x86_64")
+            || lower.contains("/lib64/")
+            || lower.contains("/usr/include/")
+            || lower.contains("/lib64/")
             || lower.contains("<unknown>")
             || lower.contains("libc.so")
             || lower.contains("libz.so")
             || lower.contains("asan")
+            || lower.contains("/build/deps/")
+            || lower.contains("/build/vendor/")
+            || lower.contains("faio-runtime")
+            || lower.starts_with("/tmp/")
         {
             continue;
         }
         let stem = path.rsplit('/').next().unwrap_or(&path);
-        let is_harness = stem.starts_with("harness_") || path.contains("/build/harness_");
-        return if is_harness {
-            LeakAttribution::Harness
-        } else {
+        // harness 判定必须**同时**是入口目录 + harness 文件（或 fuzz 目标目录），
+        // 不能只看 stem：目标库自己也可能有 `harness_utils.c`（AppSec R-2）。
+        let in_entry_dir = lower.contains("/build/harness_")
+            || lower.contains("/harnesses/")
+            || lower.contains("/fuzzers/")
+            || lower.contains("/fuzz_targets/");
+        let is_harness = stem.starts_with("harness_") && in_entry_dir;
+        if is_harness {
+            return LeakAttribution::Harness;
+        }
+        // 目标库必须有**正面证据**：源码树路径（`/src/` 且不在构建目录下）或 include 树。
+        let in_target = (lower.contains("/src/")
+            && !lower.contains("/src/build/")
+            && !lower.contains("/build/"))
+            || lower.contains("/include/");
+        return if in_target {
             LeakAttribution::Library
+        } else {
+            LeakAttribution::Unknown
         };
     }
     LeakAttribution::Unknown
@@ -406,6 +431,32 @@ mod tests {
 #[cfg(test)]
 mod leak_attribution_tests {
     use super::*;
+
+    #[test]
+    fn dependency_and_runtime_are_unknown_not_library() {
+        // build/deps 下的第三方 inline 帧 ≠ 目标库（AppSec R-1）。
+        let deps = "==1==ERROR: LeakSanitizer: detected memory leaks\n\
+\nDirect leak of 16 byte(s) in 1 object(s) allocated from:\n\
+    #0 0x1 in malloc (/h+0x1)\n\
+    #1 0x2 in zlib_inflate /x/build/deps/usr/include/zlib.h:88:1\n";
+        assert_eq!(leak_attribution(deps), LeakAttribution::Unknown);
+        // 我们自己的运行时（faio-runtime / tmp）也不是目标库。
+        let runtime = "==1==ERROR: LeakSanitizer: detected memory leaks\n\
+\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n\
+    #0 0x1 in malloc (/h+0x1)\n\
+    #1 0x2 in ffz_guard /tmp/faio-runtime/ffz_guard.c:42:1\n";
+        assert_eq!(leak_attribution(runtime), LeakAttribution::Unknown);
+    }
+
+    #[test]
+    fn target_own_harness_prefixed_file_is_library() {
+        // 目标库自己的 `harness_utils.c`（不在入口目录）不能被当成 harness。
+        let log = "==1==ERROR: LeakSanitizer: detected memory leaks\n\
+\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n\
+    #0 0x1 in malloc (/h+0x1)\n\
+    #1 0x2 in make_thing /src/lib/harness_utils.c:12:1\n";
+        assert_eq!(leak_attribution(log), LeakAttribution::Library);
+    }
 
     #[test]
     fn harness_only_allocation_is_harness() {

@@ -174,7 +174,10 @@ fn site_from_frame_name(line: &str) -> Option<String> {
         .split_whitespace()
         .find(|w| w.contains("::"))
         .unwrap_or(head);
-    if name.is_empty() || name.starts_with("0x") {
+    // **只接受带命名空间的函数名**：裸名 `parse` 会把不同模块的同名函数塌成一个
+    // 站点（少算），也可能被 harness 的同名 helper 冒名（多算）。拿不到 `::` 就返回
+    // None，让调用方继续找下一个帧或落到 `<unknown-site>`（2026-11-30 AppSec R-3）。
+    if name.is_empty() || name.starts_with("0x") || !name.contains("::") {
         return None;
     }
     Some(normalize_site(&format!("fn:{name}")))

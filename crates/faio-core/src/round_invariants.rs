@@ -34,6 +34,11 @@ pub struct RoundFacts {
     pub depth_missing: usize,
     /// `state/depth_unverified_*.json` 的条数（该语言没有深度探针；信息性，不算违规）。
     pub depth_unverified: usize,
+    /// `state/depth_probe_failed_*.json` 的条数（探针跑了但不可用；信息性，不算违规）。
+    ///
+    /// 这是第四态：`probe_failed` 会让 gate 降证据资格，但如果不进轮账本，
+    /// "Rust 出不了 confirmed"就会被误读成"目标干净"（2026-11-30 评审 R1）。
+    pub depth_probe_failed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +183,7 @@ mod tests {
             artifact_conservation: 0,
             depth_missing: 0,
             depth_unverified: 0,
+            depth_probe_failed: 0,
         }
     }
 
@@ -218,6 +224,15 @@ mod tests {
         let v = check(&g);
         assert!(v.iter().any(|x| x.code == "I12"), "{v:?}");
         assert!(has_pipeline_defect(&v));
+    }
+
+    #[test]
+    fn gate_submission_threshold_is_exactly_five() {
+        let mut f = ok();
+        f.max_gate_submissions = 5;
+        assert!(!check(&f).iter().any(|x| x.code == "I9"), "第 5 次仍属正常状态机");
+        f.max_gate_submissions = 6;
+        assert!(check(&f).iter().any(|x| x.code == "I9"), "第 6 次必须报重派死循环");
     }
 
     #[test]
