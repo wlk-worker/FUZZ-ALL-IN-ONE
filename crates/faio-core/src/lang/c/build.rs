@@ -39,6 +39,14 @@ pub struct BuildFacts {
     pub compiler: Option<PathBuf>,
     /// 构建输入的指纹：源码树 + 构建脚本。用来判「这份事实是否还新鲜」。
     pub manifest_sha256: String,
+    /// **纯头文件库**（CMake INTERFACE target / 没有可编译的库源码）。
+    ///
+    /// `Some(true)` 时：H1 符号门**不适用**（头文件模板会内联进 harness TU，
+    /// 归档里不会留下被 harness 引用的符号），改由深度探针判定是否触及目标代码。
+    /// 2026-11-30 yalantinglibs 实测：archive 只有 19 个 async_simple 符号，
+    /// 4 路 harness 全部被判 `no_reachable_symbol`，8 个子 agent 各烧 20 epoch。
+    #[serde(default)]
+    pub header_only: Option<bool>,
     /// `-L` 前缀的**来源**（2026-11-29 第二轮复审：可信来源必须可审计）。
     ///
     /// 由 `derive_facts_from_build_system` 从 `CMakeCache.txt` 填入：
@@ -281,6 +289,20 @@ impl InstrumentationProof {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_only_defaults_to_none_and_parses() {
+        let with: BuildFacts = serde_json::from_str(
+            r#"{"libs":[],"include_dirs":[],"defines":[],"c_std":null,"cxx":null,"link_flags":[],"compiler":null,"manifest_sha256":"x","header_only":true}"#,
+        )
+        .expect("parse");
+        assert_eq!(with.header_only, Some(true));
+        let without: BuildFacts = serde_json::from_str(
+            r#"{"libs":[],"include_dirs":[],"defines":[],"c_std":null,"cxx":null,"link_flags":[],"compiler":null,"manifest_sha256":"x"}"#,
+        )
+        .expect("parse");
+        assert_eq!(without.header_only, None);
+    }
+
     /// 回归：链接参数渲染只有一条路径（rpath + 系统库补齐）。
     #[test]
     fn complete_link_flags_adds_rpath_and_system_libs() {
