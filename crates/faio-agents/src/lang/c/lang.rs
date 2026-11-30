@@ -228,6 +228,10 @@ G12 **不许重写目标已有的解析逻辑**：状态行/头部解析、帧�
 pub struct CxxLanguage;
 
 impl HarnessShape for CxxLanguage {
+    fn has_depth_probe(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &'static str {
         "c"
     }

@@ -237,7 +237,13 @@ impl Gate {
             .join("state")
             .join(format!("depth_fuzz_{id}.json"));
         let Ok(text) = std::fs::read_to_string(&p) else {
-            return DepthVerdict::None;
+            return if self.lang.has_depth_probe() {
+                DepthVerdict::Missing {
+                    reason: format!("depth_missing: 有深度探针但台账缺失（{}）", p.display()),
+                }
+            } else {
+                DepthVerdict::NotApplicable
+            };
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             return DepthVerdict::Note {
@@ -296,7 +302,7 @@ impl Gate {
             };
         }
         if !blocking {
-            return DepthVerdict::None;
+            return DepthVerdict::NotBlocking;
         }
         let target = v.get("state_steps").and_then(|x| x.as_u64()).unwrap_or(0);
         let entered = v
@@ -429,7 +435,37 @@ impl Gate {
                 }
                 depth_note = Some(note);
             }
-            DepthVerdict::None => {}
+            DepthVerdict::NotBlocking => {}
+            // 该语言没有深度探针：账本必须**可见地**记一笔，不能默认等同"深"。
+            DepthVerdict::NotApplicable => {
+                // 只落**可见账本**，不进 soft_fails：soft_fail 会被下游当成"证据降级"，
+                // 而"该语言没有探针"不是这一路的错。可见性由轮级 facts 的
+                // `depth_unverified` 计数提供（见 round_invariants.json）。
+                let dir = self.out.join("state");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(
+                    dir.join(format!("depth_unverified_{id}.json")),
+                    format!(
+                        "{{\"harness\":\"{}\",\"depth_unverified\":true,\"reason\":\"language_has_no_depth_probe\"}}\n",
+                        id
+                    ),
+                );
+            }
+            // 有探针但台账缺失：管线缺陷，证据资格降级（fail-closed）。
+            DepthVerdict::Missing { reason } => {
+                evidence_penalized = Some(reason.clone());
+                depth_note = Some(reason.clone());
+                let dir = self.out.join("state");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(
+                    dir.join(format!("depth_missing_{id}.json")),
+                    format!(
+                        "{{\"harness\":\"{}\",\"depth_missing\":true,\"reason\":\"{}\"}}\n",
+                        id,
+                        reason.replace('\"', "'")
+                    ),
+                );
+            }
         }
         let cached = self.check_cache(&key);
         if let Some(r) = cached {
@@ -598,8 +634,12 @@ enum DepthVerdict {
     Block(String),
     /// 台账在但不可采信：记 soft_fail，不阻断；`penalize=true` 时连证据资格一起降。
     Note { note: String, penalize: bool },
-    /// 没有台账。
-    None,
+    /// 有台账、结论不阻断（深度够 / 只是 advisory）。
+    NotBlocking,
+    /// 该语言**没有**深度探针（Rust 现状）：账本记 `depth_unverified`，不惩罚。
+    NotApplicable,
+    /// 该语言**有**探针但台账缺失/写失败：这是管线缺陷，降证据资格。
+    Missing { reason: String },
 }
 
 /// 带细节的隔离：`admit_reason` 给机器看，`soft_fails` 给人看。

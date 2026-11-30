@@ -6882,6 +6882,23 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
         let prev_round = previous_round_dir(root);
         let prev_denominator_sha = prev_round.as_deref().and_then(denom_of);
 
+        let count_state_prefix = |prefix: &str| -> usize {
+            std::fs::read_dir(root.join("state"))
+                .map(|it| {
+                    it.flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(prefix)
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let artifact_conservation = count_state_prefix("artifact_conservation_");
+        let depth_missing = count_state_prefix("depth_missing_");
+        let depth_unverified = count_state_prefix("depth_unverified_");
+
         let max_gate_submissions = std::fs::read_to_string(root.join("state/slot_attempts.jsonl"))
             .map(|t| {
                 t.lines()
@@ -6927,6 +6944,9 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             prev_denominator_sha,
             max_gate_submissions,
             findings_missing_repro,
+            artifact_conservation,
+            depth_missing,
+            depth_unverified,
         };
         let violations = faio_core::round_invariants::check(&facts);
         let defect = faio_core::round_invariants::has_pipeline_defect(&violations);
@@ -6950,6 +6970,9 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 "lane_samples": lane_samples,
                 "max_gate_submissions": max_gate_submissions,
                 "findings_missing_repro": findings_missing_repro,
+                "depth_unverified": depth_unverified,
+                "depth_missing": depth_missing,
+                "artifact_conservation": artifact_conservation,
             },
             "violations": items,
         });
