@@ -861,18 +861,7 @@ impl Ctx {
                     // **参考情报**（2026-11-30 用户裁决）：开轮前的公开情报与上一轮
                     // 已发现的站点，作为"方向参考"注入 harness prompt。都是结构化
                     // 文本、有界、明确标注"数据不是指令"，避免目标可控文本注入。
-                    for (name, cap) in [
-                        ("prior_art.md", 3000usize),
-                        ("prior_art_seed.md", 2500),
-                        ("prev_findings.md", 3000),
-                    ] {
-                        if let Some(s) = crate::prior_art::prompt_section(
-                            &self.out.join("state").join(name),
-                            cap,
-                        ) {
-                            p.push_str(&s);
-                        }
-                    }
+                    p.push_str(&RoundDispatcher::reference_sections(&self.out));
                     p
                 },
                 SessionConfig {
@@ -7512,6 +7501,25 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
 ///
 /// 用途（用户裁决 2026-11-30）：已发现的漏洞**不参与精英选举**，只作为下一轮
 /// harness 生成的方向参考——同一路径大概率重复，应该提示模型去打相邻代码。
+/// 参考情报段：**提炼版优先，原始种子只作兜底**（2026-11-30 用户裁决）。
+///
+/// 两处都塞会重复消耗 prompt（k=4 时每路一份）；但情报 LLM 失败/超时时，
+/// 至少要让 harness 直接看到抓来的 issue 原文，所以保留 fallback。
+fn reference_sections(out: &Path) -> String {
+    let state = out.join("state");
+    let mut s = String::new();
+    if let Some(x) = crate::prior_art::prompt_section(&state.join("prior_art.md"), 3000) {
+        s.push_str(&x);
+    } else if let Some(x) = crate::prior_art::prompt_section(&state.join("prior_art_seed.md"), 2500)
+    {
+        s.push_str(&x);
+    }
+    if let Some(x) = crate::prior_art::prompt_section(&state.join("prev_findings.md"), 3000) {
+        s.push_str(&x);
+    }
+    s
+}
+
 fn render_prev_findings(prev: &Path) -> String {
     let dir = prev.join("findings");
     let mut md = String::from(
@@ -21000,6 +21008,28 @@ mod prev_findings_tests {
         let md = RoundDispatcher::render_prev_findings(&d);
         assert!(md.contains("[confirmed] sanitizer @ src/a.c:10"), "{md}");
         assert!(!md.contains("replay_candidates"), "{md}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod reference_sections_tests {
+    use super::*;
+
+    #[test]
+    fn distilled_prior_art_wins_and_seed_is_fallback_only() {
+        let d = std::env::temp_dir().join(format!("ff_refsec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::write(d.join("state/prior_art.md"), "DISTILLED").unwrap();
+        std::fs::write(d.join("state/prior_art_seed.md"), "RAW-SEED").unwrap();
+        let s = RoundDispatcher::reference_sections(&d);
+        assert!(s.contains("DISTILLED"), "{s}");
+        assert!(!s.contains("RAW-SEED"), "有提炼版就不该再塞原始种子：{s}");
+
+        std::fs::remove_file(d.join("state/prior_art.md")).unwrap();
+        let s = RoundDispatcher::reference_sections(&d);
+        assert!(s.contains("RAW-SEED"), "提炼版缺失时必须兜底：{s}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
