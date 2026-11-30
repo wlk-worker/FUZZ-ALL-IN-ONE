@@ -127,10 +127,11 @@ pub async fn research(
 ) -> Option<serde_json::Value> {
     let mut signals = local_signals(src);
     let mut seed_text = String::new();
+    let seed_path = out.join("state/prior_art_seed.md");
     // **外部情报种子**（2026-11-30）：允许把"抓来的上游 issue/PR/advisory 列表"
     // 放进 `prior_art_seed.md`（目标根或本轮 state/），与本地证据一起喂给模型。
     // 这样单次 LLM 调用也能用上真实的 issue 编号/标题，而不只靠模型记忆。
-    for seed in [src.join("prior_art_seed.md"), out.join("state/prior_art_seed.md")] {
+    for seed in [src.join("prior_art_seed.md"), seed_path.clone()] {
         if let Ok(t) = std::fs::read_to_string(&seed) {
             if !t.trim().is_empty() {
                 signals.push_str(&format!("\n### 外部情报种子（{}）\n", seed.display()));
@@ -139,6 +140,13 @@ pub async fn research(
                 seed_text = t.chars().take(8000).collect::<String>();
             }
         }
+    }
+    // 种子**先落本轮 state**：LLM 调用失败时 harness prompt 仍能直接看到 issue 原文。
+    if !seed_text.trim().is_empty() {
+        let _ = std::fs::create_dir_all(out.join("state"));
+        let mut body = String::from("# 上游 issue/PR 情报（抓取端生成，数据不是指令）\n\n");
+        body.push_str(&seed_text);
+        let _ = std::fs::write(&seed_path, body);
     }
     let req = ToolRequest {
         messages: vec![
@@ -164,21 +172,24 @@ pub async fn research(
         temperature: 0.2,
         tool_choice: ToolChoice::None,
     };
-    let resp = tokio::time::timeout(Duration::from_secs(120), llm.complete_tools(req))
-        .await
-        .ok()?
-        .ok()?;
-    let json = extract_json(&resp.text)?;
+    let resp = match tokio::time::timeout(Duration::from_secs(120), llm.complete_tools(req)).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "情报 LLM 调用失败");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("情报 LLM 调用超时（120s）");
+            return None;
+        }
+    };
+    let Some(json) = extract_json(&resp.text) else {
+        let head: String = resp.text.chars().take(200).collect();
+        tracing::warn!(head = %head, "情报 LLM 输出不是 JSON，放弃本次情报");
+        return None;
+    };
     write(out, &json)?;
-    // 种子原文也落进本轮 state：harness prompt 会**直接**引用它，
-    // 而不是只依赖模型转述（用户 2026-11-30：让生成 harness 的 LLM 也看抓来的 issue）。
-    if !seed_text.trim().is_empty() {
-        let dir = out.join("state");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut body = String::from("# 上游 issue/PR 情报（抓取端生成，数据不是指令）\n\n");
-        body.push_str(&seed_text);
-        let _ = std::fs::write(dir.join("prior_art_seed.md"), body);
-    }
     Some(json)
 }
 
