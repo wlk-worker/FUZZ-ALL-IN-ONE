@@ -125,7 +125,19 @@ pub async fn research(
     src: &Path,
     out: &Path,
 ) -> Option<serde_json::Value> {
-    let signals = local_signals(src);
+    let mut signals = local_signals(src);
+    // **外部情报种子**（2026-11-30）：允许把"抓来的上游 issue/PR/advisory 列表"
+    // 放进 `prior_art_seed.md`（目标根或本轮 state/），与本地证据一起喂给模型。
+    // 这样单次 LLM 调用也能用上真实的 issue 编号/标题，而不只靠模型记忆。
+    for seed in [src.join("prior_art_seed.md"), out.join("state/prior_art_seed.md")] {
+        if let Ok(t) = std::fs::read_to_string(&seed) {
+            if !t.trim().is_empty() {
+                signals.push_str(&format!("\n### 外部情报种子（{}）\n", seed.display()));
+                signals.push_str(&t.chars().take(8000).collect::<String>());
+                signals.push('\n');
+            }
+        }
+    }
     let req = ToolRequest {
         messages: vec![
             ChatMessage::System {
@@ -187,6 +199,43 @@ mod tests {
         assert!(s.contains("数据"), "{s}");
         assert!(s.contains("截断"), "{s}");
         assert!(s.chars().count() < 200);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn seed_file_is_feeded_into_prompt() {
+        use crate::session::ToolLlm;
+        use faio_core::{FaioError, ToolRequest, ToolResponse};
+        struct Mock(tokio::sync::Mutex<Option<String>>);
+        #[async_trait::async_trait]
+        impl ToolLlm for Mock {
+            async fn complete_tools(&self, req: ToolRequest) -> Result<ToolResponse, FaioError> {
+                let user = req
+                    .messages
+                    .iter()
+                    .find_map(|m| match m {
+                        ChatMessage::User { content } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                *self.0.lock().await = Some(user);
+                Ok(ToolResponse {
+                    text: "{\"items\":[],\"notes\":\"ok\"}".to_string(),
+                    tool_calls: vec![],
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                })
+            }
+        }
+        let d = std::env::temp_dir().join(format!("ff_seed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::write(d.join("prior_art_seed.md"), "#536 crash on logger").unwrap();
+        let mock = Mock(tokio::sync::Mutex::new(None));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _ = rt.block_on(research(&mock, "tquic", &d, &d));
+        let user = rt.block_on(mock.0.lock()).clone().unwrap_or_default();
+        assert!(user.contains("#536 crash on logger"), "种子必须进 prompt：{user}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
