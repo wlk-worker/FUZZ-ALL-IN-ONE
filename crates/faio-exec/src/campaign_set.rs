@@ -1441,6 +1441,10 @@ pub(crate) fn confirm_crash_artifacts_with(
     let discovery_len = probe_list.len();
     let mut qi = 0usize;
     let mut phase2_done = false;
+    // 第二发现窗口：第一窗口 16 个全落在同一站点时，第二站点可能藏在尾部；
+    // 先补一轮等距样本，再判洪泛（2026-11-30 评审 R3）。
+    let mut window2_done = false;
+    let mut phase2_from = usize::MAX;
     while qi < probe_list.len() {
         let (kind, art) = probe_list[qi].clone();
         qi += 1;
@@ -1534,10 +1538,42 @@ pub(crate) fn confirm_crash_artifacts_with(
                 });
             }
         }
-        // **自适应补探**：发现阶段之后看站点分布。某 kind 的 top 站点占已探样本
-        // ≥85% 且已探 ≥8 → 判洪泛：不再为它消耗名额，剩余额度按未洪泛 kind 的
+        // **第二窗口**：每 kind 再补一轮等距样本，专门用来发现被 dominant 站点
+        // 遮住的第二站点。只有两轮都显示"单站点主导"才允许停补探。
+        if !window2_done && qi >= discovery_len {
+            window2_done = true;
+            for (k, items) in &by_kind {
+                let unprobed: Vec<std::path::PathBuf> = items
+                    .iter()
+                    .filter(|p| !probed_paths.contains(*p))
+                    .cloned()
+                    .collect();
+                let quota = DISCOVERY_PER_KIND.min(unprobed.len());
+                if quota == 0 {
+                    continue;
+                }
+                // **尾部显式取一半**：第二站点常藏在尾部，等距抽样（stride）在
+                // "总长 400、只取 16"时到不了最后 20 个（实测 stride 只到 0375）。
+                let tail = (quota / 2).max(1).min(unprobed.len());
+                let mut picks: Vec<std::path::PathBuf> = Vec::new();
+                for p in unprobed.iter().rev().take(tail) {
+                    picks.push(p.clone());
+                }
+                let head_len = unprobed.len().saturating_sub(tail);
+                let rest = quota.saturating_sub(picks.len());
+                for idx in stride_indices(head_len, rest) {
+                    picks.push(unprobed[idx].clone());
+                }
+                for p in picks {
+                    probe_list.push((*k, p));
+                }
+            }
+            phase2_from = probe_list.len();
+        }
+        // **自适应补探**：两轮发现之后看站点分布。某 kind 的 top 站点占已探样本
+        // ≥85% 且已探 ≥24 → 判洪泛：不再为它消耗名额，剩余额度按未洪泛 kind 的
         // 未探样本比例分配（等距抽样，避免结构性排除尾部站点）。
-        if !phase2_done && qi >= discovery_len {
+        if !phase2_done && phase2_from != usize::MAX && qi >= phase2_from {
             phase2_done = true;
             let mut per_kind: std::collections::BTreeMap<&'static str, (usize, usize)> =
                 std::collections::BTreeMap::new();
@@ -1548,7 +1584,7 @@ pub(crate) fn confirm_crash_artifacts_with(
             }
             let flooded: std::collections::BTreeSet<&'static str> = per_kind
                 .iter()
-                .filter(|(_, (total, top))| *total >= 8 && *top * 100 >= *total * 85)
+                .filter(|(_, (total, top))| *total >= 24 && *top * 100 >= *total * 85)
                 .map(|(k, _)| *k)
                 .collect();
             report.flooded_kinds = flooded.iter().map(|k| k.to_string()).collect();
@@ -3281,6 +3317,51 @@ mod tests {
             report.flooded_kinds
         );
         assert!(report.flood_skipped >= 300, "跳过数必须可审计：{}", report.flood_skipped);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 2026-11-30 评审 R3：第二站点藏在尾部时，第一窗口（16/kind）看不到它。
+    /// 必须补第二窗口再判洪泛——否则"探不完"被换成"不探了"。
+    #[test]
+    fn second_site_in_tail_is_still_probed() {
+        let d = std::env::temp_dir().join(format!("ff_twosite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let crashes = d.join("crashes");
+        let names: Vec<String> = (0..400).map(|i| format!("crash-{i:04}")).collect();
+        mk_artifacts(&crashes, &names);
+        let log = d.join("spawns.txt");
+        let fake = fake_bin(
+            &d,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\n\
+                 echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow' >&2\n\
+                 case \"$(basename \"$1\")\" in\n\
+                   crash-038*|crash-039*) echo '    #0 0x1 in b /src/tail/b.c:20:5' >&2;;\n\
+                   *) echo '    #0 0x1 in a /src/head/a.c:10:5' >&2;;\n\
+                 esac\n\
+                 exit 2\n",
+                log.display()
+            ),
+        );
+        let report = super::confirm_crash_artifacts_with(
+            &fake,
+            &crashes,
+            3,
+            50,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(120),
+        );
+        let spawned = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            spawned.contains("crash-038") || spawned.contains("crash-039"),
+            "尾部第二站点必须被探到（第一窗口 stride=16 只到 0375）：{spawned}"
+        );
+        assert!(
+            report.sites.len() >= 2,
+            "两个站点都要进账本：{:?}",
+            report.sites
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
