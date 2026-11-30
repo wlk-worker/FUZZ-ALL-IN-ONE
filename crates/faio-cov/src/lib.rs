@@ -34,18 +34,19 @@
 /// （tquic 实测：`expected ident at line 2 column 0`），直接 `from_str` 会失败。
 /// 先按原样解析；失败则从第一个 `{` 到最后一个 `}` 截取再试。
 pub(crate) fn parse_json_tolerant(text: &str) -> Result<serde_json::Value, serde_json::Error> {
-    match serde_json::from_str(text) {
-        Ok(v) => Ok(v),
-        Err(first) => {
-            if let (Some(s), Some(e)) = (text.find('{'), text.rfind('}')) {
-                if e > s {
-                    if let Ok(v) = serde_json::from_str(&text[s..=e]) {
-                        return Ok(v);
-                    }
-                }
-            }
-            Err(first)
-        }
+    if let Ok(v) = serde_json::from_str(text) {
+        return Ok(v);
+    }
+    // 有前缀日志 → 从第一个 `{` 开始；用**流式解析器取第一个完整 JSON 值**，
+    // 这样后面再跟一个 JSON 文档/日志也不会把前一个拖坏（tquic 实测：输出头是
+    // `{"data":...` 但整段解析报 line 2 column 0，说明两侧还有别的文本/双文档）。
+    let start = text.find('{').unwrap_or(0);
+    let mut it = serde_json::Deserializer::from_str(&text[start..])
+        .into_iter::<serde_json::Value>();
+    match it.next() {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e)) => Err(e),
+        None => serde_json::from_str(text),
     }
 }
 
@@ -68,6 +69,13 @@ pub use lang::rust::llvmcov::parse_llvm_cov_json;
 #[cfg(test)]
 mod tolerant_json_tests {
     use super::*;
+
+    #[test]
+    fn first_json_value_is_taken_when_two_documents_follow() {
+        let t = "{\"data\":[1],\"type\":\"a\"}\n{\"data\":[2]}";
+        let v = parse_json_tolerant(t).expect("first doc");
+        assert_eq!(v.get("data").and_then(|x| x.as_array()).map(|a| a.len()), Some(1));
+    }
 
     #[test]
     fn json_after_warning_line_is_tolerated() {
