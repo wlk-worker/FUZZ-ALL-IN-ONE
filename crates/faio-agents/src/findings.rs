@@ -333,7 +333,11 @@ impl Finding {
             ),
             repro_command: repro,
             replays,
-            triage: FindingTriage::Candidate,
+            triage: if evidence_kind == "leak-harness" {
+                FindingTriage::HarnessContract
+            } else {
+                FindingTriage::Candidate
+            },
             // 账本要求非空：ASan 记为 asan，其余记 panic（不是"没有 oracle"）。
             oracle_type: if evidence_kind == "sanitizer" {
                 "asan".to_string()
