@@ -753,7 +753,23 @@ pub fn fuzz_manifest_depends_on(manifest: &str, crate_name: &str) -> bool {
     for raw in manifest.lines() {
         let line = raw.trim();
         if line.starts_with('[') {
-            in_deps = line == "[dependencies]" || line == "[dev-dependencies]";
+            let inner = line.trim_start_matches('[').trim_end_matches(']').trim();
+            // **点号形式**（2026-11-30 tquic 实测）：`[dependencies.tquic]` 是 Cargo 的
+            // 合法写法，`[dependencies]` 里没有 `tquic = …` 这一行。旧解析只看
+            // 段内键名 → 判"没有依赖 tquic" → 一分钱没花就失败（误判目标身份）。
+            if let Some(rest) = inner
+                .strip_prefix("dependencies.")
+                .or_else(|| inner.strip_prefix("dev-dependencies."))
+                .or_else(|| inner.strip_prefix("build-dependencies."))
+            {
+                let name = rest.trim().trim_matches('"').replace('-', "_");
+                if name == want {
+                    return true;
+                }
+                in_deps = false;
+                continue;
+            }
+            in_deps = inner == "dependencies" || inner == "dev-dependencies";
             continue;
         }
         if !in_deps || line.starts_with('#') || line.is_empty() {
@@ -5740,6 +5756,17 @@ mod preflight_scope_tests {
         assert!(!fuzz_manifest_depends_on(with, "salvo_tus"));
         // 注释里的名字不算
         assert!(!fuzz_manifest_depends_on("# salvo_core = ...\n[dependencies]\nbase64 = \"0.22\"\n", "salvo_core"));
+    }
+
+    #[test]
+    fn manifest_dep_detects_dot_section_form() {
+        // Cargo 的点号写法（tquic 的实际形态，2026-11-30 实测）。
+        let m = "[package]\nname = \"tquic-fuzz\"\n\n[dependencies]\nlibfuzzer-sys = \"0.4\"\n\n[dependencies.tquic]\npath = \"..\"\n";
+        assert!(fuzz_manifest_depends_on(m, "tquic"));
+        // 引号形式
+        assert!(fuzz_manifest_depends_on("[dependencies.\"tquic\"]\npath = \"..\"\n", "tquic"));
+        // 其它段里的同名键不能算
+        assert!(!fuzz_manifest_depends_on("[features]\ntquic = [\"x\"]\n", "tquic"));
     }
 
     #[test]
