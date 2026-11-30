@@ -252,6 +252,28 @@ impl Gate {
             };
         };
         if v.get("status").and_then(|s| s.as_str()) == Some("probe_failed") {
+            // **第四态必须可见**（2026-11-30 评审 R1）：探针跑了但不可用 ≠ 台账缺失，
+            // 也不是"该语言没有探针"。单独落一份文件，轮级 facts 会统计它；
+            // 否则 Rust 探针坏掉时证据被静默降级，而三个计数器全是 0。
+            let dir = self.out.join("state");
+            let _ = std::fs::create_dir_all(&dir);
+            let why = v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("probe_failed")
+                .replace('"', "'");
+            let _ = std::fs::write(
+                dir.join(format!("depth_probe_failed_{id}.json")),
+                format!(
+                    "{{\"harness\":\"{}\",\"probe_failed\":true,\"reason\":\"{}\"}}\n",
+                    id, why
+                ),
+            );
+            tracing::warn!(
+                harness = %id,
+                reason = %why,
+                "深度探针不可用（probe_failed）：该路证据资格降级；已记 state/depth_probe_failed_{id}.json"
+            );
             return DepthVerdict::Note {
                 note: "探针 3 次无输出（probe_failed），本轮不判深度".to_string(),
                 // 探针失败 = 这一路的深度完全没被验证，证据资格要降（fail-closed）。

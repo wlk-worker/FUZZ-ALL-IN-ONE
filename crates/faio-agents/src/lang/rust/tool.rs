@@ -105,11 +105,17 @@ impl CompileHarnessTool {
         for (i, b) in samples.iter().enumerate() {
             let _ = std::fs::write(corpus.join(format!("s{i}")), b);
         }
+        // **必须关 ASLR**（与 C 探针同源）：ASan 影子内存与高熵 ASLR 冲突会让二进制
+        // 随机启动即 SIGSEGV（实测 12.5%），那样探针会随机失败 → 证据资格随机降级
+        // → 同一 artifact 一次确认一次降级，不可证伪（2026-11-30 评审 R5）。
+        // 路径必须过 shell 单引号转义：`--src` 是用户可控路径（AppSec R-5）。
+        use crate::lang::c::build_heal::sh_quote;
         let spec = ShellSpec {
             command: format!(
-                "'{}' -print_coverage=1 -runs=0 '{}'",
-                bin.display(),
-                corpus.display()
+                "{}{} -print_coverage=1 -runs=0 {}",
+                crate::gate::aslr_off_prefix(),
+                sh_quote(&bin.display().to_string()),
+                sh_quote(&corpus.display().to_string())
             ),
             cwd: std::env::temp_dir(),
             timeout: std::time::Duration::from_secs(60),

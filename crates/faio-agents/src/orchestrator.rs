@@ -6898,6 +6898,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
         let artifact_conservation = count_state_prefix("artifact_conservation_");
         let depth_missing = count_state_prefix("depth_missing_");
         let depth_unverified = count_state_prefix("depth_unverified_");
+        let depth_probe_failed = count_state_prefix("depth_probe_failed_");
 
         let max_gate_submissions = std::fs::read_to_string(root.join("state/slot_attempts.jsonl"))
             .map(|t| {
@@ -6947,6 +6948,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
             artifact_conservation,
             depth_missing,
             depth_unverified,
+            depth_probe_failed,
         };
         let violations = faio_core::round_invariants::check(&facts);
         let defect = faio_core::round_invariants::has_pipeline_defect(&violations);
@@ -6971,6 +6973,7 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
                 "max_gate_submissions": max_gate_submissions,
                 "findings_missing_repro": findings_missing_repro,
                 "depth_unverified": depth_unverified,
+                "depth_probe_failed": depth_probe_failed,
                 "depth_missing": depth_missing,
                 "artifact_conservation": artifact_conservation,
             },
