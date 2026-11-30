@@ -52,8 +52,17 @@ pub enum LocationClass {
 
 impl FuncCov {
     /// 裸函数名（`httplib::detail::parse_url(...)` → `parse_url`）。
+    ///
+    /// **模板实例化必须剥掉实参**：覆盖表里是 `void iguana::from_pb<Mixed>(...)`，
+    /// 不剥就是 `from_pb<Mixed>` ≠ CONTRACT 里的 `from_pb` → 恒 `drive_anchor_missing`
+    /// → 把已经打到目标代码的 harness 误隔离（2026-11-30 yalantinglibs 实测）。
+    /// `operator<` 这类名字保留原样。
     pub fn bare_name(&self) -> String {
         let head = self.name.split('(').next().unwrap_or(&self.name).trim();
+        let head = match head.find('<') {
+            Some(i) if !head[..i].trim_end().ends_with("operator") => head[..i].trim_end(),
+            _ => head,
+        };
         head.rsplit("::").next().unwrap_or(head).to_string()
     }
 
@@ -364,6 +373,11 @@ pub fn normalize_drive(raw: &str) -> Option<String> {
         return None;
     }
     let head = s.split('(').next().unwrap_or(s);
+    // `from_pb<Mixed>` 与 `from_pb<Mixed>(x)` 都要归一成 `from_pb`。
+    let head = match head.find('<') {
+        Some(i) if !head[..i].trim_end().ends_with("operator") => head[..i].trim_end(),
+        _ => head,
+    };
     let head = head.rsplit("->").next().unwrap_or(head);
     let last = head.rsplit([':', '.']).next().unwrap_or(head).trim();
     let last = last
@@ -700,6 +714,42 @@ COVERED_FUNC: hits: 7 edges: 4/9 httplib::detail::read_headers(Stream&) /b/out/h
             Some("process_request".to_string())
         );
         assert_eq!(normalize_drive(""), None);
+    }
+
+    #[test]
+    fn template_instance_bare_name_strips_arguments() {
+        // 覆盖表里的真实形态（yalantinglibs / iguana）。
+        let f = FuncCov {
+            name: "void iguana::from_pb<Mixed>(Mixed&, std::basic_string_view<char>)"
+                .to_string(),
+            hits: 7,
+            covered: 3,
+            total: 9,
+            location: "/src/include/ylt/standalone/iguana/pb_reader.hpp:244".to_string(),
+            uncovered: vec![],
+        };
+        assert_eq!(f.bare_name(), "from_pb");
+        assert_eq!(normalize_drive("from_pb<Mixed>(x)").as_deref(), Some("from_pb"));
+    }
+
+    #[test]
+    fn template_instance_anchor_is_not_missing() {
+        let functions = vec![FuncCov {
+            name: "void iguana::from_pb<Mixed>(Mixed&, std::basic_string_view<char>)"
+                .to_string(),
+            hits: 5,
+            covered: 3,
+            total: 9,
+            location: "/src/include/ylt/standalone/iguana/pb_reader.hpp:244".to_string(),
+            uncovered: vec![],
+        }];
+        let r = assess_with_drive(&functions, "", Some("from_pb"));
+        assert!(
+            !r.reason.starts_with("drive_anchor_missing"),
+            "锚点不该被判缺失：{}",
+            r.reason
+        );
+        assert!(!r.blocking, "命中目标代码就不该阻断：{}", r.reason);
     }
 
     #[test]
