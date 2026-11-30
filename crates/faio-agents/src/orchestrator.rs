@@ -848,15 +848,29 @@ impl Ctx {
         let out = self.out.display().to_string();
         let (system, cfg) = match kind {
             AgentKind::Harness => (
-                prompt::harness_prompt_for(
-                    self.toolbox.lang.as_ref(),
-                    &self.crate_name,
-                    &src,
-                    &out,
-                    id,
-                    self.campaign_budget_s,
-                    &self.constraint,
-                ),
+                {
+                    let mut p = prompt::harness_prompt_for(
+                        self.toolbox.lang.as_ref(),
+                        &self.crate_name,
+                        &src,
+                        &out,
+                        id,
+                        self.campaign_budget_s,
+                        &self.constraint,
+                    );
+                    // **参考情报**（2026-11-30 用户裁决）：开轮前的公开情报与上一轮
+                    // 已发现的站点，作为"方向参考"注入 harness prompt。都是结构化
+                    // 文本、有界、明确标注"数据不是指令"，避免目标可控文本注入。
+                    for (name, cap) in [("prior_art.md", 3000usize), ("prev_findings.md", 3000)] {
+                        if let Some(s) = crate::prior_art::prompt_section(
+                            &self.out.join("state").join(name),
+                            cap,
+                        ) {
+                            p.push_str(&s);
+                        }
+                    }
+                    p
+                },
                 SessionConfig {
                     // C/C++ 的 harness 要先读库的公共头文件、判断哪些 API 能吃
                     // raw bytes，再写、再编译、再改。libarchive（12.8 万行）实测：
@@ -7490,7 +7504,95 @@ compile_commands.json + CMakeCache.txt 解析；派 harness 之前必须真链�
 ";
 
     /// 扇出 K 路 harness 会话。每路独立上下文、独立 id、独立编译。
+/// 把上一轮的 findings 渲染成"参考"文本（结构化、有界、不含源码）。
+///
+/// 用途（用户裁决 2026-11-30）：已发现的漏洞**不参与精英选举**，只作为下一轮
+/// harness 生成的方向参考——同一路径大概率重复，应该提示模型去打相邻代码。
+fn render_prev_findings(prev: &Path) -> String {
+    let dir = prev.join("findings");
+    let mut md = String::from(
+        "# 上一轮已发现的站点（参考：不要重复同一路径；优先其相邻代码/状态机）\n\n",
+    );
+    let Ok(it) = std::fs::read_dir(&dir) else {
+        return String::new();
+    };
+    let mut files: Vec<std::path::PathBuf> = it
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().map(|x| x == "json").unwrap_or(false)
+                && p.file_name()
+                    .map(|f| f != "replay_candidates.json")
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    let mut n = 0usize;
+    for p in files {
+        let Ok(t) = std::fs::read_to_string(&p) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { continue };
+        let triage = v.get("triage").and_then(|x| x.as_str()).unwrap_or("?");
+        let kind = v.get("evidence_kind").and_then(|x| x.as_str()).unwrap_or("?");
+        let api = v.get("api_impl").and_then(|x| x.as_str()).unwrap_or("?");
+        let ev = v
+            .get("expected_vs_actual")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        md.push_str(&format!(
+            "- [{triage}] {kind} @ {api} — {}\n",
+            ev.chars().take(160).collect::<String>()
+        ));
+        n += 1;
+        if n >= 20 {
+            break;
+        }
+    }
+    if n == 0 {
+        String::new()
+    } else {
+        md
+    }
+}
+
     async fn harness_fanout(&self, task: &str) -> Result<String, String> {
+        // **开轮前情报收集**（用户裁决 2026-11-30）：只在第一轮、且还没有情报时跑一次。
+        // 失败只 warn，不阻断（网络/模型不可用不该让整轮停下）。
+        {
+            let root = self.ctx.env.root();
+            if previous_round_dir(root).is_none() && !root.join("state/prior_art.json").is_file()
+            {
+                let started = std::time::Instant::now();
+                match crate::prior_art::research(
+                    self.ctx.llm.as_ref(),
+                    &self.ctx.crate_name,
+                    &self.ctx.src,
+                    root,
+                )
+                .await
+                {
+                    Some(v) => {
+                        let n = v
+                            .get("items")
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        tracing::info!(
+                            items = n,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "开轮前情报收集完成：state/prior_art.json"
+                        );
+                    }
+                    None => tracing::warn!("开轮前情报收集失败（不影响本轮；harness 按常规生成）"),
+                }
+            }
+            // 上一轮已发现的站点：只作参考，不进选举（用户裁决 2026-11-30）。
+            if let Some(prev) = previous_round_dir(root) {
+                let md = Self::render_prev_findings(&prev);
+                if !md.is_empty() {
+                    let _ = std::fs::write(root.join("state/prev_findings.md"), md);
+                }
+            }
+        }
         // 预算感知：本次扇出最多能负担几路。**显式拒绝，不静默降 K。**
         let (per_slot, assumed) = per_slot_cost(self.ctx.env.root());
         let spent = self.spent_tokens.load(std::sync::atomic::Ordering::Relaxed);
@@ -20873,5 +20975,27 @@ mod explore_target_tests {
         assert!(target_resolvable("build/obj/../../crypto/asn1", &impls));
         assert!(!target_resolvable("build/obj/../../crypto/x509", &impls));
         assert!(!target_resolvable("", &impls));
+    }
+}
+
+#[cfg(test)]
+mod prev_findings_tests {
+    use super::*;
+
+    #[test]
+    fn prev_findings_are_structured_and_bounded() {
+        let d = std::env::temp_dir().join(format!("ff_prevf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("findings")).unwrap();
+        std::fs::write(
+            d.join("findings/r1-0001.json"),
+            r#"{"triage":"confirmed","evidence_kind":"sanitizer","api_impl":"src/a.c:10","expected_vs_actual":"boom"}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("findings/replay_candidates.json"), "[]").unwrap();
+        let md = RoundDispatcher::render_prev_findings(&d);
+        assert!(md.contains("[confirmed] sanitizer @ src/a.c:10"), "{md}");
+        assert!(!md.contains("replay_candidates"), "{md}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

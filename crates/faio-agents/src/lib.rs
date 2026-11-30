@@ -37,6 +37,7 @@ pub mod manager;
 pub mod oracle;
 pub mod orchestrator;
 pub mod prompt;
+pub mod prior_art;
 pub mod reasoning;
 pub mod session;
 pub mod tool;

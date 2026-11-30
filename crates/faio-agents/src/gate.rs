@@ -443,13 +443,21 @@ impl Gate {
         let mut evidence_penalized: Option<String> = None;
         match self.depth_verdict(id, &key.binary_sha256) {
             DepthVerdict::Block(detail) => {
-                return Ok(quarantined_detail(
-                    self,
-                    id,
-                    "depth_not_driving_target",
-                    &detail,
-                    protocol,
-                ))
+                // **三次整改机会，之后放行**（2026-11-30 用户裁决）：深度否决一直
+                // 卡同一路只是烧墙钟；第 4 次仍浅就放行，只记 soft_fail。
+                let attempts = bump_depth_attempts(&self.out, id);
+                if attempts <= 3 {
+                    return Ok(quarantined_detail(
+                        self,
+                        id,
+                        "depth_not_driving_target",
+                        &detail,
+                        protocol,
+                    ));
+                }
+                depth_note = Some(format!(
+                    "depth_gate_waived_after_3: 连续 {attempts} 次判浅，已放行（{detail}）"
+                ));
             }
             DepthVerdict::Note { note, penalize } => {
                 if penalize {
@@ -662,6 +670,27 @@ enum DepthVerdict {
     NotApplicable,
     /// 该语言**有**探针但台账缺失/写失败：这是管线缺陷，降证据资格。
     Missing { reason: String },
+}
+
+/// 深度否决次数计数器（`state/depth_attempts_<id>.json`）。
+///
+/// 用户裁决（2026-11-30）：同一路因深度连续被否决最多 3 次，之后放行——
+/// 否则会一直烧墙钟换同一个结论。
+fn bump_depth_attempts(out: &std::path::Path, id: &str) -> u32 {
+    let dir = out.join("state");
+    let p = dir.join(format!("depth_attempts_{id}.json"));
+    let mut n = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("attempts").and_then(|x| x.as_u64()))
+        .unwrap_or(0) as u32;
+    n = n.saturating_add(1);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(
+        &p,
+        format!("{{\"harness\":\"{}\",\"attempts\":{}}}\n", id, n),
+    );
+    n
 }
 
 /// 带细节的隔离：`admit_reason` 给机器看，`soft_fails` 给人看。
@@ -1280,6 +1309,22 @@ pub async fn smoke_admit(
 }
 
 #[cfg(test)]
+mod depth_attempts_tests {
+    use super::*;
+
+    #[test]
+    fn depth_attempts_increment_and_persist() {
+        let d = std::env::temp_dir().join(format!("ff_depth_att_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(bump_depth_attempts(&d, "0001"), 1);
+        assert_eq!(bump_depth_attempts(&d, "0001"), 2);
+        assert_eq!(bump_depth_attempts(&d, "0001"), 3);
+        assert_eq!(bump_depth_attempts(&d, "0002"), 1, "按 harness 独立计数");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 mod tests {
     use super::*;
 
