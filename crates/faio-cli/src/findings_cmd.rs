@@ -457,11 +457,12 @@ fn build_finding(
     // 那是 agent 可写目录里的文本，等于第二套白名单（专家复审 F1）。
     // 算术溢出默认仍只算 candidate；`FAIO_CONFIRM_ARITHMETIC=1` 才按硬证据晋升。
     let hard_evidence = is_hard_evidence_with(&evidence_kind, arithmetic_confirmation_enabled());
-    let promotable_candidate = verdict == "candidate"
-        && reproducible
-        && crate_frame_in_src
-        && hard_evidence
-        && gate_penalty.is_none();
+    // **契约降级不阻止晋升**（2026-11-30 用户裁决）：只要锚点在 crate 源码、
+    // 3/3 可复现、且是带类型的硬证据，就是真缺陷；CONTRACT 的行号/写法问题只记
+    // `downgraded_by_contract`（审计可见），不再把证据挡在 confirmed 之外
+    // ——否则一条真实的库侧堆越界写永远只能停在"疑似"。
+    let promotable_candidate =
+        verdict == "candidate" && reproducible && crate_frame_in_src && hard_evidence;
     // 词表：注入靶子 -> confirmed-injected；真 crate 的 library-bug 或硬证据 candidate
     // -> confirmed；其余 candidate 仍不计入 headline。
     // **FAKED_STATE 的机械后果**（2026-11-26 复核）：harness 自己声明"手搓了库状态"
