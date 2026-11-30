@@ -1102,7 +1102,19 @@ fn detect_oracle_failure(ev: &CrashEvidence) -> Option<OracleFailure> {
 /// `assert/./assert/assert.c:94`、`stdlib/./stdlib/abort.c:79`），
 /// 只挡 `/lib/` 会把 abort/assert 的 libc 帧当成库帧——锚点就会指向 libc。
 fn is_runtime_frame(loc: &str) -> bool {
-    if loc.contains("libclang_rt") || loc.contains("/lib/") || loc.contains(".so") {
+    if loc.contains("libclang_rt")
+        || loc.contains("/lib/")
+        || loc.contains("/usr/lib/")
+        || loc.contains("/lib64/")
+        || loc.contains(".so")
+        // **libc/libstdc++ 的内联包装帧**（2026-11-30 yalantinglibs 实测）：
+        // `memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:29` 被当成
+        // "库帧"锚点 → `anchor_in_src=false` → 一条真实的 iguana 堆越界写永远停在
+        // candidate。这类帧必须跳过，锚点才会落到 `iguana/pb_reader.hpp:244`。
+        || loc.contains("/usr/include/")
+        || loc.contains("string_fortified")
+        || loc.to_ascii_lowercase().contains(".s:")
+    {
         return true;
     }
     const GLIBC_PREFIXES: &[&str] = &[
@@ -1118,6 +1130,7 @@ fn is_runtime_frame(loc: &str) -> bool {
         "include/",
         "../sysdeps/",
         "sysdeps/",
+        "bits/",
     ];
     GLIBC_PREFIXES.iter().any(|p| loc.starts_with(p))
 }
@@ -1156,6 +1169,31 @@ fn asan_user_frames(log: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod libc_frame_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn asan_user_frames_skip_libc_wrapper_and_pick_library_frame() {
+        // 2026-11-30 yalantinglibs 真实形态：memcpy 的 libc 包装帧不能被当成库锚点。
+        let log = "    #0 0x1 in __asan_memcpy (/h+0x1)\n\
+    #1 0x2 in memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:29:10\n\
+    #2 0x3 in iguana::from_pb /src/include/ylt/iguana/pb_reader.hpp:244:5\n";
+        let frames = asan_user_frames(log);
+        assert_eq!(
+            frames,
+            vec!["/src/include/ylt/iguana/pb_reader.hpp:244".to_string()],
+            "{frames:?}"
+        );
+    }
+
+    #[test]
+    fn assembly_frames_are_runtime() {
+        assert!(is_runtime_frame("memmove-vec-unaligned-erms.S:373"));
+        assert!(!is_runtime_frame("pb_reader.hpp:244"));
+    }
 }
 
 /// 崩溃是不是 **harness 自己的锅**。
