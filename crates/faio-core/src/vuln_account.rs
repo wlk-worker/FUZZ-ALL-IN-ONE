@@ -175,6 +175,10 @@ pub fn classify(evidence_kind: &str, triage: &str, ub_kind: &str) -> Option<Cate
     if matches!(ev.as_str(), "contract-panic" | "contract-assert") {
         return None;
     }
+    // 泄漏归因在 harness 侧（harness 自己没释放）→ 不计分（2026-11-30 评审）。
+    if ev == "leak-harness" {
+        return None;
+    }
     if tr.contains("confirmeddos") || tr.contains("confirmed-dos") {
         return Some(Category::Dos);
     }

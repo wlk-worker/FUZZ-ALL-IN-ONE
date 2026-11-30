@@ -29,6 +29,95 @@ pub enum MemoryFault {
     Unknown,
 }
 
+/// LSan 泄漏的**归因**：分配站点在库侧还是 harness 侧。
+///
+/// 2026-11-30 yalantinglibs 实测：`inflateInit2_` 由 `harness_0001.cpp:93` 直接调用、
+/// 没有 `inflateEnd` → 7160 字节 direct leak。这是**测试代码没释放**，不是被测库的
+/// 资源缺陷；旧实现把它当 leak evidence 记账，污染产出统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeakAttribution {
+    /// 分配站点落在库（目标）源码里 → 才可作为库侧资源问题记录。
+    Library,
+    /// 分配站点只落在 harness 的 TU 上 → harness 契约问题，不计分。
+    Harness,
+    /// 解析不出分配栈 → 不判。
+    Unknown,
+}
+
+/// 从 LSan 报告里取**第一个**泄漏块的分配栈，判断分配站点归属。
+///
+/// 规则：跳过无源码位置的运行时帧（`libz.so`、`libc.so`、`<unknown>`、`/usr/lib` …），
+/// 取**第一个带源码位置**的帧：
+/// - 文件 stem 以 `harness_` 开头 / 路径含 `/build/harness_` → Harness；
+/// - 其它（目标源码）→ Library。
+pub fn leak_attribution(text: &str) -> LeakAttribution {
+    let mut in_block = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.contains("Direct leak") || t.contains("Indirect leak") {
+            in_block = true;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        // 下一个泄漏块 / 总结行 → 当前块结束
+        if t.contains("Direct leak")
+            || t.contains("Indirect leak")
+            || t.starts_with("SUMMARY:")
+            || t.contains("AddressSanitizer: ")
+        {
+            break;
+        }
+        if !t.starts_with('#') {
+            continue;
+        }
+        let Some((path, _line)) = frame_source(t) else {
+            continue;
+        };
+        let lower = path.to_lowercase();
+        if lower.contains("/lib/")
+            || lower.contains("/usr/lib/")
+            || lower.contains("<unknown>")
+            || lower.contains("libc.so")
+            || lower.contains("libz.so")
+            || lower.contains("asan")
+        {
+            continue;
+        }
+        let stem = path.rsplit('/').next().unwrap_or(&path);
+        let is_harness = stem.starts_with("harness_") || path.contains("/build/harness_");
+        return if is_harness {
+            LeakAttribution::Harness
+        } else {
+            LeakAttribution::Library
+        };
+    }
+    LeakAttribution::Unknown
+}
+
+/// 帧行里取 `(源码路径, 行号)`；没有源码位置（只有 `(libz.so+0x…)`）返回 None。
+fn frame_source(line: &str) -> Option<(String, u32)> {
+    let t = line.trim_start();
+    // 去掉 `#N 0x… in ` 前缀
+    let rest = t.split_once(" in ").map(|(_, r)| r).unwrap_or(t);
+    for tok in rest.split_whitespace() {
+        let tok = tok.trim_end_matches(|c: char| c == ':' || c == ',' || c == ')');
+        let parts: Vec<&str> = tok.split(':').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let (head, tail) = parts.split_at(parts.len() - 1);
+        let path = head.join(":");
+        if let Some(line_no) = tail.first().and_then(|d| d.parse::<u32>().ok()) {
+            if path.contains('/') || path.contains('.') {
+                return Some((path, line_no));
+            }
+        }
+    }
+    None
+}
+
 impl MemoryFault {
     /// 从 ASan 报告的错误行解析。
     ///
@@ -311,5 +400,40 @@ mod tests {
         }
         let f = Fault::new(FaultClass::Signal, "x");
         assert!(!D.contracted(&f), "C 没有文档契约，默认不得降级");
+    }
+}
+
+#[cfg(test)]
+mod leak_attribution_tests {
+    use super::*;
+
+    #[test]
+    fn harness_only_allocation_is_harness() {
+        // 2026-11-30 yalantinglibs 实录：inflateInit2_ 由 harness 直接调用，没配 inflateEnd。
+        let log = "==1==ERROR: LeakSanitizer: detected memory leaks\n\
+\nDirect leak of 7160 byte(s) in 1 object(s) allocated from:\n\
+    #0 0x1 in malloc (/h+0x1)\n\
+    #1 0x2 in inflateInit2_ (/lib/x86_64-linux-gnu/libz.so.1+0xcd89)\n\
+    #2 0x3 in harness(unsigned char const*, unsigned long) /home/x/r1/fuzzers/harness_0001.cpp:93:13\n\
+    #3 0x4 in ff_harness_body /x/ffz_guard.c:10:5\n";
+        assert_eq!(leak_attribution(log), LeakAttribution::Harness);
+    }
+
+    #[test]
+    fn library_allocation_is_library() {
+        let log = "==1==ERROR: LeakSanitizer: detected memory leaks\n\
+\nDirect leak of 32 byte(s) in 1 object(s) allocated from:\n\
+    #0 0x1 in malloc (/h+0x1)\n\
+    #1 0x2 in ylt::detail::make_thing() /src/include/ylt/detail.hpp:42:1\n\
+    #2 0x3 in harness(unsigned char const*, unsigned long) /x/build/harness_0001.cpp:9:3\n";
+        assert_eq!(leak_attribution(log), LeakAttribution::Library);
+    }
+
+    #[test]
+    fn missing_stack_is_unknown() {
+        assert_eq!(
+            leak_attribution("==1==ERROR: LeakSanitizer: detected memory leaks"),
+            LeakAttribution::Unknown
+        );
     }
 }
